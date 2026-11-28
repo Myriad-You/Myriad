@@ -32,8 +32,9 @@ export function EnhanceProgress({
   // How long the current unit has run, as far as this page has seen it.
   const unit = useRef<{ key: string; at: number }>({ key: '', at: Date.now() })
   // The cancel button is disabled while the job stops: the focus it had goes to what it says.
+  const section = useRef<HTMLElement>(null)
   const stopping = useRef<HTMLSpanElement>(null)
-  useStrandedFocus(stopping, cancelling)
+  useStrandedFocus(section, stopping, cancelling)
   const unitKey = `${status.phase}:${status.stage}:${status.done}`
   if (unit.current.key !== unitKey) unit.current = { key: unitKey, at: Date.now() }
   const unitSeconds = (Date.now() - unit.current.at) / 1000
@@ -41,7 +42,7 @@ export function EnhanceProgress({
   const minutes = (seconds: number) =>
     seconds < 60 ? labels.rigEnhanceUnderMinute : format(labels.rigEnhanceMinutes, { minutes: String(Math.ceil(seconds / 60)) })
   return (
-    <section className="merope-motion-rig__status merope-enhance-progress" aria-live="polite">
+    <section ref={section} className="merope-motion-rig__status merope-enhance-progress" aria-live="polite">
       <strong>{labels.rigEnhanceTitle}</strong>
       <div className="merope-enhance-progress__summary">
         <span>{format(labels.rigEnhanceElapsed, { time: minutes(estimate.elapsedSeconds) })}</span>

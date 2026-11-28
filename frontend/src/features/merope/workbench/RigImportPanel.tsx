@@ -102,8 +102,9 @@ export function RigImportPanel({
   const labels = t.merope
   const rigPsdInputRef = useRef<HTMLInputElement>(null)
   // A split's progress (and its cancel button) gone, the focus it had goes to what is said of its end.
+  const panelRef = useRef<HTMLDivElement>(null)
   const noticeRef = useRef<HTMLDivElement>(null)
-  useStrandedFocus(noticeRef, rig.splitNotice)
+  useStrandedFocus(panelRef, noticeRef, rig.splitNotice)
   const { importing, operation } = rig
   const modes: Array<{ value: RigMode; label: string }> = [
     { value: 'plain', label: modeLabel(labels, figure, 'plain') },
@@ -217,7 +218,7 @@ export function RigImportPanel({
     </>
   )
   return (
-    <div className="merope-motion-rig">
+    <div ref={panelRef} className="merope-motion-rig">
       {/* With a rig, its mode's tags sit beside the group's title (RigModeTags). */}
       {activeMode ? null : (
         <FaceTabs

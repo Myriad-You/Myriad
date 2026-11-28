@@ -176,6 +176,13 @@ function click(label: string) {
   })
 }
 const focused = () => dom.window.document.activeElement as HTMLElement | null
+/** The options of every focus the page moved, as `focus()` was called with them. */
+const focusOptions: unknown[] = []
+const ownFocus = dom.window.HTMLElement.prototype.focus
+dom.window.HTMLElement.prototype.focus = function (this: HTMLElement, options?: FocusOptions) {
+  focusOptions.push(options)
+  return ownFocus.call(this, options)
+}
 
 /** Lets the page and its polls run, the five seconds between polls passing at once. */
 async function pass(rounds = 3) {
@@ -232,6 +239,7 @@ it('cancel asks first, shows the job stopping, then cancelled, and starts nothin
   const stopping = button(merope.rigJobCancel)
   assert.ok(stopping?.disabled, 'disabled while it stops, keeping its name')
   assert.equal(focused()?.textContent, merope.rigJobCancelling, 'the focus goes to what it says')
+  assert.deepEqual(focusOptions.at(-1), { preventScroll: true }, 'without scrolling the page')
   await pass(2)
   assert.ok(text().includes(merope.rigJobCancelled), `${toasts.join(' | ')} :: ${text()}`)
   assert.ok(!text().includes(merope.rigEnhanceTitle), 'its progress is gone')
@@ -282,6 +290,43 @@ it('a cancel that finds the job finished says so, and its result goes on to the 
   assert.equal(preflighted.length, 1, 'the result is preflighted')
   assert.ok(text().includes(merope.rigJobFinishedFirst))
   assert.ok(!text().includes(merope.rigJobCancelled))
+})
+
+it('focus the user put elsewhere is left there when the job ends', async () => {
+  let cancelAsked = false
+  serve({
+    poll: () => (cancelAsked ? cancelledStatus : running()),
+    cancel: () => {
+      cancelAsked = true
+      return running()
+    },
+  })
+  const outside = dom.window.document.createElement('input')
+  dom.window.document.body.append(outside)
+  try {
+    await open()
+    await startEnhancing()
+    await click(merope.rigJobCancel)
+    await act(async () => outside.focus())
+    const asked = focusOptions.length
+    await pass(2)
+    assert.ok(text().includes(merope.rigJobCancelled))
+    assert.equal(focused(), outside, 'not pulled back to the panel')
+    assert.equal(focusOptions.length, asked, 'nothing focused by the page')
+  } finally {
+    outside.remove()
+  }
+})
+
+it('a cancel answered by a 404 the server did not say leaves Cancel to press again', async () => {
+  serve({ poll: () => running(), cancel: () => { throw new ApiError('Not Found', 404) } })
+  await open()
+  await startEnhancing()
+  await click(merope.rigJobCancel)
+  assert.ok(text().includes(merope.rigJobCancelFailed), text())
+  assert.ok(!text().includes(merope.rigJobCancelling))
+  const again = button(merope.rigJobCancel)
+  assert.ok(again && !again.disabled, 'pressable')
 })
 
 it('a cancel that does not get through says so, and can be asked again', async () => {

@@ -103,14 +103,21 @@ const TURN_KEYFORMS_POLL_FAILURES = 24
  * the server has for the portrait is read (runningTurnKeyformsFor) and taken
  * instead when there is one. So a start sent again on its own makes no second
  * job while the first one's is queued, running, done, or failed or cancelled
- * with no page told yet: the key gives it back or the read finds it. It can
- * when that job failed or was cancelled and its end was already told to
- * another page (the key is then free and the read passes it over), or when the
- * read fails too.
+ * with no page told yet: the key gives it back or the read finds it. One more
+ * job can be started when that job failed or was cancelled (the key is then
+ * free) and the read does not return it either: its end was already told to
+ * another page, the caller's latest job is one for another portrait or set,
+ * or the read itself fails.
  */
 const TURN_KEYFORMS_START_TRIES = 3
-/** Seconds a job found by the read may predate this start's first try and still be its own (the two clocks differ). */
-const TURN_KEYFORMS_FOUND_SLACK_S = 60
+/**
+ * Seconds by which an ended job found by the read may have run longer than
+ * this start has been trying and still be taken as its own. Its age is whole
+ * seconds the server measured from its record, this start's is measured here
+ * from just before the first try, so a job the first try made is never older;
+ * the margin only absorbs the rounding and the read's own time.
+ */
+const TURN_KEYFORMS_FOUND_SLACK_S = 5
 /** Four drawings, a figure's eight decompositions and a fit: well under an hour and a half. */
 const TURN_KEYFORMS_LIMIT_MS = 90 * 60 * 1000
 
@@ -134,10 +141,12 @@ export function isTurnKeyformsCancelled(reason: unknown): boolean {
 }
 
 /**
- * Codes the start handler refuses with before it claims a job, though they
- * come with a 5xx: the Space waking, failing or timing out as it is reached.
+ * Codes a start is refused with on a 5xx before it claims a job: the
+ * See-through client could not be set up (`see_through_upstream_failed`, a
+ * 502). The start reaches no Space before its claim, so it gives no other
+ * See-through code.
  */
-const REFUSED_BEFORE_CLAIM = new Set(['see_through_space_waking', 'see_through_upstream_failed', 'see_through_timeout'])
+const REFUSED_BEFORE_CLAIM = new Set(['see_through_upstream_failed'])
 
 /**
  * The server refused the start, so no job is under its key: a 4xx other than
@@ -150,9 +159,17 @@ function startRefused(reason: ApiError): boolean {
   return reason.status >= 500 && REFUSED_BEFORE_CLAIM.has(reason.code ?? '')
 }
 
-/** The server's own answer that it no longer has the job; a bare 404 may come from something in front of it. */
+/**
+ * The 404 codes by which the server says it no longer has the job for this
+ * page, shown as lost with Start again: interrupted jobs read as
+ * `turn_keyforms_missing` today, and a code of their own goes here. Any other
+ * 404 (none, a proxy's, a code not listed) is a read that did not get through.
+ */
+const LOST_CODES: ReadonlySet<string> = new Set([TURN_KEYFORMS_LOST])
+
+/** The server's own answer that it no longer has the job. */
 function saysLost(reason: ApiError): boolean {
-  return reason.status === 404 && reason.code === TURN_KEYFORMS_LOST
+  return reason.status === 404 && LOST_CODES.has(reason.code ?? '')
 }
 
 function jobPath(jobId: string): string {
@@ -324,13 +341,13 @@ export type TurnKeyformsCancel =
   | { outcome: 'stopping' | 'cancelled' | 'finished' | 'failed'; status: TurnKeyformsStatus }
   | { outcome: 'lost' }
 
-/** Asks the server to cancel a job. Throws when the request does not get through. */
+/** Asks the server to cancel a job. Throws when the request does not get through, a 404 the server did not say included. */
 export async function cancelTurnKeyforms(jobId: string): Promise<TurnKeyformsCancel> {
   let status: TurnKeyformsStatus
   try {
     status = await apiService.post<TurnKeyformsStatus>(`${jobPath(jobId)}/cancel`, {})
   } catch (reason) {
-    if (reason instanceof ApiError && reason.status === 404) return { outcome: 'lost' }
+    if (reason instanceof ApiError && saysLost(reason)) return { outcome: 'lost' }
     throw reason
   }
   if (status.stage === 'done') return { outcome: 'finished', status }

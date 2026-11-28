@@ -300,10 +300,14 @@ it('a start answered with a server error keeps its key for the next press; a ref
   assert.ok(await outcomeOf(decomposeWithTurnKeyforms(input)) instanceof File)
   assert.equal(new Set(failing.keysSent).size, 1, 'the next press asks under the same key')
   mock.restoreAll()
-  const waking = new ApiError('The Space is waking', 503, 'see_through_space_waking', undefined, undefined, { error: 'The Space is waking', code: 'see_through_space_waking' })
-  const refused = keyedServer((tries) => (tries === 1 ? waking : null))
+  // The See-through client could not be set up: refused before any job is claimed.
+  const unset = new ApiError('See-through returned an invalid or unavailable result', 502, 'see_through_upstream_failed', undefined, undefined, {
+    error: 'See-through returned an invalid or unavailable result',
+    code: 'see_through_upstream_failed',
+  })
+  const refused = keyedServer((tries) => (tries === 1 ? unset : null))
   const reason = await outcomeOf(decomposeWithTurnKeyforms(input))
-  assert.ok(reason instanceof MeropeApiError && reason.code === 'see_through_space_waking', String(reason))
+  assert.ok(reason instanceof MeropeApiError && reason.code === 'see_through_upstream_failed', String(reason))
   assert.equal(refused.keysSent.length, 1, 'said at once, not sent again')
   await outcomeOf(decomposeWithTurnKeyforms(input))
   assert.notEqual(refused.keysSent[1], refused.keysSent[0], 'refused: the next press is a new start')
@@ -324,6 +328,24 @@ it('a start with no answer takes the job the server has for the portrait instead
   assert.equal(again.keysSent.length, 2)
   assert.equal(again.keysSent[0], again.keysSent[1])
   assert.deepEqual(again.polled, ['job1'])
+})
+
+it('a job ended just now is taken as the unanswered start\'s own; a read that fails sends the start again under its key', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/ended.png' }
+  const ended = { jobId: 'ended1', stage: 'failed', error: { code: 'see_through_timeout' }, done: 0, total: 4, seconds: 1, sourceMasterAssetId: input.sourceMasterAssetId, outfitId: null }
+  const taken = keyedServer((tries) => (tries === 1 ? new ApiError('Network error', 0, 'NETWORK_ERROR') : null), () => ended)
+  await outcomeOf(decomposeWithTurnKeyforms(input))
+  assert.equal(taken.keysSent.length, 1, 'not sent again: its job is the one found')
+  assert.deepEqual(taken.polled, ['ended1'])
+  mock.restoreAll()
+  const unread = keyedServer(
+    (tries) => (tries === 1 ? new ApiError('Network error', 0, 'NETWORK_ERROR') : null),
+    () => { throw new ApiError('Bad Gateway', 502) },
+  )
+  assert.ok(await outcomeOf(decomposeWithTurnKeyforms(input)) instanceof File)
+  assert.equal(unread.reads(), 1)
+  assert.equal(unread.keysSent.length, 2)
+  assert.equal(unread.keysSent[0], unread.keysSent[1], 'sent again under the same key')
 })
 
 it('a start given up on is looked for once more, so a job it made is followed, not left running unseen', async () => {
@@ -465,6 +487,8 @@ it('a cancel says how the job stood', async () => {
   assert.ok(asked.every((path) => path.endsWith('/merope/rig/see-through/turn-keyforms/j%201/cancel')), asked[0])
   answer = () => { throw new ApiError('Network error', 0, 'NETWORK_ERROR') }
   await assert.rejects(cancelTurnKeyforms('j'), 'a cancel that did not get through is not taken as done')
+  answer = () => { throw new ApiError('Not Found', 404) }
+  await assert.rejects(cancelTurnKeyforms('j'), 'a 404 the server did not say is not the job gone')
 })
 
 it('a job polled to its end cancelled is told as cancelled', async () => {

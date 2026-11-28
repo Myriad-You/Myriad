@@ -14,11 +14,14 @@ import { safeRandomUUID } from '../../utils/uuid'
 
 const STORAGE_KEY = 'myriad-turn-keyforms-starts'
 /**
- * How long an unanswered start is the one a press repeats: a job's own limit
- * (TURN_KEYFORMS_LIMIT_MS). Within it, a job the lost start made is still
- * running or has just ended, and its key gives that job back. Past it, the
- * job has long ended and the server, which keeps keys for a day, would hand
- * back that old result instead of the start the user now asks for.
+ * How long an unanswered start is the one a press repeats: as long as a page
+ * follows a job (TURN_KEYFORMS_LIMIT_MS). Within it, a job the lost start made
+ * is running or has just ended, and its key gives that job back. The server
+ * lets a job run up to three hours: a press between 90 and 180 minutes goes
+ * under a new key, and a job still running for the same portrait is joined by
+ * the server rather than started again; one that has ended is not handed back
+ * (the server keeps keys for a day, and would otherwise give an old result
+ * for the start the user now asks for).
  */
 const PENDING_MS = 90 * 60 * 1000
 
