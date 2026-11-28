@@ -579,7 +579,7 @@ async fn a_record_that_names_no_input_or_an_unknown_owner_is_refused_cleanly() {
     let db = schema.db.clone();
     for broken in [
         "pipeline_input = NULL",
-        "owner_scope = 'tenant:1'",
+        "owner_scope = 'elsewhere:1'",
         "pipeline_input = '{\"from\": \"elsewhere\"}'",
     ] {
         let (id, _) = claim(
