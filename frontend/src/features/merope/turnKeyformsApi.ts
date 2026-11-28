@@ -3,6 +3,7 @@ import { attachTurnKeyforms, isDocumentTurnKeyforms } from '@myriad/figure/rig'
 import { currentCopy } from '../../i18n/localeCopy'
 import { ApiError, apiService } from '../../services/api'
 import { fullBodyPath, MeropeApiError, meropeError, PREFIX, SEE_THROUGH_TIMEOUT_MS, seeThroughError } from './api'
+import { startAnswered, startKeyFor } from './turnKeyformsStartKey'
 
 /** What the asking page puts on a job's result beside its keys: the redrawn expressions, the gesture arms. */
 export interface TurnKeyformsBeside {
@@ -88,14 +89,54 @@ const ARCHIVES = `${PREFIX}/see-through/turn-archives`
 
 const TURN_KEYFORMS_POLL_MS = 5000
 /**
- * The server lost the job (it restarted): start it again as it was asked;
- * what was already made is kept, so only what is missing is made.
+ * Polls that may fail in a row (a dropped connection, the server restarting)
+ * before giving up. Reading a job's status costs nothing, so a failed read is
+ * asked again on its own; a job the server no longer has is not started
+ * again here (TURN_KEYFORMS_LOST).
  */
-const TURN_KEYFORMS_RESTARTS = 3
-/** Polls that may fail in a row (a dropped connection, the server restarting) before giving up. */
 const TURN_KEYFORMS_POLL_FAILURES = 24
+/**
+ * Times a start is sent when no answer came back (a dropped connection, a
+ * timeout, a gateway). Each goes under the same `Idempotency-Key`, so the
+ * server gives the job an earlier one made, if any: none is paid for twice.
+ */
+const TURN_KEYFORMS_START_TRIES = 3
 /** Four drawings, a figure's eight decompositions and a fit: well under an hour and a half. */
 const TURN_KEYFORMS_LIMIT_MS = 90 * 60 * 1000
+
+/**
+ * The code of a job the server no longer has for its page: interrupted when
+ * the process running it went away (it is never resumed), or its result no
+ * longer to be had. Only the user starts another.
+ */
+export const TURN_KEYFORMS_LOST = 'turn_keyforms_missing'
+/** The code of a job that ended cancelled. */
+export const TURN_KEYFORMS_CANCELLED = 'turn_keyforms_cancelled'
+
+/** Whether `reason` is a job the server no longer has (TURN_KEYFORMS_LOST). */
+export function isTurnKeyformsLost(reason: unknown): boolean {
+  return reason instanceof MeropeApiError && reason.code === TURN_KEYFORMS_LOST
+}
+
+/** Whether `reason` is a job that ended cancelled. */
+export function isTurnKeyformsCancelled(reason: unknown): boolean {
+  return reason instanceof MeropeApiError && reason.code === TURN_KEYFORMS_CANCELLED
+}
+
+/** No answer from the server (dropped connection, timeout, gateway): the start may or may not have made its job. */
+function answerMayBeLost(reason: unknown): boolean {
+  return reason instanceof ApiError && [0, 408, 502, 503, 504].includes(reason.status)
+}
+
+function jobPath(jobId: string): string {
+  return `${PREFIX}/see-through/turn-keyforms/${encodeURIComponent(jobId)}`
+}
+
+function lost(): MeropeApiError {
+  return new MeropeApiError(currentCopy().merope.rigJobLost, 404, TURN_KEYFORMS_LOST)
+}
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, TURN_KEYFORMS_POLL_MS))
 
 /** The choices a job is started with. */
 interface TurnKeyformsChoices {
@@ -113,51 +154,61 @@ interface TurnKeyformsChoices {
  * Splits a portrait with the head's turns keyed: the decomposition, with
  * what the turns uncover baked in, and its keys remembered on the file for
  * the importer. Polls the server's job until it finishes.
+ *
+ * The start goes under an `Idempotency-Key` (turnKeyformsStartKey): sent
+ * again with no answer, or pressed again before one came, it gives the same
+ * job. A job the server no longer has (interrupted by a restart, its result
+ * gone) throws TURN_KEYFORMS_LOST and nothing else is started; one cancelled
+ * throws TURN_KEYFORMS_CANCELLED.
  */
 export async function decomposeWithTurnKeyforms(
   input: Pick<SeeThroughDecomposeInput, 'sourceMasterAssetId' | 'sourceGenerationFingerprint'>,
   options: TurnKeyformsChoices & {
     outfitId?: string
-    /**
-     * Pick up this job instead of starting one (runningTurnKeyformsFor). Lost by
-     * the server while it ran, it is started again only as its status says it
-     * was asked, never as this page would ask by default; a status that does
-     * not say leaves it lost. One picked up at its end is never started again:
-     * it was done, or had failed.
-     */
+    /** Pick up this job instead of starting one (runningTurnKeyformsFor). */
     resume?: TurnKeyformsStatus
     onStatus?: (status: TurnKeyformsStatus) => void
     signal?: AbortSignal
   } = {},
 ): Promise<File> {
-  // What a job is started with: this page's choices, or those of the job it picked up
-  // (as its latest status told them), and nothing for one picked up at its end.
-  const ended = (status: TurnKeyformsStatus) => status.stage === 'done' || status.stage === 'failed'
-  let chosen: TurnKeyformsChoices | null = !options.resume
-    ? options
-    : ended(options.resume) ? null : choicesOf(options.resume.asked)
-  const begin = async (choices: TurnKeyformsChoices) => {
-    const start = choices.fromArchive
-      ? `${ARCHIVES}/${encodeURIComponent(choices.fromArchive.id)}/${choices.fromArchive.refit ? 'refit' : 'load'}`
+  const begin = async () => {
+    const start = options.fromArchive
+      ? `${ARCHIVES}/${encodeURIComponent(options.fromArchive.id)}/${options.fromArchive.refit ? 'refit' : 'load'}`
       : options.outfitId
         ? `${PREFIX}${fullBodyPath(options.outfitId)}/see-through/turn-keyforms`
         : `${PREFIX}/see-through/turn-keyforms`
     // What the page puts on the result rides in the query: the body is what the job does.
-    const said = Object.entries(choices.beside ?? {}).filter(([, value]) => typeof value === 'boolean')
+    const said = Object.entries(options.beside ?? {}).filter(([, value]) => typeof value === 'boolean')
     const beside = new URLSearchParams(said.map(([key, value]) => [key, String(value)])).toString()
-    const { jobId } = await apiService.post<{ jobId: string }>(`${start}${beside ? `?${beside}` : ''}`, choices.fromArchive ? {} : {
+    const path = `${start}${beside ? `?${beside}` : ''}`
+    const body = options.fromArchive ? {} : {
       sourceMasterAssetId: input.sourceMasterAssetId,
       ...(input.sourceGenerationFingerprint ? { sourceGenerationFingerprint: input.sourceGenerationFingerprint } : {}),
-      ...(options.outfitId && choices.parts ? choices.parts : {}),
-      ...(choices.plain ? { plain: true } : {}),
-    })
-    return `${PREFIX}/see-through/turn-keyforms/${encodeURIComponent(jobId)}`
+      ...(options.outfitId && options.parts ? options.parts : {}),
+      ...(options.plain ? { plain: true } : {}),
+    }
+    const request = JSON.stringify([path, body])
+    const key = startKeyFor(request)
+    for (let tries = 1; ; tries++) {
+      options.signal?.throwIfAborted()
+      try {
+        const { jobId } = await apiService.post<{ jobId: string }>(path, body, { headers: { 'Idempotency-Key': key } })
+        startAnswered(request, key)
+        return jobPath(jobId)
+      } catch (reason) {
+        if (answerMayBeLost(reason)) {
+          if (tries >= TURN_KEYFORMS_START_TRIES) throw reason
+          await pause()
+          continue
+        }
+        // Refused (the same key given for other choices, too many jobs, no such kept job): no job under this key.
+        if (reason instanceof ApiError) startAnswered(request, key)
+        throw reason
+      }
+    }
   }
   try {
-    let job = options.resume
-      ? `${PREFIX}/see-through/turn-keyforms/${encodeURIComponent(options.resume.jobId)}`
-      : await begin(options)
-    let restarts = 0
+    const job = options.resume ? jobPath(options.resume.jobId) : await begin()
     let failures = 0
     const deadline = Date.now() + TURN_KEYFORMS_LIMIT_MS
     for (;;) {
@@ -168,36 +219,30 @@ export async function decomposeWithTurnKeyforms(
         failures = 0
       } catch (reason) {
         if (!(reason instanceof ApiError) || Date.now() > deadline) throw reason
-        if (reason.status === 404 && chosen && restarts < TURN_KEYFORMS_RESTARTS) {
-          // A page that left meanwhile starts nothing.
-          options.signal?.throwIfAborted()
-          restarts += 1
-          job = await begin(chosen)
-          continue
-        }
-        // Not reachable for a moment (a dropped connection, the server restarting): keep asking.
+        if (reason.status === 404) throw lost()
+        // Not reachable for a moment (a dropped connection, the server restarting): read again.
         if ((reason.status === 0 || reason.status >= 500) && ++failures <= TURN_KEYFORMS_POLL_FAILURES) {
-          await new Promise((resolve) => setTimeout(resolve, TURN_KEYFORMS_POLL_MS))
+          await pause()
           continue
         }
         throw reason
       }
       options.onStatus?.(status)
-      // A status read just as the job was started may not say yet what it was asked: the later one does.
-      if (options.resume && restarts === 0 && status.asked && !ended(status)) chosen = choicesOf(status.asked)
       if (status.stage === 'done') break
       if (status.stage === 'failed') {
         throw seeThroughError(500, status.error ?? {}, currentCopy().merope.motionSeeThroughUpstream)
       }
       if (Date.now() > deadline) throw new MeropeApiError(currentCopy().merope.motionSeeThroughUpstream, 504)
-      await new Promise((resolve) => setTimeout(resolve, TURN_KEYFORMS_POLL_MS))
+      await pause()
     }
     // Fetching counts the result as handed over: a page that left meanwhile leaves it for the next.
     options.signal?.throwIfAborted()
     const [psd, keys] = await Promise.all([
       apiService.get<Blob>(`${job}/psd`, { responseType: 'blob', timeout: SEE_THROUGH_TIMEOUT_MS }),
       apiService.get<unknown>(`${job}/keyforms`, { timeout: SEE_THROUGH_TIMEOUT_MS }),
-    ])
+    ]).catch((reason: unknown) => {
+      throw reason instanceof ApiError && reason.status === 404 ? lost() : reason
+    })
     if (!(psd instanceof Blob) || psd.size === 0) {
       throw new MeropeApiError(currentCopy().merope.motionSeeThroughUpstream, 502)
     }
@@ -220,18 +265,31 @@ export async function decomposeWithTurnKeyforms(
   }
 }
 
-/** A picked-up job's choices as its status told them; null when it did not. */
-function choicesOf(asked: TurnKeyformsAsked | undefined): TurnKeyformsChoices | null {
-  if (!asked) return null
-  return {
-    fromArchive: asked.fromArchive ?? undefined,
-    parts: { head: asked.head, body: asked.body },
-    plain: asked.plain,
-    beside: {
-      ...(asked.expressions === null ? {} : { expressions: asked.expressions }),
-      ...(asked.arms === null ? {} : { arms: asked.arms }),
-    },
+/**
+ * What asking to cancel a job came to, with its status as the server read it:
+ * `stopping`, asked and the job stops where it stands, its poll soon reading
+ * it cancelled; `cancelled`, it already was; `finished` and `failed`, it had
+ * ended so, and stays as it ended; `lost`, the server no longer has it
+ * (TURN_KEYFORMS_LOST).
+ */
+export type TurnKeyformsCancel =
+  | { outcome: 'stopping' | 'cancelled' | 'finished' | 'failed'; status: TurnKeyformsStatus }
+  | { outcome: 'lost' }
+
+/** Asks the server to cancel a job. Throws when the request does not get through. */
+export async function cancelTurnKeyforms(jobId: string): Promise<TurnKeyformsCancel> {
+  let status: TurnKeyformsStatus
+  try {
+    status = await apiService.post<TurnKeyformsStatus>(`${jobPath(jobId)}/cancel`, {})
+  } catch (reason) {
+    if (reason instanceof ApiError && reason.status === 404) return { outcome: 'lost' }
+    throw reason
   }
+  if (status.stage === 'done') return { outcome: 'finished', status }
+  if (status.stage === 'failed') {
+    return { outcome: status.error?.code === TURN_KEYFORMS_CANCELLED ? 'cancelled' : 'failed', status }
+  }
+  return { outcome: 'stopping', status }
 }
 
 /**

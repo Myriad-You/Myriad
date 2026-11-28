@@ -760,6 +760,7 @@
     "turn_keyforms_in_progress": "Head-turn keys are already being made; try again when they finish.",
     "turn_keyforms_not_ready": "The head-turn keys are not ready yet.",
     "turn_keyforms_missing": "That head-turn keys job is gone (the server may have restarted); start again.",
+    "idempotency_key_reused": "That request was already sent with different details; send it again to start anew.",
     "see_through_space_unavailable": "The See-through Space is paused or failed. Check it on Hugging Face.",
     "see_through_upstream_failed": "See-through returned an invalid or unavailable result.",
     "see_through_invalid_input": "See-through returned an invalid or unavailable result.",

@@ -760,6 +760,7 @@
     "turn_keyforms_in_progress": "转头关键形正在生成，等它完成再试。",
     "turn_keyforms_not_ready": "转头关键形还没生成好。",
     "turn_keyforms_missing": "找不到这个转头关键形任务，可能后端重启过，请重新开始。",
+    "idempotency_key_reused": "这次请求已经用另一组内容发送过，请重新发起一次。",
     "see_through_space_unavailable": "See-through Space 已暂停或出错，去 Hugging Face 上看看它的状态。",
     "see_through_upstream_failed": "See-through 返回了无效或不可用的结果。",
     "see_through_invalid_input": "See-through 返回了无效或不可用的结果。",

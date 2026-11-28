@@ -760,6 +760,7 @@
     "turn_keyforms_in_progress": "Les clés de rotation de la tête sont déjà en cours ; réessayez une fois terminé.",
     "turn_keyforms_not_ready": "Les clés de rotation de la tête ne sont pas encore prêtes.",
     "turn_keyforms_missing": "Cette tâche de clés de rotation a disparu (le serveur a peut-être redémarré) ; recommencez.",
+    "idempotency_key_reused": "Cette demande a déjà été envoyée avec d’autres détails ; relancez-la.",
     "see_through_space_unavailable": "Le Space See-through est en pause ou en erreur. Vérifiez-le sur Hugging Face.",
     "see_through_upstream_failed": "See-through a renvoyé un résultat invalide ou indisponible.",
     "see_through_invalid_input": "See-through a renvoyé un résultat invalide ou indisponible.",
