@@ -760,6 +760,7 @@
     "turn_keyforms_in_progress": "Die Kopfdrehungs-Keys werden bereits erstellt; versuche es danach erneut.",
     "turn_keyforms_not_ready": "Die Kopfdrehungs-Keys sind noch nicht fertig.",
     "turn_keyforms_missing": "Dieser Kopfdrehungs-Auftrag ist nicht mehr vorhanden (der Server wurde evtl. neu gestartet); starte erneut.",
+    "idempotency_key_reused": "Diese Anfrage wurde bereits mit anderen Angaben gesendet; sende sie erneut.",
     "see_through_space_unavailable": "Der See-through-Space ist pausiert oder fehlerhaft. Prüfe ihn auf Hugging Face.",
     "see_through_upstream_failed": "See-through lieferte ein ungültiges oder nicht verfügbares Ergebnis.",
     "see_through_invalid_input": "See-through lieferte ein ungültiges oder nicht verfügbares Ergebnis.",

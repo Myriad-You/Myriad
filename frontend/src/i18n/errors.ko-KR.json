@@ -760,6 +760,7 @@
     "turn_keyforms_in_progress": "고개 돌림 키폼을 만드는 중입니다. 끝난 뒤 다시 시도하세요.",
     "turn_keyforms_not_ready": "고개 돌림 키폼이 아직 준비되지 않았습니다.",
     "turn_keyforms_missing": "이 고개 돌림 키폼 작업을 찾을 수 없습니다(서버가 다시 시작되었을 수 있습니다). 다시 시작하세요.",
+    "idempotency_key_reused": "이 요청은 이미 다른 내용으로 보내졌습니다. 다시 시도하세요.",
     "see_through_space_unavailable": "See-through Space가 일시 중지되었거나 오류 상태예요. Hugging Face에서 상태를 확인하세요.",
     "see_through_upstream_failed": "See-through가 잘못됐거나 쓸 수 없는 결과를 돌려줬어요.",
     "see_through_invalid_input": "See-through가 잘못됐거나 쓸 수 없는 결과를 돌려줬어요.",

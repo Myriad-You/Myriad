@@ -760,6 +760,7 @@
     "turn_keyforms_in_progress": "振り向きキーフォームを作成中です。終わってからもう一度お試しください。",
     "turn_keyforms_not_ready": "振り向きキーフォームはまだできていません。",
     "turn_keyforms_missing": "この振り向きキーフォームのジョブが見つかりません（サーバーが再起動した可能性があります）。もう一度始めてください。",
+    "idempotency_key_reused": "このリクエストは別の内容ですでに送信されています。もう一度やり直してください。",
     "see_through_space_unavailable": "See-through の Space が一時停止中かエラーです。Hugging Face で状態を確認してください。",
     "see_through_upstream_failed": "See-through が無効または利用できない結果を返しました。",
     "see_through_invalid_input": "See-through が無効または利用できない結果を返しました。",

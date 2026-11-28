@@ -10,12 +10,23 @@ import { useI18n } from '../../../contexts/I18nContext'
 import { showStickyToast } from '../../../utils/toastManager'
 import { userFacingError } from '../../../utils/userFacingError'
 import { rigPreviewRetryOf } from '../assets/compiler'
+import { cancelTurnKeyforms, isTurnKeyformsCancelled, isTurnKeyformsLost } from '../turnKeyformsApi'
 import { optionalDrawing } from './optionalDrawing'
 import { besideOfPickedUp, boxesOfPickedUp } from './pickedUpSplit'
 
 export type RigImportStepState = Partial<
   Record<RigAssetCompileEvent['stage'], RigAssetCompileEvent['status']>
 >
+
+/**
+ * How a split shown here stands apart from its progress: `cancelling`, a
+ * cancel asked and the job stopping; `cancelFailed`, the cancel did not get
+ * through and the job runs on; `finishedFirst`, it had finished before the
+ * cancel reached it, so its result goes on to the preflight; `cancelled`;
+ * `lost`, the server no longer has the job (interrupted by a restart, or its
+ * result gone) and nothing else was started.
+ */
+export type RigSplitNotice = 'cancelling' | 'cancelFailed' | 'finishedFirst' | 'cancelled' | 'lost'
 
 export interface RigImportSummary {
   partCount: number
@@ -142,6 +153,17 @@ export function useRigImport({
   const [stage, setStage] = useState<RigAssetCompileEvent | null>(null)
   // Where a decomposition with keyed turns stands, while it runs.
   const [decomposeStatus, setDecomposeStatus] = useState<TurnKeyformsStatus | null>(null)
+  const [splitNotice, setSplitNotice] = useState<RigSplitNotice | null>(null)
+  // A cancel was asked of the split running now.
+  const cancelAskedRef = useRef(false)
+  // The job whose progress shows while it runs on the server: what a cancel goes to, read when the cancel is pressed.
+  const liveJobRef = useRef<string | null>(null)
+  const showStatus = (status: TurnKeyformsStatus) => {
+    liveJobRef.current = status.stage === 'done' || status.stage === 'failed' ? null : status.jobId
+    setDecomposeStatus(status)
+  }
+  // The kept job the split shown last used, for starting it again.
+  const [lastFromArchive, setLastFromArchive] = useState<TurnArchiveUse | undefined>(undefined)
   const [steps, setSteps] = useState<RigImportStepState>({})
   const [result, setResult] = useState<RigImportSummary | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -205,6 +227,7 @@ export function useRigImport({
     setStage(null)
     setSteps({})
     setResult(null)
+    setSplitNotice(null)
     clearError()
     return () => { importAbortRef.current?.abort() }
   }, [sourceGenerationFingerprint, sourceMasterAssetId])
@@ -342,6 +365,29 @@ export function useRigImport({
     })
   }
 
+  /** A split that ended without its result: cancelled or lost are said beside its progress, any other failure is an error. */
+  const endSplit = (reason: unknown) => {
+    liveJobRef.current = null
+    setDecomposeStatus(null)
+    if (isTurnKeyformsCancelled(reason)) {
+      setSplitNotice('cancelled')
+      return
+    }
+    if (isTurnKeyformsLost(reason)) {
+      setSplitNotice('lost')
+      return
+    }
+    setSplitNotice(null)
+    failSplit(reason)
+  }
+
+  /** A split's result came back: one a cancel was asked of had finished first; a cancel that did not get through no longer matters. */
+  const splitReturned = () => {
+    liveJobRef.current = null
+    if (cancelAskedRef.current) setSplitNotice('finishedFirst')
+    else setSplitNotice((now) => (now === 'cancelFailed' ? null : now))
+  }
+
   const failSplit = (reason: unknown) => {
     failRigImport(
       userFacingError(
@@ -372,8 +418,11 @@ export function useRigImport({
       if (picked || controller.signal.aborted) return
       picked = true
       importAbortRef.current = controller
+      cancelAskedRef.current = false
+      setSplitNotice(null)
       setMode('enhanced')
       setOperation('decompose')
+      setLastFromArchive(asked?.fromArchive ?? undefined)
       if (!asked) return
       const boxes = boxesOfPickedUp(asked)
       if (boxes.turn !== null) setEnhanceTurn(boxes.turn)
@@ -387,10 +436,11 @@ export function useRigImport({
           if (controller.signal.aborted) return
           asked = status.asked ?? asked
           pick()
-          setDecomposeStatus(status)
+          showStatus(status)
         }, controller.signal)
         if (!file || controller.signal.aborted) return
         pick()
+        splitReturned()
         // Expressions and gesture arms still being drawn (begun before the reload) go in once done.
         await Promise.all([awaitAiExpressions?.(), awaitArmVariants?.()])
         if (controller.signal.aborted) return
@@ -403,7 +453,7 @@ export function useRigImport({
         )
       } catch (reason) {
         if (controller.signal.aborted || !picked) return
-        failSplit(reason)
+        endSplit(reason)
       } finally {
         if (picked && importAbortRef.current === controller && !controller.signal.aborted) {
           importAbortRef.current = null
@@ -433,6 +483,10 @@ export function useRigImport({
     if (!enhanced || (!turn && !body && !expressions && !arms)) return
     const controller = new AbortController()
     importAbortRef.current = controller
+    setLastFromArchive(fromArchive)
+    cancelAskedRef.current = false
+    liveJobRef.current = null
+    setSplitNotice(null)
     setOperation('decompose')
     setDecomposeStatus(null)
     setStage(null)
@@ -443,7 +497,9 @@ export function useRigImport({
       const beside = { expressions, arms }
       const split = turn || body || !onDecomposePlainPsd
         ? onDecomposeRigPsd(
-            (status) => { if (!controller.signal.aborted) setDecomposeStatus(status) },
+            (status) => {
+              if (!controller.signal.aborted) showStatus(status)
+            },
             controller.signal,
             fromArchive,
             { head: turn, body },
@@ -451,7 +507,9 @@ export function useRigImport({
           )
         : onDecomposePlainPsd(
             controller.signal,
-            (status) => { if (!controller.signal.aborted) setDecomposeStatus(status) },
+            (status) => {
+              if (!controller.signal.aborted) showStatus(status)
+            },
             beside,
           )
       // Redrawn once per portrait; kept ones are used as they are. One that
@@ -470,10 +528,11 @@ export function useRigImport({
         (reason) => setArmVariantsError(userFacingError(reason, labels.armVariantsFailed)),
       )
       const [file] = await Promise.all([split, redraw, gestures])
+      splitReturned()
       await preflightSplit(file, expressions, arms, controller)
     } catch (reason) {
       if (controller.signal.aborted) return
-      failSplit(reason)
+      endSplit(reason)
     } finally {
       if (importAbortRef.current === controller && !controller.signal.aborted) {
         importAbortRef.current = null
@@ -481,6 +540,35 @@ export function useRigImport({
       }
     }
   }
+
+  /**
+   * Asks the server to cancel the split whose progress is shown. The split's
+   * own poll reads how it ended; only a cancel that did not get through, or
+   * that found the job already finished, is said here. The job is the one
+   * running when the cancel is confirmed: a split that ended while the
+   * confirmation was open is left as it ended.
+   */
+  const cancelSplit = async () => {
+    const jobId = liveJobRef.current
+    if (!jobId || cancelAskedRef.current) return
+    cancelAskedRef.current = true
+    setSplitNotice('cancelling')
+    try {
+      const { outcome } = await cancelTurnKeyforms(jobId)
+      if (outcome === 'finished') setSplitNotice((now) => (now === 'cancelling' ? 'finishedFirst' : now))
+    } catch {
+      cancelAskedRef.current = false
+      // A split whose poll read its end meanwhile says that end instead.
+      setSplitNotice((now) => (now === 'cancelling' ? 'cancelFailed' : now))
+    }
+  }
+
+  /**
+   * Starts anew, with the boxes as they show (a picked-up split set them to
+   * what it was asked) and the kept job it used, a split the server lost.
+   * Only a press does: a lost split is never started again on its own.
+   */
+  const retrySplit = () => decomposePsd(lastFromArchive)
 
   /** Stop an upload's preflight; the PSD stays unimported. */
   const cancelPreflight = () => {
@@ -571,6 +659,13 @@ export function useRigImport({
     expressionsOffered,
     stage,
     decomposeStatus,
+    splitNotice,
+    cancelSplit,
+    retrySplit,
+    // A kept job loaded as it was needs nothing of the Space; anything else does.
+    retryNeedsSpace: lastFromArchive?.refit !== false,
+    // A kept job is used again whatever is ticked; anything else needs a part chosen.
+    retryUsesKept: lastFromArchive !== undefined,
     steps,
     result,
     error,
