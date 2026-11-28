@@ -246,12 +246,24 @@ pub async fn revoke_key(
     Ok(Json(json!({ "key": key_json(&key) })))
 }
 
-/// `GET /api/admin/rig-api/defaults`: the limits a tenant without its own has.
+/// `GET /api/admin/rig-api/defaults`: the limits a tenant without its own
+/// has, and the jobs all tenants together may have at once.
 pub async fn get_defaults(Db(db): Db, _admin: AdminClaims) -> ApiResult {
-    let defaults = quota::site_defaults(&db)
+    defaults_json(&db).await
+}
+
+/// The site's default limits of a tenant, and the jobs all tenants together
+/// may have at once.
+async fn defaults_json(db: &sea_orm::DatabaseConnection) -> ApiResult {
+    let defaults = quota::site_defaults(db)
         .await
         .map_err(database_error("could not read the default limits"))?;
-    Ok(Json(json!({ "defaults": defaults })))
+    let tenants_at_once = quota::tenants_at_once(db)
+        .await
+        .map_err(database_error("could not read the default limits"))?;
+    Ok(Json(
+        json!({ "defaults": defaults, "tenantsJobsAtOnce": tenants_at_once }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +273,8 @@ pub struct SetDefaults {
     pub jobs_per_period: Option<i32>,
     pub job_period: Option<Period>,
     pub requests_per_minute: Option<i32>,
+    /// The jobs all tenants together may have at once (`rig_api_jobs_at_once`).
+    pub tenants_jobs_at_once: Option<i32>,
 }
 
 /// `PUT /api/admin/rig-api/defaults`: the site's default limits; one left
@@ -276,6 +290,7 @@ pub async fn set_defaults(
         ("rig_api_concurrent_jobs", body.concurrent_jobs),
         ("rig_api_jobs_per_period", body.jobs_per_period),
         ("rig_api_requests_per_minute", body.requests_per_minute),
+        ("rig_api_jobs_at_once", body.tenants_jobs_at_once),
     ] {
         if let Some(value) = value {
             if !(0..=MAX_LIMIT).contains(&value) {
@@ -301,9 +316,6 @@ pub async fn set_defaults(
             Err(error) => tracing::warn!("[rig-api] settings saved but not reloaded: {error:#}"),
         }
     }
-    let defaults = quota::site_defaults(&db)
-        .await
-        .map_err(database_error("could not read the default limits"))?;
     tracing::info!("[rig-api] default limits set");
-    Ok(Json(json!({ "defaults": defaults })))
+    defaults_json(&db).await
 }

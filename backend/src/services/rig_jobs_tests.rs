@@ -220,12 +220,8 @@ async fn a_keyed_request_that_joins_a_running_job_keeps_its_key_on_it() {
     };
     let db = &schema.db;
     claim(db, job("a", "m1", None), 1).await.unwrap();
-    // Asked for the same master with a key (and its own choices): joined.
-    let keyed = NewJob {
-        input: json!({ "sourceMasterAssetId": "m1", "plain": true }),
-        request_digest: digest(&json!({ "sourceMasterAssetId": "m1", "plain": true })),
-        ..job("b", "m1", Some("k1"))
-    };
+    // Asked for the same master the same way, with a key: joined.
+    let keyed = job("b", "m1", Some("k1"));
     assert_eq!(
         claim(db, keyed.clone(), 1).await.unwrap(),
         Claimed::Existing("a".into())
@@ -712,5 +708,271 @@ async fn a_table_from_before_owners_and_inputs_gets_them_and_its_rows_stay_the_s
     db.execute_unprepared(include_str!("../../migrations/rig_jobs.sql"))
         .await
         .unwrap();
+    schema.drop().await;
+}
+
+/// A job of `owner`'s, of its own subject.
+fn owned(id: &str, owner: Owner) -> NewJob {
+    NewJob {
+        owner,
+        ..job(id, &format!("subject-{id}"), None)
+    }
+}
+
+fn tenant(id: &str) -> Owner {
+    Owner::Tenant {
+        tenant_id: id.to_owned(),
+    }
+}
+
+/// Tenants `ids` of user 7's, each held to `own` jobs at once, and the
+/// tenants' pool set to `pool`.
+async fn tenants(db: &DatabaseConnection, ids: &[&str], own: i32, pool: i32) {
+    for id in ids {
+        db.execute_unprepared(&format!(
+            "INSERT INTO rig_api_tenants (id, owner_user_id, name, max_concurrent_jobs) \
+             VALUES ('{id}', 7, '{id}', {own})"
+        ))
+        .await
+        .unwrap();
+    }
+    db.execute_unprepared(&format!(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_at_once', '{pool}') \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn tenants_share_a_pool_each_within_its_own_limit_and_never_take_the_sites_place() {
+    let Some(schema) = schema("rig_jobs_shares").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 1, 2).await;
+    // A tenant within its own limit, and no further.
+    assert!(matches!(
+        claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap(),
+        Claimed::New(_)
+    ));
+    assert!(matches!(
+        claim(db, owned("a2", tenant("ten_a")), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    // Another tenant has the pool's other place; then the pool is full.
+    assert!(matches!(
+        claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap(),
+        Claimed::New(_)
+    ));
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_concurrent_jobs = 5")
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim(db, owned("b2", tenant("ten_b")), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    // With every tenant place taken, the site still has its own share.
+    assert!(matches!(
+        claim(db, owned("s1", Owner::Site { user_id: 7 }), 1)
+            .await
+            .unwrap(),
+        Claimed::New(_)
+    ));
+    assert!(matches!(
+        claim(db, owned("s2", Owner::Site { user_id: 7 }), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    // The site's jobs take none of the tenants': one ending frees a tenant place.
+    ended(db, "a1", Ending::Cancelled).await;
+    assert!(matches!(
+        claim(db, owned("b3", tenant("ten_b")), 1).await.unwrap(),
+        Claimed::New(_)
+    ));
+    // A disabled tenant, and one that is gone, have no room.
+    db.execute_unprepared("UPDATE rig_api_tenants SET disabled_at = NOW() WHERE id = 'ten_a'")
+        .await
+        .unwrap();
+    ended(db, "b1", Ending::Cancelled).await;
+    assert!(matches!(
+        claim(db, owned("a3", tenant("ten_a")), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    assert!(matches!(
+        claim(db, owned("x1", tenant("ten_missing")), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_is_taken_back_only_while_its_tenant_has_room() {
+    let Some(schema) = schema("rig_jobs_retake_room").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 1, 1).await;
+    let mine = |id: &str| NewJob {
+        runner: this_process().into(),
+        ..owned(id, tenant("ten_a"))
+    };
+    claim(db, mine("t1"), 1).await.unwrap();
+    // Taken for interrupted elsewhere while it ran on here; meanwhile the
+    // tenant's place went to another job of its own.
+    let interrupted = "UPDATE rig_jobs SET state = 'failed', error_code = 'job_interrupted', \
+                       runner = NULL, ended_at = NOW() WHERE id = 't1'";
+    db.execute_unprepared(interrupted).await.unwrap();
+    claim(db, mine("t2"), 1).await.unwrap();
+    assert!(
+        !retake(db, "t1", 1).await.unwrap(),
+        "its tenant has no room"
+    );
+    // With the other job ended, it is taken back.
+    ended(db, "t2", Ending::Cancelled).await;
+    assert!(retake(db, "t1", 1).await.unwrap());
+    // Not while its tenant is disabled.
+    db.execute_unprepared(interrupted).await.unwrap();
+    db.execute_unprepared("UPDATE rig_api_tenants SET disabled_at = NOW()")
+        .await
+        .unwrap();
+    assert!(
+        !retake(db, "t1", 1).await.unwrap(),
+        "its tenant is disabled"
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_running_job_of_the_same_subject_is_joined_only_when_asked_the_same_way() {
+    let Some(schema) = schema("rig_jobs_join_request").await else {
+        return;
+    };
+    let db = &schema.db;
+    assert_eq!(
+        claim(db, job("a", "m1", None), 2).await.unwrap(),
+        Claimed::New("a".into())
+    );
+    let other = NewJob {
+        input: json!({ "sourceMasterAssetId": "m1", "kind": "plain" }),
+        ..job("b", "m1", Some("k-other"))
+    };
+    match claim(db, other, 2).await {
+        Err(ClaimError::Running(id)) => assert_eq!(id, "a"),
+        claimed => panic!("asked another way: {claimed:?}"),
+    }
+    // The key was not kept for the job refused.
+    assert!(
+        by_key(db, &user_caller(7), "k-other")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        claim(db, job("c", "m1", None), 2).await.unwrap(),
+        Claimed::Existing("a".into())
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_being_cancelled_is_neither_joined_nor_told_as_running_but_its_key_gives_it() {
+    let Some(schema) = schema("rig_jobs_join_cancelling").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", Some("k-a")), 2).await.unwrap();
+    request_cancel(db, &user_caller(7), "a")
+        .await
+        .unwrap()
+        .unwrap();
+    // Asked the same way, and asked another way: refused with the job that stops.
+    let other = NewJob {
+        input: json!({ "sourceMasterAssetId": "m1", "kind": "plain" }),
+        ..job("c", "m1", None)
+    };
+    for asked in [job("b", "m1", None), other] {
+        match claim(db, asked, 2).await {
+            Err(ClaimError::Cancelling(id)) => assert_eq!(id, "a"),
+            claimed => panic!("joined a job being cancelled: {claimed:?}"),
+        }
+    }
+    // The start whose answer was lost, sent again under its key, is told its own job.
+    assert_eq!(
+        claim(db, job("d", "m1", Some("k-a")), 2).await.unwrap(),
+        Claimed::Existing("a".into())
+    );
+    // Once it has stopped, the portrait is started again.
+    ended(db, "a", Ending::Cancelled).await;
+    assert_eq!(
+        claim(db, job("e", "m1", None), 2).await.unwrap(),
+        Claimed::New("e".into())
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_places_are_counted_as_its_quotas_count_them() {
+    let Some(schema) = schema("rig_jobs_tenant_counts").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 2, 4).await;
+    claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
+    let row = get(db, "a1").await.unwrap().unwrap();
+    assert_eq!(row.owner_scope, row.caller);
+    assert_eq!(
+        crate::services::rig_api::quota::running_jobs(db, "ten_a")
+            .await
+            .unwrap(),
+        1
+    );
+    claim(db, owned("a2", tenant("ten_a")), 1).await.unwrap();
+    assert_eq!(
+        crate::services::rig_api::quota::running_jobs(db, "ten_a")
+            .await
+            .unwrap(),
+        2
+    );
+    // At the limit by that count, and refused by it.
+    assert!(matches!(
+        claim(db, owned("a3", tenant("ten_a")), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_deadlock_is_told_apart_from_other_failures() {
+    let Some(schema) = schema("rig_jobs_deadlock").await else {
+        return;
+    };
+    use sea_orm::TransactionTrait;
+    let db = &schema.db;
+    let first = db.begin().await.unwrap();
+    let second = db.begin().await.unwrap();
+    let lock = |id: i32| {
+        Statement::from_string(
+            DbBackend::Postgres,
+            format!("UPDATE users SET username = username WHERE id = {id}"),
+        )
+    };
+    first.execute_raw(lock(7)).await.unwrap();
+    second.execute_raw(lock(8)).await.unwrap();
+    let (one, other) = tokio::join!(first.execute_raw(lock(8)), second.execute_raw(lock(7)));
+    let broken = [one.err(), other.err()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(broken.len(), 1, "one side is broken off");
+    assert!(deadlocked(&broken[0]), "{:?}", broken[0]);
+    drop((first, second));
+    let refused = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT * FROM no_such_table",
+        ))
+        .await
+        .unwrap_err();
+    assert!(!deadlocked(&refused));
     schema.drop().await;
 }

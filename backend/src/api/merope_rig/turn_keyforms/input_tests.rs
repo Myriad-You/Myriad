@@ -567,7 +567,7 @@ async fn a_record_that_names_no_input_or_an_unknown_owner_is_refused_cleanly() {
     let db = schema.db.clone();
     for broken in [
         "pipeline_input = NULL",
-        "owner_scope = 'tenant:1'",
+        "owner_scope = 'elsewhere:1'",
         "pipeline_input = '{\"from\": \"elsewhere\"}'",
     ] {
         let (id, _) = claim(
@@ -778,5 +778,79 @@ async fn a_job_an_older_process_claimed_is_read_joined_and_given_by_its_key() {
     .await
     .unwrap();
     assert_eq!((joined.as_str(), new), ("older", false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_start_of_the_same_portrait_asked_another_way_is_told_the_running_job() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = super::super::live::tests::schema("rig_input_other_way").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, new) = claim(
+        &db,
+        &site_submission(None),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(new);
+    let keyed: TurnKeyformsRequest =
+        serde_json::from_value(json!({ "sourceMasterAssetId": MASTER })).unwrap();
+    let bust = Submission {
+        asked: Asked::started(false, &keyed, Beside::default()),
+        ..site_submission(None)
+    };
+    let (status, body) = claim(
+        &db,
+        &bust,
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], json!("turn_keyforms_other_running"));
+    assert_eq!(body["jobId"], json!(id));
+    // Asked the same way, it is the same job.
+    let (joined, new) = claim(
+        &db,
+        &site_submission(None),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((joined.as_str(), new), (id.as_str(), false));
+    // Once its cancel is asked it is not handed back, the same way or another.
+    rig_jobs::request_cancel(&db, &rig_jobs::user_caller(OWNER), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    for (submission, phase) in [(site_submission(None), Phase::Plain), (bust, Phase::Bust)] {
+        let (status, body) = claim(
+            &db,
+            &submission,
+            phase,
+            Stage::Generating,
+            1,
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], json!("turn_keyforms_cancelling"));
+        assert_eq!(body["jobId"], json!(id));
+    }
+    update(&id, |job| job.stage = Stage::Done);
+    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
     schema.drop().await;
 }

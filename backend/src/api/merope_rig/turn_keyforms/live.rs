@@ -9,14 +9,15 @@
 //! `TurnCache` 里，再提交一次不必重做。
 //!
 //! 本进程不会把自己还在跑的任务记成中断。租约丢了（数据库有一阵连不上，别的进程把任务记成
-//! 中断）时，没有别的任务顶替它、上限也允许，就把租约拿回来接着跑；否则让这一路停下，免得
-//! 和页面重开的那个一起花钱。任务的记录没了（账号被删）时任务停下。任务最多跑
+//! 中断）时，没有别的任务顶替它、它的主人也还有位置，就把租约拿回来接着跑；否则让这一路
+//! 停下，免得和顶替它的那个一起花钱。任务的记录没了（账号被删）时任务停下。任务最多跑
 //! `JOB_DEADLINE`，过了就记成超时失败，不让卡住的任务一直占着位置。
 //!
 //! 任务记录没写成结束之前，页面看到的一直是做完前的最后一个阶段，不会先看到「done」再去取
 //! 还没交出来的结果。
 //!
-//! 同时能跑几个任务由 `MYRIAD_RIG_JOBS_AT_ONCE` 决定，默认一个。
+//! 站点自己的任务同时能跑几个由 `MYRIAD_RIG_JOBS_AT_ONCE` 决定，默认一个；租户的任务另有它们
+//! 共用的份额和各自的上限，不占站点的（`rig_jobs::claim`）。
 
 use std::{
     collections::HashMap,
@@ -41,7 +42,8 @@ pub(super) fn runner() -> String {
 /// it, and the results of those that ended until the next job is claimed.
 pub(super) static JOBS: LazyLock<Mutex<HashMap<String, Job>>> = LazyLock::new(Default::default);
 
-/// How many jobs run at once, across processes: `MYRIAD_RIG_JOBS_AT_ONCE`, one by default.
+/// How many of the site's own jobs run at once, across processes:
+/// `MYRIAD_RIG_JOBS_AT_ONCE`, one by default.
 pub(super) fn at_once() -> u32 {
     at_once_from(std::env::var("MYRIAD_RIG_JOBS_AT_ONCE").ok().as_deref())
 }
@@ -306,8 +308,8 @@ async fn write(db: &DatabaseConnection, id: &str, written: &mut Written) -> Keep
 
 /// The lease renewed. Lost while the job still works (a sweep elsewhere took
 /// it for interrupted), it is taken back when nothing took its place;
-/// otherwise the job stops, so that it does not run beside the one a page
-/// started again. While its end is being written the job only holds on.
+/// otherwise the job stops, so that it does not run beside the job that took
+/// its place. While its end is being written the job only holds on.
 async fn renew(
     db: &DatabaseConnection,
     id: &str,

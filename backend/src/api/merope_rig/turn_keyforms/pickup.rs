@@ -4,8 +4,9 @@
 //! 交给页面一次，刷新不会把同一份结果再预检一遍。做完的结果在本进程的内存里，存了档的
 //! 也能从存档取；两处都没有的（没存档、进程重启过或已经开始了下一个任务）不再交给页面，
 //! 按 id 问它也和没有这个任务一样。
-//! 跑它的进程不在了而中断的任务，页面看到的和它不存在一样：在等它的页面照常按自己的选择
-//! 重新开始，已经做完的生图和拆层从缓存里取。
+//! 跑它的进程不在了而中断的任务不会接着跑：按 id 问它的页面得到的是它中断了
+//! （`turn_keyforms_interrupted`），和没有这个任务（`turn_keyforms_missing`）分开说；
+//! 再开始一个时，已经做完的生图和拆层从缓存里取。
 
 use serde::Serialize;
 
@@ -143,6 +144,7 @@ pub(super) fn job_status(job: &JobRow) -> Value {
         "seconds": seconds,
         "error": error,
         "archiveId": job.result_ref.as_deref().and_then(archive::of_result_ref),
+        "cancelRequested": job.cancel_requested_at.is_some(),
         "asked": job.input["asked"],
     })
 }
@@ -198,14 +200,18 @@ async fn awaits_a_page(job: &JobRow) -> bool {
 }
 
 /// The caller's job, as a page asking by its id may have it: none when it
-/// is another caller's, was interrupted, or finished with a result that can
-/// no longer be had. A page then starts its own again, as for no job at all.
+/// is another caller's or finished with a result that can no longer be had
+/// (`turn_keyforms_missing`); interrupted, when the process running it went
+/// away (`turn_keyforms_interrupted`): it is not run again.
 async fn job_of(db: &DatabaseConnection, caller: &str, id: &str) -> ApiResult<JobRow> {
     let job = rig_jobs::get(db, id)
         .await
         .map_err(internal_error)?
-        .filter(|job| job.caller == caller && !job.interrupted())
+        .filter(|job| job.caller == caller)
         .ok_or_else(served::missing_job)?;
+    if job.interrupted() {
+        return Err(served::interrupted_job());
+    }
     if job.state() == JobState::Succeeded && !result_available(&job).await {
         return Err(served::missing_job());
     }

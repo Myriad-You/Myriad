@@ -787,6 +787,8 @@
     "report_model_unavailable": "還沒有設定寫報告用的模型。",
     "report_style_preview_failed": "模型沒寫出合格的一幕，再試一次或調整一下風格。",
     "report_style_preview_busy": "上一次試寫還沒結束，等它寫完再試。",
-    "report_styles_conflict": "風格剛在別處改過，已換成最新的。草稿還在，再儲存一次就好。"
+    "report_styles_conflict": "風格剛在別處改過，已換成最新的。草稿還在，再儲存一次就好。",
+    "turn_keyforms_other_running": "這張立繪正在按別的選項拆分。等它做完，或者取消它，再重新開始。",
+    "turn_keyforms_cancelling": "這張立繪上一次的拆分還在停下來。稍等一下再開始。"
   }
 }

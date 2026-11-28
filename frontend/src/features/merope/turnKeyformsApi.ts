@@ -59,6 +59,13 @@ export interface TurnKeyformsStatus {
   } | null
   /** What the job was asked for. Absent from a server that does not report it. */
   asked?: TurnKeyformsAsked
+  /**
+   * A cancel was asked of the job: from this page, another tab, or before a
+   * reload. It stays true once the job has ended, however it ended: a job asked
+   * to cancel may still finish first. Read with `stage` (stopping while it
+   * runs). Absent from a server that does not report it.
+   */
+  cancelRequested?: boolean
 }
 
 /** A finished turn-keys job kept on the server: its drawings, decompositions and keys. */
@@ -122,13 +129,30 @@ const TURN_KEYFORMS_FOUND_SLACK_S = 5
 const TURN_KEYFORMS_LIMIT_MS = 90 * 60 * 1000
 
 /**
- * The code of a job the server no longer has for its page: interrupted when
- * the process running it went away (it is never resumed), or its result no
- * longer to be had. Only the user starts another.
+ * The code of a job the server no longer has for its page: no such job, or
+ * its result no longer to be had; a job interrupted when the process running
+ * it went away (`TURN_KEYFORMS_INTERRUPTED`) is shown the same. Only the user
+ * starts another.
  */
 export const TURN_KEYFORMS_LOST = 'turn_keyforms_missing'
 /** The code of a job that ended cancelled. */
 export const TURN_KEYFORMS_CANCELLED = 'turn_keyforms_cancelled'
+/** A job interrupted when the process running it went away: lost, never run again. */
+export const TURN_KEYFORMS_INTERRUPTED = 'turn_keyforms_interrupted'
+
+/**
+ * A start refused because a job of the same portrait is running with other
+ * choices; the answer names it (`jobId`), and the page follows that job.
+ */
+export const TURN_KEYFORMS_OTHER_RUNNING = 'turn_keyforms_other_running'
+
+/** The job a start refused with TURN_KEYFORMS_OTHER_RUNNING names, to follow instead; null for any other answer. */
+function runningInstead(reason: ApiError): string | null {
+  if (reason.status !== 409 || reason.code !== TURN_KEYFORMS_OTHER_RUNNING) return null
+  const body = reason.body
+  const jobId = body && typeof body === 'object' ? (body as { jobId?: unknown }).jobId : undefined
+  return typeof jobId === 'string' && jobId !== '' ? jobId : null
+}
 
 /** Whether `reason` is a job the server no longer has (TURN_KEYFORMS_LOST). */
 export function isTurnKeyformsLost(reason: unknown): boolean {
@@ -161,11 +185,12 @@ function startRefused(reason: ApiError): boolean {
 
 /**
  * The 404 codes by which the server says it no longer has the job for this
- * page, shown as lost with Start again: interrupted jobs read as
- * `turn_keyforms_missing` today, and a code of their own goes here. Any other
- * 404 (none, a proxy's, a code not listed) is a read that did not get through.
+ * page, shown as lost with Start again: no such job (`turn_keyforms_missing`),
+ * and a job interrupted when the process running it went away, which the
+ * server never runs again (`turn_keyforms_interrupted`). Any other 404 (none,
+ * a proxy's, a code not listed) is a read that did not get through.
  */
-const LOST_CODES: ReadonlySet<string> = new Set([TURN_KEYFORMS_LOST])
+const LOST_CODES: ReadonlySet<string> = new Set([TURN_KEYFORMS_LOST, TURN_KEYFORMS_INTERRUPTED])
 
 /** The server's own answer that it no longer has the job. */
 function saysLost(reason: ApiError): boolean {
@@ -201,9 +226,11 @@ interface TurnKeyformsChoices {
  *
  * The start goes under an `Idempotency-Key` (turnKeyformsStartKey): sent
  * again with no answer, or pressed again before one came, it gives the same
- * job. A job the server no longer has (interrupted by a restart, its result
- * gone) throws TURN_KEYFORMS_LOST and nothing else is started; one cancelled
- * throws TURN_KEYFORMS_CANCELLED.
+ * job. A job of the same portrait already running with other choices is
+ * followed in its place (TURN_KEYFORMS_OTHER_RUNNING): its progress shows and
+ * a cancel goes to it. A job the server no longer has (interrupted by a
+ * restart, its result gone) throws TURN_KEYFORMS_LOST and nothing else is
+ * started; one cancelled throws TURN_KEYFORMS_CANCELLED.
  */
 export async function decomposeWithTurnKeyforms(
   input: Pick<SeeThroughDecomposeInput, 'sourceMasterAssetId' | 'sourceGenerationFingerprint'>,
@@ -252,6 +279,12 @@ export async function decomposeWithTurnKeyforms(
         return jobPath(jobId)
       } catch (reason) {
         if (!(reason instanceof ApiError)) throw reason
+        // The portrait's job runs with other choices: no job is under this key; that one is followed.
+        const running = runningInstead(reason)
+        if (running) {
+          startAnswered(request, key)
+          return jobPath(running)
+        }
         // Refused (the same key given for other choices, too many jobs, the Space not reached): no job under this key.
         if (startRefused(reason)) {
           startAnswered(request, key)

@@ -518,3 +518,36 @@ it('an uploaded zip goes in pieces, in order, then is kept for the set it was ch
   const finish = post.mock.calls[0].arguments[0] as string
   assert.ok(finish.endsWith(`/full-body/w-1/see-through/turn-archive-uploads/${upload}`), finish)
 })
+
+it('a start refused because the portrait runs with other choices follows that job instead', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/other-choices.png' }
+  const otherRunning = new ApiError('Turn keys of this portrait are being made another way', 409, 'turn_keyforms_other_running', undefined, undefined, {
+    error: 'Turn keys of this portrait are being made another way',
+    code: 'turn_keyforms_other_running',
+    jobId: 'running1',
+  })
+  const server = keyedServer((tries) => (tries === 1 ? otherRunning : null))
+  const seen: string[] = []
+  const file = await outcomeOf(decomposeWithTurnKeyforms(input, { onStatus: (status) => seen.push(status.jobId) }))
+  assert.ok(file instanceof File, String(file))
+  assert.equal(server.keysSent.length, 1, 'nothing else is started')
+  assert.deepEqual(server.polled, ['running1'], 'the running job is followed')
+  assert.deepEqual(seen, ['running1'])
+  // That start was answered: the next press is a start of its own.
+  await outcomeOf(decomposeWithTurnKeyforms(input))
+  assert.notEqual(server.keysSent[1], server.keysSent[0])
+})
+
+it('a start refused while the portrait\'s last job is stopping says so and follows nothing', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/stopping.png' }
+  const cancelling = new ApiError('The last turn keys of this portrait are still stopping', 409, 'turn_keyforms_cancelling', undefined, undefined, {
+    error: 'The last turn keys of this portrait are still stopping',
+    code: 'turn_keyforms_cancelling',
+    jobId: 'stopping1',
+  })
+  const server = keyedServer(() => cancelling)
+  const reason = await outcomeOf(decomposeWithTurnKeyforms(input))
+  assert.ok(reason instanceof MeropeApiError && reason.code === 'turn_keyforms_cancelling', String(reason))
+  assert.equal(server.keysSent.length, 1, 'not sent again by itself')
+  assert.deepEqual(server.polled, [], 'the job stopping is not followed')
+})

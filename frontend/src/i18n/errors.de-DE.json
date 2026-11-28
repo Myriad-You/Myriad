@@ -787,6 +787,8 @@
     "report_model_unavailable": "Für Berichte ist kein Modell eingerichtet.",
     "report_style_preview_failed": "Das Modell hat keinen brauchbaren Akt geschrieben. Erneut versuchen oder den Stil anpassen.",
     "report_style_preview_busy": "Ein Probelauf wird noch geschrieben. Versuche es, wenn er fertig ist.",
-    "report_styles_conflict": "Die Stile wurden gerade anderswo geändert und neu geladen. Dein Entwurf ist noch da – speichere ihn erneut."
+    "report_styles_conflict": "Die Stile wurden gerade anderswo geändert und neu geladen. Dein Entwurf ist noch da – speichere ihn erneut.",
+    "turn_keyforms_other_running": "Dieses Porträt wird bereits mit anderen Optionen zerlegt. Warte, bis es fertig ist, oder brich es ab und starte dann neu.",
+    "turn_keyforms_cancelling": "Die letzte Zerlegung dieses Porträts wird noch beendet. Starte gleich noch einmal."
   }
 }

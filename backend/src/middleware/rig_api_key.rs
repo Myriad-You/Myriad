@@ -66,14 +66,27 @@ fn with_headers(error: AppError, headers: Vec<(HeaderName, String)>) -> Response
     response
 }
 
+/// Marks an answer as a refusal of the rig API's own gate (a key it does not
+/// take, a tenant it does not let in) or of a path the rig API does not have:
+/// the answers the per-address limit counts (`rate_limit::rig_api_limit`).
+/// A handler's own 401, 403 or 404 to a good key carries none.
+#[derive(Clone, Copy, Debug)]
+pub struct GateRefusal;
+
+/// `response` marked as a refusal of the gate's (`GateRefusal`).
+pub fn gate_refusal(mut response: Response) -> Response {
+    response.extensions_mut().insert(GateRefusal);
+    response
+}
+
 fn unauthorized(error: AppError) -> Response {
-    with_headers(
+    gate_refusal(with_headers(
         error,
         vec![(
             header::WWW_AUTHENTICATE,
             "Bearer realm=\"rig-api\"".to_owned(),
         )],
-    )
+    ))
 }
 
 fn unavailable() -> Response {
@@ -302,10 +315,10 @@ fn refused(refused: Refused) -> Response {
         }
         Refused::Revoked => unauthorized(AppError::unauthorized("API key revoked")),
         Refused::Expired => unauthorized(AppError::unauthorized("API key expired")),
-        Refused::TenantDisabled => crate::error::app_error_response(
+        Refused::TenantDisabled => gate_refusal(crate::error::app_error_response(
             AppError::forbidden("Tenant disabled")
                 .with_message("This tenant is disabled; its keys are refused."),
-        ),
+        )),
         Refused::Db(error) => {
             tracing::error!(%error, "[rig-api] could not check an API key");
             unavailable()

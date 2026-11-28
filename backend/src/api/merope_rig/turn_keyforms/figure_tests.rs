@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::super::drawing::{TRANSIENT_RETRIES, retried, retry_delay};
-use super::upscaled;
+use super::{enlarging_for, enlarging_turn, upscaled};
 use crate::services::see_through::SeeThroughError;
 
 /// How long the tries before the last wait between them when all are used.
@@ -143,4 +143,46 @@ async fn an_enlargement_that_timed_out_is_not_waited_out_again() {
     assert_eq!(enlarged, None);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+}
+
+/// One owner's picture enlarging holds up neither another owner's of the
+/// same picture nor another picture, and its failure is remembered for it
+/// alone; the same owner's same picture waits its turn.
+#[tokio::test]
+async fn enlarging_takes_turns_by_owner_and_picture() {
+    use crate::services::rig_jobs::Owner;
+    let site = Owner::Site { user_id: 7 }.storage();
+    let other = Owner::Isolated(format!("enlarge-{}", uuid::Uuid::new_v4().simple())).storage();
+    let picture = format!("picture {}", uuid::Uuid::new_v4()).into_bytes();
+    let turn = enlarging_turn(&site, &picture);
+    let mut failed_at = turn.lock().await;
+    *failed_at = Some(std::time::Instant::now());
+    // The same owner's same picture waits behind it.
+    assert!(enlarging_turn(&site, &picture).try_lock().is_err());
+    // Another owner's same picture, and the same owner's other picture, go
+    // on, with nothing remembered against them.
+    for (storage, bytes) in [(&other, &picture[..]), (&site, &b"another picture"[..])] {
+        let theirs = enlarging_turn(storage, bytes);
+        let free = theirs.try_lock().expect("a turn of its own");
+        assert_eq!(*free, None);
+    }
+    drop(failed_at);
+    // Its failure stays its own once it is let go.
+    let again = enlarging_turn(&site, &picture);
+    assert!(again.lock().await.is_some());
+}
+
+#[tokio::test]
+async fn an_owner_enlarges_one_picture_at_a_time_and_another_owner_alongside() {
+    use crate::services::rig_jobs::Owner;
+    let mine = Owner::Isolated(format!("enlarge-{}", uuid::Uuid::new_v4().simple())).storage();
+    let other = Owner::Isolated(format!("enlarge-{}", uuid::Uuid::new_v4().simple())).storage();
+    let turn = enlarging_for(&mine);
+    let enlarging = turn.lock().await;
+    // Any other picture of the same owner waits for the Space behind it.
+    assert!(enlarging_for(&mine).try_lock().is_err());
+    // Another owner's goes on.
+    assert!(enlarging_for(&other).try_lock().is_ok());
+    drop(enlarging);
+    assert!(enlarging_for(&mine).try_lock().is_ok());
 }

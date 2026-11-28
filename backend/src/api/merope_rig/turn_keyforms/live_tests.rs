@@ -277,6 +277,8 @@ async fn a_cancelled_job_stops_where_it_stands_and_ends_cancelled() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let status = served::cancel(&db, &caller(), &id).await.unwrap();
     assert_eq!(status["jobId"], json!(id));
+    // Asked, not yet ended: a page polling it reads that cancel was asked.
+    assert_eq!(status["cancelRequested"], json!(true));
     tokio::time::timeout(Duration::from_secs(5), running)
         .await
         .expect("the job stops when cancelled")
@@ -436,7 +438,7 @@ fn the_key_is_read_from_its_header() {
 }
 
 #[tokio::test]
-async fn a_job_whose_process_went_away_reads_as_gone_and_holds_no_place() {
+async fn a_job_whose_process_went_away_reads_as_interrupted_and_holds_no_place() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_live_restart").await else {
         return;
@@ -460,15 +462,28 @@ async fn a_job_whose_process_went_away_reads_as_gone_and_holds_no_place() {
     .await
     .unwrap();
     rig_jobs::fail_interrupted(&db).await.unwrap();
-    // The page polling it reads it as no such job, as it did before jobs were
-    // kept, and starts its own again; a page opened now has nothing to pick up.
+    // The page polling it reads it as interrupted, apart from a job that
+    // never was; a page opened now has nothing to pick up, and it is not
+    // cancelled or fetched.
     let polled = pickup::status_for_its_page(&db, &caller(), &id)
         .await
         .unwrap_err();
     assert_eq!(polled.0, StatusCode::NOT_FOUND);
-    assert_eq!(polled.1["code"], json!("turn_keyforms_missing"));
+    assert_eq!(polled.1["code"], json!("turn_keyforms_interrupted"));
+    let unknown = pickup::status_for_its_page(&db, &caller(), "no-such-job")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (unknown.0, unknown.1["code"].clone()),
+        (StatusCode::NOT_FOUND, json!("turn_keyforms_missing"))
+    );
     assert_eq!(pickup::to_pick_up(&db, &caller()).await.unwrap(), None);
-    assert!(served::cancel(&db, &caller(), &id).await.is_err());
+    let cancelled = served::cancel(&db, &caller(), &id).await.unwrap_err();
+    assert_eq!(cancelled.1["code"], json!("turn_keyforms_interrupted"));
+    let fetched = pickup::fetched(&db, &caller(), &id, pickup::Part::Psd)
+        .await
+        .unwrap_err();
+    assert_eq!(fetched.1["code"], json!("turn_keyforms_interrupted"));
     // Its record says why it ended.
     let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert_eq!(row.state(), rig_jobs::State::Failed);
@@ -789,8 +804,7 @@ async fn a_page_reads_a_stopping_processs_job_running_until_the_process_lets_it_
     )
     .await
     .unwrap();
-    // Told to stop, the process still answers: its job reads running, so a
-    // page polling it does not start it again here.
+    // Told to stop, the process still answers: its job reads running.
     let stopping = std::sync::atomic::AtomicBool::new(true);
     let refused = rig_jobs::claim_unless(
         &db,
@@ -817,13 +831,14 @@ async fn a_page_reads_a_stopping_processs_job_running_until_the_process_lets_it_
         .unwrap();
     assert_eq!(status["stage"], json!("generating"));
     // Once it no longer answers, it lets its job go: the next process reads it
-    // gone, and the page starts it again there, once.
+    // interrupted.
     let released = std::sync::atomic::AtomicBool::new(false);
     rig_jobs::release_once(&db, &released).await;
     let polled = pickup::status_for_its_page(&db, &caller(), &id)
         .await
         .unwrap_err();
     assert_eq!(polled.0, StatusCode::NOT_FOUND);
+    assert_eq!(polled.1["code"], json!("turn_keyforms_interrupted"));
     schema.drop().await;
 }
 

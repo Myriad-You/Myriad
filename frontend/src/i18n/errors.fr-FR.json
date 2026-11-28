@@ -787,6 +787,8 @@
     "report_model_unavailable": "Aucun modèle n'est configuré pour écrire les rapports.",
     "report_style_preview_failed": "Le modèle n'a pas écrit d'acte utilisable. Réessayez ou ajustez le style.",
     "report_style_preview_busy": "Un essai est encore en cours d’écriture. Réessayez quand il sera terminé.",
-    "report_styles_conflict": "Les styles viennent d’être modifiés ailleurs et ont été rechargés. Votre brouillon est toujours là : enregistrez-le à nouveau."
+    "report_styles_conflict": "Les styles viennent d’être modifiés ailleurs et ont été rechargés. Votre brouillon est toujours là : enregistrez-le à nouveau.",
+    "turn_keyforms_other_running": "Ce portrait est déjà en cours de découpage avec d’autres choix. Attendez la fin ou annulez-le, puis relancez.",
+    "turn_keyforms_cancelling": "Le dernier découpage de ce portrait est encore en train de s’arrêter. Relancez dans un instant."
   }
 }

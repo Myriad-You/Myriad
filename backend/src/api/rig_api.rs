@@ -65,12 +65,12 @@ pub(crate) fn key_json(key: &ApiKey) -> Value {
 }
 
 /// A path under the rig API that it does not have: a JSON 404, counted by
-/// the per-address limit like a refused key.
-pub async fn not_found(method: axum::http::Method, uri: axum::http::Uri) -> HttpError {
-    HttpError(
+/// the per-address limit like a refused key (`GateRefusal`).
+pub async fn not_found(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    crate::middleware::rig_api_key::gate_refusal(crate::error::app_error_response(
         AppError::not_found("Rig API route not found")
             .with_message(format!("No rig API route for {method} {}", uri.path())),
-    )
+    ))
 }
 
 /// `GET /rig-api/v1/me`: the tenant the key belongs to, its limits and what
