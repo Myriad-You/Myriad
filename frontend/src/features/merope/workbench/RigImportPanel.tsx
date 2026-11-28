@@ -185,6 +185,7 @@ export function RigImportPanel({
           status={status}
           onCancel={cancellable ? () => void rig.cancelSplit() : undefined}
           cancelling={notice === 'cancelling'}
+          startedElsewhere={rig.following}
         />
       ) : operation === 'decompose' && !preflighting ? (
         <p className="merope-motion-rig__hint" role="status" aria-live="polite">
@@ -198,12 +199,16 @@ export function RigImportPanel({
           <p className="merope-motion-rig__hint" role="status">{labels.rigJobFinishedFirst}</p>
         ) : notice === 'following' ? (
           <p className="merope-motion-rig__hint" role="status">{labels.rigJobFollowingOther}</p>
+        ) : notice === 'followedFailed' ? (
+          <p className="merope-motion-rig__hint" role="alert">{labels.rigJobFollowedFailed}</p>
+        ) : notice === 'followedCancelled' ? (
+          <p className="merope-motion-rig__hint" role="status">{labels.rigJobFollowedCancelled}</p>
         ) : notice === 'cancelled' ? (
           <p className="merope-motion-rig__hint" role="status">{labels.rigJobCancelled}</p>
-        ) : notice === 'lost' ? (
+        ) : notice === 'lost' || notice === 'followedLost' ? (
           <section className="merope-motion-rig__status" role="alert">
             <strong>{labels.rigJobLostTitle}</strong>
-            <p className="merope-motion-rig__hint">{labels.rigJobLost}</p>
+            <p className="merope-motion-rig__hint">{notice === 'lost' ? labels.rigJobLost : labels.rigJobFollowedLost}</p>
             <span className="merope-turn-archives__actions">
               <SettingsButton
                 type="button"
