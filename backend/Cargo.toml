@@ -159,6 +159,8 @@ tokio = { version = "1", features = ["test-util"] }
 sea-orm = { version = "2.0", default-features = false, features = ["proxy"] }
 # The recordings play a seat game with private seats (channel_group::g0).
 myriad-merope = { path = "../core/crates/myriad-merope", features = ["test-games"] }
+# Data keys of a test's own (services::rig_api::keys).
+myriad-data-key = { path = "../crates/myriad-data-key", features = ["test-key"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "3", features = ["full", "visit"] }
 

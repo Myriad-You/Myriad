@@ -42,6 +42,21 @@ const COMPUTE_MAX: usize = 45;
 /// First-party analytics collect+pageview shared bucket.
 const ANALYTICS_WRITE_MAX: usize = 90;
 
+/// The rig API (`/rig-api/*`) is not held to the per-IP buckets: a request
+/// with a good key is held to its tenant's own limit, which is many
+/// clients' worth behind one address. What an address may do there is fail:
+/// once `RIG_API_REFUSED_MAX` of its requests were refused in
+/// `RIG_API_REFUSED_WINDOW`, its requests that would be refused get 429
+/// `rig_api_ip_rate_limited` until the window passes (`rig_api_limit`), so
+/// keys cannot be guessed and the gate cannot be flooded without bound.
+const RIG_API_REFUSED_MAX: usize = 60;
+const RIG_API_REFUSED_WINDOW: Duration = Duration::from_secs(60);
+const RIG_API_REFUSED_BUCKET: &str = "rig_api_refused";
+/// Lookups of keys an address that is held off may still cost the gate in
+/// the window.
+const RIG_API_LOOKUP_MAX: usize = 60;
+const RIG_API_LOOKUP_BUCKET: &str = "rig_api_lookups";
+
 /// Reserved path-bucket key for the per-IP aggregate counter (not a real endpoint).
 const IP_TOTAL_KEY: &str = "__ip_total__";
 
@@ -140,6 +155,20 @@ impl RateLimiter {
         true
     }
 
+    /// Whether `key` of `ip` is at `max_requests` in its current window,
+    /// counting nothing.
+    fn bucket_full(&self, ip: IpAddr, key: &str, max_requests: usize, window: Duration) -> bool {
+        let shard = self.lock_shard(ip);
+        shard
+            .records
+            .get(&ip)
+            .and_then(|records| records.get(key))
+            .is_some_and(|record| {
+                Instant::now().duration_since(record.window_start) <= window
+                    && record.count >= max_requests
+            })
+    }
+
     /// Per-IP hard ceiling across all endpoints for `IP_HARD_CAP_WINDOW`.
     ///
     /// Returns `true` if the request is allowed (and counts it), `false` if the
@@ -233,6 +262,10 @@ pub async fn rate_limit_middleware(req: Request, next: Next) -> Response {
     // Get endpoint path
     let path = req.uri().path().to_string();
 
+    if is_rig_api(&path) {
+        return rig_api_limit(ip, req, next).await;
+    }
+
     // 1) Per-IP aggregate hard ceiling across all endpoints (before path buckets).
     // If exceeded, reject immediately without counting path-specific keys.
     if !RATE_LIMITER.check_ip_hard_cap(ip) {
@@ -324,6 +357,86 @@ pub async fn rate_limit_middleware(req: Request, next: Next) -> Response {
     }
 
     next.run(req).await
+}
+
+fn is_rig_api(path: &str) -> bool {
+    path.strip_prefix(crate::api::rig_api::PATH_SPACE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The rig API's per-address bound. Only refused requests count: a key
+/// refused at the gate (401, 403) and a path the rig API does not have
+/// (404). Once an address has `RIG_API_REFUSED_MAX` of them in the window,
+/// its requests that would be refused get 429 `rig_api_ip_rate_limited`
+/// instead: one with no key, or a key not of the right shape, at once and
+/// without a lookup; one with a key of the right shape after the gate has
+/// looked it up (one indexed read by its prefix), because only the gate can
+/// tell it from a good key, for at most `RIG_API_LOOKUP_MAX` such lookups
+/// in the window, and beyond that without one. A key this process let in
+/// lately (`rig_api_key::held_off_key`) goes through outside that budget:
+/// a tenant behind an address someone else floods keeps working after its
+/// first request there, and that first request is looked up while the
+/// budget lasts.
+async fn rig_api_limit(ip: IpAddr, req: Request, next: Next) -> Response {
+    let full = RATE_LIMITER.bucket_full(
+        ip,
+        RIG_API_REFUSED_BUCKET,
+        RIG_API_REFUSED_MAX,
+        RIG_API_REFUSED_WINDOW,
+    );
+    if full {
+        use crate::middleware::rig_api_key::{HeldOffKey, held_off_key};
+        match held_off_key(req.headers()) {
+            HeldOffKey::RecentlyGood => {}
+            HeldOffKey::NeedsLookup => {
+                if !RATE_LIMITER.check_bucket(
+                    ip,
+                    RIG_API_LOOKUP_BUCKET,
+                    RIG_API_LOOKUP_MAX,
+                    RIG_API_REFUSED_WINDOW,
+                ) {
+                    return rig_api_held_off(ip);
+                }
+            }
+            HeldOffKey::NotAKey => return rig_api_held_off(ip),
+        }
+    }
+    let response = next.run(req).await;
+    if !matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    ) {
+        return response;
+    }
+    if full {
+        return rig_api_held_off(ip);
+    }
+    RATE_LIMITER.check_bucket(
+        ip,
+        RIG_API_REFUSED_BUCKET,
+        RIG_API_REFUSED_MAX,
+        RIG_API_REFUSED_WINDOW,
+    );
+    response
+}
+
+fn rig_api_held_off(ip: IpAddr) -> Response {
+    tracing::warn!("Rig API refusals over the limit for IP {}", ip);
+    let retry_after = RIG_API_REFUSED_WINDOW.as_secs();
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
+        Json(json!({
+            "error": "Too many refused requests from this address",
+            "code": "rig_api_ip_rate_limited",
+            "message": format!(
+                "Too many requests from this address were refused; \
+                 try again in {retry_after} seconds."
+            ),
+            "retry_after": retry_after
+        })),
+    )
+        .into_response()
 }
 
 /// Check if endpoint is sensitive (login, password change, registration, etc.)
