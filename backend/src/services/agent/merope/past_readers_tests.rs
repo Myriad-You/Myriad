@@ -24,7 +24,7 @@ const READ_ALL: &[(&str, &[&str], &str)] = &[
     // Forgetting reaches all that was said.
     (
         "services/agent/memory/manage.rs",
-        &["forget_line", "answer_came_late"],
+        &["forget_line", "let_line_go", "answer_came_late", "theirs_since"],
         "forgetting",
     ),
     (

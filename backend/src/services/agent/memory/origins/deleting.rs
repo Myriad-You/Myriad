@@ -22,9 +22,15 @@ use super::{DIARY_SOURCE_CHAT, Gone, Quotable, Quote, quoting_how};
 /// How long after a line of theirs her answer to it comes at most.
 pub(crate) const ANSWERED_WITHIN: Duration = Duration::minutes(10);
 
+/// How long a line's answer is kept as due ([`super::super::forgotten::ANSWER_DUE`]):
+/// her answer copied from another end comes as late as that end was away,
+/// so not only [`ANSWERED_WITHIN`]; a day, as long as a line is gone over
+/// within ([`super::QUOTED_WITHIN`]).
+pub(crate) const ANSWER_DUE_KEPT: Duration = Duration::days(1);
+
 /// The lines `quoted` (`id`, `role`, `session_id`, `created_at`), each with
 /// her answer to it: the answer's id, and for one of theirs with no answer,
-/// when it was said (`due`) and where (`venue`).
+/// when it was said (`due`) and in which conversation (`session`).
 fn with_answers(quoted: &str) -> String {
     format!(
         "WITH quoted AS ({quoted}), answers AS ( \
@@ -42,8 +48,8 @@ fn with_answers(quoted: &str) -> String {
          SELECT q.id, \
            CASE WHEN q.role = 'user' AND NOT EXISTS (SELECT 1 FROM answers a WHERE a.of = q.id) \
              THEN q.created_at END AS due, \
-           s.context->>'venue' AS venue \
-         FROM quoted q JOIN agent_sessions s ON s.id = q.session_id \
+           q.session_id AS session \
+         FROM quoted q \
          UNION ALL SELECT a.id, NULL::timestamptz, NULL::text FROM answers a"
     )
 }
@@ -116,7 +122,8 @@ pub(crate) async fn delete_day<C: ConnectionTrait>(
 }
 
 /// Deletes `user_id`'s lines that `select` finds (their ids, and for one of
-/// theirs with no answer, when and where: `due`, `venue`), keeps each as
+/// theirs with no answer, when and in which conversation: `due`,
+/// `session`), keeps each as
 /// forgotten, and has each conversation count what is left in it. The lines
 /// deleted, each of hers with what it taught her ([`Gone::taught`],
 /// [`Gone::alike`]).
@@ -138,9 +145,9 @@ async fn delete_messages<C: ConnectionTrait>(
     for row in &found {
         ids.push(row.try_get("", "id")?);
         let at: Option<DateTime<FixedOffset>> = row.try_get("", "due").ok().flatten();
-        if let Some(at) = at {
-            let place: Option<String> = row.try_get("", "venue").ok().flatten();
-            due.push(super::super::forgotten::answer_due(place.as_deref(), at));
+        let session: Option<String> = row.try_get("", "session").ok().flatten();
+        if let (Some(at), Some(session)) = (at, session) {
+            due.push(super::super::forgotten::answer_due(&session, at));
         }
     }
     ids.sort();
@@ -168,9 +175,13 @@ async fn delete_messages<C: ConnectionTrait>(
             ))
         })
         .collect::<Result<Vec<_>, DbErr>>()?;
-    use super::super::forgotten::{ANSWER_DUE, LINE, MESSAGE, keep};
+    use super::super::forgotten::{ANSWER_DUE, LINE, MESSAGE, keep, let_go_answers_due_before};
     keep(db, user_id, LINE, &marks).await?;
-    keep(db, user_id, ANSWER_DUE, &due).await?;
+    if !due.is_empty() {
+        let before = crate::clock::now().fixed_offset() - ANSWER_DUE_KEPT;
+        let_go_answers_due_before(db, user_id, before).await?;
+        keep(db, user_id, ANSWER_DUE, &due).await?;
+    }
     let lines = deleted
         .iter()
         .map(|row| {

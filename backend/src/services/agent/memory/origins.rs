@@ -54,7 +54,7 @@ use super::unified::{ASKED_SOURCE, SHORT_NOTE_SOURCE};
 
 mod deleting;
 mod quoted;
-pub(crate) use deleting::{ANSWERED_WITHIN, delete_line};
+pub(crate) use deleting::{ANSWER_DUE_KEPT, ANSWERED_WITHIN, delete_line};
 use deleting::{delete_day, delete_diary, delete_lines};
 pub(crate) use quoted::{Quote, folded, quote, quotes};
 use quoted::{SHORTEST_QUOTE, few};

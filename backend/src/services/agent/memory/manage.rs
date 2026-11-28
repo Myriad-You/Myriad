@@ -373,23 +373,42 @@ pub async fn forget_line(
         }
         txn.rollback().await?;
     };
-    super::origins::forget_line_traces(&txn, user_id, &line.content, line.created_at).await?;
-    // The line, whatever it is, with her answer to it when it is theirs,
-    // unless a memory it taught took them already; and in this forgetting
-    // what lines of hers among them taught her.
-    let mut now = vec![gone[0].clone()];
-    for took in super::origins::delete_line(&txn, user_id, line.id).await? {
+    let took = let_line_go(&txn, site_owner, user_id, &line, gone[0].clone()).await?;
+    txn.commit().await?;
+    gone[0] = took[0].clone();
+    gone.extend(took.into_iter().skip(1));
+    let mut seen = std::collections::BTreeSet::new();
+    gone.retain(|line| seen.insert(line.id));
+    crate::services::her_log::talk::forget_lines(db, &gone).await;
+    Ok(Some(gone))
+}
+
+/// The last of [`forget_line`], on `txn` holding the memory-work lock: what
+/// `line` left of itself in her chat diary and queued work, the line
+/// whatever it is with her answer to it when it is theirs (unless a memory
+/// it taught took them already), in this forgetting what lines of hers
+/// among them taught her, and the line kept as forgotten. The lines that
+/// went, the line (`first`, as it was) first.
+async fn let_line_go(
+    txn: &sea_orm::DatabaseTransaction,
+    site_owner: Option<i32>,
+    user_id: i32,
+    line: &agent_messages::Model,
+    first: super::origins::Gone,
+) -> Result<Vec<super::origins::Gone>, DbErr> {
+    super::origins::forget_line_traces(txn, user_id, &line.content, line.created_at).await?;
+    let mut now = vec![first];
+    for took in super::origins::delete_line(txn, user_id, line.id).await? {
         if took.id == line.id {
             now[0] = took;
         } else {
             now.push(took);
         }
     }
-    gone[0] = now[0].clone();
-    let cascade = gather(&txn, &[], now).await?;
-    finish(&txn, site_owner, &cascade, &[]).await?;
+    let cascade = gather(txn, &[], now).await?;
+    finish(txn, site_owner, &cascade, &[]).await?;
     super::forgotten::keep(
-        &txn,
+        txn,
         user_id,
         super::forgotten::LINE,
         &[super::forgotten::line_mark(
@@ -400,75 +419,134 @@ pub async fn forget_line(
     )
     .await?;
     let id = line.id.to_string();
-    super::forgotten::keep(&txn, user_id, super::forgotten::MESSAGE, &[id]).await?;
+    super::forgotten::keep(txn, user_id, super::forgotten::MESSAGE, &[id]).await?;
     txn.execute_raw(sea_orm::Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,
         "UPDATE agent_sessions SET message_count = \
            (SELECT COUNT(*) FROM agent_messages WHERE session_id = $1) WHERE id = $1",
-        [session_id.into()],
+        [line.session_id.clone().into()],
     ))
     .await?;
-    txn.commit().await?;
-    gone.extend(cascade.lines.into_iter().skip(1));
+    let mut lines = cascade.lines;
     let mut seen = std::collections::BTreeSet::new();
-    gone.retain(|line| seen.insert(line.id));
-    crate::services::her_log::talk::forget_lines(db, &gone).await;
-    Ok(Some(gone))
+    lines.retain(|line| seen.insert(line.id));
+    Ok(lines)
 }
 
 /// Her line `line_id`, just written into `user_id`'s `session_id`: when it is
-/// her answer to a line of theirs that was forgotten before it came (with no
-/// answer there to go with it: [`super::forgotten::ANSWER_DUE`]), it goes as
-/// it lands, as forgetting that line would have taken it
-/// ([`forget_line`]), here and in her log. An answer is one asked for, said
-/// within [`super::origins::ANSWERED_WITHIN`] of that line in the same place,
-/// with no line of theirs in its conversation since. Whether it went.
+/// her answer to a line of theirs in that conversation that was forgotten
+/// before it came (with no answer there to go with it:
+/// [`super::forgotten::ANSWER_DUE`]), it goes as it lands, as forgetting
+/// that line would have taken it ([`forget_line`]), here and in her log, and
+/// what said it was due goes in the same transaction. An answer is one asked
+/// for, said within [`super::origins::ANSWERED_WITHIN`] after that line, with
+/// no line of theirs in the conversation since. Read under the memory-work
+/// lock, so a forgetting that has not committed yet is waited for, not
+/// missed. Whether it went.
 pub(crate) async fn answer_came_late(
     db: &sea_orm::DatabaseConnection,
     user_id: i32,
     session_id: &str,
     line_id: i32,
 ) -> Result<bool, DbErr> {
-    use super::forgotten::{ANSWER_DUE, all_of, answer_due_of, let_go};
-    let marks = all_of(db, user_id, ANSWER_DUE).await?;
-    if marks.is_empty() {
-        return Ok(false);
-    }
-    let Some(line) = db
-        .query_one_raw(sea_orm::Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT m.created_at, COALESCE(s.context->>'venue', '') AS place, \
-               (SELECT max(u.created_at) FROM agent_messages u \
-                WHERE u.session_id = m.session_id AND u.role = 'user' \
-                  AND (u.created_at, u.id) < (m.created_at, m.id)) AS theirs \
-             FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
-             WHERE m.id = $1 AND s.id = $2 AND s.user_id = $3 AND m.role = 'assistant' \
-               AND (m.metadata->>'piece') IS NULL \
-               AND COALESCE(m.metadata->>'unprompted', '') <> 'true'",
-            [line_id.into(), session_id.into(), user_id.into()],
-        ))
+    let site_owner = crate::services::principal::site_owner_id(db).await?;
+    let txn = db.begin().await?;
+    crate::services::agent::merope::store::memory_jobs::lock(&txn)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    let before = crate::clock::now().fixed_offset() - super::origins::ANSWER_DUE_KEPT;
+    super::forgotten::let_go_answers_due_before(&txn, user_id, before).await?;
+    let Some(line) = agent_messages::Entity::find_by_id(line_id)
+        .filter(agent_messages::Column::SessionId.eq(session_id))
+        .filter(agent_messages::Column::Role.eq("assistant"))
+        .one(&txn)
         .await?
     else {
+        txn.commit().await?;
         return Ok(false);
     };
-    let at: chrono::DateTime<chrono::FixedOffset> = line.try_get("", "created_at")?;
-    let place: String = line.try_get("", "place")?;
-    let theirs: Option<chrono::DateTime<chrono::FixedOffset>> = line.try_get("", "theirs")?;
-    let within = super::origins::ANSWERED_WITHIN.num_microseconds().unwrap_or(i64::MAX);
-    let at = at.timestamp_micros();
-    let due = marks.into_iter().find(|mark| {
-        answer_due_of(mark).is_some_and(|(of, said)| {
-            of == place
-                && said < at
-                && at - said <= within
-                && theirs.is_none_or(|theirs| theirs.timestamp_micros() <= said)
-        })
+    let asked = line.metadata.as_ref().is_none_or(|metadata| {
+        metadata.get("piece").is_none_or(|piece| piece.is_null())
+            && metadata.get("unprompted").and_then(|on| on.as_bool()) != Some(true)
     });
-    let Some(due) = due else {
+    let at = line.created_at.timestamp_micros();
+    let within = super::origins::ANSWERED_WITHIN.num_microseconds().unwrap_or(i64::MAX);
+    let due =
+        super::forgotten::answers_due(&txn, user_id, Some(session_id), at - within, at).await?;
+    let mut answers = None;
+    for (mark, _, said) in due.into_iter().filter(|_| asked) {
+        if !theirs_since(&txn, user_id, Some(session_id), said, at).await? {
+            answers = Some(mark);
+            break;
+        }
+    }
+    let Some(mark) = answers else {
+        txn.commit().await?;
         return Ok(false);
     };
-    let_go(db, user_id, ANSWER_DUE, &[due]).await?;
-    Ok(forget_line(db, user_id, session_id, line_id).await?.is_some())
+    super::forgotten::let_go(&txn, user_id, super::forgotten::ANSWER_DUE, &[mark]).await?;
+    let first = super::origins::Gone::of(&line);
+    let gone = let_line_go(&txn, site_owner, user_id, &line, first).await?;
+    txn.commit().await?;
+    crate::services::her_log::talk::forget_lines(db, &gone).await;
+    Ok(true)
+}
+
+/// For her line said at `at` copied from another end: the conversation of
+/// `user_id`'s it answers a line forgotten in, when it does (a line of
+/// theirs forgotten within [`super::origins::ANSWERED_WITHIN`] before it,
+/// with no answer then, and no line of theirs since in any of their private
+/// talks, where the copy may land: the one it answers is then surely that
+/// line). None when it may answer another: it is copied as ever, and stays.
+pub(crate) async fn answers_in<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    at: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<Option<String>, DbErr> {
+    let at = at.timestamp_micros();
+    let within = super::origins::ANSWERED_WITHIN.num_microseconds().unwrap_or(i64::MAX);
+    let due = super::forgotten::answers_due(db, user_id, None, at - within, at).await?;
+    for (_, session, said) in due {
+        if !theirs_since(db, user_id, None, said, at).await? {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `user_id` said anything in `session` (or, none, in any of their
+/// private talks) after `from` and before `to` (micros).
+async fn theirs_since<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    session: Option<&str>,
+    from: i64,
+    to: i64,
+) -> Result<bool, DbErr> {
+    let micros = |at: i64| {
+        chrono::DateTime::from_timestamp_micros(at)
+            .unwrap_or_default()
+            .fixed_offset()
+    };
+    Ok(db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 AS one FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
+             WHERE s.user_id = $1 AND m.role = 'user' AND m.created_at > $2 AND m.created_at < $3 \
+               AND CASE WHEN $4::text IS NULL \
+                 THEN COALESCE(s.context->>'mode', 'chat') = 'chat' \
+                   AND (s.context->>'venue') IS NULL \
+                 ELSE s.id = $4 END \
+             LIMIT 1",
+            [
+                user_id.into(),
+                micros(from).into(),
+                micros(to).into(),
+                session.map(str::to_string).into(),
+            ],
+        ))
+        .await?
+        .is_some())
 }
 
 /// Confirm a Work lesson or pattern still only tried (drawn from one run):

@@ -261,11 +261,22 @@ pub async fn fold(
                 if bound_to_lent(db, site_owner, row, said.line.as_deref()).await? {
                     continue;
                 }
-                let session = match past_chat(db, site_owner, at).await? {
+                // Her answer to a line forgotten here before it came goes in
+                // that line's conversation, to go there as it lands.
+                use crate::services::agent::memory::manage;
+                let due = if said.source == "reply" {
+                    manage::answers_in(db, site_owner, at.fixed_offset()).await?
+                } else {
+                    None
+                };
+                let session = match due {
                     Some(session) => session,
-                    None => match last_talked(db, site_owner, at, true).await? {
+                    None => match past_chat(db, site_owner, at).await? {
                         Some(session) => session,
-                        None => new_private_chat(db, site_owner).await?,
+                        None => match last_talked(db, site_owner, at, true).await? {
+                            Some(session) => session,
+                            None => new_private_chat(db, site_owner).await?,
+                        },
                     },
                 };
                 let mut metadata = json!({
@@ -301,8 +312,12 @@ pub async fn fold(
         };
         copied += 1;
         if answers {
-            crate::services::agent::memory::manage::answer_came_late(db, site_owner, &session, line)
-                .await?;
+            use crate::services::agent::memory::manage::answer_came_late;
+            // One that fails to go stays for now; the rest is copied all
+            // the same.
+            if let Err(error) = answer_came_late(db, site_owner, &session, line).await {
+                tracing::warn!(%error, line, "[her-log] an answer to a forgotten line stays");
+            }
         }
     }
     Ok(copied)
