@@ -42,7 +42,7 @@ use myriad_persona_log::{
     },
 };
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, Statement,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, Statement,
     TransactionTrait,
 };
 use serde_json::{Value, json};
@@ -51,7 +51,6 @@ use super::{Error, NODE, Owner, keys, state, store};
 use crate::services::agent::memory::unified::{
     self, HOLDS_BACK, NO_ONE, ORIGIN_SITE, OWN_VENUE, SYNC_SOURCE,
 };
-use crate::services::agent::merope::memory_nodes::{forget as nodes, forget_locks};
 
 /// What a comparison of her memories wrote.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -598,9 +597,6 @@ pub async fn take_in(
     let took = state::took(db, owner.user).await?;
     let known = state::known(db, owner.user).await?;
     let mut taken = 0;
-    // Lines of hers that went with what was forgotten: what they taught her
-    // goes once all is taken in (`memory::manage::forget_taught`).
-    let mut hers_gone = Vec::new();
     for audience in [owner.personal(), Owner::OWN.to_string()] {
         let mut objects: BTreeMap<String, Vec<Row>> = BTreeMap::new();
         for row in store::rows(db, owner.user, &audience).await? {
@@ -633,21 +629,17 @@ pub async fn take_in(
                     &txn, owner.user, OWN_VENUE, id,
                 )
                 .await?;
-                let lines: Vec<i32> = gone.iter().map(|line| line.id).collect();
                 // What rests on it goes with it, as when it is forgotten here
-                // (`memory::manage`): the entries naming it or those lines,
-                // and the versions of her views, of what is open and of how
-                // their life stands (「现在」) resting on it become stubs. In
-                // this transaction: if that fails, nothing here goes and the
-                // next batch tries again (the caller logs why).
+                // (`memory::manage`): what lines of hers that went taught her,
+                // the entries naming it or those lines, and the versions of
+                // her views, of what is open and of how their life stands
+                // (「现在」) resting on it become stubs. In this transaction:
+                // if that fails, nothing here goes and the next batch tries
+                // again (the caller logs why).
+                use crate::services::agent::memory::manage;
                 let memory = [id.to_string()];
-                forget_locks::lock_for(&txn, Some(owner.user), &memory, &gone)
-                    .await
-                    .map_err(|error| Error::Db(DbErr::Custom(error.to_string())))?;
-                super::talk::forget_lines_on(&txn, Some(owner.user), &gone).await;
-                nodes::forget(&txn, &memory, &lines)
-                    .await
-                    .map_err(|error| Error::Db(DbErr::Custom(error.to_string())))?;
+                let cascade = manage::gather(&txn, &[], gone).await?;
+                manage::finish(&txn, Some(owner.user), &cascade, &memory).await?;
                 txn.execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,
                     "DELETE FROM agent_memories WHERE id = $2 AND venue NOT LIKE 'group:%' \
@@ -667,8 +659,7 @@ pub async fn take_in(
                 .await?;
                 txn.commit().await?;
                 // In her log too: every line that went.
-                crate::services::her_log::talk::forget_lines(db, &gone).await;
-                hers_gone.extend(gone.into_iter().filter(|line| !line.taught.is_empty()));
+                crate::services::her_log::talk::forget_lines(db, &cascade.lines).await;
                 taken += 1;
                 continue;
             }
@@ -775,8 +766,6 @@ pub async fn take_in(
             taken += 1;
         }
     }
-    let more = crate::services::agent::memory::manage::forget_taught(db, &hers_gone).await?;
-    crate::services::her_log::talk::forget_lines(db, &more).await;
     Ok(taken)
 }
 

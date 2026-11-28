@@ -24,12 +24,24 @@ const READ_ALL: &[(&str, &[&str], &str)] = &[
     // Forgetting reaches all that was said.
     (
         "services/agent/memory/manage.rs",
-        &["forget_line"],
+        &["forget_line", "answer_came_late"],
         "forgetting",
     ),
     (
         "services/agent/memory/origins.rs",
-        &["quoting", "told_by", "told_anywhere", "lines_holding", "delete_lines", "delete_day", "delete_messages"],
+        &["quoting_how", "told_by", "told_anywhere", "lines_holding"],
+        "forgetting",
+    ),
+    (
+        "services/agent/memory/origins/deleting.rs",
+        &[
+            "with_answers",
+            "delete_lines",
+            "delete_line",
+            "delete_day",
+            "delete_messages",
+            "taught_by_hers",
+        ],
         "forgetting",
     ),
     ("services/agent/merope/memory_nodes/page_edit.rs", &["forget_memories"], "forgetting"),

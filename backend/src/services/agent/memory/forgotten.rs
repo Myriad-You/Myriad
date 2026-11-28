@@ -40,6 +40,40 @@ pub const PIECE_DUE: &str = "piece_due";
 /// piece: by both, digested.
 pub const INTENT_DUE: &str = "intent_due";
 
+/// A line of theirs forgotten with no answer of hers there yet, kept by
+/// where it was said (a group's id, empty in private) and the microsecond it
+/// was said ([`answer_due`]): her answer, if it comes after, goes as it
+/// lands (`manage::answer_came_late`). No words.
+pub const ANSWER_DUE: &str = "answer_due";
+
+/// The mark of a line of theirs an answer is due to ([`ANSWER_DUE`]).
+pub fn answer_due(place: Option<&str>, at: chrono::DateTime<chrono::FixedOffset>) -> String {
+    format!("{}|{}", place.unwrap_or_default(), at.timestamp_micros())
+}
+
+/// Where and when a mark of [`ANSWER_DUE`] says, in micros.
+pub fn answer_due_of(mark: &str) -> Option<(&str, i64)> {
+    let (place, at) = mark.rsplit_once('|')?;
+    Some((place, at.parse().ok()?))
+}
+
+/// Every mark of `what` kept for `user_id`.
+pub async fn all_of<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    what: &str,
+) -> Result<Vec<String>, DbErr> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT mark FROM agent_forgotten WHERE user_id = $1 AND what = $2",
+        [user_id.into(), what.into()],
+    ))
+    .await?
+    .iter()
+    .map(|row| row.try_get::<String>("", "mark"))
+    .collect()
+}
+
 /// The mark of a line: who said it (`role`), when (`at`, micros) and what,
 /// digested; the same for the site's line and a device's copy of it.
 pub fn line_mark(role: &str, at_micros: i64, content: &str) -> String {

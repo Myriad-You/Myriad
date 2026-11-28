@@ -292,7 +292,18 @@ pub async fn fold(
                 }
             }
         };
-        copied += copy.write(db, row, at).await? as usize;
+        // Her answer to a line of theirs forgotten here before it came goes
+        // as it lands (`memory::manage::answer_came_late`).
+        let answers = copy.role == "assistant" && copy.metadata.get("unprompted").is_none();
+        let session = copy.session.clone();
+        let Some(line) = copy.write(db, row, at).await? else {
+            continue;
+        };
+        copied += 1;
+        if answers {
+            crate::services::agent::memory::manage::answer_came_late(db, site_owner, &session, line)
+                .await?;
+        }
     }
     Ok(copied)
 }
@@ -504,19 +515,20 @@ struct Copy {
 }
 
 impl Copy {
-    /// Writes it as `row`'s copy at `at`: whether it was not there yet.
+    /// Writes it as `row`'s copy at `at`: the line, when it was not there
+    /// yet.
     async fn write(
         self,
         db: &DatabaseConnection,
         row: &Row,
         at: DateTime<Utc>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<i32>, Error> {
         let written = db
-            .execute_raw(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO agent_messages \
                  (session_id, role, content, metadata, created_at, origin, log_row) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING id",
                 [
                     self.session.clone().into(),
                     self.role.into(),
@@ -528,9 +540,9 @@ impl Copy {
                 ],
             ))
             .await?
-            .rows_affected()
-            > 0;
-        if written {
+            .map(|line| line.try_get::<i32>("", "id"))
+            .transpose()?;
+        if written.is_some() {
             db.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "UPDATE agent_sessions SET last_active_at = GREATEST(last_active_at, $2), \
