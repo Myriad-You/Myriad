@@ -6,7 +6,7 @@ pub(crate) fn build_rig_api_router(
     app_state: crate::state::AppState,
 ) -> Router<crate::state::AppState> {
     use axum::middleware::from_fn_with_state;
-    use axum::routing::{delete, put};
+    use axum::routing::{any, delete, put};
     let admin = || from_fn_with_state(app_state.clone(), middleware::auth::admin_middleware);
     let tenant = Router::<crate::state::AppState>::new()
         .route("/me", get(api::rig_api::me))
@@ -16,6 +16,13 @@ pub(crate) fn build_rig_api_router(
         ));
     Router::<crate::state::AppState>::new()
         .nest(api::rig_api::PREFIX, tenant)
+        // Inside the route graph, so the layers on it (the per-address
+        // limit) see a path the rig API does not have.
+        .route(api::rig_api::PATH_SPACE, any(api::rig_api::not_found))
+        .route(
+            &format!("{}/{{*rest}}", api::rig_api::PATH_SPACE),
+            any(api::rig_api::not_found),
+        )
         .route(
             "/api/admin/rig-api/tenants",
             get(api::rig_api::admin::list_tenants)

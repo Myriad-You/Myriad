@@ -157,6 +157,38 @@ fn installation_hash_key() -> &'static HashKey {
     })
 }
 
+/// A key hashed under another data key is logged at most this often: anyone
+/// holding its prefix could otherwise fill the log.
+const HASH_KEY_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether a refusal of `key_id` for its hashing key is to be logged now:
+/// the first in [`HASH_KEY_LOG_EVERY`] for that key, in this process.
+fn hash_key_change_worth_logging(key_id: &str) -> bool {
+    static LOGGED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = std::time::Instant::now();
+    if logged.len() > 10_000 {
+        logged.retain(|_, at| now.duration_since(*at) < HASH_KEY_LOG_EVERY);
+    }
+    match logged.get(key_id) {
+        Some(at) if now.duration_since(*at) < HASH_KEY_LOG_EVERY => false,
+        _ => {
+            logged.insert(key_id.to_owned(), now);
+            true
+        }
+    }
+}
+
+/// The installation's hash of `presented`, a key of the right shape: what
+/// the gate tells repeated requests of one key by, without a lookup.
+pub fn digest(presented: &str) -> String {
+    installation_hash_key().hash(presented)
+}
+
 /// `name` as kept: trimmed and cut to the column's width.
 fn clean_name(name: &str) -> String {
     name.trim().chars().take(MAX_NAME_CHARS).collect()
@@ -338,13 +370,17 @@ pub(super) async fn authenticate_under<C: ConnectionTrait>(
     let stored_key_id: String = row.try_get("", "hash_key_id")?;
     if stored_key_id != hash_key.id() {
         let key_id: String = row.try_get("", "k_id")?;
-        tracing::error!(
-            key = %key_id,
-            stored = %stored_key_id,
-            current = %hash_key.id(),
-            "[rig-api] an API key was hashed under another data key and cannot be checked; \
-             the installation's data key changed since it was issued, so it must be issued again"
-        );
+        if hash_key_change_worth_logging(&key_id) {
+            tracing::error!(
+                key = %key_id,
+                stored = %stored_key_id,
+                current = %hash_key.id(),
+                "[rig-api] an API key was hashed under another data key and cannot be checked; \
+                 the installation's data key changed since it was issued, so it must be issued \
+                 again (logged once per key every {} minutes)",
+                HASH_KEY_LOG_EVERY.as_secs() / 60
+            );
+        }
         return Err(Refused::HashKeyChanged);
     }
     let stored: String = row.try_get("", "secret_hash")?;
@@ -413,6 +449,15 @@ mod unit_tests {
         ] {
             assert_eq!(prefix_of(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_key_hashed_under_another_data_key_is_logged_once_per_interval() {
+        let id = format!("rak_{}", uuid::Uuid::new_v4().simple());
+        assert!(hash_key_change_worth_logging(&id));
+        assert!(!hash_key_change_worth_logging(&id));
+        let other = format!("rak_{}", uuid::Uuid::new_v4().simple());
+        assert!(hash_key_change_worth_logging(&other));
     }
 
     #[test]

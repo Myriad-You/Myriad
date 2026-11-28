@@ -45,10 +45,10 @@ const ANALYTICS_WRITE_MAX: usize = 90;
 /// The rig API (`/rig-api/*`) is not held to the per-IP buckets: a request
 /// with a good key is held to its tenant's own limit, which is many
 /// clients' worth behind one address. What an address may do there is fail:
-/// once `RIG_API_REFUSED_MAX` of its requests were refused for their key in
-/// `RIG_API_REFUSED_WINDOW`, it gets 429 `rig_api_ip_rate_limited` for every
-/// request there until the window passes, so keys cannot be guessed and the
-/// gate cannot be flooded without bound.
+/// once `RIG_API_REFUSED_MAX` of its requests were refused in
+/// `RIG_API_REFUSED_WINDOW`, its requests that would be refused get 429
+/// `rig_api_ip_rate_limited` until the window passes (`rig_api_limit`), so
+/// keys cannot be guessed and the gate cannot be flooded without bound.
 const RIG_API_REFUSED_MAX: usize = 60;
 const RIG_API_REFUSED_WINDOW: Duration = Duration::from_secs(60);
 const RIG_API_REFUSED_BUCKET: &str = "rig_api_refused";
@@ -360,44 +360,61 @@ fn is_rig_api(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The rig API's per-address bound: only its refused requests count.
+/// The rig API's per-address bound. Only refused requests count: a key
+/// refused at the gate (401, 403) and a path the rig API does not have
+/// (404). Once an address has `RIG_API_REFUSED_MAX` of them in the window,
+/// its requests that would be refused get 429 `rig_api_ip_rate_limited`
+/// instead: one with no key, or a key not of the right shape, at once and
+/// without a lookup; one with a key of the right shape after the gate has
+/// looked it up (one indexed read by its prefix), because only the gate can
+/// tell it from a good key. A request whose key is good is never held off
+/// here, whatever else its address sends.
 async fn rig_api_limit(ip: IpAddr, req: Request, next: Next) -> Response {
-    if RATE_LIMITER.bucket_full(
+    let full = RATE_LIMITER.bucket_full(
         ip,
         RIG_API_REFUSED_BUCKET,
         RIG_API_REFUSED_MAX,
         RIG_API_REFUSED_WINDOW,
-    ) {
-        tracing::warn!("Rig API refusals over the limit for IP {}", ip);
-        let retry_after = RIG_API_REFUSED_WINDOW.as_secs();
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
-            Json(json!({
-                "error": "Too many refused requests from this address",
-                "code": "rig_api_ip_rate_limited",
-                "message": format!(
-                    "Too many requests from this address were refused for their API key; \
-                     try again in {retry_after} seconds."
-                ),
-                "retry_after": retry_after
-            })),
-        )
-            .into_response();
+    );
+    if full && !crate::middleware::rig_api_key::carries_well_formed_key(req.headers()) {
+        return rig_api_held_off(ip);
     }
     let response = next.run(req).await;
-    if matches!(
+    if !matches!(
         response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
     ) {
-        RATE_LIMITER.check_bucket(
-            ip,
-            RIG_API_REFUSED_BUCKET,
-            RIG_API_REFUSED_MAX,
-            RIG_API_REFUSED_WINDOW,
-        );
+        return response;
     }
+    if full {
+        return rig_api_held_off(ip);
+    }
+    RATE_LIMITER.check_bucket(
+        ip,
+        RIG_API_REFUSED_BUCKET,
+        RIG_API_REFUSED_MAX,
+        RIG_API_REFUSED_WINDOW,
+    );
     response
+}
+
+fn rig_api_held_off(ip: IpAddr) -> Response {
+    tracing::warn!("Rig API refusals over the limit for IP {}", ip);
+    let retry_after = RIG_API_REFUSED_WINDOW.as_secs();
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
+        Json(json!({
+            "error": "Too many refused requests from this address",
+            "code": "rig_api_ip_rate_limited",
+            "message": format!(
+                "Too many requests from this address were refused; \
+                 try again in {retry_after} seconds."
+            ),
+            "retry_after": retry_after
+        })),
+    )
+        .into_response()
 }
 
 /// Check if endpoint is sensitive (login, password change, registration, etc.)

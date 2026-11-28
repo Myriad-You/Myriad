@@ -65,3 +65,8 @@ CREATE TABLE IF NOT EXISTS rig_api_request_windows (
     requests INTEGER NOT NULL,
     PRIMARY KEY (tenant_id, window_start)
 );
+
+-- A tenant's jobs holding a place, found by their caller (`tenant:<id>`) when
+-- one of its jobs is admitted. On `rig_jobs`, kept here with what reads it.
+CREATE INDEX IF NOT EXISTS idx_rig_jobs_active_caller
+    ON rig_jobs (caller) WHERE state IN ('queued', 'running');

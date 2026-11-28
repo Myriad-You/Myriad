@@ -1,7 +1,9 @@
 //! Letting a tenant's job start ([`admit_job_in`]): in the transaction that
 //! inserts the job's `rig_jobs` row, under the tenant's row lock, so that
 //! the count of its running jobs and of the jobs it started this period
-//! cannot change between the check and the insert. Nothing is held for a
+//! cannot change between the check and the insert. Tenants do not wait on
+//! one another here; the job route's claim lock, taken before this, is
+//! where all claims wait. Nothing is held for a
 //! job before its row is there and nothing needs giving back: a transaction
 //! that does not commit leaves no count behind. A job counted that is not
 //! to be held against the tenant is given back with [`refund_job_in`].
@@ -21,19 +23,34 @@ use super::quota::{
 use super::statement;
 use super::tenants::Tenant;
 
-/// A job let start: the caller it is to be inserted under, and the period
-/// it was counted in.
+/// A job let start. The job's insert consumes it: the `rig_jobs` row is
+/// inserted under [`caller`](Self::caller) in the admitting transaction,
+/// and [`counted_on`](Self::counted_on) is what a refund of it takes.
+#[must_use = "insert the job under its caller in the admitting transaction"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admission {
-    pub tenant_id: String,
+    caller: String,
+    period_start: DateTime<Utc>,
+    counted_on: NaiveDate,
+}
+
+impl Admission {
     /// `rig_jobs.caller` for the job ([`tenant_caller`]): what the tenant's
     /// running jobs are counted by.
-    pub caller: String,
-    pub period_start: DateTime<Utc>,
-    /// The UTC day the job was counted on: the date of its `created_at`
-    /// when it is inserted in the admitting transaction, whose `now()` that
-    /// is. What [`refund_job_in`] takes.
-    pub counted_on: NaiveDate,
+    pub fn caller(&self) -> &str {
+        &self.caller
+    }
+
+    pub fn period_start(&self) -> DateTime<Utc> {
+        self.period_start
+    }
+
+    /// The UTC day the job was counted on: the date of the admitting
+    /// transaction's `now()`, which is the job's `created_at` when it is
+    /// inserted there. What [`refund_job_in`] takes.
+    pub fn counted_on(&self) -> NaiveDate {
+        self.counted_on
+    }
 }
 
 /// Why a job was not let start.
@@ -71,17 +88,42 @@ impl From<DbErr> for AdmitError {
 /// Lets a job of `tenant_id`'s start, in `txn`, if the tenant's limits
 /// allow it, and counts it in this period.
 ///
-/// `txn` is the transaction that then inserts the job into `rig_jobs` under
-/// [`Admission::caller`], queued or running, and commits. Until it ends it
-/// holds the tenant's row lock, so admissions of one tenant, from any
-/// process, wait on one another (other tenants' do not). Jobs whose lease
-/// lapsed are failed first (`rig_jobs::fail_interrupted`, as a claim does),
-/// so a job whose process went away holds no place.
+/// What the job route does with it:
+/// - Begin `txn` at READ COMMITTED (the default); any other isolation is
+///   refused, since the counts read here must see what other admissions
+///   committed while this one waited for the tenant's lock.
+/// - Take the locks in this order: the claim lock of `rig_jobs` first, then
+///   this (the tenant's row, `FOR NO KEY UPDATE`). Nothing here takes the
+///   claim lock or locks a job row.
+/// - Insert the job into `rig_jobs` in `txn`, under
+///   [`Admission::caller`], queued or running, with `heartbeat_at` set: a
+///   job without a live lease holds no place.
+/// - Commit. A transaction that does not commit leaves no count behind.
+/// - To refund a job later ([`refund_job_in`]), mark the refund on the job's
+///   row in the same transaction, so that it cannot be refunded twice.
+///
+/// Admissions of one tenant wait on one another for its row lock until
+/// their transactions end, from any process; admissions of different
+/// tenants take different rows. A job holds a place while it is queued or
+/// running with a live lease (renewed within `rig_jobs::LEASE`), or while
+/// this process runs it: the rule `rig_jobs::fail_interrupted` applies, read
+/// without failing anything or locking a job, so a job whose process went
+/// away frees its place whether or not a sweep has failed it yet.
 pub async fn admit_job_in(
     txn: &DatabaseTransaction,
     tenant_id: &str,
     clock: Clock,
 ) -> Result<Admission, AdmitError> {
+    let isolation: String = txn
+        .query_one_raw(statement("SHOW transaction_isolation", vec![]))
+        .await?
+        .ok_or(DbErr::RecordNotFound("transaction_isolation".into()))?
+        .try_get("", "transaction_isolation")?;
+    if isolation != "read committed" {
+        return Err(AdmitError::Db(DbErr::Custom(format!(
+            "rig API admission needs READ COMMITTED, not {isolation}"
+        ))));
+    }
     let row = txn
         .query_one_raw(statement(
             &format!(
@@ -97,7 +139,6 @@ pub async fn admit_job_in(
         return Err(AdmitError::Refused(Refusal::TenantDisabled));
     }
     let limits = limits_for(txn, tenant.overrides).await?;
-    crate::services::rig_jobs::fail_interrupted(txn).await?;
     let running = running_jobs(txn, tenant_id).await?;
     if running >= i64::from(limits.concurrent_jobs) {
         return Err(AdmitError::Refused(Refusal::Concurrency {
@@ -117,7 +158,6 @@ pub async fn admit_job_in(
     }
     count_job(txn, tenant_id, period.today).await?;
     Ok(Admission {
-        tenant_id: tenant_id.to_owned(),
         caller: tenant_caller(tenant_id),
         period_start: period.start,
         counted_on: period.today,

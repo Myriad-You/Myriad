@@ -14,8 +14,8 @@
 //! - A job is let start by [`admit_job_in`](super::admission::admit_job_in),
 //!   in the transaction that inserts the job, holding the tenant's row lock.
 //!
-//! A tenant's running jobs are its `rig_jobs` rows queued or running, found
-//! by their caller ([`tenant_caller`]). Jobs started are counted per UTC day
+//! A tenant's running jobs are its `rig_jobs` rows queued or running with a
+//! live lease, found by their caller ([`tenant_caller`]). Jobs started are counted per UTC day
 //! and a period is the sum of its days.
 //!
 //! Limits a tenant has none of its own for are the site's defaults
@@ -223,7 +223,9 @@ pub async fn count_request<C: ConnectionTrait>(
     })
 }
 
-/// A tenant's jobs queued or running now.
+/// A tenant's jobs that hold a place now: queued or running with a live
+/// lease, or run by this process (whose jobs `rig_jobs::fail_interrupted`
+/// never fails). Read only: no job is failed or locked.
 pub(super) async fn running_jobs<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,
@@ -231,8 +233,13 @@ pub(super) async fn running_jobs<C: ConnectionTrait>(
     Ok(db
         .query_one_raw(statement(
             "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
-             WHERE caller = $1 AND state IN ('queued', 'running')",
-            vec![tenant_caller(tenant_id).into()],
+             WHERE caller = $1 AND state IN ('queued', 'running') \
+               AND (heartbeat_at >= NOW() - $2::interval OR runner = $3)",
+            vec![
+                tenant_caller(tenant_id).into(),
+                format!("{} seconds", crate::services::rig_jobs::LEASE.as_secs()).into(),
+                crate::services::rig_jobs::this_process().into(),
+            ],
         ))
         .await?
         .map(|row| row.try_get::<i64>("", "n"))

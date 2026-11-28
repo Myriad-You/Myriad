@@ -554,7 +554,11 @@ fn limited_site(db: &sea_orm::DatabaseConnection) -> Router {
 }
 
 async fn get_me_from(app: &Router, ip: [u8; 4], key: Option<&str>) -> StatusCode {
-    let mut request = Request::builder().uri("/rig-api/v1/me");
+    call_from(app, "/rig-api/v1/me", ip, key).await.0
+}
+
+async fn call_from(app: &Router, uri: &str, ip: [u8; 4], key: Option<&str>) -> (StatusCode, Value) {
+    let mut request = Request::builder().uri(uri);
     if let Some(key) = key {
         request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
     }
@@ -564,7 +568,15 @@ async fn get_me_from(app: &Router, ip: [u8; 4], key: Option<&str>) -> StatusCode
         .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
             ip, 40000,
         ))));
-    app.clone().oneshot(request).await.unwrap().status()
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 #[tokio::test]
@@ -584,55 +596,116 @@ async fn a_good_key_is_held_to_its_tenant_not_to_the_per_address_buckets() {
 }
 
 #[tokio::test]
-async fn an_address_refused_too_often_is_held_off_the_rig_api() {
+async fn an_address_refused_too_often_is_held_off_but_its_good_keys_are_not() {
     let Some(schema) = schema("rig_api_http_ip_refused").await else {
         return;
     };
     let admin = admin_as(&schema.db, 1);
     let app = limited_site(&schema.db);
-    let (_, _, secret) = tenant_with_key(&admin, json!({ "requestsPerMinute": 100000 })).await;
-    let guesser = [203, 0, 113, 9];
+    let (tenant, key_id, secret) =
+        tenant_with_key(&admin, json!({ "requestsPerMinute": 100000 })).await;
+    let shared = [203, 0, 113, 9];
     let forged = format!("mrk_{}_{}", "G".repeat(12), "h".repeat(43));
+    // Refusals of every kind count: a forged key, no key, a path the rig API
+    // does not have.
     for n in 0..60 {
-        let key = if n % 2 == 0 {
-            Some(forged.as_str())
-        } else {
-            None
+        let (status, _) = match n % 3 {
+            0 => call_from(&app, "/rig-api/v1/me", shared, Some(&forged)).await,
+            1 => call_from(&app, "/rig-api/v1/me", shared, None).await,
+            _ => call_from(&app, "/rig-api/v1/nothing-here", shared, Some(&secret)).await,
         };
-        assert_eq!(
-            get_me_from(&app, guesser, key).await,
-            StatusCode::UNAUTHORIZED,
-            "request {n}"
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND),
+            "request {n}: {status}"
         );
     }
-    // The 61st is held off before its key is looked at, with a code.
-    let mut request = Request::builder()
-        .uri("/rig-api/v1/me")
-        .header(header::AUTHORIZATION, format!("Bearer {forged}"))
-        .body(Body::empty())
-        .unwrap();
-    request
-        .extensions_mut()
-        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
-            guesser, 40000,
-        ))));
-    let held = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(held.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(held.headers().get(header::RETRY_AFTER).is_some());
-    let bytes = axum::body::to_bytes(held.into_body(), 1 << 16)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"], "rig_api_ip_rate_limited");
-    // Every request from that address is held off for the window, a good key's too…
+    // Now what would be refused is held off, with a code: a forged key of
+    // the right shape (after its lookup), no key and garbage (before any),
+    // and an unknown path.
+    for (uri, key) in [
+        ("/rig-api/v1/me", Some(forged.as_str())),
+        ("/rig-api/v1/me", None),
+        ("/rig-api/v1/me", Some("garbage")),
+        ("/rig-api/v1/nothing-here", Some(secret.as_str())),
+    ] {
+        let (status, body) = call_from(&app, uri, shared, key).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri} {key:?}");
+        assert_eq!(body["code"], "rig_api_ip_rate_limited", "{uri} {key:?}");
+    }
+    // A good key from the same address is not held off.
+    for _ in 0..3 {
+        assert_eq!(
+            get_me_from(&app, shared, Some(&secret)).await,
+            StatusCode::OK
+        );
+    }
+    // The tenant's own worker with a revoked key is refused, held off, and
+    // the tenant's other key still works.
+    let issued = call(
+        &admin,
+        Method::POST,
+        &format!("/api/admin/rig-api/tenants/{tenant}/keys"),
+        None,
+        json!({ "name": "second" }),
+    )
+    .await;
+    let other_key = issued.body["secret"].as_str().unwrap().to_owned();
+    call(
+        &admin,
+        Method::DELETE,
+        &format!("/api/admin/rig-api/tenants/{tenant}/keys/{key_id}"),
+        None,
+        Value::Null,
+    )
+    .await;
     assert_eq!(
-        get_me_from(&app, guesser, Some(&secret)).await,
+        get_me_from(&app, shared, Some(&secret)).await,
         StatusCode::TOO_MANY_REQUESTS
     );
-    // …and another address's good key is not.
     assert_eq!(
-        get_me_from(&app, [203, 0, 113, 10], Some(&secret)).await,
+        get_me_from(&app, shared, Some(&other_key)).await,
         StatusCode::OK
     );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_key_over_its_tenants_minute_is_answered_without_a_lookup_until_it_ends() {
+    let Some(schema) = schema("rig_api_http_over").await else {
+        return;
+    };
+    let admin = admin_as(&schema.db, 1);
+    let site = site(&schema.db);
+    let (tenant, key_id, secret) = tenant_with_key(&admin, json!({ "requestsPerMinute": 1 })).await;
+    // One request a minute: the first may straddle a minute, so take two.
+    let mut limited = None;
+    for _ in 0..3 {
+        let answer = get_me(&site, Some(&secret)).await;
+        if answer.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(answer);
+            break;
+        }
+    }
+    let limited = limited.expect("over one request a minute");
+    assert_eq!(limited.body["code"], "rig_api_rate_limited");
+    // Revoked now, it would be 401 from the database; while its minute lasts
+    // it is answered 429 from what this process remembers, with no lookup.
+    call(
+        &admin,
+        Method::DELETE,
+        &format!("/api/admin/rig-api/tenants/{tenant}/keys/{key_id}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    let again = get_me(&site, Some(&secret)).await;
+    if again.status == StatusCode::TOO_MANY_REQUESTS {
+        assert_eq!(again.body["code"], "rig_api_rate_limited");
+        assert!(again.headers.get(header::RETRY_AFTER).is_some());
+    } else {
+        // The minute ended between the two: the database answers, as it should.
+        assert_eq!(again.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(again.body["code"], "rig_api_key_revoked");
+    }
     schema.drop().await;
 }

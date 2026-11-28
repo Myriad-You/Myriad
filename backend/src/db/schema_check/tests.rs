@@ -762,6 +762,7 @@ ALTER TABLE agent_proactive_messages DROP COLUMN say_id, DROP COLUMN metadata;
              AND to_regclass('rig_api_keys') IS NOT NULL \
              AND to_regclass('rig_api_job_usage') IS NOT NULL \
              AND to_regclass('idx_rig_api_keys_created_by') IS NOT NULL \
+             AND to_regclass('idx_rig_jobs_active_caller') IS NOT NULL \
              AND to_regclass('rig_api_request_windows') IS NOT NULL \
              AND to_regclass('idx_rig_api_keys_prefix') IS NOT NULL AS there",
         ))

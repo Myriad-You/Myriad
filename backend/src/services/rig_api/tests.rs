@@ -64,18 +64,30 @@ async fn end_job(db: &DatabaseConnection, id: &str) {
     .unwrap();
 }
 
+/// A job started: what its admission said.
+#[derive(Debug)]
+struct Started {
+    caller: String,
+    period_start: DateTime<Utc>,
+    counted_on: chrono::NaiveDate,
+}
+
 /// What the job route does: admit and insert the job in one transaction.
 async fn start_job(
     db: &DatabaseConnection,
     tenant_id: &str,
     job_id: &str,
     clock: Clock,
-) -> Result<Admission, AdmitError> {
+) -> Result<Started, AdmitError> {
     let txn = db.begin().await?;
-    let admission = admit_job_in(&txn, tenant_id, clock).await?;
-    insert_job(&txn, job_id, &admission.caller, "running").await;
+    let admission: Admission = admit_job_in(&txn, tenant_id, clock).await?;
+    insert_job(&txn, job_id, admission.caller(), "running").await;
     txn.commit().await?;
-    Ok(admission)
+    Ok(Started {
+        caller: admission.caller().to_owned(),
+        period_start: admission.period_start(),
+        counted_on: admission.counted_on(),
+    })
 }
 
 #[tokio::test]
@@ -550,11 +562,11 @@ async fn an_admission_whose_transaction_does_not_commit_leaves_nothing_behind() 
         .unwrap();
     // The claim after the admission fails: the transaction rolls back.
     let txn = db.begin().await.unwrap();
-    admit_job_in(&txn, &tenant.id, clock).await.unwrap();
+    let _ = admit_job_in(&txn, &tenant.id, clock).await.unwrap();
     txn.rollback().await.unwrap();
     // A process dying between the two is the same: its transaction never commits.
     let txn = db.begin().await.unwrap();
-    admit_job_in(&txn, &tenant.id, clock).await.unwrap();
+    let _ = admit_job_in(&txn, &tenant.id, clock).await.unwrap();
     drop(txn);
     let limits = quota::limits_for(db, tenant.overrides).await.unwrap();
     let usage = quota::usage(db, &tenant, &limits, clock).await.unwrap();
@@ -619,6 +631,7 @@ async fn a_job_whose_lease_lapsed_gives_its_place_to_the_next_admission() {
     .await
     .unwrap();
     start_job(db, &tenant.id, "job-b", clock).await.unwrap();
+    // Admission only read it: the job is as it was, for a sweep to fail.
     let state: String = db
         .query_one_raw(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -629,7 +642,60 @@ async fn a_job_whose_lease_lapsed_gives_its_place_to_the_next_admission() {
         .unwrap()
         .try_get("", "state")
         .unwrap();
-    assert_eq!(state, "failed");
+    assert_eq!(state, "running");
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_this_process_runs_holds_its_place_whatever_its_lease_says() {
+    let Some((schema, _)) = schema("rig_api_held").await else {
+        return;
+    };
+    let db = &schema.db;
+    let now = at(10, 0, 0);
+    let clock = Clock::At(now);
+    let tenant = tenants::create(db, 7, "Studio", own(1, 10, 100), now)
+        .await
+        .unwrap();
+    start_job(db, &tenant.id, "job-a", clock).await.unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET runner = '{}', heartbeat_at = NOW() - INTERVAL '1 hour' \
+         WHERE id = 'job-a'",
+        crate::services::rig_jobs::this_process()
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        start_job(db, &tenant.id, "job-b", clock).await,
+        Err(AdmitError::Refused(Refusal::Concurrency { running: 1, .. }))
+    ));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn admission_refuses_an_isolation_other_than_read_committed() {
+    let Some((schema, _)) = schema("rig_api_isolation").await else {
+        return;
+    };
+    let db = &schema.db;
+    let now = at(10, 0, 0);
+    let tenant = tenants::create(db, 7, "Studio", own(1, 10, 100), now)
+        .await
+        .unwrap();
+    let txn = db
+        .begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        admit_job_in(&txn, &tenant.id, Clock::At(now)).await,
+        Err(AdmitError::Db(sea_orm::DbErr::Custom(_)))
+    ));
+    txn.rollback().await.unwrap();
+    assert!(
+        start_job(db, &tenant.id, "job-a", Clock::At(now))
+            .await
+            .is_ok()
+    );
     schema.drop().await;
 }
 

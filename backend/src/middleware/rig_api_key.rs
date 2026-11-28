@@ -116,6 +116,59 @@ pub fn rate_limited(
     )
 }
 
+/// Whether `headers` carry a key of the right shape: what the per-address
+/// limit lets through to the gate once an address is held off, since only
+/// the gate can tell a good key from a bad one. Anything else is refused
+/// there without a lookup.
+pub(crate) fn carries_well_formed_key(headers: &HeaderMap) -> bool {
+    matches!(bearer(headers), Ok(Some(key)) if keys::prefix_of(key).is_some())
+}
+
+/// Keys whose tenant is over its requests for the minute, by the key's
+/// hash, until the minute ends; with the limit and when it resets. While a
+/// key is here its requests are answered 429 by this process with no
+/// database work: a tenant's worker retrying in a loop costs nothing.
+static OVER_LIMIT: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, (std::time::Instant, i32, Option<DateTime<Utc>>)>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// More than this many keys over their limit at once and the ones whose
+/// minute ended are dropped.
+const OVER_LIMIT_KEPT: usize = 10_000;
+
+fn over_limit(digest: &str) -> Option<(u64, i32, Option<DateTime<Utc>>)> {
+    let mut over = OVER_LIMIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (until, limit, resets_at) = *over.get(digest)?;
+    let now = std::time::Instant::now();
+    if until <= now {
+        over.remove(digest);
+        return None;
+    }
+    Some(((until - now).as_secs().max(1), limit, resets_at))
+}
+
+fn remember_over_limit(
+    digest: String,
+    retry_after_secs: Option<u64>,
+    limit: i32,
+    resets_at: Option<DateTime<Utc>>,
+) {
+    let until =
+        std::time::Instant::now() + std::time::Duration::from_secs(retry_after_secs.unwrap_or(60));
+    let mut over = OVER_LIMIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if over.len() >= OVER_LIMIT_KEPT {
+        let now = std::time::Instant::now();
+        over.retain(|_, (until, ..)| *until > now);
+    }
+    over.insert(digest, (until, limit, resets_at));
+}
+
 /// The key in `Authorization: Bearer <key>`: `Ok(None)` without the header,
 /// `Err` when the header is there but holds no bearer credential.
 fn bearer(headers: &HeaderMap) -> Result<Option<&str>, ()> {
@@ -172,6 +225,14 @@ pub async fn rig_api_key_auth(
         }
         Err(()) => return refused(Refused::Malformed),
     };
+    if keys::prefix_of(presented).is_none() {
+        return refused(Refused::Malformed);
+    }
+    let digest = keys::digest(presented);
+    if let Some((retry_after_secs, limit, resets_at)) = over_limit(&digest) {
+        let retry_after = resets_at.map(|_| retry_after_secs);
+        return rate_limited(limit, resets_at, retry_after);
+    }
     let found = match keys::authenticate(&db, presented, now).await {
         Ok(found) => found,
         Err(why) => return refused(why),
@@ -209,6 +270,7 @@ pub async fn rig_api_key_auth(
             retry_after_secs,
         } => {
             tracing::info!(tenant = %found.tenant.id, "[rig-api] a tenant is over its rate limit");
+            remember_over_limit(digest, retry_after_secs, limit, resets_at);
             return rate_limited(limit, resets_at, retry_after_secs);
         }
     };

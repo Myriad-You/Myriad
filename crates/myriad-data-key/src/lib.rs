@@ -141,8 +141,10 @@ impl DataKey {
         mac.finalize().into_bytes().into()
     }
 
-    /// A data key of the given bytes, for a caller holding one of its own
-    /// (a test, a tool reading an exported key). Its source reads `Env`.
+    /// A data key of the given bytes, for tests: this crate's, and those of
+    /// crates that turn on its `test-key` feature as a dev-dependency. Not
+    /// in a build that ships.
+    #[cfg(any(test, feature = "test-key"))]
     pub fn from_key_bytes(key: [u8; KEY_LEN]) -> Self {
         Self {
             key,
