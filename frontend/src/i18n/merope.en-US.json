@@ -523,6 +523,7 @@
   "rigJobCancelling": "Cancelling…",
   "rigJobCancelFailed": "Could not reach the server to cancel; the job is still running. Try again.",
   "rigJobFinishedFirst": "The job had already finished, so it was not cancelled; its result goes on to the preflight.",
+  "rigJobFollowingOther": "This portrait was already being split with other choices, so that job is shown instead, and its result is imported as it was made. The boxes now show what it was asked for.",
   "rigJobCancelled": "The enhancement job was cancelled.",
   "rigJobLostTitle": "Enhancement job interrupted",
   "rigJobLost": "The server no longer has this job: it was interrupted (for example by a server restart) or its result is gone. Nothing new has been started; press Start again to run it anew.",

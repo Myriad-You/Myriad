@@ -66,6 +66,12 @@ export interface TurnKeyformsStatus {
    * runs). Absent from a server that does not report it.
    */
   cancelRequested?: boolean
+  /**
+   * Set by this client, not the server: the job is the portrait's job running
+   * with other choices, followed in place of the start this page asked for
+   * (TURN_KEYFORMS_OTHER_RUNNING). What it makes is what `asked` says.
+   */
+  followedInstead?: boolean
 }
 
 /** A finished turn-keys job kept on the server: its drawings, decompositions and keys. */
@@ -227,8 +233,9 @@ interface TurnKeyformsChoices {
  * The start goes under an `Idempotency-Key` (turnKeyformsStartKey): sent
  * again with no answer, or pressed again before one came, it gives the same
  * job. A job of the same portrait already running with other choices is
- * followed in its place (TURN_KEYFORMS_OTHER_RUNNING): its progress shows and
- * a cancel goes to it. A job the server no longer has (interrupted by a
+ * followed in its place (TURN_KEYFORMS_OTHER_RUNNING): its progress shows, a
+ * cancel goes to it, and each of its statuses carries `followedInstead`, so
+ * that the page takes what it was asked rather than its own boxes. A job the server no longer has (interrupted by a
  * restart, its result gone) throws TURN_KEYFORMS_LOST and nothing else is
  * started; one cancelled throws TURN_KEYFORMS_CANCELLED.
  */
@@ -242,6 +249,10 @@ export async function decomposeWithTurnKeyforms(
     signal?: AbortSignal
   } = {},
 ): Promise<File> {
+  // The job followed is another than the one asked for: every status of it says so.
+  let followed = false
+  const tell = (status: TurnKeyformsStatus) =>
+    options.onStatus?.(followed ? { ...status, followedInstead: true } : status)
   const begin = async () => {
     const start = options.fromArchive
       ? `${ARCHIVES}/${encodeURIComponent(options.fromArchive.id)}/${options.fromArchive.refit ? 'refit' : 'load'}`
@@ -283,6 +294,7 @@ export async function decomposeWithTurnKeyforms(
         const running = runningInstead(reason)
         if (running) {
           startAnswered(request, key)
+          followed = true
           return jobPath(running)
         }
         // Refused (the same key given for other choices, too many jobs, the Space not reached): no job under this key.
@@ -325,7 +337,7 @@ export async function decomposeWithTurnKeyforms(
         }
         throw reason
       }
-      options.onStatus?.(status)
+      tell(status)
       if (status.stage === 'done') break
       if (status.stage === 'failed') {
         throw seeThroughError(500, status.error ?? {}, currentCopy().merope.motionSeeThroughUpstream)

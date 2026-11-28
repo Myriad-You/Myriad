@@ -523,6 +523,7 @@
   "rigJobCancelling": "Annulation…",
   "rigJobCancelFailed": "Impossible de joindre le serveur pour annuler ; la tâche continue. Réessayez.",
   "rigJobFinishedFirst": "La tâche était déjà terminée et n’a pas été annulée ; son résultat passe à la prévérification.",
+  "rigJobFollowingOther": "Ce portrait était déjà en cours de découpage avec d’autres choix : c’est cette tâche qui est affichée, et son résultat est importé tel qu’il a été fait. Les cases montrent maintenant ce qui lui a été demandé.",
   "rigJobCancelled": "La tâche d’amélioration a été annulée.",
   "rigJobLostTitle": "Tâche d’amélioration interrompue",
   "rigJobLost": "Le serveur n’a plus cette tâche : elle a été interrompue (par exemple par un redémarrage du serveur) ou son résultat n’existe plus. Rien de nouveau n’a été lancé ; appuyez sur « Relancer » pour la refaire.",

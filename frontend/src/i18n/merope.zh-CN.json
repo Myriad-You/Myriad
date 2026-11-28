@@ -523,6 +523,7 @@
   "rigJobCancelling": "正在取消…",
   "rigJobCancelFailed": "联系不上服务器，没能取消，任务还在运行。请再试一次。",
   "rigJobFinishedFirst": "任务在取消前已经完成，没有被取消；结果会照常进入预检。",
+  "rigJobFollowingOther": "这张立绘已经在按别的选项拆分，所以这里显示的是那个任务，结果按它实际做的导入。勾选项现在显示的是它当时选的。",
   "rigJobCancelled": "增强任务已取消。",
   "rigJobLostTitle": "增强任务已中断",
   "rigJobLost": "服务器上已经没有这个任务了：它被中断了（例如服务器重启），或者结果已经不在了。没有自动开始新任务；要重新生成请按「重新开始」。",

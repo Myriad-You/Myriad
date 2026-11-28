@@ -466,3 +466,34 @@ it('a start refused while the portrait\'s last job is stopping says so in words'
   assert.ok(toasts[0].startsWith(errors.byCode.turn_keyforms_cancelling), toasts[0])
   assert.ok(!toasts[0].includes('409'), 'not a bare status')
 })
+
+it('a start that follows the portrait\'s job made with other choices says so, and takes what that job was asked', async () => {
+  const otherRunning = new ApiError('Turn keys of this portrait are being made another way', 409, 'turn_keyforms_other_running', undefined, undefined, {
+    error: 'Turn keys of this portrait are being made another way',
+    code: 'turn_keyforms_other_running',
+    jobId: 'plain1',
+  })
+  // Another tab's plain split: no turn keyed.
+  const asked = { head: false, body: false, plain: true, fromArchive: null, expressions: false, arms: false }
+  const preflighted: File[] = []
+  serve({
+    poll: (polls) => (polls < 3
+      ? { ...running('plain1'), phase: 'plain', asked }
+      : { jobId: 'plain1', stage: 'done', phase: 'plain', done: 1, total: 1, seconds: 40, asked }),
+    refuseStart: () => otherRunning,
+  })
+  await open(async (file) => {
+    preflighted.push(file)
+    return new Promise(() => {})
+  })
+  const turn = () => dom.window.document.querySelector(`input[aria-label="${merope.rigEnhanceTurn}"]`) as HTMLInputElement
+  await click(merope.rigModeBustEnhanced)
+  assert.ok(turn().checked, 'the keyed bust is asked for')
+  await click(merope.rigEnhanceGenerate)
+  await pass(2)
+  assert.ok(text().includes(merope.rigJobFollowingOther), `it says it follows another job: ${text()}`)
+  assert.ok(!turn().checked, 'the boxes show what that job makes: no turn keys')
+  await pass(4)
+  assert.equal(preflighted.length, 1, 'its result goes on to the preflight')
+  assert.ok(text().includes(merope.rigJobFollowingOther), 'the notice stays with its result')
+})

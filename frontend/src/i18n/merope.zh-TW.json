@@ -523,6 +523,7 @@
   "rigJobCancelling": "正在取消…",
   "rigJobCancelFailed": "連不上伺服器，沒能取消，任務仍在執行。請再試一次。",
   "rigJobFinishedFirst": "任務在取消前已經完成，沒有被取消；結果會照常進入預檢。",
+  "rigJobFollowingOther": "這張立繪已經在按別的選項拆分，所以這裡顯示的是那個任務，結果按它實際做的匯入。勾選項現在顯示的是它當時選的。",
   "rigJobCancelled": "增強任務已取消。",
   "rigJobLostTitle": "增強任務已中斷",
   "rigJobLost": "伺服器上已經沒有這個任務了：它被中斷了（例如伺服器重啟），或結果已經不在了。沒有自動開始新任務；要重新產生請按「重新開始」。",

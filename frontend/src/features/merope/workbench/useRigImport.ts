@@ -26,7 +26,7 @@ export type RigImportStepState = Partial<
  * `lost`, the server no longer has the job (interrupted by a restart, or its
  * result gone) and nothing else was started.
  */
-export type RigSplitNotice = 'cancelling' | 'cancelFailed' | 'finishedFirst' | 'cancelled' | 'lost'
+export type RigSplitNotice = 'cancelling' | 'cancelFailed' | 'finishedFirst' | 'cancelled' | 'lost' | 'following'
 
 export interface RigImportSummary {
   partCount: number
@@ -409,6 +409,15 @@ export function useRigImport({
     )
   }
 
+  /** The boxes as a job this page did not start was asked (boxesOfPickedUp). */
+  const showAsked = (asked: TurnKeyformsAsked) => {
+    const boxes = boxesOfPickedUp(asked)
+    if (boxes.turn !== null) setEnhanceTurn(boxes.turn)
+    if (boxes.body !== null) setEnhanceBody(boxes.body)
+    if (boxes.expressions !== null) setEnhanceExpressions(boxes.expressions)
+    if (boxes.arms !== null) setEnhanceArms(boxes.arms)
+  }
+
   // A split the server has for this portrait that this page did not start
   // (still running, or ended with no page there) shows its progress again and
   // is preflighted when done, as if it had been started here; one that failed
@@ -429,12 +438,7 @@ export function useRigImport({
       setMode('enhanced')
       setOperation('decompose')
       setLastFromArchive(asked?.fromArchive ?? undefined)
-      if (!asked) return
-      const boxes = boxesOfPickedUp(asked)
-      if (boxes.turn !== null) setEnhanceTurn(boxes.turn)
-      if (boxes.body !== null) setEnhanceBody(boxes.body)
-      if (boxes.expressions !== null) setEnhanceExpressions(boxes.expressions)
-      if (boxes.arms !== null) setEnhanceArms(boxes.arms)
+      if (asked) showAsked(asked)
     }
     void (async () => {
       try {
@@ -499,25 +503,35 @@ export function useRigImport({
     setSteps({})
     setResult(null)
     clearError()
+    // The portrait's job running with other choices, followed instead of this start: what it was asked.
+    const followed: { yes: boolean; asked?: TurnKeyformsAsked } = { yes: false }
+    const follow = (status: TurnKeyformsStatus) => {
+      if (!status.followedInstead) return
+      if (!followed.yes) setSplitNotice((now) => now ?? 'following')
+      followed.yes = true
+      followed.asked = status.asked ?? followed.asked
+      // The boxes show what is being made, as for a split picked up after a reload.
+      if (status.asked) {
+        setLastFromArchive(status.asked.fromArchive ?? undefined)
+        showAsked(status.asked)
+      }
+    }
+    const onStatus = (status: TurnKeyformsStatus) => {
+      if (controller.signal.aborted) return
+      follow(status)
+      showStatus(status)
+    }
     try {
       const beside = { expressions, arms }
       const split = turn || body || !onDecomposePlainPsd
         ? onDecomposeRigPsd(
-            (status) => {
-              if (!controller.signal.aborted) showStatus(status)
-            },
+            onStatus,
             controller.signal,
             fromArchive,
             { head: turn, body },
             beside,
           )
-        : onDecomposePlainPsd(
-            controller.signal,
-            (status) => {
-              if (!controller.signal.aborted) showStatus(status)
-            },
-            beside,
-          )
+        : onDecomposePlainPsd(controller.signal, onStatus, beside)
       // Redrawn once per portrait; kept ones are used as they are. One that
       // could not be drawn does not throw the split away either: the rig goes
       // in with the ones it has, and the page says the drawing failed.
@@ -535,7 +549,15 @@ export function useRigImport({
       )
       const [file] = await Promise.all([split, redraw, gestures])
       splitReturned()
-      await preflightSplit(file, expressions, arms, controller)
+      // A followed job's result goes in as it was made: with the drawings it was
+      // asked to carry, the expressions only once there are some (drawn here, or before).
+      const made = followed.yes ? besideOfPickedUp(followed.asked, beside) : null
+      await preflightSplit(
+        file,
+        made ? expressionsOffered && made.expressions && (expressions || aiExpressionsReadyRef.current) : expressions,
+        made ? armsOffered && made.arms : arms,
+        controller,
+      )
     } catch (reason) {
       if (controller.signal.aborted) return
       endSplit(reason)

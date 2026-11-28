@@ -196,6 +196,8 @@ export function RigImportPanel({
           <p className="merope-motion-rig__hint" role="alert">{labels.rigJobCancelFailed}</p>
         ) : notice === 'finishedFirst' ? (
           <p className="merope-motion-rig__hint" role="status">{labels.rigJobFinishedFirst}</p>
+        ) : notice === 'following' ? (
+          <p className="merope-motion-rig__hint" role="status">{labels.rigJobFollowingOther}</p>
         ) : notice === 'cancelled' ? (
           <p className="merope-motion-rig__hint" role="status">{labels.rigJobCancelled}</p>
         ) : notice === 'lost' ? (

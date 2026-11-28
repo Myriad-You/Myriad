@@ -523,6 +523,7 @@
   "rigJobCancelling": "Wird abgebrochen…",
   "rigJobCancelFailed": "Der Server war zum Abbrechen nicht erreichbar; der Auftrag läuft weiter. Versuche es erneut.",
   "rigJobFinishedFirst": "Der Auftrag war schon fertig und wurde nicht abgebrochen; sein Ergebnis geht in die Vorprüfung.",
+  "rigJobFollowingOther": "Dieses Porträt wurde bereits mit anderen Optionen zerlegt; dieser Auftrag wird stattdessen gezeigt und sein Ergebnis so importiert, wie es entstanden ist. Die Kästchen zeigen jetzt, was dafür gewählt wurde.",
   "rigJobCancelled": "Der Verbesserungsauftrag wurde abgebrochen.",
   "rigJobLostTitle": "Verbesserungsauftrag unterbrochen",
   "rigJobLost": "Der Server hat diesen Auftrag nicht mehr: Er wurde unterbrochen (etwa durch einen Serverneustart) oder sein Ergebnis ist weg. Es wurde nichts Neues gestartet; drücke „Neu starten“, um ihn neu auszuführen.",

@@ -527,14 +527,17 @@ it('a start refused because the portrait runs with other choices follows that jo
     jobId: 'running1',
   })
   const server = keyedServer((tries) => (tries === 1 ? otherRunning : null))
-  const seen: string[] = []
-  const file = await outcomeOf(decomposeWithTurnKeyforms(input, { onStatus: (status) => seen.push(status.jobId) }))
+  const seen: Array<[string, boolean | undefined]> = []
+  const file = await outcomeOf(decomposeWithTurnKeyforms(input, { onStatus: (status) => seen.push([status.jobId, status.followedInstead]) }))
   assert.ok(file instanceof File, String(file))
   assert.equal(server.keysSent.length, 1, 'nothing else is started')
   assert.deepEqual(server.polled, ['running1'], 'the running job is followed')
-  assert.deepEqual(seen, ['running1'])
+  assert.deepEqual(seen, [['running1', true]], 'its statuses say it is followed instead')
+  // A job this page started is not said to be followed.
+  const own: Array<boolean | undefined> = []
+  await outcomeOf(decomposeWithTurnKeyforms(input, { onStatus: (status) => own.push(status.followedInstead) }))
+  assert.deepEqual(own, [undefined])
   // That start was answered: the next press is a start of its own.
-  await outcomeOf(decomposeWithTurnKeyforms(input))
   assert.notEqual(server.keysSent[1], server.keysSent[0])
 })
 
