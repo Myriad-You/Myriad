@@ -23,6 +23,7 @@ import {
   SEE_THROUGH_PROJECT_URL,
 } from './seeThroughProject'
 import { SeeThroughSpaceField } from './SeeThroughSpaceField'
+import { useStrandedFocus } from './strandedFocus'
 import { TurnArchiveList } from './TurnArchiveList'
 
 type MeropeLabels = ReturnType<typeof useI18n>['t']['merope']
@@ -100,6 +101,9 @@ export function RigImportPanel({
   const { t, format } = useI18n()
   const labels = t.merope
   const rigPsdInputRef = useRef<HTMLInputElement>(null)
+  // A split's progress (and its cancel button) gone, the focus it had goes to what is said of its end.
+  const noticeRef = useRef<HTMLDivElement>(null)
+  useStrandedFocus(noticeRef, rig.splitNotice)
   const { importing, operation } = rig
   const modes: Array<{ value: RigMode; label: string }> = [
     { value: 'plain', label: modeLabel(labels, figure, 'plain') },
@@ -186,28 +190,30 @@ export function RigImportPanel({
           {decomposeLabel}
         </p>
       ) : null}
-      {notice === 'cancelFailed' ? (
-        <p className="merope-motion-rig__hint" role="alert">{labels.rigJobCancelFailed}</p>
-      ) : notice === 'finishedFirst' ? (
-        <p className="merope-motion-rig__hint" role="status">{labels.rigJobFinishedFirst}</p>
-      ) : notice === 'cancelled' ? (
-        <p className="merope-motion-rig__hint" role="status">{labels.rigJobCancelled}</p>
-      ) : notice === 'lost' ? (
-        <section className="merope-motion-rig__status" role="alert">
-          <strong>{labels.rigJobLostTitle}</strong>
-          <p className="merope-motion-rig__hint">{labels.rigJobLost}</p>
-          <span className="merope-turn-archives__actions">
-            <SettingsButton
-              type="button"
-              size="sm"
-              disabled={importing || (!seeThroughTokenConfigured && rig.retryNeedsSpace)}
-              onClick={() => void rig.retrySplit()}
-            >
-              {labels.rigJobRetry}
-            </SettingsButton>
-          </span>
-        </section>
-      ) : null}
+      <div ref={noticeRef} tabIndex={-1}>
+        {notice === 'cancelFailed' ? (
+          <p className="merope-motion-rig__hint" role="alert">{labels.rigJobCancelFailed}</p>
+        ) : notice === 'finishedFirst' ? (
+          <p className="merope-motion-rig__hint" role="status">{labels.rigJobFinishedFirst}</p>
+        ) : notice === 'cancelled' ? (
+          <p className="merope-motion-rig__hint" role="status">{labels.rigJobCancelled}</p>
+        ) : notice === 'lost' ? (
+          <section className="merope-motion-rig__status" role="alert">
+            <strong>{labels.rigJobLostTitle}</strong>
+            <p className="merope-motion-rig__hint">{labels.rigJobLost}</p>
+            <span className="merope-turn-archives__actions">
+              <SettingsButton
+                type="button"
+                size="sm"
+                disabled={importing || (!seeThroughTokenConfigured && rig.retryNeedsSpace) || (nothingChosen && !rig.retryUsesKept)}
+                onClick={() => void rig.retrySplit()}
+              >
+                {labels.rigJobRetry}
+              </SettingsButton>
+            </span>
+          </section>
+        ) : null}
+      </div>
     </>
   )
   return (

@@ -519,7 +519,7 @@
   "rigEnhanceBodyDrawing": "描画中 {done}/{total}",
   "rigEnhanceBodyFitting": "フィット中…",
   "rigJobCancel": "ジョブをキャンセル",
-  "rigJobCancelConfirm": "この強化ジョブを停止しますか？すでに実行された生成の呼び出しは課金されたままです。",
+  "rigJobCancelConfirm": "この強化ジョブを停止しますか？すでに送信された呼び出しは最後まで実行され、課金されます。同時に始めた表情とジェスチャーの描画は続行されます。",
   "rigJobCancelling": "キャンセル中…",
   "rigJobCancelFailed": "サーバーに接続できず、キャンセルできませんでした。ジョブは実行中です。もう一度お試しください。",
   "rigJobFinishedFirst": "ジョブはキャンセル前に完了していたため、キャンセルされませんでした。結果はそのまま事前検証に進みます。",

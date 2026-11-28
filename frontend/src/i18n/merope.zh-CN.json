@@ -519,7 +519,7 @@
   "rigEnhanceBodyDrawing": "正在画图 {done}/{total}",
   "rigEnhanceBodyFitting": "正在拟合…",
   "rigJobCancel": "取消任务",
-  "rigJobCancelConfirm": "要停止这个增强任务吗？已经发出的生成调用仍会计费。",
+  "rigJobCancelConfirm": "要停止这个增强任务吗？已经发出的调用仍会完成并计费；同时开始的表情和手势绘制会继续进行。",
   "rigJobCancelling": "正在取消…",
   "rigJobCancelFailed": "联系不上服务器，没能取消，任务还在运行。请再试一次。",
   "rigJobFinishedFirst": "任务在取消前已经完成，没有被取消；结果会照常进入预检。",

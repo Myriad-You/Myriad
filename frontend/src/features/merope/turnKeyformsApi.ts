@@ -3,7 +3,7 @@ import { attachTurnKeyforms, isDocumentTurnKeyforms } from '@myriad/figure/rig'
 import { currentCopy } from '../../i18n/localeCopy'
 import { ApiError, apiService } from '../../services/api'
 import { fullBodyPath, MeropeApiError, meropeError, PREFIX, SEE_THROUGH_TIMEOUT_MS, seeThroughError } from './api'
-import { startAnswered, startKeyFor } from './turnKeyformsStartKey'
+import { startAnswered, startKeyFor, startsPickedUp, startSubject } from './turnKeyformsStartKey'
 
 /** What the asking page puts on a job's result beside its keys: the redrawn expressions, the gesture arms. */
 export interface TurnKeyformsBeside {
@@ -89,18 +89,28 @@ const ARCHIVES = `${PREFIX}/see-through/turn-archives`
 
 const TURN_KEYFORMS_POLL_MS = 5000
 /**
- * Polls that may fail in a row (a dropped connection, the server restarting)
- * before giving up. Reading a job's status costs nothing, so a failed read is
- * asked again on its own; a job the server no longer has is not started
- * again here (TURN_KEYFORMS_LOST).
+ * Polls that may fail in a row (a dropped connection, the server restarting,
+ * a 404 from something in front of the server) before giving up. Reading a
+ * job's status costs nothing, so a failed read is asked again on its own; a
+ * job the server says it no longer has is not started again here
+ * (TURN_KEYFORMS_LOST).
  */
 const TURN_KEYFORMS_POLL_FAILURES = 24
 /**
  * Times a start is sent when no answer came back (a dropped connection, a
- * timeout, a gateway). Each goes under the same `Idempotency-Key`, so the
- * server gives the job an earlier one made, if any: none is paid for twice.
+ * timeout, a gateway, a server error). Each goes under the same
+ * `Idempotency-Key`, and before each re-send, and after the last try, the job
+ * the server has for the portrait is read (runningTurnKeyformsFor) and taken
+ * instead when there is one. So a start sent again on its own makes no second
+ * job while the first one's is queued, running, done, or failed or cancelled
+ * with no page told yet: the key gives it back or the read finds it. It can
+ * when that job failed or was cancelled and its end was already told to
+ * another page (the key is then free and the read passes it over), or when the
+ * read fails too.
  */
 const TURN_KEYFORMS_START_TRIES = 3
+/** Seconds a job found by the read may predate this start's first try and still be its own (the two clocks differ). */
+const TURN_KEYFORMS_FOUND_SLACK_S = 60
 /** Four drawings, a figure's eight decompositions and a fit: well under an hour and a half. */
 const TURN_KEYFORMS_LIMIT_MS = 90 * 60 * 1000
 
@@ -123,9 +133,26 @@ export function isTurnKeyformsCancelled(reason: unknown): boolean {
   return reason instanceof MeropeApiError && reason.code === TURN_KEYFORMS_CANCELLED
 }
 
-/** No answer from the server (dropped connection, timeout, gateway): the start may or may not have made its job. */
-function answerMayBeLost(reason: unknown): boolean {
-  return reason instanceof ApiError && [0, 408, 502, 503, 504].includes(reason.status)
+/**
+ * Codes the start handler refuses with before it claims a job, though they
+ * come with a 5xx: the Space waking, failing or timing out as it is reached.
+ */
+const REFUSED_BEFORE_CLAIM = new Set(['see_through_space_waking', 'see_through_upstream_failed', 'see_through_timeout'])
+
+/**
+ * The server refused the start, so no job is under its key: a 4xx other than
+ * 408, or a 5xx carrying a refusal before the claim. Anything else (no
+ * answer, a timeout, any other 5xx or status) may be a lost answer to a start
+ * that made its job.
+ */
+function startRefused(reason: ApiError): boolean {
+  if (reason.status >= 400 && reason.status < 500) return reason.status !== 408
+  return reason.status >= 500 && REFUSED_BEFORE_CLAIM.has(reason.code ?? '')
+}
+
+/** The server's own answer that it no longer has the job; a bare 404 may come from something in front of it. */
+function saysLost(reason: ApiError): boolean {
+  return reason.status === 404 && reason.code === TURN_KEYFORMS_LOST
 }
 
 function jobPath(jobId: string): string {
@@ -188,7 +215,18 @@ export async function decomposeWithTurnKeyforms(
       ...(options.plain ? { plain: true } : {}),
     }
     const request = JSON.stringify([path, body])
-    const key = startKeyFor(request)
+    const subject = startSubject(input.sourceMasterAssetId, options.outfitId)
+    const key = startKeyFor(request, subject)
+    const firstSent = Date.now()
+    /** The job the server has for the portrait, when it may be the one an unanswered try made. */
+    const madeMeanwhile = async () => {
+      const found = await runningTurnKeyformsFor(input.sourceMasterAssetId, options.outfitId).catch(() => null)
+      if (!found) return null
+      // One still running is the job a start now would join anyway; one ended only if begun since the first try.
+      if (found.stage !== 'done' && found.stage !== 'failed') return found
+      const since = (Date.now() - firstSent) / 1000
+      return found.seconds <= since + TURN_KEYFORMS_FOUND_SLACK_S ? found : null
+    }
     for (let tries = 1; ; tries++) {
       options.signal?.throwIfAborted()
       try {
@@ -196,14 +234,23 @@ export async function decomposeWithTurnKeyforms(
         startAnswered(request, key)
         return jobPath(jobId)
       } catch (reason) {
-        if (answerMayBeLost(reason)) {
-          if (tries >= TURN_KEYFORMS_START_TRIES) throw reason
-          await pause()
-          continue
+        if (!(reason instanceof ApiError)) throw reason
+        // Refused (the same key given for other choices, too many jobs, the Space not reached): no job under this key.
+        if (startRefused(reason)) {
+          startAnswered(request, key)
+          throw reason
         }
-        // Refused (the same key given for other choices, too many jobs, no such kept job): no job under this key.
-        if (reason instanceof ApiError) startAnswered(request, key)
-        throw reason
+        if (tries < TURN_KEYFORMS_START_TRIES) await pause()
+        options.signal?.throwIfAborted()
+        const found = await madeMeanwhile()
+        if (found) {
+          startAnswered(request, key)
+          startsPickedUp(subject)
+          options.onStatus?.(found)
+          return jobPath(found.jobId)
+        }
+        // Given up: the key stays, so the next press of the same choices asks for the same job.
+        if (tries >= TURN_KEYFORMS_START_TRIES) throw reason
       }
     }
   }
@@ -219,9 +266,10 @@ export async function decomposeWithTurnKeyforms(
         failures = 0
       } catch (reason) {
         if (!(reason instanceof ApiError) || Date.now() > deadline) throw reason
-        if (reason.status === 404) throw lost()
-        // Not reachable for a moment (a dropped connection, the server restarting): read again.
-        if ((reason.status === 0 || reason.status >= 500) && ++failures <= TURN_KEYFORMS_POLL_FAILURES) {
+        if (saysLost(reason)) throw lost()
+        // Not reachable for a moment (a dropped connection, the server restarting, a proxy's 404): read again.
+        const passing = reason.status === 0 || reason.status === 404 || reason.status >= 500
+        if (passing && ++failures <= TURN_KEYFORMS_POLL_FAILURES) {
           await pause()
           continue
         }
@@ -241,7 +289,7 @@ export async function decomposeWithTurnKeyforms(
       apiService.get<Blob>(`${job}/psd`, { responseType: 'blob', timeout: SEE_THROUGH_TIMEOUT_MS }),
       apiService.get<unknown>(`${job}/keyforms`, { timeout: SEE_THROUGH_TIMEOUT_MS }),
     ]).catch((reason: unknown) => {
-      throw reason instanceof ApiError && reason.status === 404 ? lost() : reason
+      throw reason instanceof ApiError && saysLost(reason) ? lost() : reason
     })
     if (!(psd instanceof Blob) || psd.size === 0) {
       throw new MeropeApiError(currentCopy().merope.motionSeeThroughUpstream, 502)
@@ -316,6 +364,8 @@ export async function resumeTurnKeyforms(
 ): Promise<File | null> {
   const running = await runningTurnKeyformsFor(input.sourceMasterAssetId, options.outfitId)
   if (!running) return null
+  // This page now shows that job: a start of the same portrait unanswered before is not repeated under its key.
+  startsPickedUp(startSubject(input.sourceMasterAssetId, options.outfitId))
   options.onStatus?.(running)
   return decomposeWithTurnKeyforms(input, { ...options, resume: running })
 }

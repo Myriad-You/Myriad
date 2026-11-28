@@ -6,6 +6,7 @@ import { SettingsButton } from '../../../components/settings'
 import { useI18n } from '../../../contexts/I18nContext'
 import { estimateEnhance } from './enhanceEstimate'
 import { rigImportStatusLabel } from './rigImportCopy'
+import { useStrandedFocus } from './strandedFocus'
 
 type Labels = TranslationKeys['merope']
 
@@ -30,6 +31,9 @@ export function EnhanceProgress({
   const labels = t.merope
   // How long the current unit has run, as far as this page has seen it.
   const unit = useRef<{ key: string; at: number }>({ key: '', at: Date.now() })
+  // The cancel button is disabled while the job stops: the focus it had goes to what it says.
+  const stopping = useRef<HTMLSpanElement>(null)
+  useStrandedFocus(stopping, cancelling)
   const unitKey = `${status.phase}:${status.stage}:${status.done}`
   if (unit.current.key !== unitKey) unit.current = { key: unitKey, at: Date.now() }
   const unitSeconds = (Date.now() - unit.current.at) / 1000
@@ -85,17 +89,22 @@ export function EnhanceProgress({
       <p className="merope-motion-rig__hint">{labels.rigEnhanceNext}</p>
       {onCancel ? (
         <span className="merope-turn-archives__actions">
+          {/* Disabled rather than loading while it stops, so it keeps its name. */}
           <SettingsButton
             type="button"
             size="sm"
             variant="danger"
-            loading={cancelling}
+            disabled={cancelling}
             confirm={labels.rigJobCancelConfirm}
             onClick={onCancel}
           >
             {labels.rigJobCancel}
           </SettingsButton>
-          {cancelling ? <span className="merope-motion-rig__hint" role="status">{labels.rigJobCancelling}</span> : null}
+          {cancelling ? (
+            <span ref={stopping} tabIndex={-1} className="merope-motion-rig__hint" role="status">
+              {labels.rigJobCancelling}
+            </span>
+          ) : null}
         </span>
       ) : null}
     </section>

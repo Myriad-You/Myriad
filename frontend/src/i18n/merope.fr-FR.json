@@ -519,7 +519,7 @@
   "rigEnhanceBodyDrawing": "Dessin {done}/{total}",
   "rigEnhanceBodyFitting": "Ajustement…",
   "rigJobCancel": "Annuler la tâche",
-  "rigJobCancelConfirm": "Arrêter cette tâche d’amélioration ? Les appels de génération déjà effectués restent facturés.",
+  "rigJobCancelConfirm": "Arrêter cette tâche d’amélioration ? Les appels déjà envoyés se terminent et restent facturés. Les dessins d’expressions et de gestes lancés en même temps continuent.",
   "rigJobCancelling": "Annulation…",
   "rigJobCancelFailed": "Impossible de joindre le serveur pour annuler ; la tâche continue. Réessayez.",
   "rigJobFinishedFirst": "La tâche était déjà terminée et n’a pas été annulée ; son résultat passe à la prévérification.",

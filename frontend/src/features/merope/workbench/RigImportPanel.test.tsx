@@ -25,6 +25,7 @@ import { createElement } from 'react'
 import { decomposeWithTurnKeyforms, resumeTurnKeyforms } from '../turnKeyformsApi'
 import { RigImportPanel } from './RigImportPanel'
 import { useRigImport } from './useRigImport'
+export { SettingsButton } from '../../../components/settings/items/SettingsButton'
 
 export function Harness({ onPreflight }) {
   const input = { sourceMasterAssetId: ${JSON.stringify(PORTRAIT)} }
@@ -66,28 +67,11 @@ after(() => {
 const { act, createElement } = require('react') as typeof import('react')
 const { createRoot } = require('react-dom/client') as typeof import('react-dom/client')
 
-interface ButtonProps {
-  children?: ReactNode
-  onClick?: () => void
-  disabled?: boolean
-  loading?: boolean
-  confirm?: string
-}
-
 const toasts: string[] = []
-const settings = {
-  // As the design system's button: a confirmation asked first when it has one, nothing while busy.
-  SettingsButton: ({ children, onClick, disabled, loading, confirm }: ButtonProps) =>
-    createElement('button', {
-      'type': 'button',
-      'disabled': disabled || loading,
-      'aria-busy': loading || undefined,
-      'onClick': () => {
-        if (confirm && !window.confirm(confirm)) return
-        onClick?.()
-      },
-    }, children),
-  CheckboxItem: () => null,
+/** The settings kit: its real button (set once bundled), the rest as plain stand-ins. */
+const settings: Record<string, unknown> = {
+  CheckboxItem: ({ label, value, onChange, disabled }: { label: string; value: boolean; onChange: (value: boolean) => void; disabled?: boolean }) =>
+    createElement('input', { 'type': 'checkbox', 'aria-label': label, 'checked': value, disabled, 'onChange': () => onChange(!value) }),
   InputItem: () => null,
   GitHubProjectBadge: () => null,
   SettingTitleTag: ({ children }: { children?: ReactNode }) => createElement('span', null, children),
@@ -124,8 +108,9 @@ async function harness(): Promise<(props: { onPreflight: (file: File) => Promise
     if (path.endsWith('/utils/toastManager')) return { showStickyToast: ({ message }: { message: string }) => toasts.push(message) }
     return require(path)
   }
-  const module = { exports: {} as { Harness: (props: { onPreflight: (file: File) => Promise<unknown> }) => ReactNode } }
+  const module = { exports: {} as { Harness: (props: { onPreflight: (file: File) => Promise<unknown> }) => ReactNode; SettingsButton: unknown } }
   compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])(mockRequire, module, module.exports)
+  settings.SettingsButton = module.exports.SettingsButton
   return module.exports.Harness
 }
 
@@ -181,13 +166,16 @@ const text = () => dom.window.document.body.textContent as string
 function button(label: string) {
   return [...dom.window.document.querySelectorAll('button')].find((element) => element.textContent === label) as HTMLButtonElement | undefined
 }
+/** Presses a button as a user does: focused, then clicked. */
 function click(label: string) {
   return act(async () => {
-  const found = button(label)
-  assert.ok(found, `a button "${label}" in: ${text()}`)
-  found.click()
-})
+    const found = button(label)
+    assert.ok(found, `a button "${label}" in: ${text()}`)
+    found.focus()
+    found.click()
+  })
 }
+const focused = () => dom.window.document.activeElement as HTMLElement | null
 
 /** Lets the page and its polls run, the five seconds between polls passing at once. */
 async function pass(rounds = 3) {
@@ -241,9 +229,13 @@ it('cancel asks first, shows the job stopping, then cancelled, and starts nothin
   assert.deepEqual(confirms, [merope.rigJobCancelConfirm], 'confirmed first')
   assert.deepEqual(server.cancels, ['/merope/rig/see-through/turn-keyforms/job1/cancel'])
   assert.ok(text().includes(merope.rigJobCancelling))
+  const stopping = button(merope.rigJobCancel)
+  assert.ok(stopping?.disabled, 'disabled while it stops, keeping its name')
+  assert.equal(focused()?.textContent, merope.rigJobCancelling, 'the focus goes to what it says')
   await pass(2)
   assert.ok(text().includes(merope.rigJobCancelled), `${toasts.join(' | ')} :: ${text()}`)
   assert.ok(!text().includes(merope.rigEnhanceTitle), 'its progress is gone')
+  assert.ok(focused()?.textContent?.includes(merope.rigJobCancelled), 'the focus is not dropped to the page')
   assert.deepEqual(toasts, [], 'a cancel is not an error')
   assert.equal(server.starts.length, 1)
 })
@@ -285,6 +277,7 @@ it('a cancel that finds the job finished says so, and its result goes on to the 
   await startEnhancing()
   await click(merope.rigJobCancel)
   assert.ok(text().includes(merope.rigJobFinishedFirst), text())
+  assert.equal(button(merope.rigJobCancel), undefined, 'nothing left to cancel')
   await pass(2)
   assert.equal(preflighted.length, 1, 'the result is preflighted')
   assert.ok(text().includes(merope.rigJobFinishedFirst))
@@ -309,6 +302,31 @@ it('a cancel that does not get through says so, and can be asked again', async (
   await click(merope.rigJobCancel)
   assert.equal(server.cancels.length, 2)
   assert.ok(text().includes(merope.rigJobCancelling))
+})
+
+it('a cancel that did not get through is not said any more once the job finishes', async () => {
+  let finished = false
+  serve({
+    poll: () => (finished ? { jobId: 'job1', stage: 'done', phase: 'bust', done: 1, total: 1, seconds: 600 } : running()),
+    cancel: () => { throw new ApiError('Network error', 0, 'NETWORK_ERROR') },
+  })
+  await open()
+  await startEnhancing()
+  await click(merope.rigJobCancel)
+  assert.ok(text().includes(merope.rigJobCancelFailed))
+  finished = true
+  await pass(2)
+  assert.ok(!text().includes(merope.rigJobCancelFailed), text())
+  assert.ok(!text().includes(merope.rigJobFinishedFirst), 'it was never asked of the server')
+})
+
+it('start again, as the start, needs a part chosen', async () => {
+  serve({ poll: gone })
+  await open()
+  await startEnhancing()
+  assert.ok(button(merope.rigJobRetry) && !button(merope.rigJobRetry)?.disabled)
+  await act(async () => (dom.window.document.querySelector(`input[aria-label="${merope.rigEnhanceTurn}"]`) as HTMLInputElement).click())
+  assert.ok(button(merope.rigJobRetry)?.disabled, 'nothing ticked: nothing to start')
 })
 
 it('a job the server lost shows a retry, starts nothing by itself, and starts anew only when pressed', async () => {

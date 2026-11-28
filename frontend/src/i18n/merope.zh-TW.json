@@ -519,7 +519,7 @@
   "rigEnhanceBodyDrawing": "正在畫圖 {done}/{total}",
   "rigEnhanceBodyFitting": "正在擬合…",
   "rigJobCancel": "取消任務",
-  "rigJobCancelConfirm": "要停止這個增強任務嗎？已經送出的生成呼叫仍會計費。",
+  "rigJobCancelConfirm": "要停止這個增強任務嗎？已經送出的呼叫仍會完成並計費；同時開始的表情和手勢繪製會繼續進行。",
   "rigJobCancelling": "正在取消…",
   "rigJobCancelFailed": "連不上伺服器，沒能取消，任務仍在執行。請再試一次。",
   "rigJobFinishedFirst": "任務在取消前已經完成，沒有被取消；結果會照常進入預檢。",

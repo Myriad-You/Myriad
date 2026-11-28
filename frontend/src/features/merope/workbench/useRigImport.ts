@@ -156,6 +156,12 @@ export function useRigImport({
   const [splitNotice, setSplitNotice] = useState<RigSplitNotice | null>(null)
   // A cancel was asked of the split running now.
   const cancelAskedRef = useRef(false)
+  // The job whose progress shows while it runs on the server: what a cancel goes to, read when the cancel is pressed.
+  const liveJobRef = useRef<string | null>(null)
+  const showStatus = (status: TurnKeyformsStatus) => {
+    liveJobRef.current = status.stage === 'done' || status.stage === 'failed' ? null : status.jobId
+    setDecomposeStatus(status)
+  }
   // The kept job the split shown last used, for starting it again.
   const [lastFromArchive, setLastFromArchive] = useState<TurnArchiveUse | undefined>(undefined)
   const [steps, setSteps] = useState<RigImportStepState>({})
@@ -361,6 +367,7 @@ export function useRigImport({
 
   /** A split that ended without its result: cancelled or lost are said beside its progress, any other failure is an error. */
   const endSplit = (reason: unknown) => {
+    liveJobRef.current = null
     setDecomposeStatus(null)
     if (isTurnKeyformsCancelled(reason)) {
       setSplitNotice('cancelled')
@@ -374,9 +381,11 @@ export function useRigImport({
     failSplit(reason)
   }
 
-  /** A split's result came back: one a cancel was asked of had finished first. */
+  /** A split's result came back: one a cancel was asked of had finished first; a cancel that did not get through no longer matters. */
   const splitReturned = () => {
+    liveJobRef.current = null
     if (cancelAskedRef.current) setSplitNotice('finishedFirst')
+    else setSplitNotice((now) => (now === 'cancelFailed' ? null : now))
   }
 
   const failSplit = (reason: unknown) => {
@@ -427,7 +436,7 @@ export function useRigImport({
           if (controller.signal.aborted) return
           asked = status.asked ?? asked
           pick()
-          setDecomposeStatus(status)
+          showStatus(status)
         }, controller.signal)
         if (!file || controller.signal.aborted) return
         pick()
@@ -476,6 +485,7 @@ export function useRigImport({
     importAbortRef.current = controller
     setLastFromArchive(fromArchive)
     cancelAskedRef.current = false
+    liveJobRef.current = null
     setSplitNotice(null)
     setOperation('decompose')
     setDecomposeStatus(null)
@@ -487,7 +497,9 @@ export function useRigImport({
       const beside = { expressions, arms }
       const split = turn || body || !onDecomposePlainPsd
         ? onDecomposeRigPsd(
-            (status) => { if (!controller.signal.aborted) setDecomposeStatus(status) },
+            (status) => {
+              if (!controller.signal.aborted) showStatus(status)
+            },
             controller.signal,
             fromArchive,
             { head: turn, body },
@@ -495,7 +507,9 @@ export function useRigImport({
           )
         : onDecomposePlainPsd(
             controller.signal,
-            (status) => { if (!controller.signal.aborted) setDecomposeStatus(status) },
+            (status) => {
+              if (!controller.signal.aborted) showStatus(status)
+            },
             beside,
           )
       // Redrawn once per portrait; kept ones are used as they are. One that
@@ -530,11 +544,13 @@ export function useRigImport({
   /**
    * Asks the server to cancel the split whose progress is shown. The split's
    * own poll reads how it ended; only a cancel that did not get through, or
-   * that found the job already finished, is said here.
+   * that found the job already finished, is said here. The job is the one
+   * running when the cancel is confirmed: a split that ended while the
+   * confirmation was open is left as it ended.
    */
   const cancelSplit = async () => {
-    const jobId = decomposeStatus?.jobId
-    if (operation !== 'decompose' || !jobId || splitNotice === 'cancelling') return
+    const jobId = liveJobRef.current
+    if (!jobId || cancelAskedRef.current) return
     cancelAskedRef.current = true
     setSplitNotice('cancelling')
     try {
@@ -648,6 +664,8 @@ export function useRigImport({
     retrySplit,
     // A kept job loaded as it was needs nothing of the Space; anything else does.
     retryNeedsSpace: lastFromArchive?.refit !== false,
+    // A kept job is used again whatever is ticked; anything else needs a part chosen.
+    retryUsesKept: lastFromArchive !== undefined,
     steps,
     result,
     error,

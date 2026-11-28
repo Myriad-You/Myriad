@@ -519,7 +519,7 @@
   "rigEnhanceBodyDrawing": "그리는 중 {done}/{total}",
   "rigEnhanceBodyFitting": "맞추는 중…",
   "rigJobCancel": "작업 취소",
-  "rigJobCancelConfirm": "이 강화 작업을 중지할까요? 이미 보낸 생성 호출은 그대로 과금돼요.",
+  "rigJobCancelConfirm": "이 강화 작업을 중지할까요? 이미 보낸 호출은 끝까지 실행되고 과금돼요. 함께 시작한 표정과 제스처 그리기는 계속 진행돼요.",
   "rigJobCancelling": "취소하는 중…",
   "rigJobCancelFailed": "서버에 연결할 수 없어 취소하지 못했어요. 작업은 계속 실행 중이에요. 다시 시도하세요.",
   "rigJobFinishedFirst": "작업이 취소되기 전에 이미 끝나서 취소되지 않았어요. 결과는 그대로 프리플라이트로 넘어가요.",

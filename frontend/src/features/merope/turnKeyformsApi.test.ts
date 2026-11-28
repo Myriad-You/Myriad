@@ -55,7 +55,7 @@ it('keeps polling through a restart, and a job the server lost is told, never st
 
 it('a job whose result is gone by the time it is fetched is told as lost', async () => {
   const outcome = await run((path) => {
-    if (path.endsWith('/psd') || path.endsWith('/keyforms')) throw new ApiError('No such turn keys job', 404)
+    if (path.endsWith('/psd') || path.endsWith('/keyforms')) throw new ApiError('No such turn keys job', 404, 'turn_keyforms_missing')
     return { jobId: 'job1', stage: 'done', done: 1, total: 1 }
   }).then(() => null, (reason: unknown) => reason)
   assert.ok(isTurnKeyformsLost(outcome))
@@ -197,7 +197,7 @@ it('a job done or failed for another portrait or set is left for its own page', 
 it('a picked-up job the server lost is told as lost, and nothing is started in its place', async () => {
   const head = await pickUp(
     { ...pickedUp, outfitId: 'w-1', stage: 'decomposing', done: 1, total: 3, asked: asked({ head: true, body: false, expressions: false, arms: false }) },
-    () => { throw new ApiError('No such turn keys job', 404) },
+    () => { throw new ApiError('No such turn keys job', 404, 'turn_keyforms_missing') },
     'w-1',
   )
   assert.ok(isTurnKeyformsLost(head.reason), String(head.reason))
@@ -259,7 +259,7 @@ function keyOf(options: ApiRequestOptions | undefined): string | undefined {
  * A server that keeps one job per key, as the claim does: the same key gives
  * the same job. `refuse` answers a start before it is kept.
  */
-function keyedServer(refuse?: (tries: number) => unknown) {
+function keyedServer(refuse?: (tries: number) => unknown, found: () => unknown = () => null) {
   const jobs = new Map<string, string>()
   const keysSent: Array<string | undefined> = []
   mock.method(apiService, 'post', async (_path: string, _body: unknown, options?: ApiRequestOptions) => {
@@ -271,13 +271,117 @@ function keyedServer(refuse?: (tries: number) => unknown) {
     if (!jobs.has(key)) jobs.set(key, `job${jobs.size + 1}`)
     return { jobId: jobs.get(key) }
   })
+  const polled: string[] = []
+  let reads = 0
   mock.method(apiService, 'get', async (path: string) => {
+    if (path.endsWith('/see-through/turn-keyforms')) {
+      reads += 1
+      return { job: found() }
+    }
     if (path.endsWith('/psd')) return new Blob([new Uint8Array([1])])
     if (path.endsWith('/keyforms')) return keys
+    polled.push(path.split('/').pop() ?? '')
     return { jobId: path.split('/').pop(), stage: 'done', done: 1, total: 1 }
   })
-  return { keysSent, jobs }
+  return { keysSent, jobs, polled, reads: () => reads }
 }
+
+/** Runs `pending` to its end, the waits made instant; its failure as a value. */
+async function outcomeOf<T>(pending: Promise<T>): Promise<T | unknown> {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  return settled(pending).catch((reason: unknown) => reason)
+}
+
+it('a start answered with a server error keeps its key for the next press; a refusal before the claim lets it go', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/five-hundred.png' }
+  const failing = keyedServer((tries) => (tries <= 3 ? new ApiError('Internal Server Error', 500) : null))
+  assert.ok((await outcomeOf(decomposeWithTurnKeyforms(input))) instanceof MeropeApiError)
+  assert.equal(failing.keysSent.length, 3, 'a 500 may be a lost answer: sent again')
+  assert.ok(await outcomeOf(decomposeWithTurnKeyforms(input)) instanceof File)
+  assert.equal(new Set(failing.keysSent).size, 1, 'the next press asks under the same key')
+  mock.restoreAll()
+  const waking = new ApiError('The Space is waking', 503, 'see_through_space_waking', undefined, undefined, { error: 'The Space is waking', code: 'see_through_space_waking' })
+  const refused = keyedServer((tries) => (tries === 1 ? waking : null))
+  const reason = await outcomeOf(decomposeWithTurnKeyforms(input))
+  assert.ok(reason instanceof MeropeApiError && reason.code === 'see_through_space_waking', String(reason))
+  assert.equal(refused.keysSent.length, 1, 'said at once, not sent again')
+  await outcomeOf(decomposeWithTurnKeyforms(input))
+  assert.notEqual(refused.keysSent[1], refused.keysSent[0], 'refused: the next press is a new start')
+})
+
+it('a start with no answer takes the job the server has for the portrait instead of sending again', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/adopted.png' }
+  const made = { jobId: 'made1', stage: 'generating', done: 0, total: 4, seconds: 2, sourceMasterAssetId: input.sourceMasterAssetId, outfitId: null }
+  const server = keyedServer((tries) => (tries === 1 ? new ApiError('Network error', 0, 'NETWORK_ERROR') : null), () => made)
+  assert.ok(await outcomeOf(decomposeWithTurnKeyforms(input)) instanceof File)
+  assert.equal(server.keysSent.length, 1, 'not sent again')
+  assert.deepEqual(server.polled, ['made1'], 'the job found is the one followed')
+  mock.restoreAll()
+  // A job of the portrait that ended long before this start is not its own: sent again.
+  const old = { ...made, jobId: 'old1', stage: 'failed', seconds: 7200 }
+  const again = keyedServer((tries) => (tries === 1 ? new ApiError('Bad Gateway', 502) : null), () => old)
+  assert.ok(await outcomeOf(decomposeWithTurnKeyforms(input)) instanceof File)
+  assert.equal(again.keysSent.length, 2)
+  assert.equal(again.keysSent[0], again.keysSent[1])
+  assert.deepEqual(again.polled, ['job1'])
+})
+
+it('a start given up on is looked for once more, so a job it made is followed, not left running unseen', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/late.png' }
+  let reads = 0
+  const made = { jobId: 'late1', stage: 'generating', done: 0, total: 4, seconds: 12, sourceMasterAssetId: input.sourceMasterAssetId, outfitId: null }
+  // Appears only on the read after the last try.
+  const server = keyedServer(() => new ApiError('Gateway Timeout', 504), () => (++reads >= 3 ? made : null))
+  assert.ok(await outcomeOf(decomposeWithTurnKeyforms(input)) instanceof File)
+  assert.equal(server.keysSent.length, 3)
+  assert.deepEqual(server.polled, ['late1'])
+})
+
+it('a job picked up lets go of the unanswered start of the same portrait', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/picked.png' }
+  const down = keyedServer(() => new ApiError('Bad Gateway', 502))
+  await outcomeOf(decomposeWithTurnKeyforms(input))
+  const pending = down.keysSent[0]
+  mock.restoreAll()
+  const running = { jobId: 'run9', stage: 'generating', done: 0, total: 4, seconds: 40, sourceMasterAssetId: input.sourceMasterAssetId, outfitId: null }
+  keyedServer(undefined, () => running)
+  assert.ok(await outcomeOf(resumeTurnKeyforms(input)) instanceof File)
+  mock.restoreAll()
+  const fresh = keyedServer()
+  await outcomeOf(decomposeWithTurnKeyforms(input))
+  assert.notEqual(fresh.keysSent[0], pending, 'a fresh start does not get the picked-up job back through the old key')
+})
+
+it('a page that leaves while a start is sent again keeps its key for the next press', async () => {
+  const input = { sourceMasterAssetId: '/media/assets/left.png' }
+  const server = keyedServer((tries) => (tries === 1 ? new ApiError('Network error', 0, 'NETWORK_ERROR') : null))
+  const leaving = new AbortController()
+  mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = decomposeWithTurnKeyforms(input, { signal: leaving.signal })
+  void pending.catch(() => {})
+  // The first try fails; the page leaves during the wait before the next.
+  await new Promise((resolve) => setImmediate(resolve))
+  leaving.abort()
+  mock.timers.tick(5000)
+  await assert.rejects(pending, (reason: unknown) => reason instanceof DOMException && reason.name === 'AbortError')
+  mock.timers.reset()
+  assert.equal(server.keysSent.length, 1)
+  assert.ok(await outcomeOf(decomposeWithTurnKeyforms(input)) instanceof File)
+  assert.equal(server.keysSent[1], server.keysSent[0], 'the next press goes under the same key')
+})
+
+it('a 404 from something in front of the server is read again; the server saying the job is gone is lost', async () => {
+  const polls: string[] = []
+  const file = await run((path) => {
+    if (path.endsWith('/psd')) return new Blob([new Uint8Array([1])])
+    if (path.endsWith('/keyforms')) return keys
+    polls.push(path)
+    if (polls.length === 1) throw new ApiError('Not Found', 404)
+    return { jobId: 'job1', stage: 'done', done: 1, total: 1 }
+  })
+  assert.ok(file instanceof File)
+  assert.equal(polls.length, 2, 'the bare 404 was read again')
+})
 
 it('two starts of the same choices before an answer go under one key and make one job', async () => {
   mock.timers.enable({ apis: ['setTimeout'] })
