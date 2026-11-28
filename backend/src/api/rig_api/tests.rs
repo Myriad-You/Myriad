@@ -930,7 +930,13 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
         "inputTokens": 20,
         "outputTokens": 40,
     });
-    assert_eq!(me.body["usage"]["spendThisPeriod"], spend);
+    // What the platform paid is not the tenant's to see.
+    assert!(
+        me.body["usage"].get("spendThisPeriod").is_none(),
+        "{}",
+        me.body
+    );
+    assert!(!me.body.to_string().contains("costMicroUsd"));
     assert_eq!(me.body["usage"]["jobsRefundedThisPeriod"], json!(1));
     let detail = call(
         &admin,

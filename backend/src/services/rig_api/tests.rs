@@ -45,6 +45,7 @@ fn own(concurrent: i32, per_period: i32, per_minute: i32) -> Overrides {
         requests_per_minute: Some(per_minute),
         pictures_kept: Some(20),
         picture_megabytes_kept: Some(100),
+        refunds_per_period: Some(5),
     }
 }
 
@@ -342,6 +343,7 @@ async fn a_tenant_without_limits_of_its_own_has_the_sites_as_stored_now() {
             pictures_kept: crate::config::DynamicConfig::default().rig_api_pictures_kept,
             picture_megabytes_kept: crate::config::DynamicConfig::default()
                 .rig_api_picture_megabytes_kept,
+            refunds_per_period: crate::config::DynamicConfig::default().rig_api_refunds_per_period,
         }
     );
     schema.drop().await;

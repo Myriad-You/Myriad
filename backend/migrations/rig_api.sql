@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS rig_api_tenants (
     -- Supplied pictures kept at once, and the MiB they may take together.
     max_pictures INTEGER CHECK (max_pictures >= 0),
     max_picture_megabytes INTEGER CHECK (max_picture_megabytes >= 0),
+    -- Failed jobs given back to the count in one period, at most.
+    max_refunds_per_period INTEGER CHECK (max_refunds_per_period >= 0),
     -- A disabled tenant's keys are refused.
     disabled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -27,6 +29,8 @@ CREATE INDEX IF NOT EXISTS idx_rig_api_tenants_owner ON rig_api_tenants (owner_u
 ALTER TABLE rig_api_tenants ADD COLUMN IF NOT EXISTS max_pictures INTEGER CHECK (max_pictures >= 0);
 ALTER TABLE rig_api_tenants
     ADD COLUMN IF NOT EXISTS max_picture_megabytes INTEGER CHECK (max_picture_megabytes >= 0);
+ALTER TABLE rig_api_tenants
+    ADD COLUMN IF NOT EXISTS max_refunds_per_period INTEGER CHECK (max_refunds_per_period >= 0);
 
 CREATE TABLE IF NOT EXISTS rig_api_keys (
     -- `rak_<uuid simple>`.

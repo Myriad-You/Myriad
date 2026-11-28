@@ -764,7 +764,9 @@ pub async fn by_key(
 /// Running jobs whose lease lapsed, failed as interrupted, with their running
 /// steps; never those this process still runs itself (`hold`). How many
 /// there were.
-pub async fn fail_interrupted(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
+pub async fn fail_interrupted(
+    db: &(impl ConnectionTrait + TransactionTrait),
+) -> Result<u64, DbErr> {
     interrupt(
         db,
         "state IN ('queued', 'running') \
@@ -782,13 +784,13 @@ pub async fn fail_interrupted(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
 /// This process's running jobs failed as interrupted at once, so that they do
 /// not hold their places until their leases lapse. Once, at its exit, after
 /// it stopped answering requests; given at most `RELEASE_WITHIN`.
-pub async fn release_at_exit(db: &impl ConnectionTrait) {
+pub async fn release_at_exit(db: &(impl ConnectionTrait + TransactionTrait)) {
     release_once(db, &RELEASED).await;
 }
 
 /// `release_at_exit`, done once per `released`.
 pub(crate) async fn release_once(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
     released: &std::sync::atomic::AtomicBool,
 ) {
     if released.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -816,44 +818,44 @@ pub(crate) async fn release_once(
 }
 
 async fn interrupt(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
     which: &str,
     values: Vec<SeaValue>,
 ) -> Result<u64, DbErr> {
-    let rows = db
+    use sea_orm::TransactionSession;
+    // In a transaction of its own (a savepoint in a claim's): a tenant's job
+    // interrupted is given back with its failure, or not at all.
+    let txn = db.begin().await?;
+    let rows = txn
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            // A tenant's job interrupted failed for the platform's own
-            // reasons: given back to its period's count in the same
-            // statement (`settle_count`). A job running has not been given
-            // back: one taken back is counted again (`retake`).
             format!(
-                "WITH failed AS ( \
-                   UPDATE rig_jobs SET state = 'failed', error_code = $1, \
-                   error_message = 'The job stopped when the process running it went away', \
-                   ended_at = NOW(), updated_at = NOW(), runner = NULL, \
-                   refunded_at = CASE WHEN owner_scope LIKE 'tenant:%' THEN NOW() END \
-                   WHERE {which} \
-                   RETURNING id, owner_scope, created_at), \
-                 given AS ( \
-                   UPDATE rig_api_job_usage u SET jobs = GREATEST(u.jobs - g.n, 0) \
-                   FROM (SELECT substr(owner_scope, 8) AS tenant_id, \
-                                (created_at AT TIME ZONE 'UTC')::date AS day, \
-                                COUNT(*)::INTEGER AS n \
-                         FROM failed WHERE owner_scope LIKE 'tenant:%' \
-                         GROUP BY 1, 2) g \
-                   WHERE u.tenant_id = g.tenant_id AND u.day = g.day) \
-                 SELECT id FROM failed"
+                "UPDATE rig_jobs SET state = 'failed', error_code = $1, \
+                 error_message = 'The job stopped when the process running it went away', \
+                 ended_at = NOW(), updated_at = NOW(), runner = NULL \
+                 WHERE {which} \
+                 RETURNING id, owner_scope, (created_at AT TIME ZONE 'UTC')::date AS counted_on"
             ),
             std::iter::once(SeaValue::from(INTERRUPTED))
                 .chain(values)
                 .collect::<Vec<_>>(),
         ))
         .await?;
-    let ids = rows
-        .iter()
-        .map(|row| row.try_get::<String>("", "id"))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row.try_get("", "id")?;
+        // Interrupted is the platform's own failure: given back within the
+        // tenant's refunds (`give_back`). A job running has not been given
+        // back: one taken back is counted again (`retake`).
+        if let Some(Owner::Tenant { tenant_id }) =
+            Owner::of_record(&row.try_get::<String>("", "owner_scope")?, None)
+        {
+            let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
+            give_back(&txn, &id, &tenant_id, day, Some(INTERRUPTED)).await?;
+        }
+        ids.push(id);
+    }
+    let db = &txn;
     if !ids.is_empty() {
         tracing::warn!(jobs = ?ids, "rig jobs interrupted: their process went away");
         db.execute_raw(Statement::from_sql_and_values(
@@ -864,11 +866,12 @@ async fn interrupt(
         ))
         .await?;
     }
+    txn.commit().await?;
     Ok(ids.len() as u64)
 }
 
 /// `fail_interrupted`, when this process has not swept for `SWEEP_EVERY`.
-async fn sweep(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+async fn sweep(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<(), DbErr> {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1164,7 +1167,7 @@ pub async fn finish(
             ))
         })
         .transpose()?;
-    let ended = match was {
+    let ended = match &was {
         Some((State::Queued | State::Running, _)) => Ended::Written,
         Some((State::Failed, Some(code))) if code == INTERRUPTED && state == State::Succeeded => {
             Ended::Reconciled
@@ -1191,6 +1194,13 @@ pub async fn finish(
         if let Some(row) = &row {
             settle_count(&txn, id, row, ended, state, code.as_deref()).await?;
         }
+    } else if let (Some(row), Some((State::Failed, Some(was_code)))) = (&row, &was)
+        && was_code == INTERRUPTED
+    {
+        // Taken for interrupted while its process ran on to a failure or a
+        // cancel: it stays as it was told, but it spent, so a count given
+        // back for it is taken again.
+        settle_count(&txn, id, row, Ended::Reconciled, state, code.as_deref()).await?;
     }
     // A step still running when the job succeeded is one it went on without.
     let step_state = if state == State::Succeeded {
@@ -1209,15 +1219,101 @@ pub async fn finish(
     Ok(ended)
 }
 
-/// Failures that are the caller's own: what it handed in could not be made
-/// into a rig. A tenant's job that failed so is not given back to its count.
-const CALLERS_OWN_FAILURES: &[&str] = &["see_through_invalid_input"];
+/// The failures that are the platform's own, the only ones a tenant's job
+/// is given back to its period's count for: its process went away; the
+/// image provider out of credits, refusing the site's key, not set up,
+/// limiting the site's rate or failing on its side; the See-through Space
+/// down, waking, out of quota, refusing the site's token or failing on its
+/// side; an internal error, or an end that could not be written. Every
+/// other failure is the caller's own, and its count stays: what it handed
+/// in was refused or could not be made (`image_provider_rejected`,
+/// `see_through_invalid_input`, a fit that failed), or it ran past its
+/// deadline.
+const PLATFORM_FAILURES: &[&str] = &[
+    INTERRUPTED,
+    "image_provider_credits",
+    "image_provider_unauthorized",
+    "image_provider_unconfigured",
+    "image_provider_rate_limited",
+    "image_provider_invalid_response",
+    "ai_not_configured",
+    "see_through_space_unavailable",
+    "see_through_space_waking",
+    "see_through_quota_unavailable",
+    "see_through_busy",
+    "see_through_auth_failed",
+    "see_through_token_required",
+    "see_through_upstream_failed",
+    "service_unavailable",
+    "internal_error",
+    "turn_keyforms_crashed",
+    "turn_keyforms_untracked",
+    "turn_keyforms_end_unwritable",
+];
+
+/// Whether a failure is the platform's own (`PLATFORM_FAILURES`).
+pub fn platform_failure(code: Option<&str>) -> bool {
+    code.is_some_and(|code| PLATFORM_FAILURES.contains(&code))
+}
+
+/// Job `id` of `tenant_id`'s, counted on `day`, that failed with `code`,
+/// given back to the count when the failure is the platform's own and the
+/// tenant has not had `refunds_per_period` given back this period; marked
+/// (`refunded_at`) in `db`'s transaction. Whether it was.
+async fn give_back(
+    db: &impl ConnectionTrait,
+    id: &str,
+    tenant_id: &str,
+    day: chrono::NaiveDate,
+    code: Option<&str>,
+) -> Result<bool, DbErr> {
+    use crate::services::rig_api::{admission, quota, tenants};
+    if !platform_failure(code) {
+        return Ok(false);
+    }
+    let Some(tenant) = tenants::get(db, tenant_id).await? else {
+        return Ok(false);
+    };
+    let limits = quota::limits_for(db, tenant.overrides).await?;
+    let period =
+        quota::period_use(db, tenant_id, limits.job_period, quota::Clock::Database).await?;
+    let given: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
+             WHERE caller = $1 AND refunded_at IS NOT NULL AND refunded_at >= $2",
+            [
+                Owner::Tenant {
+                    tenant_id: tenant_id.to_owned(),
+                }
+                .caller()
+                .into(),
+                period.start.into(),
+            ],
+        ))
+        .await?
+        .map(|row| row.try_get::<i64>("", "n"))
+        .transpose()?
+        .unwrap_or(0);
+    if given >= i64::from(limits.refunds_per_period) {
+        tracing::info!(job = %id, tenant = %tenant_id, given, "tenant's refunds this period used up");
+        return Ok(false);
+    }
+    admission::refund_job_in(db, tenant_id, day).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE rig_jobs SET refunded_at = NOW() WHERE id = $1",
+        [id.into()],
+    ))
+    .await?;
+    Ok(true)
+}
 
 /// A tenant's period count as a job's end leaves it, in the end's
 /// transaction (`row`: the job as it was, locked): a job that failed for the
-/// platform's own reasons given back, once (`refunded_at`); a success
-/// written over a job failed as interrupted, and given back then, counted
-/// again. A cancelled job keeps its count: the calls made for it were made.
+/// platform's own reasons given back, once (`give_back`); a job taken for
+/// interrupted, and given back then, whose process ran on to an end of any
+/// kind, counted again: it spent. A cancelled job keeps its count.
 async fn settle_count(
     txn: &impl ConnectionTrait,
     id: &str,
@@ -1226,32 +1322,28 @@ async fn settle_count(
     state: State,
     code: Option<&str>,
 ) -> Result<(), DbErr> {
-    use crate::services::rig_api::{admission, quota};
+    use crate::services::rig_api::quota;
     let scope: String = row.try_get("", "owner_scope")?;
     let Some(Owner::Tenant { tenant_id }) = Owner::of_record(&scope, None) else {
         return Ok(());
     };
     let refunded: bool = row.try_get("", "refunded")?;
     let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
-    let refund = ended == Ended::Written
-        && state == State::Failed
-        && !refunded
-        && !code.is_some_and(|code| CALLERS_OWN_FAILURES.contains(&code));
-    let mark = if refund {
-        admission::refund_job_in(txn, &tenant_id, day).await?;
-        "NOW()"
-    } else if ended == Ended::Reconciled && refunded {
-        quota::count_job(txn, &tenant_id, day).await?;
-        "NULL"
-    } else {
-        return Ok(());
-    };
-    txn.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        format!("UPDATE rig_jobs SET refunded_at = {mark} WHERE id = $1"),
-        [id.into()],
-    ))
-    .await?;
+    match ended {
+        Ended::Written if state == State::Failed && !refunded => {
+            give_back(txn, id, &tenant_id, day, code).await?;
+        }
+        Ended::Reconciled if refunded => {
+            quota::count_job(txn, &tenant_id, day).await?;
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE rig_jobs SET refunded_at = NULL WHERE id = $1",
+                [id.into()],
+            ))
+            .await?;
+        }
+        _ => {}
+    }
     Ok(())
 }
 

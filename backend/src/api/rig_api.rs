@@ -82,6 +82,11 @@ pub async fn me(
     let usage = quota::usage(&db, &caller.tenant, &caller.limits, quota::Clock::Database)
         .await
         .map_err(database_error("could not read a tenant's usage"))?;
+    // What the platform paid its providers is the site's to see, not the tenant's.
+    let mut usage = serde_json::to_value(&usage).unwrap_or_default();
+    if let Some(usage) = usage.as_object_mut() {
+        usage.remove("spendThisPeriod");
+    }
     Ok(Json(json!({
         "tenant": { "id": caller.tenant.id, "name": caller.tenant.name },
         "key": {

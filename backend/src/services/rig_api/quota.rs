@@ -31,7 +31,8 @@ use crate::config::DynamicConfig;
 use crate::services::config_service::ConfigService;
 
 /// The settings the site's defaults are kept in.
-const DEFAULT_KEYS: [&str; 6] = [
+const DEFAULT_KEYS: [&str; 7] = [
+    "rig_api_refunds_per_period",
     "rig_api_concurrent_jobs",
     "rig_api_jobs_per_period",
     "rig_api_job_period",
@@ -84,6 +85,9 @@ pub struct Limits {
     /// Supplied pictures kept at once, and how many MiB they may take.
     pub pictures_kept: i32,
     pub picture_megabytes_kept: i32,
+    /// Jobs failed for the platform's own reasons given back to the count in
+    /// one period, at most.
+    pub refunds_per_period: i32,
 }
 
 impl Limits {
@@ -97,6 +101,7 @@ impl Limits {
             requests_per_minute: config.rig_api_requests_per_minute.max(0),
             pictures_kept: config.rig_api_pictures_kept.max(0),
             picture_megabytes_kept: config.rig_api_picture_megabytes_kept.max(0),
+            refunds_per_period: config.rig_api_refunds_per_period.max(0),
         }
     }
 
@@ -117,6 +122,9 @@ impl Limits {
             picture_megabytes_kept: overrides
                 .picture_megabytes_kept
                 .unwrap_or(defaults.picture_megabytes_kept),
+            refunds_per_period: overrides
+                .refunds_per_period
+                .unwrap_or(defaults.refunds_per_period),
         }
     }
 }
@@ -183,6 +191,7 @@ pub async fn limits_for<C: ConnectionTrait>(db: &C, overrides: Overrides) -> Res
         Some(requests),
         Some(pictures_kept),
         Some(picture_megabytes_kept),
+        Some(refunds_per_period),
     ) = (
         overrides.concurrent_jobs,
         overrides.jobs_per_period,
@@ -190,6 +199,7 @@ pub async fn limits_for<C: ConnectionTrait>(db: &C, overrides: Overrides) -> Res
         overrides.requests_per_minute,
         overrides.pictures_kept,
         overrides.picture_megabytes_kept,
+        overrides.refunds_per_period,
     ) {
         return Ok(Limits {
             concurrent_jobs,
@@ -198,6 +208,7 @@ pub async fn limits_for<C: ConnectionTrait>(db: &C, overrides: Overrides) -> Res
             requests_per_minute: requests,
             pictures_kept,
             picture_megabytes_kept,
+            refunds_per_period,
         });
     }
     Ok(Limits::with(overrides, site_defaults(db).await?))
@@ -315,7 +326,7 @@ pub(crate) async fn running_jobs<C: ConnectionTrait>(
 
 /// The period `clock`'s now falls in, and what a tenant started in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PeriodUse {
+pub(crate) struct PeriodUse {
     /// The database's now the period was read at.
     pub at: DateTime<Utc>,
     pub start: DateTime<Utc>,
@@ -329,7 +340,7 @@ fn midnight(day: NaiveDate) -> DateTime<Utc> {
     Utc.from_utc_datetime(&day.and_hms_opt(0, 0, 0).expect("midnight exists"))
 }
 
-pub(super) async fn period_use<C: ConnectionTrait>(
+pub(crate) async fn period_use<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,
     period: Period,

@@ -65,7 +65,7 @@ pub(super) async fn draw_turn(
         .await?;
         image_generation::load_generated_bytes(generated).await
     };
-    let (bytes, _) = super::live::detached(super::live::drawing_attribution(), call)
+    let (bytes, _) = super::live::detached(super::live::drawing_attribution()?, call)
         .await
         .ok_or_else(|| internal_error("a turned drawing's call stopped"))?
         .map_err(portrait_generation_provider_error)?;

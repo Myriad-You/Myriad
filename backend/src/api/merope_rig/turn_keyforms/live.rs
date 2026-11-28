@@ -240,16 +240,23 @@ pub(super) async fn as_step<T>(id: &str, seq: usize, work: impl Future<Output = 
 }
 
 /// The ledger attribution of a turned drawing: under the job's ledger id and
-/// its owner's subject when it is drawn for a job, so that the job's spend
-/// adds up; unattributed otherwise.
-pub(super) fn drawing_attribution() -> AiLedgerAttribution {
+/// its owner's subject, so that the job's spend adds up. Outside a job's
+/// scope it is refused, never written under no one.
+pub(super) fn drawing_attribution() -> ApiResult<AiLedgerAttribution> {
     match LEDGER.try_with(Clone::clone) {
-        Ok((task_id, subject)) => AiLedgerAttribution {
+        Ok((task_id, subject)) => Ok(AiLedgerAttribution {
             task_id,
             tenant_id: subject.tenant_id,
             ..AiLedgerAttribution::site(subject.subject_id, "merope", "turn-reference")
-        },
-        Err(_) => AiLedgerAttribution::site(0, "merope", "turn-reference"),
+        }),
+        // A turned drawing is only ever drawn for a job: one outside its job's
+        // scope would be paid for under no one, so it is not sent.
+        Err(_) => {
+            tracing::error!("a turned drawing outside its job's ledger scope; not sent");
+            Err(super::internal_error(
+                "a paid call outside its job's ledger scope",
+            ))
+        }
     }
 }
 

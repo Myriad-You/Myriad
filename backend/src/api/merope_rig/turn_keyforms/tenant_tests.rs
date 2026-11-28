@@ -1138,3 +1138,136 @@ async fn a_picture_that_comes_too_slowly_is_answered_408_and_gives_its_turn_back
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
     schema.drop().await;
 }
+
+/// An image provider at a local address that answers every request `status`
+/// with `message`, as a provider's error: its address.
+async fn refusing_provider(status: u16, message: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // The request's head, then as much body as it says it has.
+                let mut read = Vec::new();
+                let mut chunk = [0u8; 64 * 1024];
+                let body_at = loop {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    read.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&read[..body_at]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while read.len() < body_at + length {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    read.extend_from_slice(&chunk[..n]);
+                }
+                let body = json!({ "error": { "message": message } }).to_string();
+                let answer = format!(
+                    "HTTP/1.1 {status} Refused\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    address
+}
+
+/// A tenant's bust job whose drawings `provider` answers: the job, ended, and the tenant.
+async fn bust_drawn_by(db: &DatabaseConnection, provider: &str) -> (Value, String, String) {
+    let config = configured(provider);
+    let app = app_with(db, config.clone());
+    let (tenant_id, key) = tenant(db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS front").await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "bust" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    (until_ended(&app, &id, &key).await, id, tenant_id)
+}
+
+#[tokio::test]
+async fn a_tenants_paid_call_is_in_the_ledger_under_its_keeper_and_tenant_and_a_refused_one_stays_counted()
+ {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_ledger_row").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    // The ledger writes through the process's database.
+    crate::services::process_db::set_process_database(db.clone());
+    let provider = refusing_provider(400, "Your request was rejected by the safety system.").await;
+    let (ended, id, tenant_id) = bust_drawn_by(&db, &provider).await;
+    assert_eq!(ended["status"], json!("failed"), "{ended}");
+    assert_eq!(ended["error"]["code"], json!("rig_api_job_failed"));
+    // What the provider refused is the caller's own: its count stays.
+    assert_eq!(ended["refunded"], json!(false));
+    assert_eq!(counted(&db).await, 1);
+    let rows = db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT subject_id, tenant_id, status FROM ai_cost_ledger WHERE task_id = $1",
+            [rig_jobs::ledger_task_id(&id).into()],
+        ))
+        .await
+        .unwrap();
+    assert!(!rows.is_empty(), "its drawings' calls are in the ledger");
+    for row in rows {
+        assert_eq!(
+            row.try_get::<i32>("", "subject_id").unwrap(),
+            7,
+            "the account keeping the tenant"
+        );
+        assert_eq!(
+            row.try_get::<Option<String>>("", "tenant_id").unwrap(),
+            Some(tenant_id.clone())
+        );
+    }
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_failed_by_the_platforms_provider_is_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_refund_route").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let provider = refusing_provider(401, "Incorrect API key provided.").await;
+    let (ended, _, tenant_id) = bust_drawn_by(&db, &provider).await;
+    assert_eq!(ended["status"], json!("failed"), "{ended}");
+    assert_eq!(ended["refunded"], json!(true));
+    assert_eq!(counted(&db).await, 0);
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}

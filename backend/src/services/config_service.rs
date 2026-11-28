@@ -260,6 +260,7 @@ standard_fields! {
         rig_api_requests_per_minute,
         rig_api_pictures_kept,
         rig_api_picture_megabytes_kept,
+        rig_api_refunds_per_period,
         rig_api_jobs_at_once,
     ],
 }
@@ -1445,7 +1446,9 @@ mod tests {
             ("rig_api_jobs_at_once".into(), json!(4)),
             ("rig_api_pictures_kept".into(), json!(7)),
             ("rig_api_picture_megabytes_kept".into(), json!(64)),
+            ("rig_api_refunds_per_period".into(), json!(3)),
         ]));
+        assert_eq!(config.rig_api_refunds_per_period, 3);
         assert_eq!(config.rig_api_jobs_at_once, 4);
         assert_eq!(config.rig_api_pictures_kept, 7);
         assert_eq!(config.rig_api_picture_megabytes_kept, 64);

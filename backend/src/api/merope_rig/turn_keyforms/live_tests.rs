@@ -981,7 +981,7 @@ async fn a_paid_call_once_sent_is_seen_to_its_end_when_the_job_stops_waiting() {
         let _ = sent.send(task);
     };
     let waiting = for_ledger("job-1", site_subject(7), async {
-        detached(drawing_attribution(), call).await
+        detached(drawing_attribution().unwrap(), call).await
     });
     // The job is cancelled while it waits: it stops waiting.
     assert!(
@@ -1005,13 +1005,11 @@ fn site_subject(user_id: i32) -> rig_jobs::LedgerSubject {
 
 #[tokio::test]
 async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() {
-    // Outside a job, a turned drawing is unattributed.
-    let outside = drawing_attribution();
-    assert_eq!(
-        (outside.task_id.as_str(), outside.subject_id),
-        ("turn-reference", 0)
-    );
-    let inside = for_ledger("job-1", site_subject(7), async { drawing_attribution() }).await;
+    // Outside a job's scope a turned drawing is not sent: it would be paid for under no one.
+    assert!(drawing_attribution().is_err());
+    let inside = for_ledger("job-1", site_subject(7), async { drawing_attribution() })
+        .await
+        .unwrap();
     assert_eq!(inside.task_id, rig_jobs::ledger_task_id("job-1"));
     assert_eq!(
         (
@@ -1028,7 +1026,9 @@ async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() 
         subject_id: 8,
         tenant_id: Some("ten_ledger".into()),
     };
-    let theirs = for_ledger("job-2", tenant, async { drawing_attribution() }).await;
+    let theirs = for_ledger("job-2", tenant, async { drawing_attribution() })
+        .await
+        .unwrap();
     assert_eq!(
         (
             theirs.task_id.as_str(),
@@ -1039,9 +1039,9 @@ async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() 
     );
     // Steps run side by side within the job see the same id.
     let (a, b) = for_ledger("job-1", site_subject(7), async {
-        tokio::join!(async { drawing_attribution().task_id }, async {
+        tokio::join!(async { drawing_attribution().unwrap().task_id }, async {
             tokio::task::yield_now().await;
-            drawing_attribution().task_id
+            drawing_attribution().unwrap().task_id
         })
     })
     .await;

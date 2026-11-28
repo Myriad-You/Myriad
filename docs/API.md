@@ -45,12 +45,12 @@ Base URL:
 
 | 能力 | 路径 | 说明 |
 | --- | --- | --- |
-| 自己是谁、配额用了多少 | `GET /rig-api/v1/me` | 租户 id、生效的配额、当前用量（含这期退回的任务数 `jobsRefundedThisPeriod`、这期花在服务商上的 `spendThisPeriod`）；响应带 `X-RateLimit-*` |
+| 自己是谁、配额用了多少 | `GET /rig-api/v1/me` | 租户 id、生效的配额、当前用量（含这期退回的任务数 `jobsRefundedThisPeriod`；平台付给服务商多少不给租户看）；响应带 `X-RateLimit-*` |
 | 租户 | `GET`/`POST /api/admin/rig-api/tenants`，`GET`/`PATCH /api/admin/rig-api/tenants/{id}` | 站点管理员；详情里有密钥列表（只有前缀）和用量 |
 | 密钥 | `POST /api/admin/rig-api/tenants/{id}/keys`，`DELETE …/keys/{key_id}` | 签发时响应里的 `secret` 只出现这一次（`Cache-Control: no-store`）；删除即吊销 |
 | 配额 | `PUT /api/admin/rig-api/tenants/{id}/limits`，`GET`/`PUT /api/admin/rig-api/defaults` | 租户自己的一项为 null 时用站点默认；`defaults` 还带 `tenantsJobsAtOnce`：所有租户的任务合起来同时最多几个（默认 0：站长设之前租户一个任务也不跑；站点自己的任务另算，不被租户占用） |
 
-`spendThisPeriod` 是这期里这个租户的任务向服务商发出的调用，按费用账本（`ai_cost_ledger.tenant_id`）算：`calls`、`failedCalls`、`costMicroUsd`（服务商报了费用的那些调用之和，单位百万分之一美元）、`callsWithoutCost`（没报费用、不在 `costMicroUsd` 里的调用数）、`inputTokens`、`outputTokens`。账本里这些调用记在管这个租户的站点账号名下，旁边带租户 id，不记成 0。管理员在 `GET /api/admin/rig-api/tenants/{id}` 的 `usage` 里看到同样的数。
+管理员在租户详情里多看到 `spendThisPeriod`：这期里这个租户的任务向服务商发出的调用，按费用账本（`ai_cost_ledger.tenant_id`）算：`calls`、`failedCalls`、`costMicroUsd`（服务商报了费用的那些调用之和，单位百万分之一美元）、`callsWithoutCost`（没报费用、不在 `costMicroUsd` 里的调用数）、`inputTokens`、`outputTokens`。账本里这些调用记在管这个租户的站点账号名下，旁边带租户 id，不记成 0；不在任务范围里的生图调用直接不发。**See-through Space 的 GPU 调用不进账本**，所以这个数少算了拆层那部分。只在 `GET /api/admin/rig-api/tenants/{id}` 的 `usage` 里有，`/me` 里没有。
 
 配额按数据库的时钟算。每分钟请求数是固定窗口：每个整分钟从零数起，所以一个租户可以在一分钟的最后几秒用满限额、下一分钟开头再用满一次，两分钟交界处最多连着打出两倍限额。每期任务数按 UTC 日记，一期（一天或一个月）是这期里各天之和。同一地址在 `/rig-api` 上一分钟内被密钥关口拒掉（401/403），或者请求了没有的路径（404），满 60 次后，这一分钟里它那些本会这样被拒的请求都改答 429 `rig_api_ip_rate_limited`；带对的密钥、由接口自己答的 401/403/404 不算在内，也不会被改成 429：没带密钥或密钥形状不对的不查库就拒；形状对的要查一次才知道，这样的查询这个地址一分钟最多 60 次，超出的不查库直接答 429。本进程十分钟内放行过的密钥（最多记一万把）不占这 60 次，所以一个租户在被别人刷爆的地址后面，只要第一次请求在这 60 次之内被放行过，之后就一直能用；带对的密钥的请求只受租户自己的每分钟限额。超了限额的密钥在这一分钟剩下的时间里由本进程直接答 429，不再查库：所以站长调高了限额、或者密钥被吊销、到期、租户被停用之后，这把密钥在每个后端进程上可能还会收到 429，直到当前这一分钟结束。
 
@@ -83,7 +83,7 @@ Base URL:
 
 生命周期：
 - 任务在 web 进程里跑。跑它的进程没了（重启、部署），任务就是 `failed`，`error.code` 为 `rig_api_job_interrupted`：**不会续跑**，要结果就再开一个（会重新记一次数）。
-- 因平台自己的原因失败的任务（中断、超时、服务商或拆层服务出错、内部错误）把这期的计数退回去，只退一次，任务上 `refunded` 为 true；交来的图本身做不成（`see_through_invalid_input`）和取消的不退。已经发出去的服务商调用不管退不退都记在账上。
+- 退回计数只认明确是平台自己的失败：跑它的进程没了；生图服务商没额度、不认站点的密钥、没配好、限了站点的速、或者它那边出错；See-through Space 不在、在启动、没配额、不认站点的令牌、或者它那边出错；内部错误、结束写不进去。别的失败都算调用方自己的，计数不退：服务商拒了这张图（`image_provider_rejected`）、图拆不成或拟合不出来、超时（`turn_keyforms_timed_out`、`see_through_timeout`）、取消。每个租户每期最多退回 `refundsPerPeriod` 个（站点默认 5，和别的配额一样可以按租户设）。只退一次，任务上 `refunded` 为 true；被当作中断退回、其实它的进程还在跑完了（不管成败）的，会重新记上。已经发出去的服务商调用不管退不退都记在账上。
 - 取消只是不再往下做；**已经调用过的生图 / 拆层不退**，算在这个任务里。
 - 同一张图同时只能有一个任务在跑。同样的请求会并到正在跑的那个（200，不记数）；换了 `make` 答 409 `rig_api_job_other_running`，`details.jobId` 是正在跑的那个；正在取消的那个不会被并上，也不当作在跑：答 409 `rig_api_job_cancelling`，等它停了再开。同一把 `Idempotency-Key` 重发拿回的是它自己的任务，不另记数。
 

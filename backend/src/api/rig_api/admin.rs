@@ -275,6 +275,7 @@ pub struct SetDefaults {
     pub requests_per_minute: Option<i32>,
     pub pictures_kept: Option<i32>,
     pub picture_megabytes_kept: Option<i32>,
+    pub refunds_per_period: Option<i32>,
     /// The jobs all tenants together may have at once (`rig_api_jobs_at_once`).
     pub tenants_jobs_at_once: Option<i32>,
 }
@@ -297,6 +298,7 @@ pub async fn set_defaults(
             "rig_api_picture_megabytes_kept",
             body.picture_megabytes_kept,
         ),
+        ("rig_api_refunds_per_period", body.refunds_per_period),
         ("rig_api_jobs_at_once", body.tenants_jobs_at_once),
     ] {
         if let Some(value) = value {

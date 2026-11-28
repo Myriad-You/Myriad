@@ -60,6 +60,19 @@ fn failure() -> Ending {
     }
 }
 
+/// A failure of the platform's own: the Space down.
+fn outage() -> Ending {
+    failed_with("see_through_space_unavailable")
+}
+
+fn failed_with(code: &str) -> Ending {
+    Ending::Failed {
+        code: Some(code.into()),
+        message: Some("failed".into()),
+        detail: json!({ "code": code }),
+    }
+}
+
 fn succeeded() -> Ending {
     Ending::Succeeded {
         result_ref: Some("turn-archive:a1".into()),
@@ -1018,10 +1031,10 @@ async fn a_tenants_job_that_fails_for_the_platform_is_given_back_once_and_one_it
     claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
     assert_eq!(count_of(db, "ten_a", "a1").await, (1, false));
     // A platform failure: given back, with the job marked, in its end's transaction.
-    assert_eq!(ended(db, "a1", failure()).await, Ended::Written);
+    assert_eq!(ended(db, "a1", outage()).await, Ended::Written);
     assert_eq!(count_of(db, "ten_a", "a1").await, (0, true));
     // Its end written again gives nothing back again.
-    assert_eq!(ended(db, "a1", failure()).await, Ended::Already);
+    assert_eq!(ended(db, "a1", outage()).await, Ended::Already);
     claim(db, owned("a2", tenant("ten_a")), 1).await.unwrap();
     assert_eq!(count_of(db, "ten_a", "a2").await, (1, false));
     // A failure of what the tenant handed in, and a cancel, keep their counts.
@@ -1073,7 +1086,7 @@ async fn a_tenants_interrupted_job_is_given_back_and_counted_again_when_it_runs_
     .unwrap();
     assert!(retake(db, "a2", 1).await.unwrap());
     assert_eq!(count_of(db, "ten_a", "a2").await, (2, false));
-    ended(db, "a2", failure()).await;
+    ended(db, "a2", outage()).await;
     assert_eq!(count_of(db, "ten_a", "a2").await, (1, true));
     schema.drop().await;
 }
@@ -1119,4 +1132,87 @@ async fn backend_calls_are_counted_for_the_job_whose_work_sends_them() {
         counted,
         (BackendCalls::default(), BackendCalls { space: 1, image: 2 })
     );
+}
+
+#[tokio::test]
+async fn only_the_platforms_own_failures_are_given_back_and_at_most_so_many_a_period() {
+    let Some(schema) = schema("rig_jobs_refund_classes").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 50, 50).await;
+    let mut n = 0;
+    let mut end_as = |code: &'static str| {
+        n += 1;
+        let id = format!("j{n}");
+        async move {
+            claim(db, owned(&id, tenant("ten_a")), 1).await.unwrap();
+            ended(db, &id, failed_with(code)).await;
+            count_of(db, "ten_a", &id).await.1
+        }
+    };
+    // The caller's own: what it handed in, a fit of it, its deadline.
+    for code in [
+        "image_provider_rejected",
+        "see_through_invalid_input",
+        "see_through_timeout",
+        "merope_rig_failed",
+        "turn_keyforms_timed_out",
+        "something_new",
+    ] {
+        assert!(!end_as(code).await, "{code} is the caller's own");
+    }
+    // The platform's own.
+    for code in [
+        "image_provider_credits",
+        "see_through_quota_unavailable",
+        "turn_keyforms_crashed",
+    ] {
+        assert!(end_as(code).await, "{code} is the platform's");
+    }
+    // Then no more than the tenant's refunds a period (the site's 5 by default).
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 4")
+        .await
+        .unwrap();
+    assert!(end_as("image_provider_unauthorized").await);
+    assert!(
+        !end_as("see_through_space_waking").await,
+        "past the tenant's refunds"
+    );
+    let counted = count_of(db, "ten_a", "none").await.0;
+    assert_eq!(
+        counted,
+        11 - 4,
+        "every job but the four given back is counted"
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_given_back_as_interrupted_whose_process_ran_on_to_any_end_is_counted_again() {
+    let Some(schema) = schema("rig_jobs_refund_reconciled").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 5).await;
+    for (id, end, written) in [
+        ("a1", failure(), Ended::Already),
+        ("a2", Ending::Cancelled, Ended::Already),
+        ("a3", outage(), Ended::Already),
+        ("a4", succeeded(), Ended::Reconciled),
+    ] {
+        claim(db, owned(id, tenant("ten_a")), 1).await.unwrap();
+        lapse(db, id).await;
+        fail_interrupted(db).await.unwrap();
+        assert!(
+            count_of(db, "ten_a", id).await.1,
+            "given back as interrupted"
+        );
+        // It spent: whatever it came to, it is counted again. A success is
+        // written over the interruption; a failure or a cancel leaves it told.
+        assert_eq!(ended(db, id, end).await, written);
+        assert!(!count_of(db, "ten_a", id).await.1);
+    }
+    assert_eq!(count_of(db, "ten_a", "none").await.0, 4);
+    schema.drop().await;
 }

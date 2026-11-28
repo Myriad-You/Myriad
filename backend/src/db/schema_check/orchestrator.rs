@@ -150,7 +150,8 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 最多留几张、合起来最多几 MiB；空着用站点默认）（`rig_api.sql`，旧库走同一份文件里的
 /// ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动。
 /// 2026.11.29.2：`rig_jobs` 加 `refunded_at`（租户的任务因平台自己的原因失败、它这期的计数退回去的时候；
-/// 只退一次，和写失败在同一个事务里；旧行为空）（`rig_jobs.sql`），`ai_cost_ledger` 加 `tenant_id`
+/// 只退一次，和写失败在同一个事务里；旧行为空）（`rig_jobs.sql`），`rig_api_tenants` 加
+/// `max_refunds_per_period`（租户自己的每期退回上限；空着用站点默认），`ai_cost_ledger` 加 `tenant_id`
 /// （这笔调用是替哪个形象 API 租户做的；它的主体记成管这个租户的站点账号，不再是 0；带部分索引
 /// `idx_ai_cost_tenant_time`，不进 `get_expected_indexes`）（`rig_api.sql`，旧库走同一份文件里的
 /// ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动。
