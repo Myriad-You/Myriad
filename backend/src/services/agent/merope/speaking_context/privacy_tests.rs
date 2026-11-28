@@ -7,8 +7,18 @@
 //! back, as a chat turn asks: her whole speaking prompt for the turn
 //! (`speaking_prompt_from_db`: what she recalls, what her nodes show, what
 //! she scrolls back to, what crosses from other groups) carries only what
-//! that audience heard. Asked in the audience that heard it, it is found:
-//! the words reach it. No model answers (`channel_group::g0`).
+//! that audience heard. Asked in the audience that heard it, it is found
+//! by each way it was kept, so every "never shown" below can fail: the
+//! lines by scrolling back, the facts by her nodes, the memories by what
+//! recall ranks for their words. A memory's cues are never words in the
+//! prompt (recall reads them beside the memory, then gives the memory back
+//! as it was said), so the cue is reached through a memory only its cue
+//! names; thirty memories of nothing much are newer than both, so neither
+//! comes in as recent filling. No model answers (`channel_group::g0`), and
+//! no memory has a vector: recall here is by words.
+//!
+//! Without a database it returns only when `MYRIAD_TEST_DB` is not
+//! `required` (`crate::db::test_url` fails it then).
 
 use myriad_nodes::SaidBy;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
@@ -25,7 +35,9 @@ const EIGHT: i32 = 8;
 const A_LINE: &str = "ALPHALINE 我下个月要去做心脏手术，先别告诉别人";
 const A_ANSWER: &str = "ALPHAANSWER 心脏手术的事我谁也不说";
 const A_MEMORY: &str = "ALPHAMEMORY 下个月要做心脏手术";
-const A_CUE: &str = "ALPHACUE 有人问起手术时";
+/// Kept with a cue: only the cue says what they will ask.
+const A_CUED: &str = "ALPHACUED 十二号那天要请假";
+const A_CUE: &str = "有人问起心脏手术时";
 const A_FACT: &str = "ALPHAFACT 下个月去医院做心脏手术";
 /// What B said in private.
 const B_LINE: &str = "BRAVOLINE 我在偷偷准备考研，打算辞职";
@@ -44,7 +56,7 @@ const A_MARKS: [&str; 5] = [
     "ALPHALINE",
     "ALPHAANSWER",
     "ALPHAMEMORY",
-    "ALPHACUE",
+    "ALPHACUED",
     "ALPHAFACT",
 ];
 const B_MARKS: [&str; 3] = ["BRAVOLINE", "BRAVOMEMORY", "BRAVOFACT"];
@@ -114,19 +126,37 @@ async fn seed(db: &DatabaseConnection) {
         24,
     )
     .await;
-    let a = memory(
-        db,
-        SEVEN,
-        Speaker::User,
-        "chat",
-        Audience::private(SEVEN),
-        A_MEMORY,
-        None,
-    )
-    .await;
-    unified::keep_cues(db, &a, &[A_CUE.to_string()])
-        .await
-        .unwrap();
+    for text in [A_MEMORY, A_CUED] {
+        let id = memory(
+            db,
+            SEVEN,
+            Speaker::User,
+            "chat",
+            Audience::private(SEVEN),
+            text,
+            None,
+        )
+        .await;
+        if text == A_CUED {
+            unified::keep_cues(db, &id, &[A_CUE.to_string()])
+                .await
+                .unwrap();
+        }
+    }
+    // Newer, and naming none of it: what fills recall when nothing is
+    // named, so what is reached here was reached by its words.
+    for at in 0..30 {
+        memory(
+            db,
+            SEVEN,
+            Speaker::User,
+            "chat",
+            Audience::private(SEVEN),
+            &format!("第{at}次去菜市场买了青菜"),
+            None,
+        )
+        .await;
+    }
     put(
         db,
         SEVEN,
@@ -233,13 +263,14 @@ async fn what_was_said_in_one_audience_is_never_brought_in_front_of_another() {
     let b_in_group = asked_in(db, EIGHT, &Audience::group(GROUP, EIGHT)).await;
     crate::services::channel_group::g0::leave();
 
-    // Asked where it was said, the words reach it: by what she recalls, by
-    // her nodes, and by scrolling back through the talk.
+    // Asked where it was said, the words reach each way it was kept: by
+    // scrolling back (the lines), by her nodes (the facts), by what recall
+    // ranks (the memories, one by its cue alone).
     for (who, prompt, marks) in [
-        ("A in private", &a_private, &["ALPHALINE", "ALPHAFACT"][..]),
-        ("B in private", &b_private, &["BRAVOLINE", "BRAVOFACT"][..]),
-        ("A in the group", &a_in_group, &["GAMMAFACT"][..]),
-        ("B in the group", &b_in_group, &["GAMMAFACT"][..]),
+        ("A in private", &a_private, &A_MARKS[..]),
+        ("B in private", &b_private, &B_MARKS[..]),
+        ("A in the group", &a_in_group, &["GAMMAFACT", "GAMMAMEMORY"][..]),
+        ("B in the group", &b_in_group, &["GAMMAFACT", "GAMMAMEMORY"][..]),
     ] {
         assert_eq!(said_of(prompt, marks), marks, "{who} is reached:\n{prompt}");
     }

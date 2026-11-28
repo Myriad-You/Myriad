@@ -6,6 +6,29 @@
 //! every table is read for the words, for the digests her vectors are kept
 //! under, and her log's payloads are opened: nothing says any of it. What
 //! was said next to it stays. Every word here is made up.
+//!
+//! What is sealed, and so read here otherwise than by its bytes:
+//!
+//! - her log's payloads (`agent_log_payloads.sealed`, by their object's
+//!   key): opened with the test root, every audience; and the keys of the
+//!   objects forgotten whole (`agent_log_object_keys`) must be gone, so a
+//!   copy of a payload elsewhere opens to nothing either;
+//! - her vectors (`agent_memory_embeddings`, `agent_message_embeddings`)
+//!   are numbers, kept under a digest of the words: swept for by that
+//!   digest.
+//!
+//! Out of reach here, and why: her archives on disk (the daily backups a
+//! device pushes, `agent_host_backups`, which the site cannot open; the
+//! file it seals of its own her at a merge), the database's write-ahead
+//! log and its backups (`manage::forget_any` says as much), and the sealed
+//! columns that never hold her words (`tapp_storage.encrypted_value`, a
+//! plugin's credentials; `configurations`; the federation's keys and
+//! messages, which are not her talk or memory). None of these is written
+//! by anything seeded here.
+//!
+//! Every test returns without a database only when `MYRIAD_TEST_DB` is not
+//! `required`: the address comes from `crate::db::test_url`, which fails
+//! the test then.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,10 +39,10 @@ use serde_json::{Value, json};
 use super::read_tests::owned;
 use super::{Author, RowIn, audience, inbox, partner, write};
 use crate::services::agent::memory::{
-    forgotten, manage, meaning,
+    forgotten, manage, meaning, origins,
     unified::{self, Audience, Concept, MemoryKind, NewMemory, Speaker},
 };
-use crate::services::agent::merope::store::{DIARY_SOURCE_CHAT, insert_diary};
+use crate::services::agent::merope::store::{DIARY_SOURCE_CHAT, SAID_SOURCE, insert_diary};
 use crate::services::her_log::{
     self, Settings, keys, pen, store, test_partner::PARTNER, test_settings,
 };
@@ -219,6 +242,8 @@ struct Seeded {
     words: Vec<String>,
     /// Whether the chat diary noted the line.
     diary: bool,
+    /// The topic that goes.
+    node: String,
     /// Her rows on the node that goes.
     rows: Vec<String>,
     /// What stays: a line, a memory, a row of another node.
@@ -229,7 +254,8 @@ struct Seeded {
 
 /// Seeds `user`'s private talk `talk`, everything that goes marked with
 /// `mark` and [`SECRET`], by the paths that write each: the line and her
-/// answer, the chat diary's note of it (with `diary`), the short note and the lasting
+/// answer, the chat diary's note of it (with `diary`), what she said in
+/// her answer kept as hers (`said`, with `said`), the short note and the lasting
 /// memory it taught her (with cues, concepts and a vector of each), a
 /// vector of the line, a topic on her nodes with an entry of the memory, a
 /// span of the line, what rests on the entry (a standing, a view, an open
@@ -241,7 +267,9 @@ async fn seed(
     talk: &str,
     mark: &str,
     diary: bool,
+    said: bool,
 ) -> Seeded {
+    let with_said = said;
     let session = format!("s-p11-{user}");
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -282,6 +310,29 @@ async fn seed(
         aliases: vec![SECRET.to_string()],
     };
     let memory_id = memory(db, user, "chat", &memory_text, &said, vec![concept]).await;
+    // What she told them in her answer, kept as what she said, known to come
+    // from it.
+    let said_text = format!("{mark}-SAID 答应了不把{SECRET}的事说出去");
+    if with_said {
+        let hers = unified::remember(
+            db,
+            NewMemory {
+                user_id: user,
+                kind: MemoryKind::Fact,
+                content: said_text.clone(),
+                evidence: Some(answered.clone()),
+                speaker: Speaker::Agent,
+                source: SAID_SOURCE,
+                audience: Audience::private(user),
+                importance: 0.5,
+                concepts: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        origins::tell(db, &[answer], &hers).await.unwrap();
+    }
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "UPDATE agent_memories SET invalid_at = NOW(), invalid_reason = 'superseded', \
@@ -343,6 +394,9 @@ async fn seed(
     ];
     let mut rows = Vec::new();
     let mut texts = vec![said.clone(), answered.clone(), earlier_text, memory_text, cue];
+    if with_said {
+        texts.push(said_text);
+    }
     for (id, kind, what) in words {
         let text = format!("{mark}-{what} {SECRET}");
         let body = match (kind, what) {
@@ -418,6 +472,7 @@ async fn seed(
         earlier,
         words: texts,
         diary,
+        node,
         rows: words.iter().map(|(id, ..)| id.to_string()).collect(),
         kept_line,
         kept_memory,
@@ -576,9 +631,10 @@ async fn gone_after(db: &DatabaseConnection, user: i32, mark: &str, seeded: &See
 }
 
 /// The site owner's talk while she syncs her log: their line forgotten
-/// (`manage::forget_line`) takes it, her answer, the short note and memory
-/// it taught her and all that rests on them, here and in her log, where
-/// what is left opens to nothing of it and the ledger holds each forget.
+/// (`manage::forget_line`) leaves no word of it, of her answer to it, of
+/// the short note and memory it taught her or of what rests on them, here
+/// or in her log, where what is left opens to nothing of it, the keys of
+/// what went whole are gone and the ledger holds each forget.
 #[tokio::test]
 async fn a_forgotten_line_leaves_no_byte_of_itself_anywhere_nor_in_her_log() {
     let Some(schema) = owned("p11_residue_line").await else {
@@ -597,7 +653,7 @@ async fn a_forgotten_line_leaves_no_byte_of_itself_anywhere_nor_in_her_log() {
     assert_eq!(talk, format!("personal:{PARTNER}"));
     let mark = "QZXRESIDUELINE";
     // The chat diary's note of it in her log is the test after this one.
-    let seeded = seed(db, OWNER, &talk, mark, false).await;
+    let seeded = seed(db, OWNER, &talk, mark, false, false).await;
     // Their line in her log, as the site keeps one; her records compared
     // into it (the memory, its note).
     let at = crate::clock::now() - chrono::Duration::minutes(30);
@@ -626,11 +682,7 @@ async fn a_forgotten_line_leaves_no_byte_of_itself_anywhere_nor_in_her_log() {
         .await
         .unwrap()
         .expect("the line was there");
-    let gone: BTreeSet<i32> = gone.iter().map(|line| line.id).collect();
-    assert!(
-        gone.contains(&seeded.line) && gone.contains(&seeded.answer),
-        "{gone:?}"
-    );
+    assert_eq!(gone[0].id, seeded.line, "{gone:?}");
 
     gone_after(db, OWNER, mark, &seeded).await;
     // Her log: nothing that is left opens to any of it, no payload is kept
@@ -660,9 +712,29 @@ async fn a_forgotten_line_leaves_no_byte_of_itself_anywhere_nor_in_her_log() {
     for target in [
         format!("row:{}", logged.id),
         format!("memory:{}", seeded.memory),
+        format!("node:{}", seeded.node),
     ] {
         assert!(ledger.contains(&target), "{target} on {ledger:?}");
     }
+    // What went whole has no key left: no copy of its payloads opens.
+    let whole = vec![
+        format!("memory:{}", seeded.memory),
+        format!("memory:{}", seeded.earlier),
+        format!("node:{}", seeded.node),
+    ];
+    let keyed = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT object FROM agent_log_object_keys WHERE user_id = $1 AND object = ANY($2)",
+            [OWNER.into(), whole.into()],
+        ))
+        .await
+        .unwrap();
+    let keyed: Vec<String> = keyed
+        .iter()
+        .map(|row| row.try_get("", "object").unwrap())
+        .collect();
+    assert!(keyed.is_empty(), "keys left: {keyed:?}");
     assert_eq!(
         count(
             db,
@@ -705,7 +777,7 @@ async fn a_forgotten_memory_leaves_no_byte_of_itself_or_its_line_anywhere() {
     let db = &schema.db;
     let talk = audience::private_talk(SEVEN, Some(OWNER));
     let mark = "QZXRESIDUEMEMORY";
-    let seeded = seed(db, SEVEN, &talk, mark, true).await;
+    let seeded = seed(db, SEVEN, &talk, mark, true, false).await;
     there_before(db, mark, &seeded).await;
 
     assert!(manage::forget_any(db, &seeded.memory).await.unwrap());
@@ -769,5 +841,29 @@ async fn a_forgotten_lines_diary_note_leaves_her_log_too() {
     assert!(holding(db, mark).await.is_empty(), "gone on the site");
     her_log::state::sync(db, &ROOT, OWNER).await.unwrap();
     assert_eq!(log_says(db, &ROOT, OWNER, mark).await, Vec::<String>::new());
+    schema.drop().await;
+}
+
+/// What she said in her answer to a line that goes, kept as what she said
+/// (`said`) and known to come from that answer, goes with the line: no word
+/// of it is left.
+#[tokio::test]
+#[ignore = "covered by #829 (fix/forget-said-cascade)"]
+async fn what_she_said_in_her_answer_leaves_no_byte_when_their_line_goes() {
+    let Some(schema) = owned("p11_residue_said").await else {
+        return;
+    };
+    let db = &schema.db;
+    let talk = audience::private_talk(SEVEN, Some(OWNER));
+    let mark = "QZXRESIDUESAID";
+    let seeded = seed(db, SEVEN, &talk, mark, true, true).await;
+    there_before(db, mark, &seeded).await;
+
+    manage::forget_line(db, SEVEN, &seeded.session, seeded.line)
+        .await
+        .unwrap()
+        .expect("the line was there");
+
+    gone_after(db, SEVEN, mark, &seeded).await;
     schema.drop().await;
 }

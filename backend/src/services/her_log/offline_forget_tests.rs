@@ -11,6 +11,9 @@
 //! offline; then syncs as ever. Nothing comes back on the site (not a line,
 //! a memory, a node's words, nor a payload that opens to any of it), and
 //! the Mac is left holding stubs only, folding to the server's bytes.
+//!
+//! Without a database it returns only when `MYRIAD_TEST_DB` is not
+//! `required` (`crate::db::test_url` fails it then).
 
 use super::*;
 use crate::services::agent::memory::manage;
