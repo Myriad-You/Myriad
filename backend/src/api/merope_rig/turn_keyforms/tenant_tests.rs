@@ -298,6 +298,34 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
         (part.status, part.bytes.as_slice()),
         (StatusCode::PARTIAL_CONTENT, &b"8BPS"[..])
     );
+    // A range past its end is refused with a code, and nothing asks it into a 304.
+    let past = call(
+        &app,
+        Method::GET,
+        &format!("/rig-api/v1/jobs/{id}/result/psd"),
+        &key,
+        &[("range", "bytes=100000-200000")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        (past.status, past.body["code"].clone()),
+        (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            json!("rig_api_result_range_invalid")
+        )
+    );
+    assert!(!past.headers.contains_key(header::CONTENT_DISPOSITION));
+    let again = call(
+        &app,
+        Method::GET,
+        &format!("/rig-api/v1/jobs/{id}/result/psd"),
+        &key,
+        &[("if-modified-since", "Sat, 01 Jan 2050 00:00:00 GMT")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK);
     let keys = get(&app, &format!("/rig-api/v1/jobs/{id}/result/keys"), &key).await;
     assert_eq!(keys.status, StatusCode::OK);
     // A plain split has no keys to give: its keys are `null`, in the
@@ -996,6 +1024,105 @@ async fn every_refusal_of_the_job_routes_carries_a_code() {
     let large = json!({ "picture": "a".repeat(8 * 1024), "make": "plain" });
     let refused = post_json(&app, "/rig-api/v1/jobs", &key, None, large).await;
     assert_eq!(refused.body["code"], json!("rig_api_job_invalid"));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenant_runs_more_jobs_on_distinct_pictures_than_it_may_keep_pictures() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_many_pictures").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    // The site's defaults: 20 pictures kept.
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    for round in 0..25 {
+        let whole = portrait();
+        let supplied = supply(&app, &key, whole.clone()).await;
+        assert_eq!(
+            supplied.status,
+            StatusCode::CREATED,
+            "round {round}: {}",
+            supplied.body
+        );
+        let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
+        front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS many").await;
+        let asked = json!({ "picture": picture, "make": "plain" });
+        let created = post_json(&app, "/rig-api/v1/jobs", &key, None, asked).await;
+        assert_eq!(
+            created.status,
+            StatusCode::ACCEPTED,
+            "round {round}: {}",
+            created.body
+        );
+        let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+        let ended = until_ended(&app, &id, &key).await;
+        assert_eq!(
+            ended["status"],
+            json!("succeeded"),
+            "round {round}: {ended}"
+        );
+    }
+    let kept = pictures_of(&tenant_id).len();
+    assert!(kept <= 20, "{kept} pictures kept");
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+/// A body that sends a byte every `every`, and never ends.
+fn trickling(every: Duration) -> Body {
+    let stream = futures::stream::unfold((), move |()| async move {
+        tokio::time::sleep(every).await;
+        Some((
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x")),
+            (),
+        ))
+    });
+    Body::from_stream(stream)
+}
+
+#[tokio::test]
+async fn a_picture_that_comes_too_slowly_is_answered_408_and_gives_its_turn_back() {
+    let Some(schema) = schema("rig_api_jobs_slow_upload").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let app = app(&db);
+    let _turns = UPLOAD_TURNS.write().await;
+    *super::TEST_READ_DEADLINES.lock().unwrap() =
+        Some((Duration::from_millis(1500), Duration::from_millis(400)));
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let post = |body: Body| {
+        call(
+            &app,
+            Method::POST,
+            "/rig-api/v1/pictures",
+            &key,
+            &[("content-type", "image/png")],
+            body,
+        )
+    };
+    // A trickle that never ends: stopped at the read's whole deadline.
+    let trickled = post(trickling(Duration::from_millis(100))).await;
+    // A body that goes quiet: stopped at the pause allowed.
+    let (_sender, stalled) = slow_body();
+    let quiet = post(stalled).await;
+    *super::TEST_READ_DEADLINES.lock().unwrap() = None;
+    for answer in [&trickled, &quiet] {
+        assert_eq!(
+            (answer.status, answer.body["code"].clone()),
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                json!("rig_api_picture_timed_out")
+            )
+        );
+    }
+    // Their turns are free again: the tenant's next picture is taken.
+    let next = supply_now(&app, &key, portrait()).await;
+    assert_eq!(next.status, StatusCode::CREATED, "{}", next.body);
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
     schema.drop().await;
 }

@@ -340,10 +340,14 @@ async fn claim_once(
 ) -> Result<Claimed, ClaimError> {
     let txn = db.begin().await?;
     lock_claims(&txn).await?;
-    if let Some(path) = &job.requires
-        && !tokio::fs::try_exists(path).await.unwrap_or(false)
-    {
-        return Err(ClaimError::InputGone);
+    // Under the owner's pictures lock (after the claim lock, before any
+    // tenant row: no prune takes the claim lock), held to the commit: a
+    // prune deciding meanwhile waits, and then finds the job naming it.
+    if let Some(path) = &job.requires {
+        lock_pictures(&txn, &job.owner).await?;
+        if !tokio::fs::try_exists(path).await.unwrap_or(false) {
+            return Err(ClaimError::InputGone);
+        }
     }
     fail_interrupted(&txn).await?;
     tidy(&txn).await?;
@@ -442,13 +446,29 @@ async fn claim_once(
     Ok(Claimed::New(job.id.clone()))
 }
 
-/// A transaction holding the claim lock: what must not run between a
-/// claim's checks and its insert (removing the files jobs run from) runs in
-/// it, and lets the lock go when it commits or is dropped.
-pub async fn claims_held(db: &DatabaseConnection) -> Result<sea_orm::DatabaseTransaction, DbErr> {
+/// A transaction holding `owner`'s pictures lock: what removes or counts
+/// the files its jobs run from runs in it, and a claim of a job that runs
+/// from one checks the file under the same lock (`NewJob::requires`). Lock
+/// order: a claim takes the claim lock, then this one, then a tenant's row;
+/// what takes this one takes neither of the others. Let go when the
+/// transaction commits or is dropped.
+pub async fn pictures_held(
+    db: &DatabaseConnection,
+    owner: &Owner,
+) -> Result<sea_orm::DatabaseTransaction, DbErr> {
     let txn = db.begin().await?;
-    lock_claims(&txn).await?;
+    lock_pictures(&txn, owner).await?;
     Ok(txn)
+}
+
+async fn lock_pictures(db: &impl ConnectionTrait, owner: &Owner) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [format!("rig_jobs:pictures:{}", owner.scope()).into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 /// Claims wait on one another: one lock for every claim and retake.

@@ -64,7 +64,7 @@ Base URL:
 | 开任务 | `POST /rig-api/v1/jobs` | `{"picture": "<id>", "make": "plain" \| "bust"}`，别的字段一律拒；可带 `Idempotency-Key`。新开的 202，同一把键、同样的请求再来一次 200 回同一个任务；都是 `{"job": …}` |
 | 任务状态 | `GET /rig-api/v1/jobs/{id}` | `{"job": …}`，见下 |
 | 取消 | `POST /rig-api/v1/jobs/{id}/cancel` | 200 `{"job": …}`；还在跑的任务 `cancelRequested` 变成 true，停在手上这一步之后变成 `cancelled`；已经结束的照旧答它的状态 |
-| 取结果 | `GET /rig-api/v1/jobs/{id}/result/psd`、`…/result/keys` | 只有 `succeeded` 的任务有：`psd` 是烘焙好的分层 PSD（`image/vnd.adobe.photoshop`，从存档文件直接流出，支持 `Range`），`keys` 是转身关键形 JSON（`application/json`），格式见下。`Content-Disposition: attachment`，`Cache-Control: no-store` |
+| 取结果 | `GET /rig-api/v1/jobs/{id}/result/psd`、`…/result/keys` | 只有 `succeeded` 的任务有：`psd` 是烘焙好的分层 PSD（`image/vnd.adobe.photoshop`，从存档文件直接流出，支持 `Range`；超出范围答 416 `rig_api_result_range_invalid`；不做条件请求，不会答 304），`keys` 是转身关键形 JSON（`application/json`），格式见下。`Content-Disposition: attachment`，`Cache-Control: no-store` |
 | 最近的任务 | `GET /rig-api/v1/jobs?limit=` | `{"jobs": […]}`，最新的在前，默认 20 个，最多 100 |
 
 任务（`job`）：`id`、`picture`、`make`、`status`（`queued` / `running` / `succeeded` / `failed` / `cancelled`）、`stage`（`generating` / `decomposing` / `fitting` / `done` / `failed`）、`progress`（`{"done","total"}`）、`cancelRequested`、`createdAt` / `startedAt` / `endedAt`、`error`（失败时 `{"code","message"}`，否则 null；`code` 只有下面几种，`message` 是固定的话，服务商和平台自己的原话不会给租户，记在服务端日志里、带任务 id：`rig_api_job_interrupted`（跑它的进程没了）、`rig_api_job_picture_unusable`（这张图做不成形象）、`rig_api_job_timed_out`（超过时限被停）、`rig_api_job_cancelled`、`rig_api_job_failed`（平台这边别的原因））、`result`（成功且结果还在时 `{"psd","keys"}` 两个路径，否则 null）。
@@ -72,7 +72,8 @@ Base URL:
 限制：
 - 图不超过 10 MiB（`Content-Length` 超了不读就拒，没说长度的读到超了就停），每边 512–8192 像素、总像素不超过 16,777,216，必须能完整解码；不裁边。一个进程同时最多读、验 4 张，一个租户最多占其中 2 个；没轮到的在读请求体之前就答 503 `rig_api_pictures_busy`（带 `Retry-After`）。
 - 一个租户留着的图有上限：张数（`picturesKept`，站点默认 20）和合起来的 MiB（`pictureMegabytesKept`，默认 100），和别的配额一样存在租户上、空着用站点默认（`PUT …/limits`、`PUT /api/admin/rig-api/defaults`）。再交一张新的会超就答 429 `rig_api_pictures_full`（`details` 里是现在留着多少、允许多少）；交一张已经留着的图不占新位子。
-- 没有任务用到、最近一次交来已过一小时的图会删掉：每次交新图时先清一遍，另外后台每十分钟清一遍所有租户的，不用等开任务。再交一次同一张图，它的一小时从这次算起。清理和开任务在同一把锁下：开任务时会在这把锁下确认图还在，所以不会删掉一个任务正要用或正在用的图（被先删掉的，开任务答 404 `rig_api_picture_missing`）。写到一半留下的文件过十分钟也删掉。
+- 只有排队或在跑的任务留住它们的图（刚结束两分钟内的也不按时间删）。结束了的任务用过的图和没任务用的图一样，最近一次交来过一小时就删；交新图时要腾地方，先删结束了的任务用过的图（交得最早的先删），所以上限只限同时留着的张数，不限一个租户总共能用多少张。每次交新图时先清一遍，另外后台每十分钟清一遍所有租户的，不用等开任务。再交一次同一张图，它的一小时从这次算起。清理和开任务对同一个租户的图用同一把锁（按租户分，不和别的租户、也不和站点的任务排队）：开任务时会在这把锁下确认图还在，所以不会删掉一个任务正要用或正在用的图（被先删掉的，开任务答 404 `rig_api_picture_missing`）。写到一半留下的文件过十分钟也删掉。
+- 图的请求体要在 60 秒内传完，中间停顿不超过 15 秒，否则答 408 `rig_api_picture_timed_out`，占的位子马上让出来。
 - 开任务时，配额（同时几个、每期几个）和租户合起来的位子（`tenantsJobsAtOnce`）在同一个数据库事务里查：先查键、并入和位子，最后才记数、插任务；任何一步被拒都不记数。`tenantsJobsAtOnce` 默认是 0，站长打开之前一个任务也开不了：答 503 `rig_api_jobs_not_offered`，不带 `Retry-After`（等也没用）。
 - `Idempotency-Key` 1–255 个字符，24 小时内有效。同一把键换了请求答 422。
 - 任务结束后保留 90 天，同一张图最多留最近 2 个结果。
@@ -85,7 +86,7 @@ Base URL:
 
 结果：现在给的是 PSD 和关键形 JSON。关键形是 `{"format": "myriad-turn-keyforms", "version": 1, "keys": …}`：`plain` 的 `keys` 是 `null`，`bust` 的是 `@myriad-you/figure-player/contract` 的 `DocumentTurnKeyforms`（`{canvas: [宽, 高], keyforms: {<family>: {plus, minus, up?, down?}}, …}`，格子在 PSD 的像素里）；形状一改就升 `version`，客户端读之前先认 `format` 和 `version`。这不是 `@myriad-you/figure-player` 能直接载入的包：从 PSD 到包的导入（`figure/src/rig/psdImporter.ts`）目前只在浏览器里跑，后端还没有。
 
-错误码：400 `rig_api_picture_invalid` / `rig_api_job_invalid` / `rig_api_idempotency_key_invalid` / `rig_api_query_invalid`（`limit` 不是 1–100 的整数），405 `rig_api_method_not_allowed`，404 `rig_api_picture_missing`（这个租户没有这张图）/ `rig_api_job_missing`（没有这个任务，或不是这个租户的）/ `rig_api_result_part_missing` / `rig_api_result_missing`（结果已经不在了），409 `rig_api_job_not_done`（带 `details.status`）/ `rig_api_job_other_running` / `rig_api_job_cancelling`（都带 `details.jobId`），413 `rig_api_picture_too_large`，422 `rig_api_idempotency_key_reused`，429 `rig_api_concurrency_limited` / `rig_api_job_quota_exhausted` / `rig_api_jobs_busy`（租户的位子都占满了，带 `Retry-After`）/ `rig_api_pictures_full`，500 `rig_api_internal`，503 `rig_api_jobs_unavailable`（站点没配好生图或拆层服务，或进程正在停）/ `rig_api_jobs_not_offered` / `rig_api_pictures_busy`。
+错误码：400 `rig_api_picture_invalid` / `rig_api_job_invalid` / `rig_api_idempotency_key_invalid` / `rig_api_query_invalid`（`limit` 不是 1–100 的整数），405 `rig_api_method_not_allowed`，404 `rig_api_picture_missing`（这个租户没有这张图）/ `rig_api_job_missing`（没有这个任务，或不是这个租户的）/ `rig_api_result_part_missing` / `rig_api_result_missing`（结果已经不在了），409 `rig_api_job_not_done`（带 `details.status`）/ `rig_api_job_other_running` / `rig_api_job_cancelling`（都带 `details.jobId`），408 `rig_api_picture_timed_out`，413 `rig_api_picture_too_large`，416 `rig_api_result_range_invalid`，422 `rig_api_idempotency_key_reused`，429 `rig_api_concurrency_limited` / `rig_api_job_quota_exhausted` / `rig_api_jobs_busy`（租户的位子都占满了，带 `Retry-After`）/ `rig_api_pictures_full`，500 `rig_api_internal`，503 `rig_api_jobs_unavailable`（站点没配好生图或拆层服务，或进程正在停）/ `rig_api_jobs_not_offered` / `rig_api_pictures_busy`。
 
 ## Tapp / Agent / Phantasi
 

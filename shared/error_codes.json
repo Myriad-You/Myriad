@@ -26,6 +26,8 @@
   "labels": {
     "Job cancelling": "rig_api_job_cancelling",
     "Pictures full": "rig_api_pictures_full",
+    "Picture too slow": "rig_api_picture_timed_out",
+    "Range not satisfiable": "rig_api_result_range_invalid",
     "Job not done": "rig_api_job_not_done",
     "Job running": "rig_api_job_other_running",
     "The task reached its token budget": "agent_work_budget",
@@ -1861,6 +1863,8 @@
     "rig_api_job_picture_unusable",
     "rig_api_job_timed_out",
     "rig_api_job_cancelled",
-    "rig_api_job_failed"
+    "rig_api_job_failed",
+    "rig_api_picture_timed_out",
+    "rig_api_result_range_invalid"
   ]
 }

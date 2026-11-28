@@ -82,6 +82,64 @@ impl Drop for UploadTurn {
     }
 }
 
+/// How long a picture's whole body may take to come, and the longest it may
+/// go without sending anything: past either, the read stops, its turn is
+/// given back, and it is answered 408.
+const READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+const READ_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(test)]
+pub(super) static TEST_READ_DEADLINES: Mutex<Option<(std::time::Duration, std::time::Duration)>> =
+    Mutex::new(None);
+
+fn read_deadlines() -> (std::time::Duration, std::time::Duration) {
+    #[cfg(test)]
+    if let Some(deadlines) = *TEST_READ_DEADLINES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        return deadlines;
+    }
+    (READ_WITHIN, READ_IDLE)
+}
+
+/// Why a picture's body was not read whole.
+enum Unread {
+    TooLarge,
+    TimedOut,
+    Broken,
+}
+
+/// A picture's body, read within `PICTURE_MAX_BYTES` and the read's
+/// deadlines (`read_deadlines`), into one buffer.
+async fn read_picture(body: Body, said: Option<u64>) -> Result<axum::body::Bytes, Unread> {
+    use http_body_util::BodyExt;
+    let (within, idle) = read_deadlines();
+    let until = tokio::time::Instant::now() + within;
+    let mut body = body;
+    let mut read = Vec::with_capacity(
+        said.and_then(|length| usize::try_from(length).ok())
+            .unwrap_or(0)
+            .min(PICTURE_MAX_BYTES),
+    );
+    loop {
+        let wait = idle.min(until.saturating_duration_since(tokio::time::Instant::now()));
+        match tokio::time::timeout(wait, body.frame()).await {
+            Err(_) => return Err(Unread::TimedOut),
+            Ok(None) => return Ok(axum::body::Bytes::from(read)),
+            Ok(Some(Err(_))) => return Err(Unread::Broken),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    if read.len() + data.len() > PICTURE_MAX_BYTES {
+                        return Err(Unread::TooLarge);
+                    }
+                    read.extend_from_slice(&data);
+                }
+            }
+        }
+    }
+}
+
 /// The largest JSON body a job route takes.
 pub const JSON_MAX_BYTES: usize = 4 * 1024;
 
@@ -170,14 +228,22 @@ pub async fn supply(
     if said.is_some_and(|length| length > PICTURE_MAX_BYTES as u64) {
         return too_large();
     }
-    let bytes = match axum::body::to_bytes(request.into_body(), PICTURE_MAX_BYTES).await {
+    let bytes = match read_picture(request.into_body(), said).await {
         Ok(bytes) => bytes,
-        Err(error) => {
-            let over = std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
-            if over {
-                return too_large();
-            }
+        Err(Unread::TooLarge) => return too_large(),
+        Err(Unread::TimedOut) => {
+            return refused(
+                StatusCode::REQUEST_TIMEOUT,
+                "Picture too slow",
+                "rig_api_picture_timed_out",
+                format!(
+                    "A picture's body is sent within {} seconds, with no pause over {} seconds.",
+                    read_deadlines().0.as_secs(),
+                    read_deadlines().1.as_secs()
+                ),
+            );
+        }
+        Err(Unread::Broken) => {
             return refused(
                 StatusCode::BAD_REQUEST,
                 "Invalid picture",
@@ -537,7 +603,7 @@ pub async fn get_result(
     crate::extract::Db(db): crate::extract::Db,
     caller: ApiTenant,
     Path((id, part)): Path<(String, String)>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let content_type = match part.as_str() {
         "psd" => "image/vnd.adobe.photoshop",
@@ -584,13 +650,41 @@ pub async fn get_result(
         if tokio::fs::metadata(&psd).await.is_err() {
             return gone();
         }
-        // Streamed from the file, with ranges and conditional requests answered.
-        match tower_http::services::ServeFile::new(&psd)
+        // Streamed from the file, with ranges answered. Never a 304: a result is
+        // not cached (`no-store`), so what would ask for one is not passed on.
+        for asked in [
+            header::IF_MODIFIED_SINCE,
+            header::IF_NONE_MATCH,
+            header::IF_RANGE,
+            header::IF_MATCH,
+            header::IF_UNMODIFIED_SINCE,
+        ] {
+            request.headers_mut().remove(asked);
+        }
+        let served = match tower_http::services::ServeFile::new(&psd)
             .oneshot(request)
             .await
         {
             Ok(response) => response.map(Body::new),
             Err(error) => return internal("could not answer a result", error),
+        };
+        match served.status() {
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT => served,
+            StatusCode::RANGE_NOT_SATISFIABLE => {
+                let mut response = refused(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "Range not satisfiable",
+                    "rig_api_result_range_invalid",
+                    "The range asked for is not within the result.",
+                );
+                if let Some(range) = served.headers().get(header::CONTENT_RANGE) {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_RANGE, range.clone());
+                }
+                return response;
+            }
+            status => return internal("could not answer a result", status),
         }
     } else {
         let Ok(keys) = tokio::fs::read(&keys).await else {

@@ -2,9 +2,13 @@
 //! （`input::store_supplied`），总张数和总字节数有上限（`PictureLimits`，租户的配额），没有任务
 //! 点名、最近一次交来已过 `UNNAMED_KEPT` 的图删掉，写到一半留下的 `.partial` 也删掉。
 //!
-//! 哪些图被点名、删哪些，都在领任务的锁（`rig_jobs::claims_held`）下决定和删除：领任务时在同一把锁下
-//! 先确认它要用的图还在（`Claim::requires`），所以一次清理要么在领任务之前（图删了，领任务被拒，
-//! `ClaimError::InputGone`），要么在它之后（图已被点名，不删）——不会删掉一个任务正要用或正在用的图。
+//! 只有排队或在跑的任务（和刚结束不久的）留住它们的图；结束了的任务用过的图和没任务用的图一样，最近
+//! 一次交来过一小时就删，要腾地方时先删它们（交得最早的先删）。
+//!
+//! 哪些图被点名、删哪些，都在这个属主的图锁（`rig_jobs::pictures_held`）下决定和删除：领任务时在领任务
+//! 的锁之后、同一把图锁下先确认它要用的图还在（`Claim::requires`），所以一次清理要么在领任务之前（图删了，
+//! 领任务被拒，`ClaimError::InputGone`），要么在它之后（图已被点名，不删）——不会删掉一个任务正要用或正在
+//! 用的图。图锁只按属主分，交图和清理不和别的属主、也不和站点的领任务排队。
 
 use std::time::{Duration, SystemTime};
 
@@ -68,7 +72,9 @@ pub(super) async fn supply_within(
     })?;
     let internal = |error: &dyn std::fmt::Display| SupplyError::Internal(error.to_string());
     let storage = owner.storage();
-    let txn = rig_jobs::claims_held(db).await.map_err(|e| internal(&e))?;
+    let txn = rig_jobs::pictures_held(db, owner)
+        .await
+        .map_err(|e| internal(&e))?;
     let already = supplied_path(
         &storage,
         &super::input::sha256_hex(&reference.bytes),
@@ -77,9 +83,11 @@ pub(super) async fn supply_within(
     .is_some_and(|path| path.exists());
     // One kept already is kept again, its age from now: it takes no more room.
     if !already {
-        let kept = prune_in(&txn, owner).await.map_err(|e| internal(&e))?;
-        let size = reference.bytes.len() as u64;
-        if kept.count + 1 > limits.count || kept.bytes + size > limits.bytes {
+        let need = (reference.bytes.len() as u64, limits);
+        let (kept, fits) = prune_in(&txn, owner, Some(need))
+            .await
+            .map_err(|e| internal(&e))?;
+        if !fits {
             return Err(SupplyError::Full(kept));
         }
     }
@@ -90,67 +98,138 @@ pub(super) async fn supply_within(
     Ok(picture)
 }
 
-/// The supplied pictures the owner's jobs name, as their records keep them.
-async fn named(db: &impl ConnectionTrait, owner: &Owner) -> Result<Vec<String>, DbErr> {
+/// What the owner's jobs make of its supplied pictures.
+#[derive(Default)]
+struct Named {
+    /// Named by a job queued or running: kept whatever their age.
+    running: Vec<String>,
+    /// Named only by jobs that ended within `ENDED_GRACE`: not pruned for their
+    /// age, but taken when room is wanted.
+    recent: Vec<String>,
+    /// Named only by jobs that ended before: done with, they go as unnamed
+    /// ones do, and first when room is wanted.
+    done: Vec<String>,
+}
+
+/// The owner's supplied pictures its jobs name (`Named`), read by the
+/// owner's caller (`idx_rig_jobs_caller_created`).
+async fn named(db: &impl ConnectionTrait, owner: &Owner) -> Result<Named, DbErr> {
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT DISTINCT pipeline_input->'picture'->>'sha256' AS sha256 FROM rig_jobs \
-             WHERE owner_scope = $1 AND pipeline_input->'picture'->>'kind' = 'supplied'",
-            [owner.scope().into()],
+            "SELECT pipeline_input->'picture'->>'sha256' AS sha256, \
+                    bool_or(state IN ('queued', 'running')) AS running, \
+                    bool_or(ended_at > NOW() - $2::interval) AS recent \
+             FROM rig_jobs \
+             WHERE caller = $1 AND pipeline_input->'picture'->>'kind' = 'supplied' \
+             GROUP BY 1",
+            [
+                owner.caller().into(),
+                format!("{} seconds", ENDED_GRACE.as_secs()).into(),
+            ],
         ))
         .await?;
-    rows.iter()
-        .map(|row| row.try_get::<Option<String>>("", "sha256"))
-        .filter_map(Result::transpose)
-        .collect()
-}
-
-/// The owner's supplied pictures no job names that were last supplied more
-/// than `UNNAMED_KEPT` ago, and half-written files older than
-/// `PARTIAL_KEPT`, removed; what it keeps then. Run with the claim lock
-/// held in `db` (`rig_jobs::claims_held`).
-pub(super) async fn prune_in(db: &impl ConnectionTrait, owner: &Owner) -> Result<Kept, DbErr> {
-    let named = named(db, owner).await?;
-    let mut kept = Kept::default();
-    let Ok(mut entries) = tokio::fs::read_dir(supplied_root(&owner.storage())).await else {
-        return Ok(kept);
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = entry.metadata().await else {
+    let mut named = Named::default();
+    for row in rows {
+        let Some(sha256) = row.try_get::<Option<String>>("", "sha256")? else {
             continue;
         };
-        // A file's own time: when it was last supplied, or begun.
-        #[allow(clippy::disallowed_methods)]
-        let age = meta
-            .modified()
-            .ok()
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .unwrap_or_default();
-        let gone = if name.ends_with(PARTIAL) {
-            age > PARTIAL_KEPT
+        let flag = |name: &str| {
+            row.try_get::<Option<bool>>("", name)
+                .map(|on| on.unwrap_or(false))
+        };
+        if flag("running")? {
+            named.running.push(sha256);
+        } else if flag("recent")? {
+            named.recent.push(sha256);
         } else {
+            named.done.push(sha256);
+        }
+    }
+    Ok(named)
+}
+
+/// How long after its job ended a picture still counts as in use when it is
+/// pruned for its age (a job of it asked again just after): room wanted for
+/// a new one takes it at once.
+const ENDED_GRACE: Duration = Duration::from_secs(2 * 60);
+
+/// The owner's supplied pictures pruned, with the owner's pictures lock held
+/// in `db` (`rig_jobs::pictures_held`): half-written files older than
+/// `PARTIAL_KEPT`, and pictures no queued or running job names that were last
+/// supplied more than `UNNAMED_KEPT` ago. With `need` (a new picture's size
+/// and the owner's limits), pictures only ended jobs name go too, the ones
+/// supplied longest ago first, until it fits. What the owner keeps then, and
+/// whether the new one fits.
+pub(super) async fn prune_in(
+    db: &impl ConnectionTrait,
+    owner: &Owner,
+    need: Option<(u64, PictureLimits)>,
+) -> Result<(Kept, bool), DbErr> {
+    let named = named(db, owner).await?;
+    let has = |names: &[String], sha256: &str| names.iter().any(|name| name == sha256);
+    let mut kept = Kept::default();
+    // Pictures only ended jobs name, that may go for room: when supplied, size, file.
+    let mut spare: Vec<(SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(supplied_root(&owner.storage())).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            // A file's own time: when it was last supplied, or begun.
+            #[allow(clippy::disallowed_methods)]
+            let (modified, age) = {
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let age = SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or_default();
+                (modified, age)
+            };
+            if name.ends_with(PARTIAL) {
+                if age > PARTIAL_KEPT {
+                    let _ = tokio::fs::remove_file(entry.path()).await;
+                }
+                continue;
+            }
             let sha256 = name
                 .split_once('.')
                 .map_or(name.as_str(), |(sha256, _)| sha256);
-            !named.iter().any(|kept| kept == sha256) && age > UNNAMED_KEPT
-        };
-        if gone {
-            let _ = tokio::fs::remove_file(entry.path()).await;
-        } else if !name.ends_with(PARTIAL) {
+            let running = has(&named.running, sha256);
+            let recent = has(&named.recent, sha256);
+            if !running && !recent && age > UNNAMED_KEPT {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+                continue;
+            }
+            if recent || has(&named.done, sha256) {
+                spare.push((modified, meta.len(), entry.path()));
+            }
             kept.count += 1;
             kept.bytes += meta.len();
         }
     }
-    Ok(kept)
+    let Some((size, limits)) = need else {
+        return Ok((kept, true));
+    };
+    let fits = |kept: &Kept| kept.count < limits.count && kept.bytes + size <= limits.bytes;
+    spare.sort_by_key(|(modified, ..)| *modified);
+    for (_, bytes, path) in spare {
+        if fits(&kept) {
+            break;
+        }
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            kept.count -= 1;
+            kept.bytes -= bytes;
+        }
+    }
+    Ok((kept, fits(&kept)))
 }
 
-/// `prune_in` for `owner`, under a claim lock of its own.
+/// `prune_in` for `owner`, under its pictures lock.
 pub(super) async fn prune_supplied(db: &DatabaseConnection, owner: &Owner) {
     let pruned = async {
-        let txn = rig_jobs::claims_held(db).await?;
-        prune_in(&txn, owner).await?;
+        let txn = rig_jobs::pictures_held(db, owner).await?;
+        prune_in(&txn, owner, None).await?;
         txn.commit().await
     }
     .await;
