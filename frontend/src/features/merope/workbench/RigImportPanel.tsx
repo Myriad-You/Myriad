@@ -167,14 +167,46 @@ export function RigImportPanel({
   // A loading button shows only its spinner: the job's steps and time left are shown below it,
   // and once the split is back, the preflight's own steps (RigImportProgress).
   const preflighting = Object.keys(rig.steps).length > 0
+  const status = rig.decomposeStatus
+  // Offered while the job runs on the server; one already done or failed has nothing to stop.
+  const cancellable = operation === 'decompose' && status !== null && status.stage !== 'done' && status.stage !== 'failed'
+    && rig.splitNotice !== 'finishedFirst'
+  const notice = rig.splitNotice
   const decomposeProgress = (
     <>
-      {operation === 'decompose' && rig.decomposeStatus && progressPlan ? (
-        <EnhanceProgress plan={progressPlan} status={rig.decomposeStatus} />
+      {operation === 'decompose' && status && progressPlan ? (
+        <EnhanceProgress
+          plan={progressPlan}
+          status={status}
+          onCancel={cancellable ? () => void rig.cancelSplit() : undefined}
+          cancelling={notice === 'cancelling'}
+        />
       ) : operation === 'decompose' && !preflighting ? (
         <p className="merope-motion-rig__hint" role="status" aria-live="polite">
           {decomposeLabel}
         </p>
+      ) : null}
+      {notice === 'cancelFailed' ? (
+        <p className="merope-motion-rig__hint" role="alert">{labels.rigJobCancelFailed}</p>
+      ) : notice === 'finishedFirst' ? (
+        <p className="merope-motion-rig__hint" role="status">{labels.rigJobFinishedFirst}</p>
+      ) : notice === 'cancelled' ? (
+        <p className="merope-motion-rig__hint" role="status">{labels.rigJobCancelled}</p>
+      ) : notice === 'lost' ? (
+        <section className="merope-motion-rig__status" role="alert">
+          <strong>{labels.rigJobLostTitle}</strong>
+          <p className="merope-motion-rig__hint">{labels.rigJobLost}</p>
+          <span className="merope-turn-archives__actions">
+            <SettingsButton
+              type="button"
+              size="sm"
+              disabled={importing || (!seeThroughTokenConfigured && rig.retryNeedsSpace)}
+              onClick={() => void rig.retrySplit()}
+            >
+              {labels.rigJobRetry}
+            </SettingsButton>
+          </span>
+        </section>
       ) : null}
     </>
   )

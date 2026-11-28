@@ -2,14 +2,30 @@ import type { TranslationKeys } from '../../../i18n'
 import type { TurnKeyformsStatus } from '../turnKeyformsApi'
 import type { EnhancePlan, EnhanceStep, EnhanceStepKey } from './enhanceEstimate'
 import { useRef } from 'react'
+import { SettingsButton } from '../../../components/settings'
 import { useI18n } from '../../../contexts/I18nContext'
 import { estimateEnhance } from './enhanceEstimate'
 import { rigImportStatusLabel } from './rigImportCopy'
 
 type Labels = TranslationKeys['merope']
 
-/** Where an enhancement job stands: its steps, how long it has run and about how long is left. */
-export function EnhanceProgress({ plan, status }: { plan: EnhancePlan; status: TurnKeyformsStatus }) {
+/**
+ * Where an enhancement job stands: its steps, how long it has run and about
+ * how long is left; with `onCancel`, a way to stop it, confirmed first since
+ * what it has drawn so far is paid for.
+ */
+export function EnhanceProgress({
+  plan,
+  status,
+  onCancel,
+  cancelling = false,
+}: {
+  plan: EnhancePlan
+  status: TurnKeyformsStatus
+  onCancel?: () => void
+  /** A cancel is asked and the job is stopping. */
+  cancelling?: boolean
+}) {
   const { t, format } = useI18n()
   const labels = t.merope
   // How long the current unit has run, as far as this page has seen it.
@@ -67,6 +83,21 @@ export function EnhanceProgress({ plan, status }: { plan: EnhancePlan; status: T
         ))}
       </ol>
       <p className="merope-motion-rig__hint">{labels.rigEnhanceNext}</p>
+      {onCancel ? (
+        <span className="merope-turn-archives__actions">
+          <SettingsButton
+            type="button"
+            size="sm"
+            variant="danger"
+            loading={cancelling}
+            confirm={labels.rigJobCancelConfirm}
+            onClick={onCancel}
+          >
+            {labels.rigJobCancel}
+          </SettingsButton>
+          {cancelling ? <span className="merope-motion-rig__hint" role="status">{labels.rigJobCancelling}</span> : null}
+        </span>
+      ) : null}
     </section>
   )
 }
