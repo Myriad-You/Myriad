@@ -6,9 +6,13 @@
 //!
 //! A job is claimed in one transaction under one lock: the caller's key gives
 //! the job it gave before (unless that job failed or was cancelled, which
-//! lets the key go), a running job of the same subject is joined (and takes
-//! the key), and at most `at_once` jobs run at a time. Keys last `KEY_TTL`;
-//! ended jobs are kept `RETENTION`.
+//! lets the key go), a running job of the same subject asked the same way is
+//! joined (and takes the key) while one asked another way is refused with
+//! its id, and the job holds a place only while its owner has room
+//! (`room`): the site its own share of `site_at_once` places, the tenants a
+//! pool they share (`rig_api_jobs_at_once`) with each tenant within its own
+//! limit of jobs at once, so that no tenant takes the site's places or all
+//! the tenants'. Keys last `KEY_TTL`; ended jobs are kept `RETENTION`.
 //!
 //! The process running a job renews its lease (`heartbeat`); a running job
 //! whose lease has lapsed is one whose process went away, and is failed as
@@ -21,8 +25,7 @@
 //!
 //! A process told to stop claims nothing more (`begin_stopping`), and lets
 //! its jobs go once it has stopped answering requests (`release_at_exit`):
-//! until then a page polling one of them reads it running, so that it does
-//! not start it again on the process that is going away.
+//! until then a page polling one of them reads it running.
 
 use std::{
     sync::{LazyLock, Mutex},
@@ -182,8 +185,10 @@ pub enum Claimed {
 
 #[derive(Debug)]
 pub enum ClaimError {
-    /// `at_once` jobs are running already.
+    /// The owner has no room: its share of places is taken.
     Busy,
+    /// A job of the same subject, asked another way, is running: its id.
+    Running(String),
     /// The key was used before for something else.
     KeyReused,
     /// This process is stopping.
@@ -265,20 +270,21 @@ impl Keyed {
 }
 
 /// Claims `job`: the job a key gave before, the running job of the same
-/// subject, or `job` itself when fewer than `at_once` run.
+/// subject asked the same way, or `job` itself when its owner has room
+/// (`room`, the site's share being `site_at_once`).
 pub async fn claim(
     db: &DatabaseConnection,
     job: NewJob,
-    at_once: u32,
+    site_at_once: u32,
 ) -> Result<Claimed, ClaimError> {
-    claim_unless(db, job, at_once, &STOPPING).await
+    claim_unless(db, job, site_at_once, &STOPPING).await
 }
 
 /// `claim`, refused once `stopping` is set.
 pub(crate) async fn claim_unless(
     db: &DatabaseConnection,
     job: NewJob,
-    at_once: u32,
+    site_at_once: u32,
     stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<Claimed, ClaimError> {
     if stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -308,31 +314,27 @@ pub(crate) async fn claim_unless(
         .await?;
     }
     if let Some(subject) = &job.subject {
-        let joined = txn
+        let running = txn
             .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
-                "SELECT id FROM rig_jobs WHERE caller = $1 AND subject = $2 \
+                "SELECT id, input FROM rig_jobs WHERE caller = $1 AND subject = $2 \
                  AND state IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1",
                 [caller.clone().into(), subject.clone().into()],
             ))
             .await?;
-        if let Some(row) = joined {
+        if let Some(row) = running {
             let id: String = row.try_get("", "id")?;
+            // Joined only when asked the same way: a job of the same picture
+            // made another way is not the job asked for.
+            if row.try_get::<Value>("", "input")? != job.input {
+                return Err(ClaimError::Running(id));
+            }
             keep_key(&txn, &job, &id).await?;
             txn.commit().await?;
             return Ok(Claimed::Existing(id));
         }
     }
-    let active = txn
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT COUNT(*) AS n FROM rig_jobs WHERE state IN ('queued', 'running')",
-        ))
-        .await?
-        .map(|row| row.try_get::<i64>("", "n"))
-        .transpose()?
-        .unwrap_or(0);
-    if active >= i64::from(at_once.max(1)) {
+    if !room(&txn, &job.owner, None, site_at_once).await? {
         return Err(ClaimError::Busy);
     }
     txn.execute_raw(Statement::from_sql_and_values(
@@ -372,18 +374,71 @@ async fn lock_claims(db: &impl ConnectionTrait) -> Result<(), DbErr> {
     Ok(())
 }
 
+/// Whether `owner` has room for one more job that holds a place, under the
+/// claim lock in `txn` (`except` not counted): the site within its own
+/// share of `site_at_once` places (one at least); a tenant within the pool
+/// all tenants share (`quota::tenants_at_once`) and within its own limit of
+/// jobs at once, read under its row lock (taken after the claim lock), so
+/// that no tenant takes the site's places or all the tenants'. A tenant
+/// that is gone or disabled has none.
+async fn room(
+    txn: &impl ConnectionTrait,
+    owner: &Owner,
+    except: Option<&str>,
+    site_at_once: u32,
+) -> Result<bool, DbErr> {
+    // The jobs holding a place of the owner's (`scope`), or of every
+    // tenant's (`TENANTS`), `except` aside.
+    const TENANTS: &str = "owner_scope LIKE 'tenant:%'";
+    let active = |which: &str, scope: Option<String>| {
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!(
+                "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
+                 WHERE {which} AND state IN ('queued', 'running') AND id IS DISTINCT FROM $1"
+            ),
+            std::iter::once(SeaValue::from(except.map(str::to_owned)))
+                .chain(scope.map(SeaValue::from))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let own = || active("owner_scope = $2", Some(owner.scope()));
+    let count = |row: Option<sea_orm::QueryResult>| -> Result<i64, DbErr> {
+        Ok(row
+            .map(|row| row.try_get::<i64>("", "n"))
+            .transpose()?
+            .unwrap_or(0))
+    };
+    match owner {
+        Owner::Tenant { tenant_id } => {
+            use crate::services::rig_api::quota;
+            let Some(limit) = quota::concurrent_jobs_locked(txn, tenant_id).await? else {
+                return Ok(false);
+            };
+            let pool = quota::tenants_at_once(txn).await?;
+            let all = count(txn.query_one_raw(active(TENANTS, None)).await?)?;
+            let its = count(txn.query_one_raw(own()).await?)?;
+            Ok(all < i64::from(pool) && its < i64::from(limit))
+        }
+        _ => {
+            let its = count(txn.query_one_raw(own()).await?)?;
+            Ok(its < i64::from(site_at_once.max(1)))
+        }
+    }
+}
+
 /// A job of this process's, failed as interrupted by a sweep while it ran on,
 /// taken back as running: only while no other job has taken the place of it
-/// (none active for its subject) and the limit allows it, under the claim
-/// lock. False: it stays as it ended.
-pub async fn retake(db: &DatabaseConnection, id: &str, at_once: u32) -> Result<bool, DbErr> {
-    retake_unless(db, id, at_once, &STOPPING).await
+/// (none active for its subject) and its owner has room for it again
+/// (`room`), under the claim lock. False: it stays as it ended.
+pub async fn retake(db: &DatabaseConnection, id: &str, site_at_once: u32) -> Result<bool, DbErr> {
+    retake_unless(db, id, site_at_once, &STOPPING).await
 }
 
 async fn retake_unless(
     db: &DatabaseConnection,
     id: &str,
-    at_once: u32,
+    site_at_once: u32,
     stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<bool, DbErr> {
     if stopping.load(std::sync::atomic::Ordering::Acquire) {
@@ -394,18 +449,26 @@ async fn retake_unless(
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT \
-             (SELECT COUNT(*) FROM rig_jobs WHERE state IN ('queued', 'running')) AS active, \
-             EXISTS (SELECT 1 FROM rig_jobs o, rig_jobs j WHERE j.id = $1 AND o.id <> j.id \
+            "SELECT j.owner_scope, j.owner_user_id, \
+             EXISTS (SELECT 1 FROM rig_jobs o WHERE o.id <> j.id \
                AND o.caller = j.caller AND o.subject IS NOT DISTINCT FROM j.subject \
-               AND o.state IN ('queued', 'running')) AS replaced",
+               AND o.state IN ('queued', 'running')) AS replaced \
+             FROM rig_jobs j WHERE j.id = $1",
             [id.into()],
         ))
-        .await?
-        .ok_or_else(|| DbErr::Custom("retake answered nothing".into()))?;
-    let active: i64 = row.try_get("", "active")?;
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
     let replaced: bool = row.try_get("", "replaced")?;
-    if replaced || active >= i64::from(at_once.max(1)) {
+    let owner = Owner::of_record(
+        &row.try_get::<String>("", "owner_scope")?,
+        row.try_get("", "owner_user_id")?,
+    );
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    if replaced || !room(&txn, &owner, Some(id), site_at_once).await? {
         return Ok(false);
     }
     let taken = txn

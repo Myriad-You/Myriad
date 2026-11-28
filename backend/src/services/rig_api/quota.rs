@@ -62,9 +62,13 @@ impl Clock {
     }
 }
 
-/// The caller a tenant's jobs are recorded under in `rig_jobs`.
+/// The caller a tenant's jobs are recorded under in `rig_jobs`: its job
+/// owner's (`rig_jobs::Owner::Tenant`).
 pub fn tenant_caller(tenant_id: &str) -> String {
-    format!("tenant:{tenant_id}")
+    crate::services::rig_jobs::Owner::Tenant {
+        tenant_id: tenant_id.to_owned(),
+    }
+    .caller()
 }
 
 /// The limits a tenant is held to.
@@ -108,6 +112,46 @@ impl Limits {
 
 fn config_error(error: anyhow::Error) -> DbErr {
     DbErr::Custom(format!("rig API defaults: {error:#}"))
+}
+
+/// The jobs all tenants together may have holding a place at once, as the
+/// database has it now (`rig_api_jobs_at_once`, none below zero). The
+/// site's own jobs are not of this pool.
+pub async fn tenants_at_once<C: ConnectionTrait>(db: &C) -> Result<i32, DbErr> {
+    let stored = ConfigService::load_values_on(db, &["rig_api_jobs_at_once"])
+        .await
+        .map_err(config_error)?;
+    Ok(ConfigService::parse_config(stored)
+        .rig_api_jobs_at_once
+        .max(0))
+}
+
+/// A tenant's limit of jobs at once, read under its row lock
+/// (`FOR NO KEY UPDATE`, held until `db`'s transaction ends): None for a
+/// tenant that is gone or disabled.
+pub async fn concurrent_jobs_locked<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: &str,
+) -> Result<Option<i32>, DbErr> {
+    let Some(row) = db
+        .query_one_raw(statement(
+            &format!(
+                "SELECT {} FROM rig_api_tenants WHERE id = $1 FOR NO KEY UPDATE",
+                super::tenants::COLUMNS
+            ),
+            vec![tenant_id.into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let tenant = Tenant::from_row(&row, "")?;
+    if tenant.disabled() {
+        return Ok(None);
+    }
+    Ok(Some(
+        limits_for(db, tenant.overrides).await?.concurrent_jobs,
+    ))
 }
 
 /// The site's default limits, as the database has them now.

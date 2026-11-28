@@ -101,8 +101,10 @@ pub(super) async fn cancel(db: &DatabaseConnection, caller: &str, id: &str) -> A
     let job = rig_jobs::request_cancel(db, caller, id)
         .await
         .map_err(internal_error)?
-        .filter(|job| !job.interrupted())
         .ok_or_else(missing_job)?;
+    if job.interrupted() {
+        return Err(interrupted_job());
+    }
     if !job.state().ended() {
         tracing::info!(job = %id, "turn keyforms cancel asked");
         live::tell_cancel(id);
@@ -457,6 +459,17 @@ pub(super) fn missing_archive() -> ApiError {
     (
         StatusCode::NOT_FOUND,
         Json(json!({ "error": "No such turn keys archive", "code": "turn_archive_missing" })),
+    )
+}
+
+/// A job whose process went away while it ran: it is not run again.
+pub(super) fn interrupted_job() -> ApiError {
+    (
+        StatusCode::GONE,
+        Json(json!({
+            "error": "The turn keys job was interrupted",
+            "code": "turn_keyforms_interrupted"
+        })),
     )
 }
 

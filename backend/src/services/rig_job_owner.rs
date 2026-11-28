@@ -8,12 +8,29 @@ use std::path::{Path, PathBuf};
 /// The scope of the site's own jobs, as a record keeps it.
 const SITE: &str = "site";
 
+/// The scope of a rig API tenant's jobs, before its id.
+const TENANT: &str = "tenant:";
+
+/// A tenant id as `rig_api_tenants` makes them (`ten_` and hex): one that
+/// cannot walk out of the directory it names.
+fn valid_tenant_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// Whose a job is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Owner {
     /// The site, asked by its owner's account. Its jobs keep what they make
     /// where the site always has, one place for the whole site.
     Site { user_id: i32 },
+    /// A tenant of the rig API (`rig_api_tenants.id`): its jobs are recorded
+    /// under the caller its quotas count by, and keep what they make under a
+    /// root of its own.
+    Tenant { tenant_id: String },
     /// A scope of its own, for tests of what keeps one owner's jobs apart
     /// from another's: no site account, its own root.
     #[cfg(test)]
@@ -25,6 +42,7 @@ impl Owner {
     pub fn scope(&self) -> String {
         match self {
             Self::Site { .. } => SITE.to_owned(),
+            Self::Tenant { tenant_id } => format!("{TENANT}{tenant_id}"),
             #[cfg(test)]
             Self::Isolated(name) => format!("test:{name}"),
         }
@@ -36,6 +54,7 @@ impl Owner {
     pub fn caller(&self) -> String {
         match self {
             Self::Site { user_id } => super::user_caller(*user_id),
+            Self::Tenant { tenant_id } => format!("{TENANT}{tenant_id}"),
             #[cfg(test)]
             Self::Isolated(name) => format!("test:{name}"),
         }
@@ -45,6 +64,7 @@ impl Owner {
     pub fn user_id(&self) -> Option<i32> {
         match self {
             Self::Site { user_id } => Some(*user_id),
+            Self::Tenant { .. } => None,
             #[cfg(test)]
             Self::Isolated(_) => None,
         }
@@ -60,6 +80,7 @@ impl Owner {
     pub fn storage(&self) -> Storage {
         match self {
             Self::Site { .. } => Storage::site(),
+            Self::Tenant { tenant_id } => Storage::tenant(tenant_id),
             #[cfg(test)]
             Self::Isolated(name) => Storage {
                 root: std::env::temp_dir().join(format!("rig-owner-{name}")),
@@ -72,6 +93,12 @@ impl Owner {
     pub fn of_record(scope: &str, user_id: Option<i32>) -> Option<Self> {
         match scope {
             SITE => user_id.map(|user_id| Self::Site { user_id }),
+            scope if scope.starts_with(TENANT) => scope
+                .strip_prefix(TENANT)
+                .filter(|id| valid_tenant_id(id))
+                .map(|id| Self::Tenant {
+                    tenant_id: id.to_owned(),
+                }),
             #[cfg(test)]
             scope => scope
                 .strip_prefix("test:")
@@ -99,6 +126,18 @@ impl Storage {
         #[cfg(test)]
         let data = test_data_root();
         Self::site_under(&data)
+    }
+
+    /// A tenant's: `rig-tenants/<id>/` under the data directory, apart from
+    /// the site's and every other tenant's.
+    pub fn tenant(tenant_id: &str) -> Self {
+        #[cfg(not(test))]
+        let data = crate::services::data_paths::paths().root.clone();
+        #[cfg(test)]
+        let data = test_data_root();
+        Self {
+            root: data.join("rig-tenants").join(tenant_id),
+        }
     }
 
     /// The site's storage under the data directory `data`.
@@ -141,8 +180,30 @@ mod tests {
         );
         // A site job whose account is gone has no owner; nor has a scope this build does not know.
         assert_eq!(Owner::of_record("site", None), None);
-        assert_eq!(Owner::of_record("tenant:1", Some(7)), None);
+        assert_eq!(Owner::of_record("elsewhere:1", Some(7)), None);
         assert_eq!((site.ledger_subject(), isolated.ledger_subject()), (7, 0));
+        // A tenant's jobs are recorded under the caller its quotas count by.
+        let tenant = Owner::Tenant {
+            tenant_id: "ten_0123abcd".into(),
+        };
+        assert_eq!(
+            tenant.caller(),
+            crate::services::rig_api::quota::tenant_caller("ten_0123abcd")
+        );
+        assert_eq!(tenant.caller(), "tenant:ten_0123abcd");
+        assert_eq!(
+            Owner::of_record(&tenant.scope(), tenant.user_id()),
+            Some(tenant.clone())
+        );
+        assert_eq!(Owner::of_record("tenant:../site", None), None);
+        assert_ne!(tenant.storage(), Storage::site());
+        assert_ne!(
+            tenant.storage(),
+            Owner::Tenant {
+                tenant_id: "ten_other".into()
+            }
+            .storage()
+        );
         // Each owner asks under its own caller: the site's is its account.
         assert_eq!(
             (site.caller(), isolated.caller()),

@@ -275,24 +275,16 @@ pub(super) async fn enlarged(
     if let Some(kept) = figure_picture::read(storage, &reference.bytes).await {
         return png(kept);
     }
-    // One at a time: a set's gestures are asked for together with its decomposition, and the first to come
-    // enlarges the picture for all of them. A picture that could not be enlarged just now is not tried again
-    // by the ones that waited behind it: they go on with it as drawn.
-    const RETRIED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
-    static ENLARGING: tokio::sync::Mutex<Option<(u64, std::time::Instant)>> =
-        tokio::sync::Mutex::const_new(None);
-    let mut enlarging = ENLARGING.lock().await;
+    // One at a time for one owner's picture: a set's gestures are asked for together with its decomposition,
+    // and the first to come enlarges the picture for all of them. A picture that could not be enlarged just now
+    // is not tried again by the ones that waited behind it: they go on with it as drawn. Another owner's, or
+    // another picture, has a turn of its own.
+    let turn = enlarging_turn(storage, &reference.bytes);
+    let mut failed_at = turn.lock().await;
     if let Some(kept) = figure_picture::read(storage, &reference.bytes).await {
         return png(kept);
     }
-    let master = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        reference.bytes.hash(&mut hasher);
-        hasher.finish()
-    };
-    if matches!(*enlarging, Some((failed, at)) if failed == master && at.elapsed() < RETRIED_AFTER)
-    {
+    if failed_at.is_some_and(|at| at.elapsed() < RETRIED_AFTER) {
         return reference.clone();
     }
     let upscale = || client.upscale((reference.bytes.to_vec(), reference.media_type.clone()));
@@ -302,10 +294,39 @@ pub(super) async fn enlarged(
             png(bytes)
         }
         None => {
-            *enlarging = Some((master, std::time::Instant::now()));
+            *failed_at = Some(std::time::Instant::now());
             reference.clone()
         }
     }
+}
+
+/// How long a picture that could not be enlarged is gone on with as drawn.
+const RETRIED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The turn at enlarging `picture` for the owner whose storage is
+/// `storage`, and when it last could not be enlarged: one per owner and
+/// picture. Turns no one waits on and with no failure within
+/// `RETRIED_AFTER` are let go as another is asked for.
+fn enlarging_turn(
+    storage: &rig_jobs::Storage,
+    picture: &[u8],
+) -> std::sync::Arc<tokio::sync::Mutex<Option<std::time::Instant>>> {
+    use sha2::{Digest, Sha256};
+    type Turn = std::sync::Arc<tokio::sync::Mutex<Option<std::time::Instant>>>;
+    static TURNS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, [u8; 32]), Turn>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let key = (storage.root().to_path_buf(), Sha256::digest(picture).into());
+    let mut turns = TURNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    turns.retain(|_, turn| {
+        std::sync::Arc::strong_count(turn) > 1
+            || turn.try_lock().map_or(true, |failed_at| {
+                failed_at.is_some_and(|at| at.elapsed() < RETRIED_AFTER)
+            })
+    });
+    turns.entry(key).or_default().clone()
 }
 
 /// What the Space's `upscale` made of a figure's picture, a passing failure

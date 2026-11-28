@@ -669,6 +669,71 @@ async fn an_address_refused_too_often_is_held_off_but_its_good_keys_are_not() {
     schema.drop().await;
 }
 
+/// The rig API's routes with one more that answers a good key with its own
+/// 401, 403 and 404, behind the key gate and the per-address limiter, as a
+/// job route refusing a tenant's request for a job not its own does.
+fn site_with_handler_refusals(db: &sea_orm::DatabaseConnection) -> Router {
+    use axum::routing::get;
+    let state = state(db);
+    let answers = Router::<AppState>::new()
+        .route("/me", get(super::me))
+        .route(
+            "/refuses/{status}",
+            get(
+                |axum::extract::Path(status): axum::extract::Path<u16>| async move {
+                    (
+                        StatusCode::from_u16(status).unwrap(),
+                        axum::Json(json!({ "code": "handler_refused" })),
+                    )
+                },
+            ),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::rig_api_key::rig_api_key_auth,
+        ));
+    Router::<AppState>::new()
+        .nest(super::PREFIX, answers)
+        .route(
+            &format!("{}/{{*rest}}", super::PATH_SPACE),
+            axum::routing::any(super::not_found),
+        )
+        .with_state(state)
+        .layer(axum::middleware::from_fn(
+            crate::middleware::rate_limit::rate_limit_middleware,
+        ))
+}
+
+#[tokio::test]
+async fn a_handlers_own_refusals_to_a_good_key_are_not_counted_against_its_address() {
+    let Some(schema) = schema("rig_api_http_ip_handler").await else {
+        return;
+    };
+    let admin = admin_as(&schema.db, 1);
+    let app = site_with_handler_refusals(&schema.db);
+    let (_, _, secret) = tenant_with_key(&admin, json!({ "requestsPerMinute": 100000 })).await;
+    let shared = [192, 0, 2, 44];
+    // More of the handler's own refusals than the address may have of the gate's.
+    for n in 0..90 {
+        let status = [401, 403, 404][n % 3];
+        let (answered, body) = call_from(
+            &app,
+            &format!("/rig-api/v1/refuses/{status}"),
+            shared,
+            Some(&secret),
+        )
+        .await;
+        assert_eq!(answered.as_u16(), status, "request {n}");
+        assert_eq!(body["code"], "handler_refused", "request {n}");
+    }
+    // The address is not held off: the gate's refusal is still its own.
+    let forged = format!("mrk_{}_{}", "G".repeat(12), "h".repeat(43));
+    let (status, body) = call_from(&app, "/rig-api/v1/me", shared, Some(&forged)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_ne!(body["code"], "rig_api_ip_rate_limited");
+    schema.drop().await;
+}
+
 /// Waits, if need be, until the database's clock is early in a minute, so
 /// that what a test does next stays within one minute.
 async fn early_in_a_minute(db: &sea_orm::DatabaseConnection) {

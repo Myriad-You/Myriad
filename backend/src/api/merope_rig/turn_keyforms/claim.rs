@@ -218,9 +218,17 @@ pub(super) async fn claim_for(
             })),
         )),
         Err(rig_jobs::ClaimError::KeyReused) => Err(key_reused()),
+        Err(rig_jobs::ClaimError::Running(id)) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Turn keys of this portrait are being made another way",
+                "code": "turn_keyforms_other_running",
+                "jobId": id
+            })),
+        )),
         // This process is going away: a start is refused, as any request
         // while it is down. A page polling a job here reads it running until
-        // it is gone, so it never starts one again on this process.
+        // the process lets it go.
         Err(rig_jobs::ClaimError::Stopping) => Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "Service unavailable", "code": "service_unavailable" })),

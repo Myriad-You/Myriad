@@ -45,10 +45,12 @@ const ANALYTICS_WRITE_MAX: usize = 90;
 /// The rig API (`/rig-api/*`) is not held to the per-IP buckets: a request
 /// with a good key is held to its tenant's own limit, which is many
 /// clients' worth behind one address. What an address may do there is fail:
-/// once `RIG_API_REFUSED_MAX` of its requests were refused in
-/// `RIG_API_REFUSED_WINDOW`, its requests that would be refused get 429
+/// once `RIG_API_REFUSED_MAX` of its requests were refused by the key gate
+/// or found no route (the answers marked `GateRefusal`) in
+/// `RIG_API_REFUSED_WINDOW`, its requests that would be refused so get 429
 /// `rig_api_ip_rate_limited` until the window passes (`rig_api_limit`), so
-/// keys cannot be guessed and the gate cannot be flooded without bound.
+/// keys cannot be guessed and the gate cannot be flooded without bound. A
+/// handler's own 401, 403 or 404 to a good key is neither counted nor held off.
 const RIG_API_REFUSED_MAX: usize = 60;
 const RIG_API_REFUSED_WINDOW: Duration = Duration::from_secs(60);
 const RIG_API_REFUSED_BUCKET: &str = "rig_api_refused";
@@ -402,10 +404,11 @@ async fn rig_api_limit(ip: IpAddr, req: Request, next: Next) -> Response {
         }
     }
     let response = next.run(req).await;
-    if !matches!(
-        response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-    ) {
+    if response
+        .extensions()
+        .get::<crate::middleware::rig_api_key::GateRefusal>()
+        .is_none()
+    {
         return response;
     }
     if full {
