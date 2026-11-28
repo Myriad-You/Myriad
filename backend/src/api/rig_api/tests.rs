@@ -669,6 +669,28 @@ async fn an_address_refused_too_often_is_held_off_but_its_good_keys_are_not() {
     schema.drop().await;
 }
 
+/// Waits, if need be, until the database's clock is early in a minute, so
+/// that what a test does next stays within one minute.
+async fn early_in_a_minute(db: &sea_orm::DatabaseConnection) {
+    let second: f64 = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT EXTRACT(SECOND FROM now())::FLOAT8 AS s",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "s")
+        .unwrap();
+    if second > 40.0 {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(61.0 - second)).await;
+    }
+}
+
+fn lookups() -> usize {
+    crate::services::rig_api::keys::LOOKUPS.with(std::cell::Cell::get)
+}
+
 #[tokio::test]
 async fn a_key_over_its_tenants_minute_is_answered_without_a_lookup_until_it_ends() {
     let Some(schema) = schema("rig_api_http_over").await else {
@@ -677,16 +699,11 @@ async fn a_key_over_its_tenants_minute_is_answered_without_a_lookup_until_it_end
     let admin = admin_as(&schema.db, 1);
     let site = site(&schema.db);
     let (tenant, key_id, secret) = tenant_with_key(&admin, json!({ "requestsPerMinute": 1 })).await;
-    // One request a minute: the first may straddle a minute, so take two.
-    let mut limited = None;
-    for _ in 0..3 {
-        let answer = get_me(&site, Some(&secret)).await;
-        if answer.status == StatusCode::TOO_MANY_REQUESTS {
-            limited = Some(answer);
-            break;
-        }
-    }
-    let limited = limited.expect("over one request a minute");
+    // Everything below happens within one minute of the database's clock.
+    early_in_a_minute(&schema.db).await;
+    assert_eq!(get_me(&site, Some(&secret)).await.status, StatusCode::OK);
+    let limited = get_me(&site, Some(&secret)).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.body["code"], "rig_api_rate_limited");
     // Revoked now, it would be 401 from the database; while its minute lasts
     // it is answered 429 from what this process remembers, with no lookup.
@@ -698,14 +715,87 @@ async fn a_key_over_its_tenants_minute_is_answered_without_a_lookup_until_it_end
         Value::Null,
     )
     .await;
-    let again = get_me(&site, Some(&secret)).await;
-    if again.status == StatusCode::TOO_MANY_REQUESTS {
+    let before = lookups();
+    for _ in 0..5 {
+        let again = get_me(&site, Some(&secret)).await;
+        assert_eq!(again.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(again.body["code"], "rig_api_rate_limited");
         assert!(again.headers.get(header::RETRY_AFTER).is_some());
-    } else {
-        // The minute ended between the two: the database answers, as it should.
-        assert_eq!(again.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(again.body["code"], "rig_api_key_revoked");
     }
+    assert_eq!(lookups(), before);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_flood_of_forged_keys_from_one_address_costs_at_most_its_lookup_budget() {
+    let Some(schema) = schema("rig_api_http_flood").await else {
+        return;
+    };
+    let admin = admin_as(&schema.db, 1);
+    let app = limited_site(&schema.db);
+    let (tenant, _, known) = tenant_with_key(&admin, json!({ "requestsPerMinute": 100000 })).await;
+    let issued = call(
+        &admin,
+        Method::POST,
+        &format!("/api/admin/rig-api/tenants/{tenant}/keys"),
+        None,
+        json!({ "name": "first seen behind the flood" }),
+    )
+    .await;
+    let fresh = issued.body["secret"].as_str().unwrap().to_owned();
+    let flooded = [192, 0, 2, 77];
+    // The known key was let in before the flood began.
+    assert_eq!(
+        get_me_from(&app, flooded, Some(&known)).await,
+        StatusCode::OK
+    );
+    // The address fills its refusals, without a key: no lookup.
+    for _ in 0..60 {
+        assert_eq!(
+            get_me_from(&app, flooded, None).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // A key never seen here, first from the flooded address, within the
+    // budget: looked up, and let in.
+    let before = lookups();
+    assert_eq!(
+        get_me_from(&app, flooded, Some(&fresh)).await,
+        StatusCode::OK
+    );
+    assert_eq!(lookups(), before + 1);
+    // Now 300 forged keys of the right shape, each different, with the good
+    // keys asking between them.
+    let before = lookups();
+    let mut good_asks = 0;
+    for n in 0..300 {
+        let forged = format!("mrk_{:012}_{}", n, "f".repeat(43));
+        assert_eq!(
+            get_me_from(&app, flooded, Some(&forged)).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "forged {n}"
+        );
+        if n % 10 == 0 {
+            for key in [&known, &fresh] {
+                assert_eq!(
+                    get_me_from(&app, flooded, Some(key)).await,
+                    StatusCode::OK,
+                    "good key during the flood, at {n}"
+                );
+                good_asks += 1;
+            }
+        }
+    }
+    // The gate looks up each good request, and at most the budget's worth of
+    // forged ones (one was spent on the fresh key above).
+    let forged_lookups = lookups() - before - good_asks;
+    assert!(
+        forged_lookups <= 59,
+        "{forged_lookups} lookups of forged keys"
+    );
+    assert!(forged_lookups >= 1, "the budget was not used at all");
+    // What this process remembers stays within its bounds.
+    let (good, over) = crate::middleware::rig_api_key::remembered_sizes();
+    assert!(good <= 10_000 && over <= 10_000, "{good} {over}");
     schema.drop().await;
 }

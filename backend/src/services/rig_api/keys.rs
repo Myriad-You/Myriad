@@ -344,7 +344,16 @@ pub async fn authenticate<C: ConnectionTrait>(
     presented: &str,
     now: DateTime<Utc>,
 ) -> Result<Authenticated, Refused> {
+    #[cfg(test)]
+    LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
     authenticate_under(db, installation_hash_key(), presented, now).await
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Keys looked up by [`authenticate`] on this thread: what a test counts
+    /// the gate's database work by.
+    pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) async fn authenticate_under<C: ConnectionTrait>(

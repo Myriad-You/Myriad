@@ -52,6 +52,10 @@ const ANALYTICS_WRITE_MAX: usize = 90;
 const RIG_API_REFUSED_MAX: usize = 60;
 const RIG_API_REFUSED_WINDOW: Duration = Duration::from_secs(60);
 const RIG_API_REFUSED_BUCKET: &str = "rig_api_refused";
+/// Lookups of keys an address that is held off may still cost the gate in
+/// the window.
+const RIG_API_LOOKUP_MAX: usize = 60;
+const RIG_API_LOOKUP_BUCKET: &str = "rig_api_lookups";
 
 /// Reserved path-bucket key for the per-IP aggregate counter (not a real endpoint).
 const IP_TOTAL_KEY: &str = "__ip_total__";
@@ -367,8 +371,12 @@ fn is_rig_api(path: &str) -> bool {
 /// instead: one with no key, or a key not of the right shape, at once and
 /// without a lookup; one with a key of the right shape after the gate has
 /// looked it up (one indexed read by its prefix), because only the gate can
-/// tell it from a good key. A request whose key is good is never held off
-/// here, whatever else its address sends.
+/// tell it from a good key, for at most `RIG_API_LOOKUP_MAX` such lookups
+/// in the window, and beyond that without one. A key this process let in
+/// lately (`rig_api_key::held_off_key`) goes through outside that budget:
+/// a tenant behind an address someone else floods keeps working after its
+/// first request there, and that first request is looked up while the
+/// budget lasts.
 async fn rig_api_limit(ip: IpAddr, req: Request, next: Next) -> Response {
     let full = RATE_LIMITER.bucket_full(
         ip,
@@ -376,8 +384,22 @@ async fn rig_api_limit(ip: IpAddr, req: Request, next: Next) -> Response {
         RIG_API_REFUSED_MAX,
         RIG_API_REFUSED_WINDOW,
     );
-    if full && !crate::middleware::rig_api_key::carries_well_formed_key(req.headers()) {
-        return rig_api_held_off(ip);
+    if full {
+        use crate::middleware::rig_api_key::{HeldOffKey, held_off_key};
+        match held_off_key(req.headers()) {
+            HeldOffKey::RecentlyGood => {}
+            HeldOffKey::NeedsLookup => {
+                if !RATE_LIMITER.check_bucket(
+                    ip,
+                    RIG_API_LOOKUP_BUCKET,
+                    RIG_API_LOOKUP_MAX,
+                    RIG_API_REFUSED_WINDOW,
+                ) {
+                    return rig_api_held_off(ip);
+                }
+            }
+            HeldOffKey::NotAKey => return rig_api_held_off(ip),
+        }
     }
     let response = next.run(req).await;
     if !matches!(

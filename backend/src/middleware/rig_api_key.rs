@@ -116,39 +116,117 @@ pub fn rate_limited(
     )
 }
 
-/// Whether `headers` carry a key of the right shape: what the per-address
-/// limit lets through to the gate once an address is held off, since only
-/// the gate can tell a good key from a bad one. Anything else is refused
-/// there without a lookup.
-pub(crate) fn carries_well_formed_key(headers: &HeaderMap) -> bool {
-    matches!(bearer(headers), Ok(Some(key)) if keys::prefix_of(key).is_some())
+/// The key `headers` carry, if it is of the right shape.
+fn well_formed_key(headers: &HeaderMap) -> Option<&str> {
+    match bearer(headers) {
+        Ok(Some(key)) if keys::prefix_of(key).is_some() => Some(key),
+        _ => None,
+    }
+}
+
+/// What the per-address limit makes of a request once its address is held
+/// off: a key of the right shape that this process let in within
+/// [`GOOD_KEY_TTL`] goes through; another key of the right shape is the
+/// gate's to tell from a good one, within the address's lookup budget;
+/// anything else is refused there without a lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldOffKey {
+    RecentlyGood,
+    NeedsLookup,
+    NotAKey,
+}
+
+pub(crate) fn held_off_key(headers: &HeaderMap) -> HeldOffKey {
+    match well_formed_key(headers) {
+        Some(key) if recently_good(&keys::digest(key)) => HeldOffKey::RecentlyGood,
+        Some(_) => HeldOffKey::NeedsLookup,
+        None => HeldOffKey::NotAKey,
+    }
+}
+
+/// Entries by a key's hash, each until an instant, at most `cap` of them:
+/// a full map drops what has expired, then what expires soonest.
+struct Expiring<V> {
+    entries: std::collections::HashMap<String, (std::time::Instant, V)>,
+    cap: usize,
+}
+
+impl<V: Copy> Expiring<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            cap,
+        }
+    }
+
+    fn get(&mut self, digest: &str) -> Option<(std::time::Instant, V)> {
+        let (until, value) = *self.entries.get(digest)?;
+        if until <= std::time::Instant::now() {
+            self.entries.remove(digest);
+            return None;
+        }
+        Some((until, value))
+    }
+
+    fn insert(&mut self, digest: String, until: std::time::Instant, value: V) {
+        if !self.entries.contains_key(&digest) && self.entries.len() >= self.cap {
+            let now = std::time::Instant::now();
+            self.entries.retain(|_, (until, _)| *until > now);
+            if self.entries.len() >= self.cap
+                && let Some(soonest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (until, _))| *until)
+                    .map(|(digest, _)| digest.clone())
+            {
+                self.entries.remove(&soonest);
+            }
+        }
+        self.entries.insert(digest, (until, value));
+    }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// How long a key the gate let in stays known to this process as good.
+const GOOD_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// At most this many keys are known as good at once.
+const GOOD_KEYS_KEPT: usize = 10_000;
+
+/// Keys the gate let in lately, by the key's hash: a held-off address's
+/// requests with one of these go through without counting against its
+/// lookup budget, so a tenant behind an address someone else floods keeps
+/// working after its first request there. A key revoked meanwhile is still
+/// refused by the gate; it only skips the budget.
+static RECENT_GOOD: std::sync::LazyLock<std::sync::Mutex<Expiring<()>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Expiring::new(GOOD_KEYS_KEPT)));
+
+fn recently_good(digest: &str) -> bool {
+    lock(&RECENT_GOOD).get(digest).is_some()
+}
+
+fn remember_good(digest: String) {
+    lock(&RECENT_GOOD).insert(digest, std::time::Instant::now() + GOOD_KEY_TTL, ());
 }
 
 /// Keys whose tenant is over its requests for the minute, by the key's
 /// hash, until the minute ends; with the limit and when it resets. While a
 /// key is here its requests are answered 429 by this process with no
 /// database work: a tenant's worker retrying in a loop costs nothing.
-static OVER_LIMIT: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::Instant, i32, Option<DateTime<Utc>>)>,
-    >,
-> = std::sync::LazyLock::new(Default::default);
+static OVER_LIMIT: std::sync::LazyLock<std::sync::Mutex<Expiring<(i32, Option<DateTime<Utc>>)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Expiring::new(OVER_LIMIT_KEPT)));
 
-/// More than this many keys over their limit at once and the ones whose
-/// minute ended are dropped.
+/// At most this many keys are remembered as over their limit at once.
 const OVER_LIMIT_KEPT: usize = 10_000;
 
 fn over_limit(digest: &str) -> Option<(u64, i32, Option<DateTime<Utc>>)> {
-    let mut over = OVER_LIMIT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (until, limit, resets_at) = *over.get(digest)?;
-    let now = std::time::Instant::now();
-    if until <= now {
-        over.remove(digest);
-        return None;
-    }
-    Some(((until - now).as_secs().max(1), limit, resets_at))
+    let (until, (limit, resets_at)) = lock(&OVER_LIMIT).get(digest)?;
+    let left = until.saturating_duration_since(std::time::Instant::now());
+    Some((left.as_secs().max(1), limit, resets_at))
 }
 
 fn remember_over_limit(
@@ -159,14 +237,40 @@ fn remember_over_limit(
 ) {
     let until =
         std::time::Instant::now() + std::time::Duration::from_secs(retry_after_secs.unwrap_or(60));
-    let mut over = OVER_LIMIT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if over.len() >= OVER_LIMIT_KEPT {
+    lock(&OVER_LIMIT).insert(digest, until, (limit, resets_at));
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn remembered_keys_stay_within_their_bound() {
+        let mut map = Expiring::new(100);
         let now = std::time::Instant::now();
-        over.retain(|_, (until, ..)| *until > now);
+        for n in 0..1000u64 {
+            map.insert(
+                format!("k{n}"),
+                now + std::time::Duration::from_secs(1000 + n),
+                (),
+            );
+            assert!(map.entries.len() <= 100);
+        }
+        // What expires soonest went first: the latest are kept.
+        assert!(map.get("k999").is_some());
+        assert!(map.get("k0").is_none());
+        // What has expired is gone when read.
+        map.insert("past".into(), now, ());
+        assert!(map.get("past").is_none());
     }
-    over.insert(digest, (until, limit, resets_at));
+}
+
+#[cfg(test)]
+pub(crate) fn remembered_sizes() -> (usize, usize) {
+    (
+        lock(&RECENT_GOOD).entries.len(),
+        lock(&OVER_LIMIT).entries.len(),
+    )
 }
 
 /// The key in `Authorization: Bearer <key>`: `Ok(None)` without the header,
@@ -237,6 +341,7 @@ pub async fn rig_api_key_auth(
         Ok(found) => found,
         Err(why) => return refused(why),
     };
+    remember_good(digest.clone());
     let limits = match quota::limits_for(&db, found.tenant.overrides).await {
         Ok(limits) => limits,
         Err(error) => {
