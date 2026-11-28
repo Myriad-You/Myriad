@@ -575,6 +575,100 @@ async fn what_the_site_forgot_does_not_come_back_with_a_merge() {
     target.close().await;
 }
 
+/// Her chat diary's note of a line forgotten on the site stays forgotten
+/// when a device's her that still holds it is merged in, whether or not her
+/// log was on to carry the forget there.
+#[tokio::test]
+async fn a_diary_note_forgotten_here_does_not_come_back_with_a_merge() {
+    let Some(target) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &target.db;
+    seed(db).await;
+    for statement in [
+        "INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+         created_at, last_active_at) VALUES \
+         ('ses_d', 41, '手术', '{\"mode\":\"chat\"}', 1, false, '2025-10-09Z', '2025-10-09Z')",
+        "INSERT INTO agent_messages (session_id, role, content, created_at) VALUES \
+         ('ses_d', 'user', '我上个月做了手术', to_timestamp(1760000000))",
+        "INSERT INTO agent_diary (id, user_id, content, source, created_at) VALUES \
+         ('d_mac', 41, '他说：我上个月做了手术', 'chat', to_timestamp(1760000060))",
+    ] {
+        db.execute_unprepared(statement).await.unwrap();
+    }
+    let line: i32 = one(
+        db,
+        "SELECT id FROM agent_messages WHERE session_id = 'ses_d'",
+        "id",
+    )
+    .await;
+    crate::services::agent::memory::manage::forget_line(db, 41, "ses_d", line)
+        .await
+        .unwrap()
+        .unwrap();
+    let left: i64 = one(db, "SELECT COUNT(*)::BIGINT AS n FROM agent_diary", "n").await;
+    assert_eq!(left, 0, "gone on the site");
+
+    let (mac, _) = super::super::devices::add(db, 41, "书房的 Mac")
+        .await
+        .unwrap();
+    let mut page = mac_her("0b1e3f6a-mac-born", &mac.id);
+    page.entities.push(
+        serde_json::from_value(json!({
+            "kind": "diary", "id": "d_mac", "origin": mac.id.clone(), "state": "live",
+            "digest": "",
+            "rev": format!("001760000600000-000000-{}", mac.id),
+            "body": {
+                "content": "他说：我上个月做了手术", "source": "chat",
+                "createdAt": 1_760_000_060_000_000i64, "subject": "owner",
+            },
+        }))
+        .unwrap(),
+    );
+    let page = myriad_persona_sync::canonicalize_envelope(page).unwrap();
+    let manifest = Manifest::of_envelopes(std::slice::from_ref(&page)).unwrap();
+    let preview: Vec<EntityVersion> = page
+        .entities
+        .iter()
+        .filter(|entity| matches!(entity.kind, Kind::Persona | Kind::Outfit | Kind::Wearing))
+        .cloned()
+        .collect();
+    let asked = propose(
+        db,
+        41,
+        &mac.id,
+        Proposal {
+            lineage: "0b1e3f6a-mac-born".into(),
+            epoch: 1,
+            name: Some("Luna".into()),
+            manifest: manifest.clone(),
+            kind: Some("merge".into()),
+            subject: Some("device".into()),
+            preview,
+        },
+    )
+    .await
+    .unwrap();
+    confirm(db, 41, &asked.id, Some("合并前".into()), false)
+        .await
+        .unwrap();
+    take_page(db, &asked.id, &mac.id, page).await.unwrap();
+    commit(db, 41, &asked.id, &mac.id, &manifest.digest)
+        .await
+        .unwrap();
+    let left: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_diary WHERE id = 'd_mac'",
+        "n",
+    )
+    .await;
+    assert_eq!(left, 0, "the forgotten note stays forgotten");
+    let sealed = super::super::merge::retired_dir()
+        .join(format!("her-before-merge-{}.her-archive", asked.id));
+    let _ = std::fs::remove_file(&sealed);
+    target.close().await;
+}
+
 /// A bundle carrying a generation contract of its own (a self-consistent
 /// one naming a recipe, under every name a persona bundle has room for: a
 /// persona field `portraitGeneration` or `portrait_generation`, and a visual
