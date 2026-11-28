@@ -4,7 +4,7 @@
 //! own storage and its own keys; records that cannot be run refused; a job
 //! run from its record cancelled; and what an older process wrote read.
 
-use std::{io::Cursor, path::PathBuf, time::Duration};
+use std::{io::Cursor, time::Duration};
 
 use axum::extract::{Extension, Query, State};
 use sea_orm::{ConnectionTrait, DatabaseConnection};
@@ -21,7 +21,6 @@ use crate::{
     middleware::auth::Claims,
     services::{
         agent::merope,
-        image_cache::ImageCacheService,
         rig_jobs::{self, Owner},
     },
 };
@@ -40,18 +39,27 @@ fn portrait() -> Vec<u8> {
     bytes
 }
 
-/// A picture in the site's media: a file of the site's image cache, by the
-/// URL it is served at. The file, to remove when the test is done.
-fn in_site_media(bytes: &[u8]) -> (PictureRef, PathBuf) {
-    use sha2::{Digest, Sha256};
-    let stem = hex::encode(Sha256::digest(bytes));
-    let url = format!("/api/phantasi/image-cache/{}/{stem}.png", &stem[..2]);
-    let path = ImageCacheService::new()
-        .local_path_for_public_url(&url)
-        .expect("an image cache URL");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, bytes).unwrap();
-    (PictureRef::SiteMedia { url }, path)
+/// The pictures tests hand in as the site's media, by URL (`site_media`).
+static SITE_MEDIA: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A picture a test handed in as the site's media at `url`.
+pub(super) fn site_media(url: &str) -> Option<image_generation::ImageReference> {
+    let bytes = SITE_MEDIA.lock().unwrap().get(url).cloned()?;
+    image_generation::ImageReference::new(bytes, "image/png").ok()
+}
+
+/// A picture in the site's media, at a URL of its own, as a test has it:
+/// handed to `load_picture` directly, never written to the site's media or
+/// image cache.
+fn in_site_media(bytes: &[u8]) -> PictureRef {
+    let url = format!("/media/assets/{}/portrait.png", uuid::Uuid::new_v4());
+    SITE_MEDIA
+        .lock()
+        .unwrap()
+        .insert(url.clone(), bytes.to_vec());
+    PictureRef::SiteMedia { url }
 }
 
 /// An owner of a test's own, with a root nobody else writes to.
@@ -158,7 +166,7 @@ async fn a_job_for_an_owner_with_no_persona_runs_from_its_record_into_its_own_st
     let owner = isolated("plain");
     let storage = owner.storage();
     let whole = portrait();
-    let (picture, file) = in_site_media(&whole);
+    let picture = in_site_media(&whole);
     plain_cached(
         &storage,
         &whole,
@@ -232,7 +240,6 @@ async fn a_job_for_an_owner_with_no_persona_runs_from_its_record_into_its_own_st
             .is_err()
     );
     assert!(merope::get_persona(&db).await.unwrap().is_none());
-    let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_dir_all(storage.root());
     schema.drop().await;
 }
@@ -453,7 +460,7 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
     };
     let db = schema.db.clone();
     let whole = portrait();
-    let (picture, file) = in_site_media(&whole);
+    let picture = in_site_media(&whole);
     let PictureRef::SiteMedia { url } = &picture;
     db.execute_unprepared(&format!(
         "INSERT INTO agent_persona (id, name, updated_at, portrait_asset_id) \
@@ -504,8 +511,50 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
         .await
         .unwrap();
     assert_eq!(psd.as_slice(), b"8BPS site");
+    // What the job read and kept is under the test build's own data
+    // directory; the site's own has nothing of it.
+    assert!(site.root().starts_with(std::env::temp_dir()));
+    let real = TurnCache::for_master(
+        &rig_jobs::Storage::site_under(&crate::services::data_paths::paths().root),
+        &whole,
+        &generation,
+        &space,
+        see_through::DecomposeOptions::default(),
+    );
+    assert!(real.read("decomposition-0.psd").await.is_none());
     cache.remove();
-    let _ = std::fs::remove_file(file);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_ended_without_this_processs_entry_is_failed_not_given_the_sites_end() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = super::super::live::tests::schema("rig_input_untracked").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &site_submission(None),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    live::JOBS.lock().unwrap().remove(&id);
+    super::super::finish(
+        &db,
+        &id,
+        ApiResult::Ok(kept_bust()),
+        meta_of(&site_picture()),
+    )
+    .await;
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.state(), rig_jobs::State::Failed);
+    assert_eq!(row.error_code.as_deref(), Some("turn_keyforms_untracked"));
+    assert_eq!(row.result_ref, None);
     schema.drop().await;
 }
 
@@ -554,7 +603,7 @@ async fn a_job_run_from_its_record_is_cancelled_where_it_stands() {
     let owner = isolated("cancel");
     let storage = owner.storage();
     let whole = portrait();
-    let (picture, file) = in_site_media(&whole);
+    let picture = in_site_media(&whole);
     plain_cached(
         &storage,
         &whole,
@@ -589,7 +638,6 @@ async fn a_job_run_from_its_record_is_cancelled_where_it_stands() {
             .await
             .is_err()
     );
-    let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_dir_all(storage.root());
     schema.drop().await;
 }

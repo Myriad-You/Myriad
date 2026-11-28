@@ -90,16 +90,37 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// The site's: `merope/` under the data directory.
+    /// The site's: `merope/` under the data directory (`site_under`). A test
+    /// build has a data directory of its own in a temporary directory in its
+    /// place, so that no test writes to or prunes the site's files.
     pub fn site() -> Self {
+        #[cfg(not(test))]
+        let data = crate::services::data_paths::paths().root.clone();
+        #[cfg(test)]
+        let data = test_data_root();
+        Self::site_under(&data)
+    }
+
+    /// The site's storage under the data directory `data`.
+    pub fn site_under(data: &Path) -> Self {
         Self {
-            root: crate::services::data_paths::paths().root.join("merope"),
+            root: data.join("merope"),
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
+}
+
+/// The data directory the site's storage is under in a test build: one per
+/// test process, in the temporary directory.
+#[cfg(test)]
+pub fn test_data_root() -> PathBuf {
+    static ROOT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        std::env::temp_dir().join(format!("myriad-test-data-{}", std::process::id()))
+    });
+    ROOT.clone()
 }
 
 #[cfg(test)]
@@ -131,7 +152,13 @@ mod tests {
 
     #[test]
     fn every_site_account_keeps_to_the_sites_one_root_and_another_scope_to_its_own() {
-        let root = crate::services::data_paths::paths().root.join("merope");
+        // The site's storage is `merope/` under the data directory: in a
+        // test build, a temporary one, never the site's.
+        let data = crate::services::data_paths::paths().root.clone();
+        assert_eq!(Storage::site_under(&data).root(), Path::new("data/merope"));
+        let root = Storage::site().root().to_path_buf();
+        assert_eq!(root, test_data_root().join("merope"));
+        assert!(root.starts_with(std::env::temp_dir()) && !root.starts_with(&data));
         assert_eq!(Owner::Site { user_id: 7 }.storage().root(), root);
         assert_eq!(Owner::Site { user_id: 8 }.storage(), Storage::site());
         let a = Owner::Isolated("a".into()).storage();

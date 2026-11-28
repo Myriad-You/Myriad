@@ -94,9 +94,17 @@ pub(super) async fn load_picture(
     picture: &PictureRef,
 ) -> ApiResult<image_generation::ImageReference> {
     match picture {
-        PictureRef::SiteMedia { url } => image_generation::load_local_reference(url)
-            .await
-            .map_err(|_| bad_request("The current master portrait is not available")),
+        PictureRef::SiteMedia { url } => {
+            // Tests hand the site's media in here rather than into the
+            // site's own media or image cache.
+            #[cfg(test)]
+            if let Some(picture) = tests::site_media(url) {
+                return Ok(picture);
+            }
+            image_generation::load_local_reference(url)
+                .await
+                .map_err(|_| bad_request("The current master portrait is not available"))
+        }
     }
 }
 

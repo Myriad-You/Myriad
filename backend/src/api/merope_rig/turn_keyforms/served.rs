@@ -6,7 +6,7 @@ use super::{pickup::Part, *};
 async fn owner_caller(db: &DatabaseConnection, claims: &Claims) -> ApiResult<String> {
     require_merope_enabled().await?;
     let user_id = require_owner(claims, db).await?;
-    Ok(rig_jobs::user_caller(user_id))
+    Ok(rig_jobs::Owner::Site { user_id }.caller())
 }
 
 pub async fn get_turn_keyforms(

@@ -175,20 +175,15 @@ mod tests {
     #[test]
     fn the_sites_cache_is_under_the_data_directory_by_its_key() {
         let options = see_through::DecomposeOptions::default();
+        let data = &crate::services::data_paths::paths().root;
         let cache = TurnCache::for_master(
-            &Storage::site(),
+            &Storage::site_under(data),
             b"master",
             &generation("m"),
             "a/b",
             options,
         );
-        assert_eq!(
-            cache.dir,
-            crate::services::data_paths::paths()
-                .root
-                .join("merope/turn-keyforms")
-                .join(SITE_KEY)
-        );
+        assert_eq!(cache.dir, data.join("merope/turn-keyforms").join(SITE_KEY));
     }
 
     /// The key of `b"master"` drawn by `openai`/`m` and decomposed on `a/b`.
