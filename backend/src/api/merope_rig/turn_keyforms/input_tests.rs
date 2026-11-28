@@ -552,39 +552,45 @@ async fn a_job_run_from_its_record_is_cancelled_where_it_stands() {
     };
     let db = schema.db.clone();
     let owner = isolated("cancel");
-    // The picture is a pipe nothing writes to yet: the run waits in reading it.
-    let stem = format!("{:064x}", uuid::Uuid::new_v4().as_u128());
-    let url = format!("/api/phantasi/image-cache/{}/{stem}.png", &stem[..2]);
-    let pipe = ImageCacheService::new()
-        .local_path_for_public_url(&url)
-        .unwrap();
-    std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let picture = PictureRef::SiteMedia { url };
+    let storage = owner.storage();
+    let whole = portrait();
+    let (picture, file) = in_site_media(&whole);
+    plain_cached(
+        &storage,
+        &whole,
+        &generation(),
+        "owner/space",
+        b"8BPS front",
+    )
+    .await;
     let claim = claim_of(&owner, None, &picture, Make::Plain, Holds::AsMade);
-    let (id, _) = start_claimed(db.clone(), claim, providers(), Default::default())
+    let (id, _) = claim_for(
+        &db,
+        claim,
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    // Its page cancels it as the run from its record begins: the run stops
+    // where it stands, and nothing is handed out.
+    let status = super::super::served::cancel(&db, &owner.caller(), &id)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let asked = rig_jobs::request_cancel(&db, &owner.caller(), &id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(asked.state(), rig_jobs::State::Running);
-    let row = ended(&db, &id).await;
+    assert_eq!(status["stage"], json!("decomposing"));
+    let work = run_recorded(db.clone(), id.clone(), providers());
+    live::run_job(db.clone(), id.clone(), work, meta_of(&picture)).await;
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert_eq!(row.state(), rig_jobs::State::Cancelled);
-    // What the cancelled run was reading is let go.
-    let writer = pipe.clone();
-    std::thread::spawn(move || std::fs::write(writer, b"").ok())
-        .join()
-        .unwrap();
-    let _ = std::fs::remove_file(pipe);
+    assert!(
+        pickup::fetched(&db, &owner.caller(), &id, pickup::Part::Psd)
+            .await
+            .is_err()
+    );
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_dir_all(storage.root());
     schema.drop().await;
 }
 
