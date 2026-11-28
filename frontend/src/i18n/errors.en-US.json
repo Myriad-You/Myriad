@@ -787,6 +787,8 @@
     "report_model_unavailable": "No model is set up for writing reports.",
     "report_style_preview_failed": "The model didn't write a usable act. Try again or adjust the style.",
     "report_style_preview_busy": "A trial is still being written. Try again when it finishes.",
-    "report_styles_conflict": "The styles were just changed elsewhere and have been reloaded. Your draft is still here — save it again."
+    "report_styles_conflict": "The styles were just changed elsewhere and have been reloaded. Your draft is still here — save it again.",
+    "turn_keyforms_other_running": "This portrait is already being split with other choices. Wait for it to finish or cancel it, then start again.",
+    "turn_keyforms_cancelling": "The last split of this portrait is still stopping. Start again in a moment."
   }
 }

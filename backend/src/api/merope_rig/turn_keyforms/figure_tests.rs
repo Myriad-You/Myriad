@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::super::drawing::{TRANSIENT_RETRIES, retried, retry_delay};
-use super::{enlarging_turn, upscaled};
+use super::{enlarging_for, enlarging_turn, upscaled};
 use crate::services::see_through::SeeThroughError;
 
 /// How long the tries before the last wait between them when all are used.
@@ -170,4 +170,19 @@ async fn enlarging_takes_turns_by_owner_and_picture() {
     // Its failure stays its own once it is let go.
     let again = enlarging_turn(&site, &picture);
     assert!(again.lock().await.is_some());
+}
+
+#[tokio::test]
+async fn an_owner_enlarges_one_picture_at_a_time_and_another_owner_alongside() {
+    use crate::services::rig_jobs::Owner;
+    let mine = Owner::Isolated(format!("enlarge-{}", uuid::Uuid::new_v4().simple())).storage();
+    let other = Owner::Isolated(format!("enlarge-{}", uuid::Uuid::new_v4().simple())).storage();
+    let turn = enlarging_for(&mine);
+    let enlarging = turn.lock().await;
+    // Any other picture of the same owner waits for the Space behind it.
+    assert!(enlarging_for(&mine).try_lock().is_err());
+    // Another owner's goes on.
+    assert!(enlarging_for(&other).try_lock().is_ok());
+    drop(enlarging);
+    assert!(enlarging_for(&mine).try_lock().is_ok());
 }

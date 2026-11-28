@@ -837,7 +837,8 @@ pub struct DynamicConfig {
     pub rig_api_job_period: String,
     /// 一个租户每分钟的请求数
     pub rig_api_requests_per_minute: i32,
-    /// 所有租户合起来同时在跑的生成任务数（站点自己的另算，不被租户占用）
+    /// 所有租户合起来同时在跑的生成任务数（站点自己的另算，不被租户占用）；
+    /// 默认 0：站长打开之前租户一个任务也不跑
     pub rig_api_jobs_at_once: i32,
 
 
@@ -1095,7 +1096,7 @@ impl Default for DynamicConfig {
             rig_api_jobs_per_period: 100,
             rig_api_job_period: "month".to_string(),
             rig_api_requests_per_minute: 120,
-            rig_api_jobs_at_once: 1,
+            rig_api_jobs_at_once: 0,
 
             memory_saver_enabled: false,
             precise_location_enabled: false,

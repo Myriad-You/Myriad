@@ -218,6 +218,16 @@ pub(super) async fn claim_for(
             })),
         )),
         Err(rig_jobs::ClaimError::KeyReused) => Err(key_reused()),
+        // The portrait's job is being cancelled: it is not handed back, and
+        // another is not started beside it until it has stopped.
+        Err(rig_jobs::ClaimError::Cancelling(id)) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "The last turn keys of this portrait are still stopping",
+                "code": "turn_keyforms_cancelling",
+                "jobId": id
+            })),
+        )),
         Err(rig_jobs::ClaimError::Running(id)) => Err((
             StatusCode::CONFLICT,
             Json(json!({

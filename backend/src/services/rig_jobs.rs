@@ -189,6 +189,10 @@ pub enum ClaimError {
     Busy,
     /// A job of the same subject, asked another way, is running: its id.
     Running(String),
+    /// The job of the same subject running is being cancelled: its id. It
+    /// is neither joined nor told as running; a start comes again once it
+    /// has stopped.
+    Cancelling(String),
     /// The key was used before for something else.
     KeyReused,
     /// This process is stopping.
@@ -280,7 +284,12 @@ pub async fn claim(
     claim_unless(db, job, site_at_once, &STOPPING).await
 }
 
-/// `claim`, refused once `stopping` is set.
+/// `claim`, refused once `stopping` is set. A claim the database broke off
+/// as one side of a deadlock is made once more (`deadlocked`): its
+/// transaction left nothing behind. One is possible with a site account
+/// being deleted, whose cascade takes that account's job rows and its
+/// tenants' rows in an order the schema does not fix, while a claim holds
+/// job rows (`fail_interrupted`) and then waits on a tenant's row.
 pub(crate) async fn claim_unless(
     db: &DatabaseConnection,
     job: NewJob,
@@ -290,6 +299,35 @@ pub(crate) async fn claim_unless(
     if stopping.load(std::sync::atomic::Ordering::Acquire) {
         return Err(ClaimError::Stopping);
     }
+    match claim_once(db, &job, site_at_once).await {
+        Err(ClaimError::Db(error)) if deadlocked(&error) => {
+            tracing::warn!(job = %job.id, "rig job claim broke off as a deadlock; claimed again");
+            claim_once(db, &job, site_at_once).await
+        }
+        claimed => claimed,
+    }
+}
+
+/// Whether the database broke a statement off as one side of a deadlock
+/// (`40P01`): its transaction is rolled back, and made again it may well go
+/// through.
+pub fn deadlocked(error: &DbErr) -> bool {
+    let (DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error))
+    | DbErr::Query(sea_orm::RuntimeErr::SqlxError(error))) = error
+    else {
+        return false;
+    };
+    let sea_orm::sqlx::Error::Database(error) = error.as_ref() else {
+        return false;
+    };
+    error.code().as_deref() == Some("40P01")
+}
+
+async fn claim_once(
+    db: &DatabaseConnection,
+    job: &NewJob,
+    site_at_once: u32,
+) -> Result<Claimed, ClaimError> {
     let txn = db.begin().await?;
     lock_claims(&txn).await?;
     fail_interrupted(&txn).await?;
@@ -317,24 +355,30 @@ pub(crate) async fn claim_unless(
         let running = txn
             .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
-                "SELECT id, input FROM rig_jobs WHERE caller = $1 AND subject = $2 \
+                "SELECT id, input, cancel_requested_at IS NOT NULL AS cancelling \
+                 FROM rig_jobs WHERE caller = $1 AND subject = $2 \
                  AND state IN ('queued', 'running') ORDER BY created_at DESC LIMIT 1",
                 [caller.clone().into(), subject.clone().into()],
             ))
             .await?;
         if let Some(row) = running {
             let id: String = row.try_get("", "id")?;
+            // One being cancelled is not handed back as the job asked for:
+            // it is about to end with nothing.
+            if row.try_get::<bool>("", "cancelling")? {
+                return Err(ClaimError::Cancelling(id));
+            }
             // Joined only when asked the same way: a job of the same picture
             // made another way is not the job asked for.
             if row.try_get::<Value>("", "input")? != job.input {
                 return Err(ClaimError::Running(id));
             }
-            keep_key(&txn, &job, &id).await?;
+            keep_key(&txn, job, &id).await?;
             txn.commit().await?;
             return Ok(Claimed::Existing(id));
         }
     }
-    if !room(&txn, &job.owner, None, site_at_once).await? {
+    if room(&txn, &job.owner, None, site_at_once).await? != Room::Free {
         return Err(ClaimError::Busy);
     }
     txn.execute_raw(Statement::from_sql_and_values(
@@ -358,9 +402,9 @@ pub(crate) async fn claim_unless(
         ],
     ))
     .await?;
-    keep_key(&txn, &job, &job.id).await?;
+    keep_key(&txn, job, &job.id).await?;
     txn.commit().await?;
-    Ok(Claimed::New(job.id))
+    Ok(Claimed::New(job.id.clone()))
 }
 
 /// Claims wait on one another: one lock for every claim and retake.
@@ -380,13 +424,14 @@ async fn lock_claims(db: &impl ConnectionTrait) -> Result<(), DbErr> {
 /// all tenants share (`quota::tenants_at_once`) and within its own limit of
 /// jobs at once, read under its row lock (taken after the claim lock), so
 /// that no tenant takes the site's places or all the tenants'. A tenant
-/// that is gone or disabled has none.
+/// that is gone or disabled has none. A tenant's own jobs are counted as its
+/// quotas count them (`quota::running_jobs`), so the two cannot disagree.
 async fn room(
     txn: &impl ConnectionTrait,
     owner: &Owner,
     except: Option<&str>,
     site_at_once: u32,
-) -> Result<bool, DbErr> {
+) -> Result<Room, DbErr> {
     // The jobs holding a place of the owner's (`scope`), or of every
     // tenant's (`TENANTS`), `except` aside.
     const TENANTS: &str = "owner_scope LIKE 'tenant:%'";
@@ -413,18 +458,41 @@ async fn room(
         Owner::Tenant { tenant_id } => {
             use crate::services::rig_api::quota;
             let Some(limit) = quota::concurrent_jobs_locked(txn, tenant_id).await? else {
-                return Ok(false);
+                return Ok(Room::Full);
             };
             let pool = quota::tenants_at_once(txn).await?;
             let all = count(txn.query_one_raw(active(TENANTS, None)).await?)?;
-            let its = count(txn.query_one_raw(own()).await?)?;
-            Ok(all < i64::from(pool) && its < i64::from(limit))
+            if all >= i64::from(pool) {
+                return Ok(Room::Full);
+            }
+            // A job taken back is failed while it is asked about: it is not
+            // among these whatever `except` says.
+            let running = quota::running_jobs(txn, tenant_id).await?;
+            Ok(if running < i64::from(limit) {
+                Room::Free
+            } else {
+                Room::AtOwnLimit
+            })
         }
         _ => {
             let its = count(txn.query_one_raw(own()).await?)?;
-            Ok(its < i64::from(site_at_once.max(1)))
+            Ok(if its < i64::from(site_at_once.max(1)) {
+                Room::Free
+            } else {
+                Room::Full
+            })
         }
     }
+}
+
+/// What `room` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Free,
+    /// The owner's share of places is taken: the site's, or every tenant's.
+    Full,
+    /// A tenant has its own limit of jobs at once running.
+    AtOwnLimit,
 }
 
 /// A job of this process's, failed as interrupted by a sweep while it ran on,
@@ -468,7 +536,7 @@ async fn retake_unless(
     let Some(owner) = owner else {
         return Ok(false);
     };
-    if replaced || !room(&txn, &owner, Some(id), site_at_once).await? {
+    if replaced || room(&txn, &owner, Some(id), site_at_once).await? != Room::Free {
         return Ok(false);
     }
     let taken = txn

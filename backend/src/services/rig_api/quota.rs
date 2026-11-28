@@ -270,7 +270,7 @@ pub async fn count_request<C: ConnectionTrait>(
 /// A tenant's jobs that hold a place now: queued or running with a live
 /// lease, or run by this process (whose jobs `rig_jobs::fail_interrupted`
 /// never fails). Read only: no job is failed or locked.
-pub(super) async fn running_jobs<C: ConnectionTrait>(
+pub(crate) async fn running_jobs<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,
 ) -> Result<i64, DbErr> {

@@ -830,6 +830,26 @@ async fn a_start_of_the_same_portrait_asked_another_way_is_told_the_running_job(
     .await
     .unwrap();
     assert_eq!((joined.as_str(), new), (id.as_str(), false));
+    // Once its cancel is asked it is not handed back, the same way or another.
+    rig_jobs::request_cancel(&db, &rig_jobs::user_caller(OWNER), &id)
+        .await
+        .unwrap()
+        .unwrap();
+    for (submission, phase) in [(site_submission(None), Phase::Plain), (bust, Phase::Bust)] {
+        let (status, body) = claim(
+            &db,
+            &submission,
+            phase,
+            Stage::Generating,
+            1,
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], json!("turn_keyforms_cancelling"));
+        assert_eq!(body["jobId"], json!(id));
+    }
     update(&id, |job| job.stage = Stage::Done);
     super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
     schema.drop().await;

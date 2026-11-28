@@ -278,7 +278,7 @@ pub(super) async fn enlarged(
     // One at a time for one owner's picture: a set's gestures are asked for together with its decomposition,
     // and the first to come enlarges the picture for all of them. A picture that could not be enlarged just now
     // is not tried again by the ones that waited behind it: they go on with it as drawn. Another owner's, or
-    // another picture, has a turn of its own.
+    // another picture, has a turn of its own at that.
     let turn = enlarging_turn(storage, &reference.bytes);
     let mut failed_at = turn.lock().await;
     if let Some(kept) = figure_picture::read(storage, &reference.bytes).await {
@@ -287,6 +287,11 @@ pub(super) async fn enlarged(
     if failed_at.is_some_and(|at| at.elapsed() < RETRIED_AFTER) {
         return reference.clone();
     }
+    // One enlargement at a time for each owner, whatever the picture: all of them go to the one See-through
+    // Space, and whether it takes calls side by side is not known. Taken only behind a picture's turn, never the
+    // other way round.
+    let owner_turn = enlarging_for(storage);
+    let _enlarging = owner_turn.lock().await;
     let upscale = || client.upscale((reference.bytes.to_vec(), reference.media_type.clone()));
     match upscaled(upscale).await {
         Some(bytes) => {
@@ -327,6 +332,25 @@ fn enlarging_turn(
             })
     });
     turns.entry(key).or_default().clone()
+}
+
+/// The turn at the Space's `upscale` of the owner whose storage is
+/// `storage`: one enlargement at a time for each owner, of any of its
+/// pictures. Turns no one holds or waits on are let go as another is asked
+/// for.
+fn enlarging_for(storage: &rig_jobs::Storage) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    type Turn = std::sync::Arc<tokio::sync::Mutex<()>>;
+    static TURNS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Turn>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut turns = TURNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    turns.retain(|_, turn| std::sync::Arc::strong_count(turn) > 1);
+    turns
+        .entry(storage.root().to_path_buf())
+        .or_default()
+        .clone()
 }
 
 /// What the Space's `upscale` made of a figure's picture, a passing failure

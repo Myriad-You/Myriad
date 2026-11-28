@@ -123,6 +123,8 @@ interface Server {
   cancel?: () => unknown
   /** The job the server has for a page opened now. */
   pickUp?: unknown
+  /** Thrown at a start instead of its job's id: a refusal. */
+  refuseStart?: () => unknown
 }
 
 function serve(server: Server) {
@@ -135,6 +137,8 @@ function serve(server: Server) {
       return server.cancel?.()
     }
     starts.push({ path, key: (options?.headers as Record<string, string> | undefined)?.['Idempotency-Key'] })
+    const refused = server.refuseStart?.()
+    if (refused) throw refused
     return { jobId: `job${starts.length}` }
   })
   mock.method(apiService, 'get', async (path: string) => {
@@ -429,4 +433,36 @@ it('a job picked up after a reload that was interrupted shows the retry, and sta
   assert.ok(text().includes(merope.rigJobLostTitle), text())
   assert.ok(button(merope.rigJobRetry))
   assert.equal(server.starts.length, 0)
+})
+
+it('a start refused because the portrait runs with other choices shows that job, and Cancel goes to it', async () => {
+  const otherRunning = new ApiError('Turn keys of this portrait are being made another way', 409, 'turn_keyforms_other_running', undefined, undefined, {
+    error: 'Turn keys of this portrait are being made another way',
+    code: 'turn_keyforms_other_running',
+    jobId: 'other1',
+  })
+  const server = serve({ poll: () => running('other1'), cancel: () => running('other1'), refuseStart: () => otherRunning })
+  await open()
+  await startEnhancing()
+  await pass(1)
+  assert.ok(text().includes(merope.rigEnhanceTitle), `its progress shows: ${text()}`)
+  assert.deepEqual(toasts, [], 'not shown as an error')
+  await click(merope.rigJobCancel)
+  assert.deepEqual(server.cancels, ['/merope/rig/see-through/turn-keyforms/other1/cancel'])
+  assert.equal(server.starts.length, 1, 'nothing else is started')
+})
+
+it('a start refused while the portrait\'s last job is stopping says so in words', async () => {
+  const cancelling = new ApiError('The last turn keys of this portrait are still stopping', 409, 'turn_keyforms_cancelling', undefined, undefined, {
+    error: 'The last turn keys of this portrait are still stopping',
+    code: 'turn_keyforms_cancelling',
+    jobId: 'stopping1',
+  })
+  serve({ poll: () => running('stopping1'), refuseStart: () => cancelling })
+  await open()
+  await startEnhancing()
+  await pass(1)
+  assert.equal(toasts.length, 1)
+  assert.ok(toasts[0].startsWith(errors.byCode.turn_keyforms_cancelling), toasts[0])
+  assert.ok(!toasts[0].includes('409'), 'not a bare status')
 })

@@ -873,3 +873,106 @@ async fn a_running_job_of_the_same_subject_is_joined_only_when_asked_the_same_wa
     );
     schema.drop().await;
 }
+
+#[tokio::test]
+async fn a_job_being_cancelled_is_neither_joined_nor_told_as_running_but_its_key_gives_it() {
+    let Some(schema) = schema("rig_jobs_join_cancelling").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", Some("k-a")), 2).await.unwrap();
+    request_cancel(db, &user_caller(7), "a")
+        .await
+        .unwrap()
+        .unwrap();
+    // Asked the same way, and asked another way: refused with the job that stops.
+    let other = NewJob {
+        input: json!({ "sourceMasterAssetId": "m1", "kind": "plain" }),
+        ..job("c", "m1", None)
+    };
+    for asked in [job("b", "m1", None), other] {
+        match claim(db, asked, 2).await {
+            Err(ClaimError::Cancelling(id)) => assert_eq!(id, "a"),
+            claimed => panic!("joined a job being cancelled: {claimed:?}"),
+        }
+    }
+    // The start whose answer was lost, sent again under its key, is told its own job.
+    assert_eq!(
+        claim(db, job("d", "m1", Some("k-a")), 2).await.unwrap(),
+        Claimed::Existing("a".into())
+    );
+    // Once it has stopped, the portrait is started again.
+    ended(db, "a", Ending::Cancelled).await;
+    assert_eq!(
+        claim(db, job("e", "m1", None), 2).await.unwrap(),
+        Claimed::New("e".into())
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_places_are_counted_as_its_quotas_count_them() {
+    let Some(schema) = schema("rig_jobs_tenant_counts").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 2, 4).await;
+    claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
+    let row = get(db, "a1").await.unwrap().unwrap();
+    assert_eq!(row.owner_scope, row.caller);
+    assert_eq!(
+        crate::services::rig_api::quota::running_jobs(db, "ten_a")
+            .await
+            .unwrap(),
+        1
+    );
+    claim(db, owned("a2", tenant("ten_a")), 1).await.unwrap();
+    assert_eq!(
+        crate::services::rig_api::quota::running_jobs(db, "ten_a")
+            .await
+            .unwrap(),
+        2
+    );
+    // At the limit by that count, and refused by it.
+    assert!(matches!(
+        claim(db, owned("a3", tenant("ten_a")), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_deadlock_is_told_apart_from_other_failures() {
+    let Some(schema) = schema("rig_jobs_deadlock").await else {
+        return;
+    };
+    use sea_orm::TransactionTrait;
+    let db = &schema.db;
+    let first = db.begin().await.unwrap();
+    let second = db.begin().await.unwrap();
+    let lock = |id: i32| {
+        Statement::from_string(
+            DbBackend::Postgres,
+            format!("UPDATE users SET username = username WHERE id = {id}"),
+        )
+    };
+    first.execute_raw(lock(7)).await.unwrap();
+    second.execute_raw(lock(8)).await.unwrap();
+    let (one, other) = tokio::join!(first.execute_raw(lock(8)), second.execute_raw(lock(7)));
+    let broken = [one.err(), other.err()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(broken.len(), 1, "one side is broken off");
+    assert!(deadlocked(&broken[0]), "{:?}", broken[0]);
+    drop((first, second));
+    let refused = db
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT * FROM no_such_table",
+        ))
+        .await
+        .unwrap_err();
+    assert!(!deadlocked(&refused));
+    schema.drop().await;
+}
