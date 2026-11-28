@@ -173,10 +173,6 @@ pub async fn admit_job_in(
 /// platform's own reasons). False when that day has nothing to give back.
 /// Giving back the same job once is the caller's to see to: the count does
 /// not know which jobs it holds.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing refunds a tenant's job yet")
-)]
 pub async fn refund_job_in<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,

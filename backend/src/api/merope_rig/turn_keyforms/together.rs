@@ -109,6 +109,7 @@ pub(super) async fn turns_beside_front(
     };
     let count = &count;
     let began = Instant::now();
+    let calls_before = crate::services::rig_jobs::backend_calls();
     let front = async move {
         let psd = front.await?;
         count.one_more();
@@ -130,7 +131,7 @@ pub(super) async fn turns_beside_front(
         let drawings = drawings.clone();
         async move {
             let drawn = all_or_first_error(drawings).await?;
-            took(id, "head-drawings", began);
+            took(id, "head-drawings", began, calls_before);
             count.decomposing();
             ApiResult::Ok(drawn)
         }

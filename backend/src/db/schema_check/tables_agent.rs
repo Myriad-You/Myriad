@@ -1165,6 +1165,7 @@ pub(crate) fn tables() -> Vec<TableDef> {
                 ColumnDef::new("runner", "character varying"),
                 ColumnDef::new("heartbeat_at", "timestamp with time zone"),
                 ColumnDef::new("cancel_requested_at", "timestamp with time zone"),
+                ColumnDef::new("refunded_at", "timestamp with time zone"),
                 ColumnDef::new("delivered", "jsonb")
                     .not_null()
                     .default_value("'{}'::jsonb"),

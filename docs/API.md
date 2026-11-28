@@ -45,10 +45,12 @@ Base URL:
 
 | 能力 | 路径 | 说明 |
 | --- | --- | --- |
-| 自己是谁、配额用了多少 | `GET /rig-api/v1/me` | 租户 id、生效的配额、当前用量；响应带 `X-RateLimit-*` |
+| 自己是谁、配额用了多少 | `GET /rig-api/v1/me` | 租户 id、生效的配额、当前用量（含这期退回的任务数 `jobsRefundedThisPeriod`、这期花在服务商上的 `spendThisPeriod`）；响应带 `X-RateLimit-*` |
 | 租户 | `GET`/`POST /api/admin/rig-api/tenants`，`GET`/`PATCH /api/admin/rig-api/tenants/{id}` | 站点管理员；详情里有密钥列表（只有前缀）和用量 |
 | 密钥 | `POST /api/admin/rig-api/tenants/{id}/keys`，`DELETE …/keys/{key_id}` | 签发时响应里的 `secret` 只出现这一次（`Cache-Control: no-store`）；删除即吊销 |
 | 配额 | `PUT /api/admin/rig-api/tenants/{id}/limits`，`GET`/`PUT /api/admin/rig-api/defaults` | 租户自己的一项为 null 时用站点默认；`defaults` 还带 `tenantsJobsAtOnce`：所有租户的任务合起来同时最多几个（默认 0：站长设之前租户一个任务也不跑；站点自己的任务另算，不被租户占用） |
+
+`spendThisPeriod` 是这期里这个租户的任务向服务商发出的调用，按费用账本（`ai_cost_ledger.tenant_id`）算：`calls`、`failedCalls`、`costMicroUsd`（服务商报了费用的那些调用之和，单位百万分之一美元）、`callsWithoutCost`（没报费用、不在 `costMicroUsd` 里的调用数）、`inputTokens`、`outputTokens`。账本里这些调用记在管这个租户的站点账号名下，旁边带租户 id，不记成 0。管理员在 `GET /api/admin/rig-api/tenants/{id}` 的 `usage` 里看到同样的数。
 
 配额按数据库的时钟算。每分钟请求数是固定窗口：每个整分钟从零数起，所以一个租户可以在一分钟的最后几秒用满限额、下一分钟开头再用满一次，两分钟交界处最多连着打出两倍限额。每期任务数按 UTC 日记，一期（一天或一个月）是这期里各天之和。同一地址在 `/rig-api` 上一分钟内被密钥关口拒掉（401/403），或者请求了没有的路径（404），满 60 次后，这一分钟里它那些本会这样被拒的请求都改答 429 `rig_api_ip_rate_limited`；带对的密钥、由接口自己答的 401/403/404 不算在内，也不会被改成 429：没带密钥或密钥形状不对的不查库就拒；形状对的要查一次才知道，这样的查询这个地址一分钟最多 60 次，超出的不查库直接答 429。本进程十分钟内放行过的密钥（最多记一万把）不占这 60 次，所以一个租户在被别人刷爆的地址后面，只要第一次请求在这 60 次之内被放行过，之后就一直能用；带对的密钥的请求只受租户自己的每分钟限额。超了限额的密钥在这一分钟剩下的时间里由本进程直接答 429，不再查库：所以站长调高了限额、或者密钥被吊销、到期、租户被停用之后，这把密钥在每个后端进程上可能还会收到 429，直到当前这一分钟结束。
 
@@ -67,7 +69,7 @@ Base URL:
 | 取结果 | `GET /rig-api/v1/jobs/{id}/result/psd`、`…/result/keys` | 只有 `succeeded` 的任务有：`psd` 是烘焙好的分层 PSD（`image/vnd.adobe.photoshop`，从存档文件直接流出，支持 `Range`；超出范围答 416 `rig_api_result_range_invalid`；不做条件请求，不会答 304），`keys` 是转身关键形 JSON（`application/json`），格式见下。`Content-Disposition: attachment`，`Cache-Control: no-store` |
 | 最近的任务 | `GET /rig-api/v1/jobs?limit=` | `{"jobs": […]}`，最新的在前，默认 20 个，最多 100 |
 
-任务（`job`）：`id`、`picture`、`make`、`status`（`queued` / `running` / `succeeded` / `failed` / `cancelled`）、`stage`（`generating` / `decomposing` / `fitting` / `done` / `failed`）、`progress`（`{"done","total"}`）、`cancelRequested`、`createdAt` / `startedAt` / `endedAt`、`error`（失败时 `{"code","message"}`，否则 null；`code` 只有下面几种，`message` 是固定的话，服务商和平台自己的原话不会给租户，记在服务端日志里、带任务 id：`rig_api_job_interrupted`（跑它的进程没了）、`rig_api_job_picture_unusable`（这张图做不成形象）、`rig_api_job_timed_out`（超过时限被停）、`rig_api_job_cancelled`、`rig_api_job_failed`（平台这边别的原因））、`result`（成功且结果还在时 `{"psd","keys"}` 两个路径，否则 null）。
+任务（`job`）：`id`、`picture`、`make`、`status`（`queued` / `running` / `succeeded` / `failed` / `cancelled`）、`stage`（`generating` / `decomposing` / `fitting` / `done` / `failed`）、`progress`（`{"done","total"}`）、`cancelRequested`、`refunded`、`createdAt` / `startedAt` / `endedAt`、`error`（失败时 `{"code","message"}`，否则 null；`code` 只有下面几种，`message` 是固定的话，服务商和平台自己的原话不会给租户，记在服务端日志里、带任务 id：`rig_api_job_interrupted`（跑它的进程没了）、`rig_api_job_picture_unusable`（这张图做不成形象）、`rig_api_job_timed_out`（超过时限被停）、`rig_api_job_cancelled`、`rig_api_job_failed`（平台这边别的原因））、`result`（成功且结果还在时 `{"psd","keys"}` 两个路径，否则 null）。
 
 限制：
 - 图不超过 10 MiB（`Content-Length` 超了不读就拒，没说长度的读到超了就停），每边 512–8192 像素、总像素不超过 16,777,216，必须能完整解码；不裁边。一个进程同时最多读、验 4 张，一个租户最多占其中 2 个；没轮到的在读请求体之前就答 503 `rig_api_pictures_busy`（带 `Retry-After`）。
@@ -81,6 +83,7 @@ Base URL:
 
 生命周期：
 - 任务在 web 进程里跑。跑它的进程没了（重启、部署），任务就是 `failed`，`error.code` 为 `rig_api_job_interrupted`：**不会续跑**，要结果就再开一个（会重新记一次数）。
+- 因平台自己的原因失败的任务（中断、超时、服务商或拆层服务出错、内部错误）把这期的计数退回去，只退一次，任务上 `refunded` 为 true；交来的图本身做不成（`see_through_invalid_input`）和取消的不退。已经发出去的服务商调用不管退不退都记在账上。
 - 取消只是不再往下做；**已经调用过的生图 / 拆层不退**，算在这个任务里。
 - 同一张图同时只能有一个任务在跑。同样的请求会并到正在跑的那个（200，不记数）；换了 `make` 答 409 `rig_api_job_other_running`，`details.jobId` 是正在跑的那个；正在取消的那个不会被并上，也不当作在跑：答 409 `rig_api_job_cancelling`，等它停了再开。同一把 `Idempotency-Key` 重发拿回的是它自己的任务，不另记数。
 

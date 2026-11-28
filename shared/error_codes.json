@@ -1865,6 +1865,7 @@
     "rig_api_job_cancelled",
     "rig_api_job_failed",
     "rig_api_picture_timed_out",
-    "rig_api_result_range_invalid"
+    "rig_api_result_range_invalid",
+    "rig_job_owner_gone"
   ]
 }

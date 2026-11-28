@@ -987,3 +987,136 @@ async fn a_deadlock_is_told_apart_from_other_failures() {
     assert!(!deadlocked(&refused));
     schema.drop().await;
 }
+
+/// What `tenant`'s period count has today, and whether job `id` is marked given back.
+async fn count_of(db: &DatabaseConnection, tenant: &str, id: &str) -> (i64, bool) {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT COALESCE((SELECT SUM(jobs) FROM rig_api_job_usage WHERE tenant_id = $1), 0)::BIGINT AS n, \
+             (SELECT refunded_at IS NOT NULL FROM rig_jobs WHERE id = $2) AS refunded",
+            [tenant.into(), id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        row.try_get("", "n").unwrap(),
+        row.try_get::<Option<bool>>("", "refunded")
+            .unwrap()
+            .unwrap_or(false),
+    )
+}
+
+#[tokio::test]
+async fn a_tenants_job_that_fails_for_the_platform_is_given_back_once_and_one_it_caused_is_not() {
+    let Some(schema) = schema("rig_jobs_refund").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 5).await;
+    claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
+    assert_eq!(count_of(db, "ten_a", "a1").await, (1, false));
+    // A platform failure: given back, with the job marked, in its end's transaction.
+    assert_eq!(ended(db, "a1", failure()).await, Ended::Written);
+    assert_eq!(count_of(db, "ten_a", "a1").await, (0, true));
+    // Its end written again gives nothing back again.
+    assert_eq!(ended(db, "a1", failure()).await, Ended::Already);
+    claim(db, owned("a2", tenant("ten_a")), 1).await.unwrap();
+    assert_eq!(count_of(db, "ten_a", "a2").await, (1, false));
+    // A failure of what the tenant handed in, and a cancel, keep their counts.
+    let own = Ending::Failed {
+        code: Some("see_through_invalid_input".into()),
+        message: None,
+        detail: json!({}),
+    };
+    ended(db, "a2", own).await;
+    assert_eq!(count_of(db, "ten_a", "a2").await, (1, false));
+    claim(db, owned("a3", tenant("ten_a")), 1).await.unwrap();
+    ended(db, "a3", Ending::Cancelled).await;
+    assert_eq!(count_of(db, "ten_a", "a3").await, (2, false));
+    // A site job's failure touches no tenant's count.
+    claim(db, owned("s1", Owner::Site { user_id: 7 }), 1)
+        .await
+        .unwrap();
+    ended(db, "s1", failure()).await;
+    assert_eq!(count_of(db, "ten_a", "s1").await, (2, false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_interrupted_job_is_given_back_and_counted_again_when_it_runs_on() {
+    let Some(schema) = schema("rig_jobs_refund_interrupted").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 5).await;
+    // Interrupted at a claim, its lease lapsed: given back in the same statement.
+    claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
+    lapse(db, "a1").await;
+    claim(db, owned("a2", tenant("ten_a")), 1).await.unwrap();
+    assert!(get(db, "a1").await.unwrap().unwrap().interrupted());
+    assert_eq!(count_of(db, "ten_a", "a1").await, (1, true));
+    // Its process went on and finished it: counted again.
+    assert_eq!(ended(db, "a1", succeeded()).await, Ended::Reconciled);
+    assert_eq!(count_of(db, "ten_a", "a1").await, (2, false));
+    // Taken back by its own process: counted again, and given back once more
+    // only if it fails again.
+    lapse(db, "a2").await;
+    fail_interrupted(db).await.unwrap();
+    assert_eq!(count_of(db, "ten_a", "a2").await, (1, true));
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET runner = '{}' WHERE id = 'a2'",
+        this_process()
+    ))
+    .await
+    .unwrap();
+    assert!(retake(db, "a2", 1).await.unwrap());
+    assert_eq!(count_of(db, "ten_a", "a2").await, (2, false));
+    ended(db, "a2", failure()).await;
+    assert_eq!(count_of(db, "ten_a", "a2").await, (1, true));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_ledger_subject_is_the_account_keeping_it_and_none_once_it_is_gone() {
+    let Some(schema) = schema("rig_jobs_ledger_subject").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 1, 1).await;
+    assert_eq!(
+        tenant("ten_a").ledger_subject(db).await.unwrap(),
+        Some(LedgerSubject {
+            subject_id: 7,
+            tenant_id: Some("ten_a".into()),
+        })
+    );
+    assert_eq!(
+        Owner::Site { user_id: 8 }.ledger_subject(db).await.unwrap(),
+        Some(LedgerSubject {
+            subject_id: 8,
+            tenant_id: None,
+        })
+    );
+    assert_eq!(tenant("ten_gone").ledger_subject(db).await.unwrap(), None);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn backend_calls_are_counted_for_the_job_whose_work_sends_them() {
+    assert_eq!(backend_calls(), None);
+    note_backend_call(Backend::Space);
+    let counted = counting_backend_calls(async {
+        let before = backend_calls().unwrap();
+        note_backend_call(Backend::Space);
+        note_backend_call(Backend::Image);
+        note_backend_call(Backend::Image);
+        (before, backend_calls().unwrap())
+    })
+    .await;
+    assert_eq!(
+        counted,
+        (BackendCalls::default(), BackendCalls { space: 1, image: 2 })
+    );
+}

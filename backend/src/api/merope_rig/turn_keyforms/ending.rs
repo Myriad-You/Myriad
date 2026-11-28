@@ -140,6 +140,9 @@ pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::End
     let progress = live::with_job(id, Job::progress).unwrap_or_else(|| json!({}));
     let mut ending = ending;
     let mut progress = progress;
+    if matches!(ending, rig_jobs::Ending::Succeeded { .. }) {
+        done(&mut progress);
+    }
     let mut tries = 0usize;
     let mut refused: Option<(String, usize)> = None;
     loop {
@@ -201,5 +204,23 @@ fn unwritable() -> rig_jobs::Ending {
             "error": "The turn keys job ended, but how could not be recorded",
             "code": "turn_keyforms_end_unwritable"
         }),
+    }
+}
+
+/// A succeeded job's progress as it ended: all its work done, whatever stage
+/// it last showed (a step from the cache shows none of its own).
+fn done(progress: &mut Value) {
+    let Some(progress) = progress.as_object_mut() else {
+        return;
+    };
+    progress.insert("stage".into(), json!("done"));
+    if let Some(total) = progress.get("total").cloned() {
+        progress.insert("done".into(), total);
+    }
+    if let Some(body) = progress.get_mut("body").and_then(Value::as_object_mut) {
+        body.insert("stage".into(), json!("done"));
+        if let Some(total) = body.get("total").cloned() {
+            body.insert("done".into(), total);
+        }
     }
 }

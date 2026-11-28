@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
     runner VARCHAR(64),
     heartbeat_at TIMESTAMPTZ,
     cancel_requested_at TIMESTAMPTZ,
+    -- When a tenant's job that failed for the platform's own reasons was given
+    -- back to its period's count (`rig_api_job_usage`); given back once.
+    refunded_at TIMESTAMPTZ,
     -- Which parts of its end the caller has had: `psd`, `keys`, `failure`.
     delivered JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -53,6 +56,7 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
 
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS owner_scope VARCHAR(96) NOT NULL DEFAULT 'site';
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS pipeline_input JSONB;
+ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS idx_rig_jobs_caller_created
     ON rig_jobs (caller, created_at);
@@ -90,7 +94,8 @@ CREATE TABLE IF NOT EXISTS rig_job_steps (
     -- Calls made for the step: the first and each one tried again.
     attempts INTEGER NOT NULL DEFAULT 1,
     -- Where the step's work ran: `hf_space`, `image_provider`, or
-    -- `hf_space+image_provider` for a step that asks the Space and may draw again.
+    -- `hf_space+image_provider` for a step that asks the Space and may draw again;
+    -- `none` for one that asked no backend (what it needed was in the cache).
     backend VARCHAR(32) NOT NULL,
     -- Which one: the Space's name, the image provider and model.
     backend_target VARCHAR(255),

@@ -273,6 +273,18 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     assert_eq!(created.body["job"]["picture"], json!(picture));
     let ended = until_ended(&app, &id, &key).await;
     assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    // Its last progress is its end, whatever step it showed last.
+    assert_eq!(ended["stage"], json!("done"));
+    assert_eq!(ended["progress"]["done"], ended["progress"]["total"]);
+    assert_eq!(ended["refunded"], json!(false));
+    // Everything it needed was in the cache: no step is a backend's work.
+    let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.backend == "none" && step.backend_target.is_none()),
+        "{steps:?}"
+    );
     assert_eq!(
         ended["result"]["psd"],
         json!(format!("/rig-api/v1/jobs/{id}/result/psd"))

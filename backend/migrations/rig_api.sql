@@ -76,3 +76,9 @@ CREATE TABLE IF NOT EXISTS rig_api_request_windows (
 -- one of its jobs is admitted. On `rig_jobs`, kept here with what reads it.
 CREATE INDEX IF NOT EXISTS idx_rig_jobs_active_caller
     ON rig_jobs (caller) WHERE state IN ('queued', 'running');
+
+-- The rig API tenant a paid call was made for: its subject is the site
+-- account that keeps the tenant, never 0. A tenant's spend is read by it.
+ALTER TABLE ai_cost_ledger ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(40);
+CREATE INDEX IF NOT EXISTS idx_ai_cost_tenant_time
+    ON ai_cost_ledger (tenant_id, occurred_at) WHERE tenant_id IS NOT NULL;

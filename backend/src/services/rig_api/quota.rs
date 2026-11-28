@@ -361,7 +361,7 @@ pub(super) async fn period_use<C: ConnectionTrait>(
 
 /// Counts a job started today for `tenant_id`; the first count of a day
 /// removes the days no period reaches back to.
-pub(super) async fn count_job<C: ConnectionTrait>(
+pub(crate) async fn count_job<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,
     today: NaiveDate,
@@ -396,6 +396,56 @@ pub struct Usage {
     pub period_resets_at: DateTime<Utc>,
     pub requests_this_minute: i32,
     pub minute_resets_at: DateTime<Utc>,
+    /// The period's jobs given back to its count: they failed for the
+    /// platform's own reasons (`rig_jobs.refunded_at`).
+    pub jobs_refunded_this_period: i64,
+    /// What the tenant's jobs spent with the providers this period, as the
+    /// cost ledger has it (`ai_cost_ledger.tenant_id`).
+    pub spend_this_period: Spend,
+}
+
+/// A tenant's paid calls in a period, as the cost ledger has them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spend {
+    pub calls: i64,
+    pub failed_calls: i64,
+    /// The cost the providers reported, in micro-dollars: of the calls that
+    /// reported one.
+    pub cost_micro_usd: i64,
+    /// Calls whose provider reported no cost: not in `cost_micro_usd`.
+    pub calls_without_cost: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+/// What `tenant_id`'s jobs spent from `since` on (`Spend`).
+pub async fn spend_since<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: &str,
+    since: DateTime<Utc>,
+) -> Result<Spend, DbErr> {
+    let row = db
+        .query_one_raw(statement(
+            "SELECT COUNT(*)::BIGINT AS calls, \
+                    COUNT(*) FILTER (WHERE status = 'failed')::BIGINT AS failed_calls, \
+                    COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS cost_micro_usd, \
+                    COUNT(*) FILTER (WHERE cost_micro_usd IS NULL)::BIGINT AS calls_without_cost, \
+                    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens, \
+                    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens \
+             FROM ai_cost_ledger WHERE tenant_id = $1 AND occurred_at >= $2",
+            vec![tenant_id.into(), since.into()],
+        ))
+        .await?
+        .ok_or(DbErr::RecordNotFound("a tenant's spend".into()))?;
+    Ok(Spend {
+        calls: row.try_get("", "calls")?,
+        failed_calls: row.try_get("", "failed_calls")?,
+        cost_micro_usd: row.try_get("", "cost_micro_usd")?,
+        calls_without_cost: row.try_get("", "calls_without_cost")?,
+        input_tokens: row.try_get("", "input_tokens")?,
+        output_tokens: row.try_get("", "output_tokens")?,
+    })
 }
 
 pub async fn usage<C: ConnectionTrait>(
@@ -423,6 +473,17 @@ pub async fn usage<C: ConnectionTrait>(
         period_resets_at: period.resets_at,
         requests_this_minute: minute.try_get("", "requests")?,
         minute_resets_at: minute.try_get("", "resets_at")?,
+        jobs_refunded_this_period: db
+            .query_one_raw(statement(
+                "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
+                 WHERE owner_scope = $1 AND refunded_at IS NOT NULL AND created_at >= $2",
+                vec![tenant_caller(&tenant.id).into(), period.start.into()],
+            ))
+            .await?
+            .map(|row| row.try_get::<i64>("", "n"))
+            .transpose()?
+            .unwrap_or(0),
+        spend_this_period: spend_since(db, &tenant.id, period.start).await?,
     })
 }
 

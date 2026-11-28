@@ -313,6 +313,8 @@ async fn job_json(job: &JobRow) -> Value {
         "stage": job.progress["stage"],
         "progress": { "done": job.progress["done"], "total": job.progress["total"] },
         "cancelRequested": job.cancel_requested_at.is_some(),
+        // Given back to the period's count: it failed for the platform's own reasons.
+        "refunded": job.refunded_at.is_some(),
         "createdAt": job.created_at,
         "startedAt": job.started_at,
         "endedAt": job.ended_at,
