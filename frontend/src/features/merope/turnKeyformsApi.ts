@@ -59,6 +59,11 @@ export interface TurnKeyformsStatus {
   } | null
   /** What the job was asked for. Absent from a server that does not report it. */
   asked?: TurnKeyformsAsked
+  /**
+   * A cancel was asked of the job and it has not ended yet: asked from this
+   * page, another tab, or before a reload. Absent from a server that does not report it.
+   */
+  cancelRequested?: boolean
 }
 
 /** A finished turn-keys job kept on the server: its drawings, decompositions and keys. */
@@ -122,13 +127,16 @@ const TURN_KEYFORMS_FOUND_SLACK_S = 5
 const TURN_KEYFORMS_LIMIT_MS = 90 * 60 * 1000
 
 /**
- * The code of a job the server no longer has for its page: interrupted when
- * the process running it went away (it is never resumed), or its result no
- * longer to be had. Only the user starts another.
+ * The code of a job the server no longer has for its page: no such job, or
+ * its result no longer to be had; a job interrupted when the process running
+ * it went away (`TURN_KEYFORMS_INTERRUPTED`) is shown the same. Only the user
+ * starts another.
  */
 export const TURN_KEYFORMS_LOST = 'turn_keyforms_missing'
 /** The code of a job that ended cancelled. */
 export const TURN_KEYFORMS_CANCELLED = 'turn_keyforms_cancelled'
+/** A job interrupted when the process running it went away: lost, never run again. */
+export const TURN_KEYFORMS_INTERRUPTED = 'turn_keyforms_interrupted'
 
 /** Whether `reason` is a job the server no longer has (TURN_KEYFORMS_LOST). */
 export function isTurnKeyformsLost(reason: unknown): boolean {
@@ -161,11 +169,12 @@ function startRefused(reason: ApiError): boolean {
 
 /**
  * The 404 codes by which the server says it no longer has the job for this
- * page, shown as lost with Start again: interrupted jobs read as
- * `turn_keyforms_missing` today, and a code of their own goes here. Any other
- * 404 (none, a proxy's, a code not listed) is a read that did not get through.
+ * page, shown as lost with Start again: no such job (`turn_keyforms_missing`),
+ * and a job interrupted when the process running it went away, which the
+ * server never runs again (`turn_keyforms_interrupted`). Any other 404 (none,
+ * a proxy's, a code not listed) is a read that did not get through.
  */
-const LOST_CODES: ReadonlySet<string> = new Set([TURN_KEYFORMS_LOST])
+const LOST_CODES: ReadonlySet<string> = new Set([TURN_KEYFORMS_LOST, TURN_KEYFORMS_INTERRUPTED])
 
 /** The server's own answer that it no longer has the job. */
 function saysLost(reason: ApiError): boolean {

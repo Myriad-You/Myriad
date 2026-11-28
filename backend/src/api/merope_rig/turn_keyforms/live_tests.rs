@@ -468,7 +468,7 @@ async fn a_job_whose_process_went_away_reads_as_interrupted_and_holds_no_place()
     let polled = pickup::status_for_its_page(&db, &caller(), &id)
         .await
         .unwrap_err();
-    assert_eq!(polled.0, StatusCode::GONE);
+    assert_eq!(polled.0, StatusCode::NOT_FOUND);
     assert_eq!(polled.1["code"], json!("turn_keyforms_interrupted"));
     let unknown = pickup::status_for_its_page(&db, &caller(), "no-such-job")
         .await
@@ -837,7 +837,7 @@ async fn a_page_reads_a_stopping_processs_job_running_until_the_process_lets_it_
     let polled = pickup::status_for_its_page(&db, &caller(), &id)
         .await
         .unwrap_err();
-    assert_eq!(polled.0, StatusCode::GONE);
+    assert_eq!(polled.0, StatusCode::NOT_FOUND);
     assert_eq!(polled.1["code"], json!("turn_keyforms_interrupted"));
     schema.drop().await;
 }

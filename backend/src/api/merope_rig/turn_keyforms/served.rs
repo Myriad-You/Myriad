@@ -462,10 +462,11 @@ pub(super) fn missing_archive() -> ApiError {
     )
 }
 
-/// A job whose process went away while it ran: it is not run again.
+/// A job whose process went away while it ran: it is not run again. A 404
+/// as for a job that never was, with a code of its own.
 pub(super) fn interrupted_job() -> ApiError {
     (
-        StatusCode::GONE,
+        StatusCode::NOT_FOUND,
         Json(json!({
             "error": "The turn keys job was interrupted",
             "code": "turn_keyforms_interrupted"

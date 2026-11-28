@@ -151,6 +151,7 @@ function serve(server: Server) {
 const running = (jobId = 'job1') => ({ jobId, stage: 'generating', phase: 'bust', done: 1, total: 4, seconds: 30 })
 const cancelledStatus = { jobId: 'job1', stage: 'failed', error: { error: 'The turn keys job was cancelled', code: 'turn_keyforms_cancelled' } }
 function gone() { throw new ApiError('No such turn keys job', 404, 'turn_keyforms_missing') }
+function interrupted() { throw new ApiError('The turn keys job was interrupted', 404, 'turn_keyforms_interrupted') }
 
 let root: ReturnType<typeof createRoot> | null = null
 afterEach(async () => {
@@ -390,6 +391,32 @@ it('a job the server lost shows a retry, starts nothing by itself, and starts an
   assert.equal(server.starts.length, 2, 'started again when pressed')
   assert.notEqual(server.starts[1].key, server.starts[0].key, 'a press of its own')
   assert.ok(!text().includes(merope.rigJobLostTitle))
+})
+
+it('a job the server says was interrupted shows the retry, as a lost one, and starts nothing', async () => {
+  const server = serve({ poll: (polls) => (polls >= 2 ? interrupted() : running()) })
+  await open()
+  await startEnhancing()
+  await pass(3)
+  assert.ok(text().includes(merope.rigJobLostTitle), text())
+  assert.ok(button(merope.rigJobRetry))
+  assert.equal(server.starts.length, 1, 'nothing started by itself')
+})
+
+it('a job whose cancel was asked elsewhere shows as stopping, then cancelled', async () => {
+  // Cancelled from another tab, or before this page was reloaded.
+  const server = serve({
+    pickUp: { ...running('run1'), sourceMasterAssetId: PORTRAIT, outfitId: null, cancelRequested: true },
+    poll: (polls) => (polls >= 5 ? { ...cancelledStatus, jobId: 'run1' } : { ...running('run1'), cancelRequested: true }),
+  })
+  await open()
+  await pass(1)
+  assert.ok(text().includes(merope.rigJobCancelling), text())
+  assert.ok(button(merope.rigJobCancel)?.disabled, 'not asked again')
+  await pass(6)
+  assert.ok(text().includes(merope.rigJobCancelled), text())
+  assert.deepEqual(server.cancels, [], 'this page asked no cancel')
+  assert.equal(server.starts.length, 0)
 })
 
 it('a job picked up after a reload that was interrupted shows the retry, and starts nothing', async () => {

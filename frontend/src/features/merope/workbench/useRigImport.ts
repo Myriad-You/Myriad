@@ -159,7 +159,13 @@ export function useRigImport({
   // The job whose progress shows while it runs on the server: what a cancel goes to, read when the cancel is pressed.
   const liveJobRef = useRef<string | null>(null)
   const showStatus = (status: TurnKeyformsStatus) => {
-    liveJobRef.current = status.stage === 'done' || status.stage === 'failed' ? null : status.jobId
+    const running = status.stage !== 'done' && status.stage !== 'failed'
+    liveJobRef.current = running ? status.jobId : null
+    // A cancel asked elsewhere (another tab, before a reload) shows as stopping here too.
+    if (running && status.cancelRequested && !cancelAskedRef.current) {
+      cancelAskedRef.current = true
+      setSplitNotice('cancelling')
+    }
     setDecomposeStatus(status)
   }
   // The kept job the split shown last used, for starting it again.
