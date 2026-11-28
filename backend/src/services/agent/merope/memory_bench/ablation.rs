@@ -70,6 +70,33 @@ impl Ablation {
         self.any().then(|| serde_json::json!(self))
     }
 
+    /// Writing kept by another run, `under` the ablation its row says (none
+    /// when every layer was in), taken up by this one: only under the same.
+    /// What was kept already has, or lacks, what a layer writes, whatever
+    /// this run takes out, so it would be scored as one ablation and
+    /// labelled another.
+    pub(super) fn takes_up(self, under: Option<&serde_json::Value>, what: &str) {
+        let now = self.label();
+        assert!(
+            under == now.as_ref(),
+            "{what} was written under the ablation {under:?}, and this run takes out {now:?}: \
+             write it again under this run's, or run as it was written"
+        );
+    }
+
+    /// A background kept by another run (`MEROPE_MEMORY_BENCH_SNAPSHOT`, or
+    /// `_RESUME` to write on from), taken up by this one: not with a layer
+    /// taken out, since a snapshot does not say what it was written under.
+    pub(super) fn takes_up_background(self, kept: Option<&str>, resume: Option<&str>) {
+        if let Some(name) = kept.or(resume).filter(|_| self.any()) {
+            panic!(
+                "the background {name} does not say what it was written under, and this run \
+                 takes out {:?}: write the background again under it",
+                self.label()
+            );
+        }
+    }
+
     /// Her nodes as read for an answer, without how their life stands when
     /// it is taken out: off every node's head, and what was kept beside it.
     pub(super) fn read(self, mut nodes: NodeTurn) -> NodeTurn {

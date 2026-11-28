@@ -226,6 +226,7 @@ pub(super) async fn her_memory_after_a_long_background() {
         std::env::var("MEROPE_MEMORY_BENCH_SMALL_ONLY").is_ok_and(|only| only.trim() == "1");
     let kept = std::env::var("MEROPE_MEMORY_BENCH_SNAPSHOT").ok();
     let resume = std::env::var("MEROPE_MEMORY_BENCH_RESUME").ok();
+    super::ablation::current().takes_up_background(kept.as_deref(), resume.as_deref());
     let snapshot = match &kept {
         Some(name) => crate::db::IsolatedSchema::existing(&url, name).await,
         None if small_only => panic!("asking only the small way runs from a kept snapshot"),
