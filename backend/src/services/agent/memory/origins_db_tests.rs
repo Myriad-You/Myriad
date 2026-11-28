@@ -834,3 +834,134 @@ async fn a_forget_that_fails_partway_leaves_nothing_half_done() {
     assert!(lines_of(db, "mine").await.is_empty());
     schema.drop().await;
 }
+
+async fn answers_due(db: &DatabaseConnection) -> i64 {
+    db.query_one_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT COUNT(*) AS n FROM agent_forgotten WHERE what = 'answer_due'",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<i64>("", "n")
+    .unwrap()
+}
+
+/// Her answer in another conversation of theirs (a question asked of Work)
+/// is not taken for the answer to a line forgotten in the chat meanwhile.
+#[tokio::test]
+async fn an_answer_in_another_conversation_is_not_taken_for_one() {
+    let Some(schema) = schema("origins_answer_elsewhere").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    session(db, "work", OTHER, Some(r#"{"mode":"work"}"#), false).await;
+    line(db, "work", "user", "帮我把这周的周报整理一下", 2, None).await;
+    let said = line(db, "mine", "user", "我上个月确诊了糖尿病", 1, None).await;
+    assert!(forget_line(db, OTHER, "mine", said).await.unwrap().is_some());
+    crate::services::agent::sessions::persist_assistant_message(
+        db,
+        "work",
+        None,
+        "周报整理好了，在附件里",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines_of(db, "work").await.len(), 2);
+    schema.drop().await;
+}
+
+/// Her answer written while its line is being forgotten goes once the
+/// forgetting is done, not left because it came in between.
+#[tokio::test]
+async fn an_answer_written_while_its_line_is_forgotten_goes() {
+    let Some(schema) = schema("origins_answer_between").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let said = line(db, "mine", "user", "我上个月确诊了糖尿病", 1, None).await;
+    db.execute_unprepared(
+        "CREATE FUNCTION slow_mark() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN PERFORM pg_sleep(1.5); RETURN NEW; END $$; \
+         CREATE TRIGGER slow_mark BEFORE INSERT ON agent_forgotten \
+           FOR EACH ROW WHEN (NEW.what = 'answer_due') EXECUTE FUNCTION slow_mark();",
+    )
+    .await
+    .unwrap();
+    let forgetting = {
+        let db = db.clone();
+        tokio::spawn(async move { forget_line(&db, OTHER, "mine", said).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    crate::services::agent::sessions::persist_assistant_message(
+        db,
+        "mine",
+        None,
+        "那你记得每天按时吃药",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(forgetting.await.unwrap().unwrap().is_some());
+    assert!(lines_of(db, "mine").await.is_empty());
+    assert_eq!(answers_due(db).await, 0);
+    schema.drop().await;
+}
+
+/// A line's answer is not due past its day: what is kept of one goes.
+#[tokio::test]
+async fn an_answer_due_is_not_kept_past_its_day() {
+    let Some(schema) = schema("origins_answer_old").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    db.execute_unprepared(
+        "INSERT INTO agent_forgotten (user_id, what, mark, forgotten_at) \
+         VALUES (7, 'answer_due', 'mine|1000000', NOW() - INTERVAL '2 days')",
+    )
+    .await
+    .unwrap();
+    crate::services::agent::sessions::persist_assistant_message(db, "mine", None, "早上好", None)
+        .await
+        .unwrap();
+    assert_eq!(answers_due(db).await, 0);
+    assert_eq!(lines_of(db, "mine").await, ["早上好"]);
+    schema.drop().await;
+}
+
+/// Her answer to a forgotten line that fails to go keeps what said it is
+/// due, for it to go once it can.
+#[tokio::test]
+async fn a_late_answer_that_fails_to_go_is_still_due() {
+    let Some(schema) = schema("origins_answer_kept").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let said = line(db, "mine", "user", "我上个月确诊了糖尿病", 1, None).await;
+    assert!(forget_line(db, OTHER, "mine", said).await.unwrap().is_some());
+    assert_eq!(answers_due(db).await, 1);
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_answer() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'not now'; END $$; \
+         CREATE TRIGGER refuse_answer BEFORE DELETE ON agent_messages \
+           FOR EACH ROW WHEN (OLD.role = 'assistant') EXECUTE FUNCTION refuse_answer();",
+    )
+    .await
+    .unwrap();
+    crate::services::agent::sessions::persist_assistant_message(
+        db,
+        "mine",
+        None,
+        "那你记得每天按时吃药",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(answers_due(db).await, 1);
+    schema.drop().await;
+}
