@@ -8,8 +8,28 @@ pub(crate) fn build_rig_api_router(
     use axum::middleware::from_fn_with_state;
     use axum::routing::{any, delete, put};
     let admin = || from_fn_with_state(app_state.clone(), middleware::auth::admin_middleware);
+    let jobs = api::merope_rig::rig_api_jobs::PICTURE_MAX_BYTES;
     let tenant = Router::<crate::state::AppState>::new()
         .route("/me", get(api::rig_api::me))
+        .route(
+            "/pictures",
+            axum::routing::post(api::merope_rig::rig_api_jobs::supply)
+                .layer(axum::extract::DefaultBodyLimit::max(jobs)),
+        )
+        .route(
+            "/jobs",
+            get(api::merope_rig::rig_api_jobs::list_jobs)
+                .post(api::merope_rig::rig_api_jobs::create_job),
+        )
+        .route("/jobs/{id}", get(api::merope_rig::rig_api_jobs::get_job))
+        .route(
+            "/jobs/{id}/cancel",
+            axum::routing::post(api::merope_rig::rig_api_jobs::cancel_job),
+        )
+        .route(
+            "/jobs/{id}/result/{part}",
+            get(api::merope_rig::rig_api_jobs::get_result),
+        )
         .route_layer(from_fn_with_state(
             app_state.clone(),
             middleware::rig_api_key::rig_api_key_auth,

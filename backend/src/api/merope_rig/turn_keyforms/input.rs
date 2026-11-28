@@ -109,6 +109,35 @@ pub(super) struct SuppliedPicture {
     media_type: String,
 }
 
+impl SuppliedPicture {
+    /// What a caller names the picture by: its content's SHA-256, hex.
+    pub(super) fn id(&self) -> &str {
+        &self.sha256
+    }
+
+    pub(super) fn media_type(&self) -> &str {
+        &self.media_type
+    }
+
+    /// The picture `id` names in `storage`, when the owner supplied it and
+    /// its file is still what its name says; none otherwise. Another
+    /// owner's picture of the same content is in its own storage, not here.
+    pub(super) async fn kept(storage: &Storage, id: &str) -> Option<Self> {
+        for media_type in ["image/png", "image/jpeg", "image/webp"] {
+            let path = supplied_path(storage, id, media_type)?;
+            if let Ok(bytes) = tokio::fs::read(&path).await
+                && sha256_hex(&bytes) == id
+            {
+                return Some(Self {
+                    sha256: id.to_owned(),
+                    media_type: media_type.to_owned(),
+                });
+            }
+        }
+        None
+    }
+}
+
 impl From<SuppliedPicture> for PictureRef {
     fn from(picture: SuppliedPicture) -> Self {
         PictureRef::Supplied {
@@ -150,13 +179,6 @@ fn supplied_path(storage: &Storage, sha256: &str, media_type: &str) -> Option<st
 /// file already there with the same content is the picture kept. It takes
 /// the whole body in memory and decodes it: whatever hands it a body caps
 /// the body's size before reading it and how many run at once.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the route that takes a caller's own picture is not in this build"
-    )
-)]
 pub(super) async fn supply_picture(
     storage: &Storage,
     bytes: axum::body::Bytes,

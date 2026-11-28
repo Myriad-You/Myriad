@@ -82,6 +82,7 @@ mod launch;
 mod live;
 mod pickup;
 mod served;
+pub(crate) mod tenant;
 mod together;
 mod upload;
 use archive::{ArchiveFiles, ArchiveMeta, FigureFiles, FigureMeta};
@@ -100,12 +101,14 @@ pub use figure_picture::get_full_body_figure_picture;
 use head_first::{HeadSplit, TileSteps, Way, head_first, in_tiles};
 #[cfg(test)]
 use claim::{claim_job, the_job};
-use claim::{Claim, Submission, claim, claim_for, idempotency_key};
+#[cfg(test)]
+use claim::claim_for;
+use claim::{Claim, Submission, claim, claim_as, idempotency_key, site_claim_error};
 use ending::{Holds, cancelled, end, finish};
 use input::{JobInput, Make, PictureRef, Providers, SuppliedPicture, load_picture};
+use launch::{Lineage, StartError, start_claimed, start_supplied};
 #[cfg(test)]
-use launch::{recorded, run_recorded, start_supplied};
-use launch::{Lineage, start_claimed};
+use launch::{recorded, run_recorded};
 use pickup::{Asked, Beside};
 use served::{missing_job, space_client};
 pub use served::{
@@ -491,7 +494,9 @@ async fn start_as(
         outfit_id,
         fingerprint,
     };
-    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage).await?;
+    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage)
+        .await
+        .map_err(StartError::for_site)?;
     Ok(Json(json!({ "jobId": id })))
 }
 

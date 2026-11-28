@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::services::ai_cost_ledger::{AiCostLedgerEntry, record_ai_cost};
+use crate::services::rig_api::admission::Refusal;
 
 async fn schema(prefix: &str) -> Option<crate::db::IsolatedSchema> {
     let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
@@ -758,7 +759,10 @@ async fn tenants_share_a_pool_each_within_its_own_limit_and_never_take_the_sites
     ));
     assert!(matches!(
         claim(db, owned("a2", tenant("ten_a")), 1).await,
-        Err(ClaimError::Busy)
+        Err(ClaimError::Refused(Refusal::Concurrency {
+            limit: 1,
+            running: 1
+        }))
     ));
     // Another tenant has the pool's other place; then the pool is full.
     assert!(matches!(
@@ -936,7 +940,10 @@ async fn a_tenants_places_are_counted_as_its_quotas_count_them() {
     // At the limit by that count, and refused by it.
     assert!(matches!(
         claim(db, owned("a3", tenant("ten_a")), 1).await,
-        Err(ClaimError::Busy)
+        Err(ClaimError::Refused(Refusal::Concurrency {
+            limit: 2,
+            running: 2
+        }))
     ));
     schema.drop().await;
 }

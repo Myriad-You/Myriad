@@ -98,10 +98,6 @@ pub async fn me(
 /// code saying which quota, and `Retry-After` when the quota says when it
 /// frees (the period's end). A disabled or missing tenant is refused as its
 /// key would be.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the rig API does not take jobs")
-)]
 pub fn job_refused(refusal: &Refusal) -> Response {
     match refusal {
         Refusal::Concurrency { limit, running } => crate::error::app_error_response(

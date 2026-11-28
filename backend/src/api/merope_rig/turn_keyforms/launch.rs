@@ -1,4 +1,4 @@
-//! 开一个任务：领下它（`claim_for`），再在它自己的任务里从任务记录跑——归谁、从哪张图做、
+//! 开一个任务：领下它（`claim_as`），再在它自己的任务里从任务记录跑——归谁、从哪张图做、
 //! 做成什么都从记录读回（`run_recorded`），生图和拆层服务用站点配置的。站点设定的页面从当前
 //! 主立绘开（`start_as`），调用方自己带来的图从 `start_supplied` 开。
 
@@ -10,13 +10,6 @@ use super::*;
 /// once it is claimed (`input::prune_supplied`). The job's id, and whether
 /// this call claimed it (false: the one its key gave before, or the one
 /// running already for the same picture).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the route that takes a caller's own picture is not in this build"
-    )
-)]
 pub(super) async fn start_supplied(
     db: DatabaseConnection,
     owner: rig_jobs::Owner,
@@ -24,9 +17,11 @@ pub(super) async fn start_supplied(
     picture: SuppliedPicture,
     make: Make,
     providers: Providers,
-) -> ApiResult<(String, bool)> {
+) -> Result<(String, bool), StartError> {
     let picture = PictureRef::from(picture);
-    load_picture(&owner, &picture).await?;
+    load_picture(&owner, &picture)
+        .await
+        .map_err(StartError::Api)?;
     let input = JobInput::Picture {
         picture: picture.clone(),
         make,
@@ -42,6 +37,25 @@ pub(super) async fn start_supplied(
     let started = start_claimed(db.clone(), claim, providers, Lineage::default()).await?;
     input::prune_supplied(&db, &owner).await;
     Ok(started)
+}
+
+/// Why a start did not set a job running: its claim refused
+/// (`rig_jobs::ClaimError`), for the caller to answer in its own terms, or
+/// an answer already made.
+#[derive(Debug)]
+pub(super) enum StartError {
+    Claim(rig_jobs::ClaimError),
+    Api(ApiError),
+}
+
+impl StartError {
+    /// The start refused as the site answers its pages.
+    pub(super) fn for_site(self) -> ApiError {
+        match self {
+            Self::Claim(error) => site_claim_error(error),
+            Self::Api(error) => error,
+        }
+    }
 }
 
 /// The site lineage an archive of the job keeps: the full-body set it was
@@ -61,9 +75,11 @@ pub(super) async fn start_claimed(
     claim: Claim,
     providers: Providers,
     lineage: Lineage,
-) -> ApiResult<(String, bool)> {
+) -> Result<(String, bool), StartError> {
     let JobInput::Picture { picture, make } = claim.input.clone() else {
-        return Err(internal_error("a kept job is not started from a picture"));
+        return Err(StartError::Api(internal_error(
+            "a kept job is not started from a picture",
+        )));
     };
     let (stage, total) = make.first_stage();
     let targets = live::Targets {
@@ -73,7 +89,9 @@ pub(super) async fn start_claimed(
             providers.generation.provider, providers.generation.model
         )),
     };
-    let (id, new) = claim_for(&db, claim, make.phase(), stage, total, targets).await?;
+    let (id, new) = claim_as(&db, claim, make.phase(), stage, total, targets)
+        .await
+        .map_err(StartError::Claim)?;
     if !new {
         return Ok((id, false));
     }

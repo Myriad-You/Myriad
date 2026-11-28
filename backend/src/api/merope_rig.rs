@@ -41,6 +41,8 @@ mod style_source;
 #[cfg(test)]
 mod style_source_tests;
 mod turn_keyforms;
+/// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
+pub(crate) use turn_keyforms::tenant as rig_api_jobs;
 mod turns;
 mod upright;
 

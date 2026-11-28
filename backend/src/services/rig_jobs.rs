@@ -193,6 +193,8 @@ pub enum ClaimError {
     /// is neither joined nor told as running; a start comes again once it
     /// has stopped.
     Cancelling(String),
+    /// The tenant's quotas do not let the job start.
+    Refused(crate::services::rig_api::admission::Refusal),
     /// The key was used before for something else.
     KeyReused,
     /// This process is stopping.
@@ -378,8 +380,27 @@ async fn claim_once(
             return Ok(Claimed::Existing(id));
         }
     }
-    if room(&txn, &job.owner, None, site_at_once).await? != Room::Free {
-        return Err(ClaimError::Busy);
+    match room(&txn, &job.owner, None, site_at_once).await? {
+        Room::Free => {}
+        Room::Full => return Err(ClaimError::Busy),
+        // Told as its quota tells it.
+        Room::AtOwnLimit { limit, running } => {
+            return Err(ClaimError::Refused(
+                crate::services::rig_api::admission::Refusal::Concurrency { limit, running },
+            ));
+        }
+    }
+    // A tenant's job is let start by its quotas in this transaction, under
+    // its row lock taken after the claim lock, and counted in its period;
+    // a transaction that does not commit leaves no count behind.
+    if let Owner::Tenant { tenant_id } = &job.owner {
+        use crate::services::rig_api::admission::{AdmitError, admit_job_in};
+        use crate::services::rig_api::quota::Clock;
+        match admit_job_in(&txn, tenant_id, Clock::Database).await {
+            Ok(admission) => debug_assert_eq!(admission.caller(), caller),
+            Err(AdmitError::Refused(refusal)) => return Err(ClaimError::Refused(refusal)),
+            Err(AdmitError::Db(error)) => return Err(ClaimError::Db(error)),
+        }
     }
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -471,7 +492,7 @@ async fn room(
             Ok(if running < i64::from(limit) {
                 Room::Free
             } else {
-                Room::AtOwnLimit
+                Room::AtOwnLimit { limit, running }
             })
         }
         _ => {
@@ -492,7 +513,10 @@ enum Room {
     /// The owner's share of places is taken: the site's, or every tenant's.
     Full,
     /// A tenant has its own limit of jobs at once running.
-    AtOwnLimit,
+    AtOwnLimit {
+        limit: i32,
+        running: i64,
+    },
 }
 
 /// A job of this process's, failed as interrupted by a sweep while it ran on,
@@ -822,6 +846,26 @@ pub async fn latest(db: &DatabaseConnection, caller: &str) -> Result<Option<JobR
         [caller.into()],
     ))
     .one(db)
+    .await
+}
+
+/// The caller's jobs claimed last, newest first, at most `limit`, the jobs
+/// whose lease lapsed failed first (`sweep`).
+pub async fn recent(
+    db: &DatabaseConnection,
+    caller: &str,
+    limit: u32,
+) -> Result<Vec<JobRow>, DbErr> {
+    sweep(db).await?;
+    JobRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "SELECT {JOB_COLUMNS} FROM rig_jobs WHERE caller = $1 \
+             ORDER BY created_at DESC, id DESC LIMIT $2"
+        ),
+        [caller.into(), i64::from(limit).into()],
+    ))
+    .all(db)
     .await
 }
 

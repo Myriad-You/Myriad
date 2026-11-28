@@ -165,9 +165,10 @@ pub(super) async fn claim(
 }
 
 /// A job claimed as `claim` has it: a new one this process runs (true), the
-/// one its key gave before, or the one already running for the same subject;
-/// a conflict while as many jobs run as may. The record keeps whose it is
-/// and what its steps run from.
+/// one its key gave before, or the one already running for the same subject
+/// asked the same way; refused as the site answers its pages
+/// (`site_claim_error`). The record keeps whose it is and what its steps run
+/// from.
 pub(super) async fn claim_for(
     db: &DatabaseConnection,
     claim: Claim,
@@ -176,6 +177,21 @@ pub(super) async fn claim_for(
     total: u8,
     targets: live::Targets,
 ) -> ApiResult<(String, bool)> {
+    claim_as(db, claim, phase, stage, total, targets)
+        .await
+        .map_err(site_claim_error)
+}
+
+/// `claim_for`, refused with why the claim was (`rig_jobs::ClaimError`), for
+/// the caller to answer in its own terms.
+pub(super) async fn claim_as(
+    db: &DatabaseConnection,
+    claim: Claim,
+    phase: Phase,
+    stage: Stage,
+    total: u8,
+    targets: live::Targets,
+) -> Result<(String, bool), rig_jobs::ClaimError> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let job = Job::new(
         id.clone(),
@@ -203,47 +219,57 @@ pub(super) async fn claim_for(
         },
         live::at_once(),
     )
-    .await;
-    match claimed {
-        Ok(rig_jobs::Claimed::New(id)) => {
+    .await?;
+    Ok(match claimed {
+        rig_jobs::Claimed::New(id) => {
             live::track(job);
-            Ok((id, true))
+            (id, true)
         }
-        Ok(rig_jobs::Claimed::Existing(id)) => Ok((id, false)),
-        Err(rig_jobs::ClaimError::Busy) => Err((
+        rig_jobs::Claimed::Existing(id) => (id, false),
+    })
+}
+
+/// A claim refused, as the site's pages are answered.
+pub(super) fn site_claim_error(error: rig_jobs::ClaimError) -> ApiError {
+    match error {
+        rig_jobs::ClaimError::Busy => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": "Turn keys are already being made",
                 "code": "turn_keyforms_in_progress"
             })),
-        )),
-        Err(rig_jobs::ClaimError::KeyReused) => Err(key_reused()),
+        ),
+        rig_jobs::ClaimError::KeyReused => key_reused(),
         // The portrait's job is being cancelled: it is not handed back, and
         // another is not started beside it until it has stopped.
-        Err(rig_jobs::ClaimError::Cancelling(id)) => Err((
+        rig_jobs::ClaimError::Cancelling(id) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": "The last turn keys of this portrait are still stopping",
                 "code": "turn_keyforms_cancelling",
                 "jobId": id
             })),
-        )),
-        Err(rig_jobs::ClaimError::Running(id)) => Err((
+        ),
+        rig_jobs::ClaimError::Running(id) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "error": "Turn keys of this portrait are being made another way",
                 "code": "turn_keyforms_other_running",
                 "jobId": id
             })),
-        )),
+        ),
         // This process is going away: a start is refused, as any request
         // while it is down. A page polling a job here reads it running until
         // the process lets it go.
-        Err(rig_jobs::ClaimError::Stopping) => Err((
+        rig_jobs::ClaimError::Stopping => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "Service unavailable", "code": "service_unavailable" })),
-        )),
-        Err(rig_jobs::ClaimError::Db(error)) => Err(internal_error(error)),
+        ),
+        // A tenant's quotas refuse only a tenant's job.
+        rig_jobs::ClaimError::Refused(refusal) => {
+            internal_error(format!("a site job refused by a tenant quota: {refusal:?}"))
+        }
+        rig_jobs::ClaimError::Db(error) => internal_error(error),
     }
 }
 

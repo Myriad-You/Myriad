@@ -151,7 +151,7 @@ pub(super) fn job_status(job: &JobRow) -> Value {
 
 /// A finished job's two files: from this process, or from the archive its
 /// record names, in its owner's storage. None: neither has them.
-async fn result_of(job: &JobRow) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
+pub(super) async fn result_of(job: &JobRow) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
     if let Some(Some(files)) =
         live::with_job(&job.id, |live| live.psd.clone().zip(live.keyforms.clone()))
     {
@@ -166,7 +166,7 @@ async fn result_of(job: &JobRow) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
 
 /// Whether a finished job's result can still be had: this process has it,
 /// or the archive its record names does, in its owner's storage.
-async fn result_available(job: &JobRow) -> bool {
+pub(super) async fn result_available(job: &JobRow) -> bool {
     if live::with_job(&job.id, |live| {
         live.psd.is_some() && live.keyforms.is_some()
     })

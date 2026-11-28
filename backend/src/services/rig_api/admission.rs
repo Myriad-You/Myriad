@@ -8,11 +8,7 @@
 //! that does not commit leaves no count behind. A job counted that is not
 //! to be held against the tenant is given back with [`refund_job_in`].
 //!
-//! No route calls this: the rig API does not take jobs.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the rig API does not take jobs")
-)]
+//! A tenant's job claim (`rig_jobs::claim`) calls it.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr};
@@ -41,6 +37,10 @@ impl Admission {
         &self.caller
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nothing refunds a tenant's job yet")
+    )]
     pub fn period_start(&self) -> DateTime<Utc> {
         self.period_start
     }
@@ -48,6 +48,10 @@ impl Admission {
     /// The UTC day the job was counted on: the date of the admitting
     /// transaction's `now()`, which is the job's `created_at` when it is
     /// inserted there. What [`refund_job_in`] takes.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nothing refunds a tenant's job yet")
+    )]
     pub fn counted_on(&self) -> NaiveDate {
         self.counted_on
     }
@@ -169,6 +173,10 @@ pub async fn admit_job_in(
 /// platform's own reasons). False when that day has nothing to give back.
 /// Giving back the same job once is the caller's to see to: the count does
 /// not know which jobs it holds.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "nothing refunds a tenant's job yet")
+)]
 pub async fn refund_job_in<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,

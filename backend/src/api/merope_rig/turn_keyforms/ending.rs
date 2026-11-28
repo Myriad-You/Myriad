@@ -22,8 +22,7 @@ pub(super) async fn finish(
     result: ApiResult<Made>,
     meta: ArchiveMeta,
 ) {
-    let Some((holds, storage)) = live::with_job(task_id, |job| (job.holds, job.owner.storage()))
-    else {
+    let Some((holds, owner)) = live::with_job(task_id, |job| (job.holds, job.owner.clone())) else {
         // Only a job this process runs is ended here: without its entry
         // nothing says what it must hold or whose storage it goes to.
         tracing::error!(job = %task_id, "turn keyforms job ended without this process running it");
@@ -50,6 +49,7 @@ pub(super) async fn finish(
         .map(|_| ()),
         Holds::AsMade => Ok(()),
     };
+    let storage = owner.storage();
     match (result, still_current) {
         (Ok(made), Ok(_)) => {
             let meta = ArchiveMeta {
@@ -62,7 +62,10 @@ pub(super) async fn finish(
                     .then(|| body_turn::motions_of(&made.files.keyforms)),
                 ..meta
             };
-            let archive_id = match made.keep.then_some(()) {
+            // A tenant's job is kept whatever it made: its result is fetched
+            // from the archive, never from a page that held it.
+            let kept = made.keep || matches!(owner, rig_jobs::Owner::Tenant { .. });
+            let archive_id = match kept.then_some(()) {
                 Some(()) => match archive::save(&storage, meta, &made.files).await {
                     Ok(id) => Some(id),
                     Err(error) => {
