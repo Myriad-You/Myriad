@@ -298,7 +298,8 @@ async fn taught_by_hers<C: ConnectionTrait>(
 }
 
 /// Her chat diary of the person in `from..=to`: the entries holding
-/// `quote`, or all of them.
+/// `quote`, or all of them; in her log too, forgotten there
+/// ([`crate::services::her_log::state::forget_on`]), not only written gone.
 pub(crate) async fn delete_diary<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
@@ -306,22 +307,30 @@ pub(crate) async fn delete_diary<C: ConnectionTrait>(
     from: DateTime<FixedOffset>,
     to: DateTime<FixedOffset>,
 ) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "DELETE FROM agent_diary WHERE user_id = $1 AND source = $2 \
-           AND created_at BETWEEN $3 AND $4 \
-           AND ($5::text IS NULL \
-                OR CASE WHEN $6 THEN btrim(regexp_replace(content, '\\s+', ' ', 'g')) = $5 \
-                   ELSE position($5 in regexp_replace(content, '\\s+', ' ', 'g')) > 0 END)",
-        [
-            user_id.into(),
-            DIARY_SOURCE_CHAT.into(),
-            from.into(),
-            to.into(),
-            quote.map(|quote| quote.text.clone()).into(),
-            quote.is_some_and(|quote| quote.whole).into(),
-        ],
-    ))
-    .await?;
-    Ok(())
+    let gone = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM agent_diary WHERE user_id = $1 AND source = $2 \
+               AND created_at BETWEEN $3 AND $4 \
+               AND ($5::text IS NULL \
+                    OR CASE WHEN $6 THEN btrim(regexp_replace(content, '\\s+', ' ', 'g')) = $5 \
+                       ELSE position($5 in regexp_replace(content, '\\s+', ' ', 'g')) > 0 END) \
+             RETURNING id",
+            [
+                user_id.into(),
+                DIARY_SOURCE_CHAT.into(),
+                from.into(),
+                to.into(),
+                quote.map(|quote| quote.text.clone()).into(),
+                quote.is_some_and(|quote| quote.whole).into(),
+            ],
+        ))
+        .await?;
+    let objects = gone
+        .iter()
+        .map(|row| Ok(format!("state:diary:{}", row.try_get::<String>("", "id")?)))
+        .collect::<Result<Vec<_>, DbErr>>()?;
+    crate::services::her_log::state::forget_on(db, user_id, &objects)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))
 }

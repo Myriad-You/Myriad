@@ -492,6 +492,52 @@ pub(super) async fn took<C: ConnectionTrait>(
     Ok(out)
 }
 
+/// The owner has her forget her records `objects` (`state:<kind>:<id>`)
+/// with what they came from: her chat diary's notes of a line forgotten
+/// (`memory::origins`). Each her log holds a row of that is not forgotten
+/// yet is forgotten there too, an owner's `forget` of the object
+/// ([`store::forget_all_on`]), so every end lets it go and its words, and
+/// its key, go from the log; and comparing no longer knows it, so it is
+/// never written again as gone. The one exception to writing a record gone
+/// as deleted ([module docs](self)): what she was made to forget is not
+/// gone, it was never there. Only while her log is on and `user` syncs it;
+/// no pen needed. In the caller's transaction, before the records go.
+pub async fn forget_on<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    objects: &[String],
+) -> Result<(), Error> {
+    if objects.is_empty()
+        || !super::currently_enabled()
+        || !store::account(db, user)
+            .await?
+            .is_some_and(|account| account.on())
+    {
+        return Ok(());
+    }
+    let owner = super::owner(db, user).await?;
+    let mut held_in: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for object in objects {
+        let held = db
+            .query_one_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "SELECT audience FROM agent_log_rows \
+                 WHERE user_id = $1 AND object = $2 AND NOT forgotten LIMIT 1",
+                vec![user.into(), object.clone().into()],
+            ))
+            .await?;
+        if let Some(held) = held {
+            let audience: String = held.try_get("", "audience")?;
+            held_in.entry(audience).or_default().push(object.clone());
+        }
+        drop_known(db, user, object).await?;
+    }
+    for (audience, objects) in held_in {
+        store::forget_all_on(db, &owner, &audience, &objects).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn drop_known<C: ConnectionTrait>(
     db: &C,
     user: i32,
