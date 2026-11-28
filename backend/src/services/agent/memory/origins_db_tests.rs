@@ -698,3 +698,139 @@ async fn what_she_said_in_several_lines_goes_when_any_of_them_does() {
     assert_eq!(lines_of(db, "mine").await, ["好的我会的"]);
     schema.drop().await;
 }
+
+/// A line of any kind forgotten goes: a card, a line of the system, as one
+/// of theirs or hers; and the conversation counts what is left.
+#[tokio::test]
+async fn a_line_of_any_role_forgotten_goes() {
+    let Some(schema) = schema("origins_any_role").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let card = line(db, "mine", "card", "一张卡片", 30, None).await;
+    let system = line(db, "mine", "system", "这一轮没有答上", 20, None).await;
+    line(db, "mine", "user", "今天天气不错", 10, None).await;
+    for id in [card, system] {
+        let gone = forget_line(db, OTHER, "mine", id).await.unwrap().unwrap();
+        assert_eq!(gone.iter().map(|line| line.id).collect::<Vec<_>>(), [id]);
+    }
+    assert_eq!(lines_of(db, "mine").await, ["今天天气不错"]);
+    schema.drop().await;
+}
+
+/// What she said kept with nothing noted of the line it came from goes with
+/// a line of hers that says it, but takes no other line of hers that says
+/// the same: that one answered something else.
+#[tokio::test]
+async fn what_she_said_found_by_its_words_takes_no_other_line() {
+    let Some(schema) = schema("origins_said_alike").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let said = line(db, "mine", "user", "我上个月确诊了糖尿病", 60, None).await;
+    line(db, "mine", "assistant", "那你记得每天按时吃药", 59, None).await;
+    line(db, "mine", "user", "我又忘了吃药", 30, None).await;
+    line(db, "mine", "assistant", "那你记得每天按时吃药", 29, None).await;
+    kept_of(db, "meds", (OTHER, "private"), "said", "记得每天按时吃药", 25, &[]).await;
+    assert!(forget_line(db, OTHER, "mine", said).await.unwrap().is_some());
+    assert!(memories(db).await.is_empty());
+    assert_eq!(
+        lines_of(db, "mine").await,
+        ["我又忘了吃药", "那你记得每天按时吃药"]
+    );
+    schema.drop().await;
+}
+
+/// Her answer is what she said right after it, asked for: not a line of
+/// hers long after, nor one she said unasked.
+#[tokio::test]
+async fn her_answer_is_said_right_after_and_asked_for() {
+    let Some(schema) = schema("origins_answer_bound").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let long_ago = line(db, "mine", "user", "我上个月确诊了糖尿病", 180, None).await;
+    line(db, "mine", "assistant", "下午好呀，今天怎么样", 60, None).await;
+    let unasked = line(db, "mine", "user", "我最近睡不好", 30, None).await;
+    let pushed = r#"{"unprompted": true}"#;
+    line(db, "mine", "assistant", "想起来问问你，猫还好吗", 29, Some(pushed)).await;
+    for id in [long_ago, unasked] {
+        let gone = forget_line(db, OTHER, "mine", id).await.unwrap().unwrap();
+        assert_eq!(gone.iter().map(|line| line.id).collect::<Vec<_>>(), [id]);
+    }
+    assert_eq!(
+        lines_of(db, "mine").await,
+        ["下午好呀，今天怎么样", "想起来问问你，猫还好吗"]
+    );
+    schema.drop().await;
+}
+
+/// Her answer written after the line it answers was forgotten (she was
+/// still answering) goes as it is written.
+#[tokio::test]
+async fn her_answer_to_a_line_forgotten_before_it_came_goes() {
+    let Some(schema) = schema("origins_answer_late").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    line(db, "mine", "user", "今天天气不错", 30, None).await;
+    line(db, "mine", "assistant", "适合出去走走", 29, None).await;
+    let said = line(db, "mine", "user", "我上个月确诊了糖尿病", 1, None).await;
+    assert!(forget_line(db, OTHER, "mine", said).await.unwrap().is_some());
+    crate::services::agent::sessions::persist_assistant_message(
+        db,
+        "mine",
+        None,
+        "那你记得每天按时吃药",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines_of(db, "mine").await, ["今天天气不错", "适合出去走走"]);
+    // Their next line, and her answer to it, are theirs as ever.
+    line(db, "mine", "user", "我养了一只猫", 0, None).await;
+    crate::services::agent::sessions::persist_assistant_message(db, "mine", None, "好可爱", None)
+        .await
+        .unwrap();
+    assert_eq!(lines_of(db, "mine").await.len(), 4);
+    schema.drop().await;
+}
+
+/// A forget that fails partway leaves nothing half done: the memory, its
+/// line, her answer and what she said in it are all there still, and a
+/// forget once it can goes through with all of it.
+#[tokio::test]
+async fn a_forget_that_fails_partway_leaves_nothing_half_done() {
+    let Some(schema) = schema("origins_said_atomic").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let said = line(db, "mine", "user", "我上个月确诊了糖尿病", 60, None).await;
+    let answer = line(db, "mine", "assistant", "那你记得每天按时吃药", 59, None).await;
+    kept_of(db, "diagnosis", (OTHER, "private"), "chat", "我上个月确诊了糖尿病", 58, &[said])
+        .await;
+    kept_of(db, "meds", (OTHER, "private"), "said", "记得每天按时吃药", 55, &[answer]).await;
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_meds() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'not now'; END $$; \
+         CREATE TRIGGER refuse_meds BEFORE DELETE ON agent_memories \
+           FOR EACH ROW WHEN (OLD.id = 'meds') EXECUTE FUNCTION refuse_meds();",
+    )
+    .await
+    .unwrap();
+    assert!(forget_any(db, "diagnosis").await.is_err());
+    assert_eq!(memories(db).await, ["diagnosis", "meds"]);
+    assert_eq!(lines_of(db, "mine").await.len(), 2);
+    db.execute_unprepared("DROP TRIGGER refuse_meds ON agent_memories")
+        .await
+        .unwrap();
+    assert!(forget_any(db, "diagnosis").await.unwrap());
+    assert!(memories(db).await.is_empty());
+    assert!(lines_of(db, "mine").await.is_empty());
+    schema.drop().await;
+}

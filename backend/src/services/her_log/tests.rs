@@ -1495,6 +1495,59 @@ async fn lines_said_on_the_mac_show_in_the_sites_conversations() {
     schema.drop().await;
 }
 
+/// Her answer said on the Mac to a line of the site's that was forgotten
+/// before the answer came: it goes as it lands, here and in her log.
+#[tokio::test]
+async fn her_answer_from_the_mac_to_a_line_forgotten_here_goes_as_it_lands() {
+    let _minds = lease::minds_go_to_devices_in_test(true);
+    let Some(schema) = schema("her_log_answer_late").await else {
+        return;
+    };
+    let db = &schema.db;
+    let at = |micros: i64| format!("to_timestamp({}::double precision / 1000000)", micros);
+    db.execute_unprepared(&format!(
+        "INSERT INTO agent_sync_devices (id, user_id, name, token_hash, token_hint, created_at) \
+         VALUES ('dev_mac', {OWNER}, 'Mac', 'h', 'x', NOW()); \
+         INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+         created_at, last_active_at) VALUES \
+         ('ses_a', {OWNER}, 'a', '{{\"mode\":\"chat\"}}', 1, false, {t}, {t}); \
+         INSERT INTO agent_messages (id, session_id, role, content, created_at) \
+         VALUES (911, 'ses_a', 'user', '我上个月确诊了糖尿病', {t})",
+        t = at(T0 + MINUTE)
+    ))
+    .await
+    .unwrap();
+    let mut mac = Side::new("dev_mac");
+    let ask = mac.frame("lease.ask", None, json!({ "why": "talk" }));
+    exchange(db, &mut mac, vec![ask], T0).await;
+    assert!(mac.epoch.is_some(), "her mind is on the Mac");
+    crate::services::agent::memory::manage::forget_line(db, OWNER, "ses_a", 911)
+        .await
+        .unwrap()
+        .expect("the line was there");
+    let reply = said("那你记得每天按时吃药", (T0 + 2 * MINUTE) / 1000);
+    mac.write_body(
+        PERSONAL,
+        "speech:dev_mac_late",
+        "speech.said",
+        Author::Her,
+        Some(reply),
+        T0 + 2 * MINUTE,
+    );
+    sync(db, &mut mac, PERSONAL, T0 + 3 * MINUTE).await;
+    let left = db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT m.content FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
+             WHERE s.user_id = $1",
+            [OWNER.into()],
+        ))
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{} lines left", left.len());
+    schema.drop().await;
+}
+
 /// Forgetting a line of the owner's private talk is forgetting it on every
 /// end (D6-g): a line forgotten here is a forget of its row in her log (the
 /// partner's by the row it was written as, hers by what she said), and it

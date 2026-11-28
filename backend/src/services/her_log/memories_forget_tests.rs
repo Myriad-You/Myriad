@@ -72,3 +72,67 @@ async fn what_she_said_in_her_answer_goes_with_a_memory_forgotten_elsewhere() {
     );
     schema.drop().await;
 }
+
+/// Two memories forgotten elsewhere, the later one failing here: what she
+/// said in her answer to the first one's line goes with the first, not left
+/// for after both.
+#[tokio::test]
+async fn a_later_memory_that_fails_to_go_keeps_nothing_an_earlier_one_took() {
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_said_partway").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({OWNER}, 'owner', true);
+         INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+           created_at, last_active_at) \
+         VALUES ('ses_a', {OWNER}, 'a', '{{\"mode\":\"chat\"}}', 2, false, NOW(), NOW());
+         INSERT INTO agent_messages (id, session_id, role, content, metadata, created_at) VALUES
+           (901, 'ses_a', 'user', '我上个月确诊了糖尿病', '{{\"told\":[\"diagnosis\"]}}', \
+            NOW() - INTERVAL '60 minutes'),
+           (902, 'ses_a', 'assistant', '那你记得每天按时吃药', '{{\"told\":[\"meds\"]}}', \
+            NOW() - INTERVAL '59 minutes');
+         INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
+           venue, audience, concepts, valid_from, created_at, updated_at) VALUES
+           ('diagnosis', {OWNER}, 'fact', '上个月确诊了糖尿病', '我上个月确诊了糖尿病', 'user', \
+            'chat', 'private', '[{OWNER}]', '[]', NOW() - INTERVAL '58 minutes', \
+            NOW() - INTERVAL '58 minutes', NOW()),
+           ('meds', {OWNER}, 'fact', '提醒过按时吃药', '记得每天按时吃药', 'agent', 'said', \
+            'private', '[{OWNER}]', '[]', NOW() - INTERVAL '55 minutes', \
+            NOW() - INTERVAL '55 minutes', NOW()),
+           ('tea', {OWNER}, 'preference', '喜欢茶', '喜欢茶', 'user', 'chat', 'private', \
+            '[{OWNER}]', '[]', NOW(), NOW(), NOW());"
+    ))
+    .await
+    .unwrap();
+    store::start(db, OWNER).await.unwrap();
+    super::super::test_partner::give(db, OWNER, PARTNER).await;
+    let root = TestRoot([9; 32]);
+    let owner = super::super::owner(db, OWNER).await.unwrap();
+    state::sync(db, &root, OWNER).await.unwrap();
+    for object in ["memory:diagnosis", "memory:tea"] {
+        store::forget(db, &owner, &owner.personal(), object)
+            .await
+            .unwrap();
+    }
+    db.execute_unprepared(
+        "CREATE FUNCTION refuse_tea() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'not now'; END $$; \
+         CREATE TRIGGER refuse_tea BEFORE DELETE ON agent_memories \
+           FOR EACH ROW WHEN (OLD.id = 'tea') EXECUTE FUNCTION refuse_tea();",
+    )
+    .await
+    .unwrap();
+    assert!(take_in(db, &root, &owner).await.is_err());
+    assert_eq!(
+        texts(db, "SELECT id FROM agent_memories ORDER BY id").await,
+        ["tea"]
+    );
+    assert!(
+        texts(db, "SELECT content FROM agent_messages")
+            .await
+            .is_empty()
+    );
+    schema.drop().await;
+}
