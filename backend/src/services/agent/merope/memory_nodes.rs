@@ -262,3 +262,6 @@ mod sore_closed_tests;
 
 #[cfg(test)]
 mod query_recall_tests;
+
+#[cfg(test)]
+pub(crate) mod privacy_forget_tests;
