@@ -27,6 +27,10 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement};
 pub const MEMORY: &str = "memory";
 /// A forgotten line, by [`line_mark`].
 pub const LINE: &str = "line";
+/// A note of her chat diary forgotten with the line it was of, by its id
+/// (`agent_diary.id`): a device's copy of it does not land again
+/// (`persona_sync::merge`), her log on or not.
+pub const DIARY: &str = "diary";
 
 /// A forgotten line, by its id here (`agent_messages.id`): what an intent
 /// that comes after the forgetting may name as its grounds.

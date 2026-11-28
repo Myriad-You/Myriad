@@ -181,6 +181,9 @@ pub(crate) struct Cascade {
     rows: Vec<agent_memories::Model>,
     /// The lines that went.
     pub(crate) lines: Vec<super::origins::Gone>,
+    /// The notes of her chat diary that went with them (whose,
+    /// `agent_diary.id`), forgotten in her log after the node locks.
+    pub(crate) diary: Vec<(i32, String)>,
 }
 
 /// On `txn`, holding the memory-work lock: the memories `ids` (those still
@@ -210,9 +213,10 @@ pub(crate) async fn gather<C: ConnectionTrait>(
             break;
         }
         let took = super::origins::forget(txn, &told_rows).await?;
-        (told, alike) = super::origins::Gone::taught_by(&took);
+        (told, alike) = super::origins::Gone::taught_by(&took.lines);
         cascade.rows.extend(told_rows.into_iter().chain(alike_rows));
-        cascade.lines.extend(took);
+        cascade.lines.extend(took.lines);
+        cascade.diary.extend(took.diary);
     }
     Ok(cascade)
 }
@@ -283,6 +287,17 @@ pub(crate) async fn finish(
     let forgotten = crate::services::her_log::memories::forget_on(txn, site_owner, &cascade.doomed)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
+    // Her chat diary's notes that went, the site owner's in her log: after
+    // the node locks, as every writer of the log takes them.
+    if let Some(owner) = site_owner {
+        let notes: Vec<String> = (cascade.diary.iter())
+            .filter(|(whose, _)| *whose == owner)
+            .map(|(_, id)| format!("state:diary:{id}"))
+            .collect();
+        crate::services::her_log::state::forget_on(txn, owner, &notes)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
     crate::services::her_log::talk::forget_lines_on(txn, site_owner, &cascade.lines).await;
     nodes::forget(txn, &named, &ids)
         .await
@@ -396,7 +411,8 @@ async fn let_line_go(
     line: &agent_messages::Model,
     first: super::origins::Gone,
 ) -> Result<Vec<super::origins::Gone>, DbErr> {
-    super::origins::forget_line_traces(txn, user_id, &line.content, line.created_at).await?;
+    let notes =
+        super::origins::forget_line_traces(txn, user_id, &line.content, line.created_at).await?;
     let mut now = vec![first];
     for took in super::origins::delete_line(txn, user_id, line.id).await? {
         if took.id == line.id {
@@ -405,7 +421,8 @@ async fn let_line_go(
             now.push(took);
         }
     }
-    let cascade = gather(txn, &[], now).await?;
+    let mut cascade = gather(txn, &[], now).await?;
+    cascade.diary.extend(notes.into_iter().map(|id| (user_id, id)));
     finish(txn, site_owner, &cascade, &[]).await?;
     super::forgotten::keep(
         txn,

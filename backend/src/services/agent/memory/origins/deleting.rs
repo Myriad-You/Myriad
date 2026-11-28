@@ -298,15 +298,17 @@ async fn taught_by_hers<C: ConnectionTrait>(
 }
 
 /// Her chat diary of the person in `from..=to`: the entries holding
-/// `quote`, or all of them; in her log too, forgotten there
-/// ([`crate::services::her_log::state::forget_on`]), not only written gone.
+/// `quote`, or all of them, each kept as forgotten
+/// ([`super::super::forgotten::DIARY`]). Their ids, for her log to forget
+/// them too once the node locks are taken (`manage::finish`): a node's lock
+/// goes before the log's.
 pub(crate) async fn delete_diary<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     quote: Option<&Quote>,
     from: DateTime<FixedOffset>,
     to: DateTime<FixedOffset>,
-) -> Result<(), DbErr> {
+) -> Result<Vec<String>, DbErr> {
     let gone = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -326,11 +328,11 @@ pub(crate) async fn delete_diary<C: ConnectionTrait>(
             ],
         ))
         .await?;
-    let objects = gone
+    let ids = gone
         .iter()
-        .map(|row| Ok(format!("state:diary:{}", row.try_get::<String>("", "id")?)))
+        .map(|row| row.try_get::<String>("", "id"))
         .collect::<Result<Vec<_>, DbErr>>()?;
-    crate::services::her_log::state::forget_on(db, user_id, &objects)
-        .await
-        .map_err(|error| DbErr::Custom(error.to_string()))
+    use super::super::forgotten::{DIARY, keep};
+    keep(db, user_id, DIARY, &ids).await?;
+    Ok(ids)
 }

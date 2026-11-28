@@ -501,7 +501,8 @@ pub(super) async fn took<C: ConnectionTrait>(
 /// never written again as gone. The one exception to writing a record gone
 /// as deleted ([module docs](self)): what she was made to forget is not
 /// gone, it was never there. Only while her log is on and `user` syncs it;
-/// no pen needed. In the caller's transaction, before the records go.
+/// no pen needed. In the caller's transaction, once the node locks are
+/// taken (`memory::manage::finish`): a node's lock goes before the log's.
 pub async fn forget_on<C: ConnectionTrait>(
     db: &C,
     user: i32,

@@ -240,7 +240,8 @@ async fn forgetting_a_line_takes_its_vector() {
         &memory,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     txn.commit().await.unwrap();
     let mut went: Vec<i32> = gone.iter().map(|line| line.id).collect();
     went.sort_unstable();
