@@ -4,10 +4,10 @@
 
 use super::*;
 
-/// A job of `make` of a picture the owner supplied (`input::supply_picture`),
+/// A job of `make` of a picture the owner supplied (`supplied::supply_within`),
 /// claimed for `owner` and set running: nothing outside the job is checked
-/// at its end. Its owner's supplied pictures that no job names any more go
-/// once it is claimed (`input::prune_supplied`). The job's id, and whether
+/// at its end. The picture's file is checked to be there under the claim
+/// lock, the lock its removal holds (`supplied`). The job's id, and whether
 /// this call claimed it (false: the one its key gave before, or the one
 /// running already for the same picture).
 pub(super) async fn start_supplied(
@@ -18,10 +18,8 @@ pub(super) async fn start_supplied(
     make: Make,
     providers: Providers,
 ) -> Result<(String, bool), StartError> {
+    let requires = picture.path(&owner.storage());
     let picture = PictureRef::from(picture);
-    load_picture(&owner, &picture)
-        .await
-        .map_err(StartError::Api)?;
     let input = JobInput::Picture {
         picture: picture.clone(),
         make,
@@ -33,10 +31,9 @@ pub(super) async fn start_supplied(
         subject: picture.name(),
         input,
         holds: Holds::AsMade,
+        requires,
     };
-    let started = start_claimed(db.clone(), claim, providers, Lineage::default()).await?;
-    input::prune_supplied(&db, &owner).await;
-    Ok(started)
+    start_claimed(db, claim, providers, Lineage::default()).await
 }
 
 /// Why a start did not set a job running: its claim refused

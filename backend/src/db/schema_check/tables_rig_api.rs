@@ -14,6 +14,8 @@ pub(crate) fn tables() -> Vec<TableDef> {
                 ColumnDef::new("max_jobs_per_period", "integer"),
                 ColumnDef::new("job_period", "character varying"),
                 ColumnDef::new("requests_per_minute", "integer"),
+                ColumnDef::new("max_pictures", "integer"),
+                ColumnDef::new("max_picture_megabytes", "integer"),
                 ColumnDef::new("disabled_at", "timestamp with time zone"),
                 ColumnDef::new("created_at", "timestamp with time zone")
                     .not_null()

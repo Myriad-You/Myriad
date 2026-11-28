@@ -35,6 +35,7 @@ fn job(id: &str, subject: &str, key: Option<&str>) -> NewJob {
         progress: json!({ "stage": "generating" }),
         ledger_task_id: ledger_task_id(id),
         runner: "proc-a".into(),
+        requires: None,
     }
 }
 
@@ -335,6 +336,7 @@ async fn a_stopping_process_claims_nothing_and_lets_its_jobs_go_once_at_its_exit
     let released = std::sync::atomic::AtomicBool::new(false);
     let mine = |id: &str, subject: &str| NewJob {
         runner: this_process().to_owned(),
+        requires: None,
         ..job(id, subject, None)
     };
     claim_unless(db, mine("a", "m1"), 3, &stopping)
@@ -368,6 +370,7 @@ async fn a_process_never_takes_the_jobs_it_still_runs_for_interrupted() {
     let id = format!("h{}", &uuid::Uuid::new_v4().simple().to_string()[..30]);
     let mine = NewJob {
         runner: this_process().to_owned(),
+        requires: None,
         ..job(&id, "m1", None)
     };
     claim(db, mine, 1).await.unwrap();
@@ -818,6 +821,7 @@ async fn a_tenants_job_is_taken_back_only_while_its_tenant_has_room() {
     tenants(db, &["ten_a"], 1, 1).await;
     let mine = |id: &str| NewJob {
         runner: this_process().into(),
+        requires: None,
         ..owned(id, tenant("ten_a"))
     };
     claim(db, mine("t1"), 1).await.unwrap();

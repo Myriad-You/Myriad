@@ -173,6 +173,10 @@ pub struct NewJob {
     pub ledger_task_id: String,
     /// The process that will run it.
     pub runner: String,
+    /// A file the job runs from (a picture its owner supplied): the claim is
+    /// refused (`ClaimError::InputGone`) when it is not there under the claim
+    /// lock, which is the lock what removes such files holds.
+    pub requires: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +197,10 @@ pub enum ClaimError {
     /// is neither joined nor told as running; a start comes again once it
     /// has stopped.
     Cancelling(String),
+    /// The file the job runs from was not there (`NewJob::requires`).
+    InputGone,
+    /// No place is offered to the owner's jobs at all (the tenants' pool is 0).
+    NotOffered,
     /// The tenant's quotas do not let the job start.
     Refused(crate::services::rig_api::admission::Refusal),
     /// The key was used before for something else.
@@ -332,6 +340,11 @@ async fn claim_once(
 ) -> Result<Claimed, ClaimError> {
     let txn = db.begin().await?;
     lock_claims(&txn).await?;
+    if let Some(path) = &job.requires
+        && !tokio::fs::try_exists(path).await.unwrap_or(false)
+    {
+        return Err(ClaimError::InputGone);
+    }
     fail_interrupted(&txn).await?;
     tidy(&txn).await?;
     let caller = job.owner.caller();
@@ -383,6 +396,7 @@ async fn claim_once(
     match room(&txn, &job.owner, None, site_at_once).await? {
         Room::Free => {}
         Room::Full => return Err(ClaimError::Busy),
+        Room::NotOffered => return Err(ClaimError::NotOffered),
         // Told as its quota tells it.
         Room::AtOwnLimit { limit, running } => {
             return Err(ClaimError::Refused(
@@ -426,6 +440,15 @@ async fn claim_once(
     keep_key(&txn, job, &job.id).await?;
     txn.commit().await?;
     Ok(Claimed::New(job.id.clone()))
+}
+
+/// A transaction holding the claim lock: what must not run between a
+/// claim's checks and its insert (removing the files jobs run from) runs in
+/// it, and lets the lock go when it commits or is dropped.
+pub async fn claims_held(db: &DatabaseConnection) -> Result<sea_orm::DatabaseTransaction, DbErr> {
+    let txn = db.begin().await?;
+    lock_claims(&txn).await?;
+    Ok(txn)
 }
 
 /// Claims wait on one another: one lock for every claim and retake.
@@ -482,6 +505,9 @@ async fn room(
                 return Ok(Room::Full);
             };
             let pool = quota::tenants_at_once(txn).await?;
+            if pool == 0 {
+                return Ok(Room::NotOffered);
+            }
             let all = count(txn.query_one_raw(active(TENANTS, None)).await?)?;
             if all >= i64::from(pool) {
                 return Ok(Room::Full);
@@ -512,6 +538,8 @@ enum Room {
     Free,
     /// The owner's share of places is taken: the site's, or every tenant's.
     Full,
+    /// The tenants have no place at all.
+    NotOffered,
     /// A tenant has its own limit of jobs at once running.
     AtOwnLimit {
         limit: i32,
@@ -814,24 +842,6 @@ pub async fn get(db: &DatabaseConnection, id: &str) -> Result<Option<JobRow>, Db
     ))
     .one(db)
     .await
-}
-
-/// The inputs the owner's job records keep, of every job of `owner_scope`.
-pub async fn pipeline_inputs(
-    db: &impl ConnectionTrait,
-    owner_scope: &str,
-) -> Result<Vec<Value>, DbErr> {
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT pipeline_input FROM rig_jobs \
-             WHERE owner_scope = $1 AND pipeline_input IS NOT NULL",
-            [owner_scope.into()],
-        ))
-        .await?;
-    rows.iter()
-        .map(|row| row.try_get::<Value>("", "pipeline_input"))
-        .collect()
 }
 
 /// The caller's job claimed last, the jobs whose lease lapsed failed first (`sweep`).

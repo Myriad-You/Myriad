@@ -25,6 +25,7 @@
   },
   "labels": {
     "Job cancelling": "rig_api_job_cancelling",
+    "Pictures full": "rig_api_pictures_full",
     "Job not done": "rig_api_job_not_done",
     "Job running": "rig_api_job_other_running",
     "The task reached its token budget": "agent_work_budget",
@@ -1852,6 +1853,14 @@
     "rig_api_result_part_missing",
     "rig_api_job_not_done",
     "rig_api_result_missing",
-    "rig_api_job_cancelling"
+    "rig_api_job_cancelling",
+    "rig_api_pictures_full",
+    "rig_api_jobs_not_offered",
+    "rig_api_query_invalid",
+    "rig_api_method_not_allowed",
+    "rig_api_job_picture_unusable",
+    "rig_api_job_timed_out",
+    "rig_api_job_cancelled",
+    "rig_api_job_failed"
   ]
 }

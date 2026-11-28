@@ -31,11 +31,13 @@ use crate::config::DynamicConfig;
 use crate::services::config_service::ConfigService;
 
 /// The settings the site's defaults are kept in.
-const DEFAULT_KEYS: [&str; 4] = [
+const DEFAULT_KEYS: [&str; 6] = [
     "rig_api_concurrent_jobs",
     "rig_api_jobs_per_period",
     "rig_api_job_period",
     "rig_api_requests_per_minute",
+    "rig_api_pictures_kept",
+    "rig_api_picture_megabytes_kept",
 ];
 
 /// Days of job counts kept: a year and a month.
@@ -79,6 +81,9 @@ pub struct Limits {
     pub jobs_per_period: i32,
     pub job_period: Period,
     pub requests_per_minute: i32,
+    /// Supplied pictures kept at once, and how many MiB they may take.
+    pub pictures_kept: i32,
+    pub picture_megabytes_kept: i32,
 }
 
 impl Limits {
@@ -90,6 +95,8 @@ impl Limits {
             jobs_per_period: config.rig_api_jobs_per_period.max(0),
             job_period: Period::parse(&config.rig_api_job_period).unwrap_or(Period::Month),
             requests_per_minute: config.rig_api_requests_per_minute.max(0),
+            pictures_kept: config.rig_api_pictures_kept.max(0),
+            picture_megabytes_kept: config.rig_api_picture_megabytes_kept.max(0),
         }
     }
 
@@ -106,6 +113,10 @@ impl Limits {
             requests_per_minute: overrides
                 .requests_per_minute
                 .unwrap_or(defaults.requests_per_minute),
+            pictures_kept: overrides.pictures_kept.unwrap_or(defaults.pictures_kept),
+            picture_megabytes_kept: overrides
+                .picture_megabytes_kept
+                .unwrap_or(defaults.picture_megabytes_kept),
         }
     }
 }
@@ -165,17 +176,28 @@ pub async fn site_defaults<C: ConnectionTrait>(db: &C) -> Result<Limits, DbErr> 
 /// The limits `overrides` comes to: the site's defaults are read only when
 /// some limit is not the tenant's own.
 pub async fn limits_for<C: ConnectionTrait>(db: &C, overrides: Overrides) -> Result<Limits, DbErr> {
-    if let (Some(concurrent_jobs), Some(jobs_per_period), Some(job_period), Some(requests)) = (
+    if let (
+        Some(concurrent_jobs),
+        Some(jobs_per_period),
+        Some(job_period),
+        Some(requests),
+        Some(pictures_kept),
+        Some(picture_megabytes_kept),
+    ) = (
         overrides.concurrent_jobs,
         overrides.jobs_per_period,
         overrides.job_period,
         overrides.requests_per_minute,
+        overrides.pictures_kept,
+        overrides.picture_megabytes_kept,
     ) {
         return Ok(Limits {
             concurrent_jobs,
             jobs_per_period,
             job_period,
             requests_per_minute: requests,
+            pictures_kept,
+            picture_megabytes_kept,
         });
     }
     Ok(Limits::with(overrides, site_defaults(db).await?))

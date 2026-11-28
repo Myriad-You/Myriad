@@ -15,12 +15,18 @@ CREATE TABLE IF NOT EXISTS rig_api_tenants (
     max_jobs_per_period INTEGER CHECK (max_jobs_per_period >= 0),
     job_period VARCHAR(8) CHECK (job_period IN ('day', 'month')),
     requests_per_minute INTEGER CHECK (requests_per_minute >= 0),
+    -- Supplied pictures kept at once, and the MiB they may take together.
+    max_pictures INTEGER CHECK (max_pictures >= 0),
+    max_picture_megabytes INTEGER CHECK (max_picture_megabytes >= 0),
     -- A disabled tenant's keys are refused.
     disabled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_rig_api_tenants_owner ON rig_api_tenants (owner_user_id);
+ALTER TABLE rig_api_tenants ADD COLUMN IF NOT EXISTS max_pictures INTEGER CHECK (max_pictures >= 0);
+ALTER TABLE rig_api_tenants
+    ADD COLUMN IF NOT EXISTS max_picture_megabytes INTEGER CHECK (max_picture_megabytes >= 0);
 
 CREATE TABLE IF NOT EXISTS rig_api_keys (
     -- `rak_<uuid simple>`.

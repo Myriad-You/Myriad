@@ -5,32 +5,85 @@
 //! 时已经发出去的付费调用照常计费。结果是拆层后的 PSD 和关键形 JSON（`result`），存在租户
 //! 自己的存档里。
 
-use std::sync::{Arc, LazyLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::{
     body::Body,
-    extract::{Path, Query},
+    extract::{Path, Query, Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use myriad_error::AppError;
 use serde::Deserialize;
+use tokio::sync::RwLock;
+use tower::ServiceExt;
 
-use super::input::{SuppliedPicture, supply_picture};
+use super::input::SuppliedPicture;
+use super::supplied::{PictureLimits, SupplyError, supply_within};
 use super::*;
+use crate::config::DynamicConfig;
 use crate::middleware::rig_api_key::ApiTenant;
 use crate::services::rig_jobs::{JobRow, Owner, State as JobState};
 
 /// The largest picture taken, in bytes: as an uploaded portrait.
 pub const PICTURE_MAX_BYTES: usize = super::super::portrait_upload::MAX_PORTRAIT_BYTES;
 
-/// Pictures checked (decoded whole) at once in this process; one more is
-/// answered 503 `rig_api_pictures_busy` rather than kept waiting with its
-/// body in memory.
-const DECODES_AT_ONCE: usize = 2;
+/// Pictures read and checked (decoded whole) at once in this process, and
+/// of them at most `UPLOADS_PER_TENANT` for one tenant. A turn is taken
+/// before the body is read: one more is answered 503
+/// `rig_api_pictures_busy` without reading it, so that the bodies in memory
+/// are bounded by the turns.
+const UPLOADS_AT_ONCE: usize = 4;
+const UPLOADS_PER_TENANT: usize = 2;
 
-static DECODES: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(DECODES_AT_ONCE)));
+static UPLOADS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(UPLOADS_AT_ONCE)));
+
+/// The turns each tenant holds now.
+static TENANT_UPLOADS: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
+
+/// A turn at reading and checking a picture, given back when dropped.
+struct UploadTurn {
+    tenant: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl UploadTurn {
+    /// A turn for `tenant`, when one is free to it now.
+    fn take(tenant: &str) -> Option<Self> {
+        let mut held = TENANT_UPLOADS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let its = held.get(tenant).copied().unwrap_or(0);
+        if its >= UPLOADS_PER_TENANT {
+            return None;
+        }
+        let permit = UPLOADS.clone().try_acquire_owned().ok()?;
+        held.insert(tenant.to_owned(), its + 1);
+        Some(Self {
+            tenant: tenant.to_owned(),
+            _permit: permit,
+        })
+    }
+}
+
+impl Drop for UploadTurn {
+    fn drop(&mut self) {
+        let mut held = TENANT_UPLOADS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(its) = held.get_mut(&self.tenant) {
+            *its = its.saturating_sub(1);
+            if *its == 0 {
+                held.remove(&self.tenant);
+            }
+        }
+    }
+}
+
+/// The largest JSON body a job route takes.
+pub const JSON_MAX_BYTES: usize = 4 * 1024;
 
 /// Recent jobs listed at most, and by default.
 const LIST_MAX: u32 = 100;
@@ -61,6 +114,15 @@ fn internal(context: &str, error: impl std::fmt::Display) -> Response {
     )
 }
 
+fn picture_missing() -> Response {
+    refused(
+        StatusCode::NOT_FOUND,
+        "Picture not found",
+        "rig_api_picture_missing",
+        "No picture of this tenant's has this id; supply it first.",
+    )
+}
+
 fn job_missing() -> Response {
     refused(
         StatusCode::NOT_FOUND,
@@ -73,22 +135,49 @@ fn job_missing() -> Response {
 /// `POST /rig-api/v1/pictures`: a picture of the tenant's own, the request's
 /// body as it is (PNG, JPEG or WebP; at most `PICTURE_MAX_BYTES`, the body
 /// cut off past it), checked as an untrusted upload and kept by its content
-/// in the tenant's storage. Answers its id, which a job names it by.
+/// in the tenant's storage, within the tenant's limits of pictures kept.
+/// Answers its id, which a job names it by. A turn at reading it is taken
+/// before the body is read (`UploadTurn`).
 pub async fn supply(
+    crate::extract::Db(db): crate::extract::Db,
     caller: ApiTenant,
-    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+    request: Request,
 ) -> Response {
-    let bytes = match body {
+    let Some(_turn) = UploadTurn::take(&caller.tenant.id) else {
+        let mut response = refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Pictures busy",
+            "rig_api_pictures_busy",
+            "Too many pictures are being taken; try again shortly.",
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        return response;
+    };
+    let too_large = || {
+        refused(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Picture too large",
+            "rig_api_picture_too_large",
+            format!("A picture is at most {PICTURE_MAX_BYTES} bytes."),
+        )
+    };
+    let said = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+    if said.is_some_and(|length| length > PICTURE_MAX_BYTES as u64) {
+        return too_large();
+    }
+    let bytes = match axum::body::to_bytes(request.into_body(), PICTURE_MAX_BYTES).await {
         Ok(bytes) => bytes,
-        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return refused(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Picture too large",
-                "rig_api_picture_too_large",
-                format!("A picture is at most {PICTURE_MAX_BYTES} bytes."),
-            );
-        }
-        Err(_) => {
+        Err(error) => {
+            let over = std::error::Error::source(&error)
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
+            if over {
+                return too_large();
+            }
             return refused(
                 StatusCode::BAD_REQUEST,
                 "Invalid picture",
@@ -97,19 +186,11 @@ pub async fn supply(
             );
         }
     };
-    let Ok(_turn) = DECODES.clone().try_acquire_owned() else {
-        let mut response = refused(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Pictures busy",
-            "rig_api_pictures_busy",
-            "Too many pictures are being checked; try again shortly.",
-        );
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-        return response;
+    let limits = PictureLimits {
+        count: u64::try_from(caller.limits.pictures_kept).unwrap_or(0),
+        bytes: u64::try_from(caller.limits.picture_megabytes_kept).unwrap_or(0) << 20,
     };
-    match supply_picture(&owner_of(&caller).storage(), bytes).await {
+    match supply_within(&db, &owner_of(&caller), bytes, limits).await {
         Ok(picture) => (
             StatusCode::CREATED,
             Json(json!({
@@ -117,16 +198,31 @@ pub async fn supply(
             })),
         )
             .into_response(),
-        Err((status, Json(body))) if status == StatusCode::BAD_REQUEST => refused(
+        Err(SupplyError::Invalid(message)) => refused(
             StatusCode::BAD_REQUEST,
             "Invalid picture",
             "rig_api_picture_invalid",
-            body["error"]
-                .as_str()
-                .unwrap_or("The picture is not one a job takes.")
-                .to_owned(),
+            if message.is_empty() {
+                "The picture is not one a job takes.".to_owned()
+            } else {
+                message
+            },
         ),
-        Err((_, Json(body))) => internal("could not keep a supplied picture", body),
+        Err(SupplyError::Full(kept)) => crate::error::app_error_response(
+            AppError::new(StatusCode::TOO_MANY_REQUESTS, "Pictures full")
+                .with_code("rig_api_pictures_full")
+                .with_message(
+                    "This tenant keeps as many pictures as it may. A picture no job names \
+                     goes an hour after it was last supplied.",
+                )
+                .with_details(json!({
+                    "picturesKept": kept.count,
+                    "bytesKept": kept.bytes,
+                    "picturesAllowed": limits.count,
+                    "bytesAllowed": limits.bytes,
+                })),
+        ),
+        Err(SupplyError::Internal(error)) => internal("could not keep a supplied picture", error),
     }
 }
 
@@ -165,6 +261,7 @@ pub struct CreateJob {
 /// one its key or the same picture asked the same way gave before.
 pub async fn create_job(
     crate::extract::Db(db): crate::extract::Db,
+    State(config): State<Arc<RwLock<DynamicConfig>>>,
     caller: ApiTenant,
     headers: HeaderMap,
     body: Result<Json<CreateJob>, axum::extract::rejection::JsonRejection>,
@@ -196,14 +293,9 @@ pub async fn create_job(
     };
     let owner = owner_of(&caller);
     let Some(picture) = SuppliedPicture::kept(&owner.storage(), &body.picture).await else {
-        return refused(
-            StatusCode::NOT_FOUND,
-            "Picture not found",
-            "rig_api_picture_missing",
-            "No picture of this tenant's has this id; supply it first.",
-        );
+        return picture_missing();
     };
-    let providers = match site_providers().await {
+    let providers = match site_providers(&config).await {
         Ok(providers) => providers,
         Err(message) => {
             return refused(
@@ -239,26 +331,17 @@ pub async fn create_job(
             Err(error) => internal("could not read a job", error),
         },
         Err(StartError::Claim(error)) => claim_refused(error),
-        Err(StartError::Api((status, Json(body)))) if status == StatusCode::BAD_REQUEST => refused(
-            StatusCode::NOT_FOUND,
-            "Picture not found",
-            "rig_api_picture_missing",
-            body["error"]
-                .as_str()
-                .unwrap_or("The picture is not to be had.")
-                .to_owned(),
-        ),
         Err(StartError::Api((_, Json(body)))) => internal("could not start a job", body),
     }
 }
 
 /// The image provider and the See-through Space as the site has them set,
 /// or what is missing.
-async fn site_providers() -> Result<Providers, String> {
-    let dynamic = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
+async fn site_providers(config: &RwLock<DynamicConfig>) -> Result<Providers, String> {
+    let dynamic = config.read().await.clone();
     let generation = image_generation::config_from_dynamic(&dynamic)
         .map_err(|_| "The site has no image provider set up for jobs.".to_owned())?;
-    let (client, space_name) = served::space_client()
+    let (client, space_name) = served::space_client_of(&dynamic)
         .await
         .map_err(|_| "The site has no decomposition service set up for jobs.".to_owned())?;
     Ok(Providers {
@@ -284,6 +367,14 @@ fn claim_refused(error: rig_jobs::ClaimError) -> Response {
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             response
         }
+        // No place is offered to tenants' jobs: not a wait, a setting.
+        rig_jobs::ClaimError::NotOffered => refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Jobs not offered",
+            "rig_api_jobs_not_offered",
+            "This site does not run tenants' jobs now.",
+        ),
+        rig_jobs::ClaimError::InputGone => picture_missing(),
         rig_jobs::ClaimError::KeyReused => refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Idempotency-Key reused",
@@ -344,14 +435,10 @@ async fn job_json(job: &JobRow) -> Value {
         JobState::Cancelled => "cancelled",
     };
     let error = match job.state() {
-        JobState::Failed if job.interrupted() => json!({
-            "code": "rig_api_job_interrupted",
-            "message": "The server running the job went away; it is not resumed. Start another.",
-        }),
-        JobState::Failed => json!({
-            "code": job.error_code,
-            "message": job.error_message,
-        }),
+        JobState::Failed => {
+            let (code, message) = failure_of(job);
+            json!({ "code": code, "message": message })
+        }
         _ => Value::Null,
     };
     let base = format!("{}/jobs/{}", crate::api::rig_api::PREFIX, job.id);
@@ -376,6 +463,33 @@ async fn job_json(job: &JobRow) -> Value {
         "error": error,
         "result": result,
     })
+}
+
+/// How a failed job's failure is told to its tenant: one of a few codes,
+/// each with a fixed message. What the platform's providers and services
+/// said is never handed on; it is in the server's log under the job's id.
+pub(super) fn failure_of(job: &JobRow) -> (&'static str, &'static str) {
+    if job.interrupted() {
+        return (
+            "rig_api_job_interrupted",
+            "The server running the job went away; it is not resumed. Start another.",
+        );
+    }
+    match job.error_code.as_deref() {
+        Some("see_through_invalid_input") => (
+            "rig_api_job_picture_unusable",
+            "The picture could not be made into a rig.",
+        ),
+        Some("turn_keyforms_timed_out") => (
+            "rig_api_job_timed_out",
+            "The job ran past its deadline and was stopped.",
+        ),
+        Some("turn_keyforms_cancelled") => ("rig_api_job_cancelled", "The job was cancelled."),
+        _ => (
+            "rig_api_job_failed",
+            "The job could not be completed on the platform's side. Start another.",
+        ),
+    }
 }
 
 /// `GET /rig-api/v1/jobs/{id}`: the tenant's job as it stands.
@@ -423,6 +537,7 @@ pub async fn get_result(
     crate::extract::Db(db): crate::extract::Db,
     caller: ApiTenant,
     Path((id, part)): Path<(String, String)>,
+    request: Request,
 ) -> Response {
     let content_type = match part.as_str() {
         "psd" => "image/vnd.adobe.photoshop",
@@ -448,27 +563,62 @@ pub async fn get_result(
                 .with_details(json!({ "status": job_json(&job).await["status"] })),
         );
     }
-    let Some((psd, keys)) = pickup::result_of(&job).await else {
-        return refused(
+    let gone = || {
+        refused(
             StatusCode::NOT_FOUND,
             "Result gone",
             "rig_api_result_missing",
             "The job's result is no longer kept.",
-        );
+        )
     };
-    let bytes = match part.as_str() {
-        "psd" => psd.as_ref().clone(),
-        _ => match versioned_keys(&keys) {
-            Ok(bytes) => bytes,
+    // A tenant's result is always in its archive: served from the file there.
+    let Some((psd, keys)) = job
+        .result_ref
+        .as_deref()
+        .and_then(archive::of_result_ref)
+        .and_then(|archive_id| archive::result_paths(&owner_of(&caller).storage(), archive_id))
+    else {
+        return gone();
+    };
+    let mut response = if part == "psd" {
+        if tokio::fs::metadata(&psd).await.is_err() {
+            return gone();
+        }
+        // Streamed from the file, with ranges and conditional requests answered.
+        match tower_http::services::ServeFile::new(&psd)
+            .oneshot(request)
+            .await
+        {
+            Ok(response) => response.map(Body::new),
+            Err(error) => return internal("could not answer a result", error),
+        }
+    } else {
+        let Ok(keys) = tokio::fs::read(&keys).await else {
+            return gone();
+        };
+        match versioned_keys(&keys) {
+            Ok(bytes) => Body::from(bytes).into_response(),
             Err(error) => return internal("could not read a job's keys", error),
-        },
+        }
     };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, "no-store, private")
-        .body(Body::from(bytes))
-        .unwrap_or_else(|error| internal("could not answer a result", error))
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    let name = match part.as_str() {
+        "psd" => format!("attachment; filename=\"{}.psd\"", job.id),
+        _ => format!("attachment; filename=\"{}.keys.json\"", job.id),
+    };
+    if let Ok(name) = HeaderValue::from_str(&name) {
+        headers.insert(header::CONTENT_DISPOSITION, name);
+    }
+    response
 }
 
 /// What a result's `keys` say they are, for a client to check before it
@@ -493,8 +643,16 @@ pub struct ListQuery {
 pub async fn list_jobs(
     crate::extract::Db(db): crate::extract::Db,
     caller: ApiTenant,
-    Query(query): Query<ListQuery>,
+    query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return refused(
+            StatusCode::BAD_REQUEST,
+            "Invalid query",
+            "rig_api_query_invalid",
+            "`limit` is a whole number from 1 to 100.",
+        );
+    };
     let limit = query.limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX);
     match rig_jobs::recent(&db, &owner_of(&caller).caller(), limit).await {
         Ok(jobs) => {
@@ -506,6 +664,16 @@ pub async fn list_jobs(
         }
         Err(error) => internal("could not list jobs", error),
     }
+}
+
+/// A method a rig API path does not take, answered with its code.
+pub async fn method_not_allowed() -> Response {
+    refused(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Method not allowed",
+        "rig_api_method_not_allowed",
+        "This path does not take this method.",
+    )
 }
 
 #[cfg(test)]

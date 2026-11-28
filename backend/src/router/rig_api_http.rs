@@ -8,28 +8,28 @@ pub(crate) fn build_rig_api_router(
     use axum::middleware::from_fn_with_state;
     use axum::routing::{any, delete, put};
     let admin = || from_fn_with_state(app_state.clone(), middleware::auth::admin_middleware);
-    let jobs = api::merope_rig::rig_api_jobs::PICTURE_MAX_BYTES;
+    use api::merope_rig::rig_api_jobs as jobs;
+    use axum::extract::DefaultBodyLimit;
+    // A picture's body is read by its handler, within its own limit; a job's
+    // JSON is small.
+    let json = || DefaultBodyLimit::max(jobs::JSON_MAX_BYTES);
     let tenant = Router::<crate::state::AppState>::new()
         .route("/me", get(api::rig_api::me))
         .route(
             "/pictures",
-            axum::routing::post(api::merope_rig::rig_api_jobs::supply)
-                .layer(axum::extract::DefaultBodyLimit::max(jobs)),
+            axum::routing::post(jobs::supply).layer(DefaultBodyLimit::max(jobs::PICTURE_MAX_BYTES)),
         )
         .route(
             "/jobs",
-            get(api::merope_rig::rig_api_jobs::list_jobs)
-                .post(api::merope_rig::rig_api_jobs::create_job),
+            get(jobs::list_jobs).post(jobs::create_job).layer(json()),
         )
-        .route("/jobs/{id}", get(api::merope_rig::rig_api_jobs::get_job))
+        .route("/jobs/{id}", get(jobs::get_job))
         .route(
             "/jobs/{id}/cancel",
-            axum::routing::post(api::merope_rig::rig_api_jobs::cancel_job),
+            axum::routing::post(jobs::cancel_job).layer(json()),
         )
-        .route(
-            "/jobs/{id}/result/{part}",
-            get(api::merope_rig::rig_api_jobs::get_result),
-        )
+        .route("/jobs/{id}/result/{part}", get(jobs::get_result))
+        .method_not_allowed_fallback(jobs::method_not_allowed)
         .route_layer(from_fn_with_state(
             app_state.clone(),
             middleware::rig_api_key::rig_api_key_auth,

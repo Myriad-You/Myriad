@@ -15,6 +15,8 @@ pub(super) struct Claim {
     pub(super) subject: String,
     pub(super) input: JobInput,
     pub(super) holds: Holds,
+    /// The file the job runs from, checked under the claim lock (`rig_jobs::NewJob::requires`).
+    pub(super) requires: Option<std::path::PathBuf>,
 }
 
 /// What the site's persona page asks a job for: who, under which key, of
@@ -92,6 +94,7 @@ impl Submission {
             ),
             input: self.job_input(phase),
             holds: Holds::PersonaMaster,
+            requires: None,
         }
     }
 
@@ -216,6 +219,7 @@ pub(super) async fn claim_as(
             progress: job.progress(),
             ledger_task_id: rig_jobs::ledger_task_id(&id),
             runner: live::runner(),
+            requires: claim.requires,
         },
         live::at_once(),
     )
@@ -265,9 +269,12 @@ pub(super) fn site_claim_error(error: rig_jobs::ClaimError) -> ApiError {
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "Service unavailable", "code": "service_unavailable" })),
         ),
-        // A tenant's quotas refuse only a tenant's job.
+        // A tenant's quotas, its pool and its supplied files refuse only a tenant's job.
         rig_jobs::ClaimError::Refused(refusal) => {
             internal_error(format!("a site job refused by a tenant quota: {refusal:?}"))
+        }
+        rig_jobs::ClaimError::InputGone | rig_jobs::ClaimError::NotOffered => {
+            internal_error("a site job refused as a tenant's")
         }
         rig_jobs::ClaimError::Db(error) => internal_error(error),
     }

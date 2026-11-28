@@ -158,6 +158,7 @@ fn claim_of(
         subject: picture.name(),
         input,
         holds,
+        requires: None,
     }
 }
 
@@ -950,17 +951,16 @@ async fn a_supplied_picture_is_taken_only_as_an_upload_may_be() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(kept, [format!("{}.png", sha256_hex(&whole))]);
-    // A file there with the same content counts as the picture kept.
+    // A file there by its name is the picture kept: supplied again, it is
+    // kept as it is, its age from now.
     let path = supplied_path(&storage, &sha256_hex(&whole), "image/png").unwrap();
     let before = std::fs::metadata(&path).unwrap().modified().unwrap();
     std::thread::sleep(Duration::from_millis(20));
     supply_picture(&storage, Bytes::from(whole.clone()))
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().modified().unwrap(),
-        before
-    );
+    assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > before);
+    assert_eq!(std::fs::read(&path).unwrap(), whole);
     let picture = PictureRef::from(supplied);
     let loaded = load_picture(&owner, &picture).await.unwrap();
     assert_eq!(loaded.bytes.as_ref(), whole.as_slice());
@@ -1057,7 +1057,7 @@ async fn supplied_pictures_no_job_names_go_once_they_are_old() {
     .await
     .unwrap();
     super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
-    prune_supplied(&db, &owner).await;
+    super::super::supplied::prune_supplied(&db, &owner).await;
     assert!(file(&named).exists(), "a job names it");
     assert!(
         !file(&unnamed).exists(),

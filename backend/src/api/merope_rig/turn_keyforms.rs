@@ -82,6 +82,7 @@ mod launch;
 mod live;
 mod pickup;
 mod served;
+pub(crate) mod supplied;
 pub(crate) mod tenant;
 mod together;
 mod upload;

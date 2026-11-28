@@ -662,6 +662,7 @@ async fn a_job_whose_lease_was_lost_and_place_taken_stops() {
         progress: json!({}),
         ledger_task_id: rig_jobs::ledger_task_id("again"),
         runner: "proc-next".into(),
+        requires: None,
     };
     assert_eq!(
         rig_jobs::claim(&db, again, 1).await.unwrap(),
@@ -820,6 +821,7 @@ async fn a_page_reads_a_stopping_processs_job_running_until_the_process_lets_it_
             progress: json!({}),
             ledger_task_id: rig_jobs::ledger_task_id("late"),
             runner: rig_jobs::this_process().into(),
+            requires: None,
         },
         2,
         &stopping,

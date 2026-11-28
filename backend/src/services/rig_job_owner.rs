@@ -140,6 +140,15 @@ impl Storage {
         }
     }
 
+    /// Where every tenant's storage is (`tenant`).
+    pub fn tenants_root() -> PathBuf {
+        #[cfg(not(test))]
+        let data = crate::services::data_paths::paths().root.clone();
+        #[cfg(test)]
+        let data = test_data_root();
+        data.join("rig-tenants")
+    }
+
     /// The site's storage under the data directory `data`.
     pub fn site_under(data: &Path) -> Self {
         Self {

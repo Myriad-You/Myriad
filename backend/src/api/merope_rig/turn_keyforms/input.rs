@@ -122,6 +122,11 @@ impl SuppliedPicture {
     /// The picture `id` names in `storage`, when the owner supplied it and
     /// its file is still what its name says; none otherwise. Another
     /// owner's picture of the same content is in its own storage, not here.
+    /// The file it is kept in, in `storage`.
+    pub(super) fn path(&self, storage: &Storage) -> Option<std::path::PathBuf> {
+        supplied_path(storage, &self.sha256, &self.media_type)
+    }
+
     pub(super) async fn kept(storage: &Storage, id: &str) -> Option<Self> {
         for media_type in ["image/png", "image/jpeg", "image/webp"] {
             let path = supplied_path(storage, id, media_type)?;
@@ -148,19 +153,23 @@ impl From<SuppliedPicture> for PictureRef {
 }
 
 /// A picture's content, as its supplied name has it.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
 }
 
 /// Where an owner keeps the pictures supplied for its jobs.
-fn supplied_root(storage: &Storage) -> std::path::PathBuf {
+pub(super) fn supplied_root(storage: &Storage) -> std::path::PathBuf {
     storage.root().join("rig-inputs")
 }
 
 /// The file a supplied picture is kept in; None for a name that is not a
 /// SHA-256 hex digest of a picture of a type taken.
-fn supplied_path(storage: &Storage, sha256: &str, media_type: &str) -> Option<std::path::PathBuf> {
+pub(super) fn supplied_path(
+    storage: &Storage,
+    sha256: &str,
+    media_type: &str,
+) -> Option<std::path::PathBuf> {
     let ext = match media_type {
         "image/png" => "png",
         "image/jpeg" => "jpg",
@@ -175,44 +184,65 @@ fn supplied_path(storage: &Storage, sha256: &str, media_type: &str) -> Option<st
 }
 
 /// A picture a caller supplies, checked as any uploaded portrait is
-/// (`supplied_picture`), and kept in the owner's storage by its content: a
-/// file already there with the same content is the picture kept. It takes
-/// the whole body in memory and decodes it: whatever hands it a body caps
-/// the body's size before reading it and how many run at once.
+/// (`supplied_picture`), and kept in the owner's storage by its content
+/// (`store_supplied`), with no cap on what the owner keeps: a tenant's go
+/// through `supplied::supply_within`.
+#[cfg(test)]
 pub(super) async fn supply_picture(
     storage: &Storage,
     bytes: axum::body::Bytes,
 ) -> ApiResult<SuppliedPicture> {
     let reference = supplied_picture(bytes).await?;
+    store_supplied(storage, &reference)
+        .await
+        .map(|(picture, _)| picture)
+        .map_err(internal_error)
+}
+
+/// `reference` (checked, `supplied_picture`) kept in `storage` by its
+/// content: a file already there by its name is the picture kept, and is
+/// touched, so that its age is from this supply. Whether it was written now.
+pub(super) async fn store_supplied(
+    storage: &Storage,
+    reference: &image_generation::ImageReference,
+) -> std::io::Result<(SuppliedPicture, bool)> {
     let sha256 = sha256_hex(&reference.bytes);
     let path = supplied_path(storage, &sha256, &reference.media_type)
-        .ok_or_else(|| internal_error("a checked picture has no place to be kept"))?;
-    let kept = tokio::fs::read(&path)
-        .await
-        .is_ok_and(|bytes| sha256_hex(&bytes) == sha256);
-    if !kept {
-        // Written under a name of its own, so that two supplying the same
-        // picture at once never write into one another's file.
-        let partial = supplied_root(storage).join(format!(
-            ".{sha256}.{}.partial",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let written = async {
-            tokio::fs::create_dir_all(supplied_root(storage)).await?;
-            tokio::fs::write(&partial, &reference.bytes).await?;
-            tokio::fs::rename(&partial, &path).await
-        }
-        .await;
-        if let Err(error) = written {
-            let _ = tokio::fs::remove_file(&partial).await;
-            return Err(internal_error(error));
-        }
+        .ok_or_else(|| std::io::Error::other("a checked picture has no place to be kept"))?;
+    let picture = SuppliedPicture {
+        sha256: sha256.clone(),
+        media_type: reference.media_type.clone(),
+    };
+    // Named by its content: a file of that name is this picture.
+    #[allow(clippy::disallowed_methods)]
+    let touched = std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    if touched.is_ok() {
+        return Ok((picture, false));
     }
-    Ok(SuppliedPicture {
-        sha256,
-        media_type: reference.media_type,
-    })
+    // Written under a name of its own, so that two supplying the same
+    // picture at once never write into one another's file.
+    let partial = supplied_root(storage).join(format!(
+        ".{sha256}.{}{PARTIAL}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = async {
+        tokio::fs::create_dir_all(supplied_root(storage)).await?;
+        tokio::fs::write(&partial, &reference.bytes).await?;
+        tokio::fs::rename(&partial, &path).await
+    }
+    .await;
+    if let Err(error) = written {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(error);
+    }
+    Ok((picture, true))
 }
+
+/// What a supplied picture being written is called until it is whole.
+pub(super) const PARTIAL: &str = ".partial";
 
 /// A supplied picture taken as an uploaded portrait is: at most
 /// `MAX_PORTRAIT_BYTES`, a PNG, JPEG or WebP by its content
@@ -273,56 +303,6 @@ pub(super) async fn load_picture(
                 return Err(missing());
             }
             image_generation::ImageReference::new(bytes, media_type.clone()).map_err(|_| missing())
-        }
-    }
-}
-
-/// How long a supplied picture no job names is kept before it may go: long
-/// enough for the start that supplied it to claim its job.
-const UNNAMED_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-
-/// The owner's supplied pictures that no job of its record names any more
-/// (its jobs ended and past their retention, `rig_jobs::RETENTION`), and
-/// that no start has supplied within `UNNAMED_KEPT`, removed.
-pub(super) async fn prune_supplied(db: &DatabaseConnection, owner: &rig_jobs::Owner) {
-    let named: Vec<String> = match rig_jobs::pipeline_inputs(db, &owner.scope()).await {
-        Ok(inputs) => inputs
-            .into_iter()
-            .filter_map(|input| match serde_json::from_value(input) {
-                Ok(JobInput::Picture {
-                    picture: PictureRef::Supplied { sha256, .. },
-                    ..
-                }) => Some(sha256),
-                _ => None,
-            })
-            .collect(),
-        Err(error) => {
-            tracing::warn!(%error, "supplied pictures could not be listed; none removed");
-            return;
-        }
-    };
-    let Ok(mut entries) = tokio::fs::read_dir(supplied_root(&owner.storage())).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some((sha256, _)) = name.split_once('.') else {
-            continue;
-        };
-        if sha256.is_empty() || named.iter().any(|kept| kept == sha256) {
-            continue;
-        }
-        // A file's own time: how long ago it was supplied.
-        #[allow(clippy::disallowed_methods)]
-        let old = entry
-            .metadata()
-            .await
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
-            .is_some_and(|age| age > UNNAMED_KEPT);
-        if old {
-            let _ = tokio::fs::remove_file(entry.path()).await;
         }
     }
 }
