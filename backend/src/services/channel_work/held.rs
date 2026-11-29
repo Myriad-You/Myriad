@@ -205,18 +205,23 @@ async fn lend(
                 to_her: false,
                 mine: line.role == "assistant",
                 who: None,
+                passed: Vec::new(),
             });
         }
     }
+    // As a turn here reads it: what they said with each file named (no
+    // file's text is their words), and where what they forwarded stands.
+    let said = words.said();
     let one = her::Message {
         id: inbound.to_string(),
         from: None,
         name: None,
-        text: text.to_string(),
+        text: said.text,
         at_ms: crate::clock::now().timestamp_millis(),
         to_her: true,
         mine: false,
         who: None,
+        passed: said.passed,
     };
     let place = Place::Chat {
         user: user_id,
@@ -670,6 +675,40 @@ mod tests {
         let again = take(db, "ob:1").await.unwrap();
         assert!(again.words.passes_on());
         assert_eq!(again.words.said().text, content);
+        fixture.close().await;
+    }
+
+    /// Five files sent while she was away, each a message: read back
+    /// together, every file is read and none of their text is in what is
+    /// kept as their words.
+    #[tokio::test]
+    async fn files_held_while_she_was_away_are_read_not_kept_as_theirs() {
+        use myriad_agent_rules::channel::{ChannelFileRead, ChannelFileRef, compose_channel_parts};
+        use sea_orm::ConnectionTrait;
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+            return;
+        };
+        let db = &fixture.db;
+        db.execute_unprepared("INSERT INTO users (id, username) VALUES (41, 'owner41')")
+            .await
+            .unwrap();
+        let sink = onebot_sink(db);
+        for n in 1..=5 {
+            let file = ChannelFileRef {
+                url: String::new(),
+                name: format!("{n}.txt"),
+                size: 10,
+            };
+            let parts = compose_channel_parts("", &[], &[(file, ChannelFileRead::Text(format!("第{n}份")))]);
+            let words = Words::of(&parts, None);
+            INBOUND
+                .scope(format!("ob:1:{n}"), hold(db, &sink, "ob:1", 41, &words, &[]))
+                .await;
+        }
+        let said = take(db, "ob:1").await.unwrap().words.said();
+        assert_eq!(said.files.len(), 5);
+        assert!((1..=5).all(|n| !said.text.contains(&format!("第{n}份"))), "{}", said.text);
+        assert!((1..=5).all(|n| said.text.contains(&format!("（发来文件「{n}.txt」）"))));
         fixture.close().await;
     }
 

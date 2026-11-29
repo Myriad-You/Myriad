@@ -247,6 +247,11 @@ pub struct Message {
     /// Who wrote it, as the group mind's `identified` answer has it
     /// (groups only; none when the site could not tell).
     pub who: Option<Value>,
+    /// Where in `text` words someone else wrote stand, that they forwarded
+    /// (private chats only, `sessions::PASSED`): context only, never their
+    /// words. Sent as `passed` (`[{start, end, from}]`, byte offsets), which
+    /// an end that does not read it leaves aside.
+    pub passed: Vec<crate::services::agent::sessions::PassedOn>,
 }
 
 /// What the site knows of a lend besides its lines: what the place is
@@ -275,6 +280,9 @@ impl Message {
             }
         } else if self.mine {
             body["mine"] = json!(true);
+        }
+        if !group && !self.passed.is_empty() {
+            body["passed"] = json!(self.passed);
         }
         body
     }
@@ -725,7 +733,32 @@ mod tests {
             to_her: true,
             mine: false,
             who: None,
+            passed: Vec::new(),
         }
+    }
+
+    /// A private message lent with words someone else wrote that they
+    /// forwarded says where they stand (`passed`), which an end that does
+    /// not read it leaves aside; a group's line carries none.
+    #[test]
+    fn a_lent_message_says_what_of_it_was_passed_on() {
+        let text = "我妈发的\n明天不来了";
+        let one = Message {
+            passed: vec![crate::services::agent::sessions::PassedOn {
+                from: "妈妈".into(),
+                start: text.len() - "明天不来了".len(),
+                end: text.len(),
+            }],
+            ..message("m_1", text)
+        };
+        let body = one.body(false);
+        assert_eq!(body["text"], text);
+        assert_eq!(
+            body["passed"],
+            json!([{"from": "妈妈", "start": "我妈发的\n".len(), "end": text.len()}])
+        );
+        assert!(one.body(true).get("passed").is_none());
+        assert!(message("m_2", "在吗").body(false).get("passed").is_none());
     }
 
     fn say_frame(t: &str, field: &str, audience: &str, lend: Option<&str>) -> Value {
@@ -882,11 +915,13 @@ mod tests {
             from: Some("m7".into()),
             name: Some("小林".into()),
             who: Some(json!({ "kind": "member", "user_id": 101, "bound": true })),
+            passed: Vec::new(),
             ..message("m_903", "这周读到哪了？")
         };
         let before = Message {
             to_her: false,
             who: Some(json!({ "kind": "stranger" })),
+            passed: Vec::new(),
             ..message("m_902", "我还在第三章")
         };
         assert!(lend(

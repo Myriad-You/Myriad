@@ -362,6 +362,7 @@ async fn ask(
         // Their line is gone (or never was theirs), or too long to be read
         // as one: nothing to look at.
         settle(db, user_id, claimed, UNSURE).await?;
+        back_beside_passed(db, user_id, claimed).await?;
         return Ok(Asked::Answered);
     };
     use myriad_merope::take_back_check as check;
@@ -384,7 +385,10 @@ async fn ask(
     );
     match answer {
         Some(check::Says::TakesBack) => confirm(db, user_id, claimed).await?,
-        Some(_) => settle(db, user_id, claimed, CHANGED).await?,
+        Some(_) => {
+            settle(db, user_id, claimed, CHANGED).await?;
+            back_beside_passed(db, user_id, claimed).await?;
+        }
         None => {
             db.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -401,9 +405,64 @@ async fn ask(
                 ],
             ))
             .await?;
+            back_beside_passed(db, user_id, claimed).await?;
         }
     }
     Ok(Asked::Answered)
+}
+
+/// How long before their line a stretch it was gone over with may begin
+/// (`settle_raw::AT_MOST_SECS`, and the lines shown before it), and after.
+const STRETCH_BEFORE_MINUTES: i64 = 30;
+const STRETCH_AFTER_MINUTES: i64 = 5;
+
+/// One the second look did not agree they took back, let go in a stretch
+/// with words they passed on in it (a message forwarded from someone else,
+/// `sessions::PASSED`): what passed on may have made the taking back, so it
+/// is not left let go but is back, and shown again on her nodes. One still
+/// waiting, confirmed, what they asked her not to keep, or one let go since
+/// in favour of another, is left as it is.
+async fn back_beside_passed(
+    db: &DatabaseConnection,
+    user_id: i32,
+    claimed: &Claimed,
+) -> Result<(), Error> {
+    let Some(said) = claimed.said else {
+        return Ok(());
+    };
+    let back = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE agent_memories m SET invalid_at = NULL, invalid_reason = NULL, updated_at = now() \
+             WHERE m.id = $1 AND m.user_id = $2 AND m.invalid_reason = 'superseded' \
+               AND m.superseded_by IS NULL AND m.source <> $4 \
+               AND EXISTS (SELECT 1 FROM agent_takeback_check c WHERE c.user_id = $2 \
+                 AND c.memory_id = $1 AND c.state IN ($5, $6)) \
+               AND EXISTS (SELECT 1 FROM agent_messages line \
+                 JOIN agent_messages other ON other.session_id = line.session_id \
+                 WHERE line.id = $3 AND other.role = 'user' \
+                   AND (other.metadata->'passed') IS NOT NULL \
+                   AND other.created_at BETWEEN line.created_at - $7 * interval '1 minute' \
+                     AND line.created_at + $8 * interval '1 minute') \
+             RETURNING m.id",
+            [
+                claimed.memory.as_str().into(),
+                user_id.into(),
+                said.into(),
+                unified::ASKED_SOURCE.into(),
+                CHANGED.into(),
+                UNSURE.into(),
+                STRETCH_BEFORE_MINUTES.into(),
+                STRETCH_AFTER_MINUTES.into(),
+            ],
+        ))
+        .await?;
+    if !back.is_empty() {
+        tracing::info!("[memory-nodes] a taking back beside words passed on, not agreed: back");
+        // Shown again where it was hidden (its heads written again).
+        super::forget::hide_taken_back(db, std::slice::from_ref(&claimed.memory)).await;
+    }
+    Ok(())
 }
 
 /// What their line does to what she kept; none when the answer is not one.

@@ -37,33 +37,42 @@ fn a_files_text_is_hers_to_read_not_their_words() {
     let data = said.with_files(Some(json!({"attachments": [{"url": "a.png"}]})));
     assert_eq!(
         data,
-        Some(json!({"attachments": [
-            {"url": "a.png"},
-            {"name": "简历.md", "text": "2019 年毕业于浙江大学"},
-        ]}))
+        Some(json!({
+            "attachments": [{"url": "a.png"}],
+            "channelFiles": [{"name": "简历.md", "text": "2019 年毕业于浙江大学"}],
+        }))
     );
     let attached = crate::services::agent::chat_attachments::format_attached(data.as_ref(), 0);
     assert!(attached.contains("Attached file \"简历.md\":\n2019 年毕业于浙江大学"));
     assert_eq!(Said::default().with_files(Some(json!({"x": 1}))), Some(json!({"x": 1})));
 }
 
-/// She reads so many files in a turn (`FILES_SHOWN`, as many as she is
-/// shown): one past them stays in their message as it came, never lost.
+/// No file's text is ever kept as their words. Five files sent as five
+/// messages read together are all read; past what she reads in one turn,
+/// a file is named to her as not read, and still kept only by its name.
 #[test]
-fn a_file_she_is_not_shown_stays_as_it_came() {
-    let files: Vec<_> = (1..=FILES_SHOWN + 1)
-        .map(|n| text_file(&format!("{n}.txt"), &format!("第{n}份")))
-        .collect();
-    let parts = compose_channel_parts("看看", &[], &files[..3]);
-    let more = compose_channel_parts("还有", &[], &files[3..]);
-    let said = Words::join([Words::of(&parts, None), Words::of(&more, None)]).said();
+fn every_files_text_is_out_of_their_words() {
+    let message = |n: usize| {
+        let file = text_file(&format!("{n}.txt"), &format!("第{n}份"));
+        Words::of(&compose_channel_parts("", &[], &[file]), None)
+    };
+    let said = Words::join((1..=5).map(message)).said();
+    assert_eq!(said.files.len(), 5);
+    assert!(said.unread.is_empty());
+    assert!((1..=5).all(|n| !said.text.contains(&format!("第{n}份"))), "{}", said.text);
+    let attached = crate::services::agent::chat_attachments::format_attached(said.with_files(None).as_ref(), 0);
+    assert!((1..=5).all(|n| attached.contains(&format!("第{n}份"))), "{attached}");
+    // More than she reads at once.
+    let many = FILES_SHOWN + 2;
+    let said = Words::join((1..=many).map(message)).said();
     assert_eq!(said.files.len(), FILES_SHOWN);
-    let last = format!("{}.txt", FILES_SHOWN + 1);
-    assert!(said.text.contains(&format!("（附件「{last}」）\n第{}份", FILES_SHOWN + 1)));
-    assert!(said.text.contains("（发来文件「1.txt」）") && !said.text.contains("第1份"));
-    let data = said.with_files(None);
-    let attached = crate::services::agent::chat_attachments::format_attached(data.as_ref(), 0);
-    assert!((1..=FILES_SHOWN).all(|n| attached.contains(&format!("第{n}份"))));
+    assert_eq!(said.unread, [format!("{}.txt", FILES_SHOWN + 1), format!("{many}.txt")]);
+    assert!((1..=many).all(|n| !said.text.contains(&format!("第{n}份"))));
+    assert!(said.text.contains(&format!("（发来文件「{many}.txt」）")));
+    let attached = crate::services::agent::chat_attachments::format_attached(said.with_files(None).as_ref(), 0);
+    assert!(attached.contains(&format!("第{FILES_SHOWN}份")));
+    assert!(!attached.contains(&format!("第{many}份")));
+    assert!(attached.contains("could not read") && attached.contains(&format!("\"{many}.txt\"")));
 }
 
 /// What they forward is passed on where it was put: their comment beside it

@@ -17,10 +17,11 @@ use serde_json::{Value, json};
 
 use crate::services::agent::sessions::PassedOn;
 
-/// Files whose text she reads in one turn, at most: as many as she is shown
-/// (`chat_attachments::format_attached`). A file past them stays in their
-/// message as it came, so nothing of it is lost.
-pub(crate) const FILES_SHOWN: usize = crate::services::agent::chat_attachments::MAX_IMAGES;
+/// Files whose text she reads in one turn, at most
+/// (`chat_attachments::CHANNEL_FILES_READ`): one past them is named to her as
+/// not read, so she can say so and they can send it again. No file's text is
+/// ever kept as their words.
+pub(crate) const FILES_SHOWN: usize = crate::services::agent::chat_attachments::CHANNEL_FILES_READ;
 
 /// One or more messages as they are read together, and where in them what
 /// they brought stands (byte ranges of `whole`).
@@ -65,6 +66,8 @@ pub(crate) struct Said {
     pub passed: Vec<PassedOn>,
     /// The files she reads for this turn.
     pub files: Vec<ChannelAttached>,
+    /// The names of those past what she reads in one turn: not read.
+    pub unread: Vec<String>,
 }
 
 impl Words {
@@ -201,9 +204,9 @@ impl Words {
         out
     }
 
-    /// What is kept as their message: each file she reads (the first
-    /// [`FILES_SHOWN`] with text, and any with none) named in its place, the
-    /// rest as they came; and where what they passed on is in it.
+    /// What is kept as their message: every file named in its place, its
+    /// text taken out (read by her, the first [`FILES_SHOWN`] with text, or
+    /// named to her as not read); and where what they passed on is in it.
     pub(crate) fn said(&self) -> Said {
         let words = self.clone().checked();
         let mut said = Said::default();
@@ -212,19 +215,18 @@ impl Words {
         let mut at = 0;
         for file in &words.files {
             said.text.push_str(&words.whole[at..file.start]);
-            let shown = said.files.len() < FILES_SHOWN;
-            if file.text.is_empty() || shown {
-                let attached = ChannelAttached {
-                    name: file.name.clone(),
-                    text: file.text.clone(),
-                };
-                said.text.push_str(&attached.named());
-                if !file.text.is_empty() {
+            let attached = ChannelAttached {
+                name: file.name.clone(),
+                text: file.text.clone(),
+            };
+            said.text.push_str(&attached.named());
+            moved.push((file.end, said.text.len()));
+            if !file.text.is_empty() {
+                if said.files.len() < FILES_SHOWN {
                     said.files.push(attached);
+                } else {
+                    said.unread.push(attached.name);
                 }
-                moved.push((file.end, said.text.len()));
-            } else {
-                said.text.push_str(&words.whole[file.start..file.end]);
             }
             at = file.end;
         }
@@ -275,22 +277,22 @@ fn block(file: &File) -> String {
 }
 
 impl Said {
-    /// `data` (the turn's `customData`) with each file she reads among its
-    /// `attachments`, for this turn only (`chat_attachments::format_attached`).
+    /// `data` (the turn's `customData`) with each file she reads, and the
+    /// names of those she does not (`channelFiles`, `channelFilesUnread`),
+    /// for this turn only (`chat_attachments::format_attached`).
     pub(crate) fn with_files(&self, data: Option<Value>) -> Option<Value> {
-        let files: Vec<Value> = (self.files.iter())
-            .map(|file| json!({ "name": file.name, "text": file.text }))
-            .collect();
-        if files.is_empty() {
+        if self.files.is_empty() && self.unread.is_empty() {
             return data;
         }
         let mut data = data.unwrap_or_else(|| json!({}));
         if !data.is_object() {
             return Some(data);
         }
-        match data.get_mut("attachments").and_then(Value::as_array_mut) {
-            Some(attachments) => attachments.extend(files),
-            None => data["attachments"] = Value::Array(files),
+        data["channelFiles"] = (self.files.iter())
+            .map(|file| json!({ "name": file.name, "text": file.text }))
+            .collect();
+        if !self.unread.is_empty() {
+            data["channelFilesUnread"] = json!(self.unread);
         }
         Some(data)
     }
