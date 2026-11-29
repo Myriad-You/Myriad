@@ -6,6 +6,7 @@ import { turnKeyformsFor } from '@myriad/figure/testing'
 import { ApiError, apiService } from '../../services/api'
 import { MeropeApiError } from './api'
 import {
+  askedAlike,
   cancelTurnKeyforms,
   decomposeWithTurnKeyforms,
   isTurnKeyformsCancelled,
@@ -553,4 +554,17 @@ it('a start refused while the portrait\'s last job is stopping says so and follo
   assert.ok(reason instanceof MeropeApiError && reason.code === 'turn_keyforms_cancelling', String(reason))
   assert.equal(server.keysSent.length, 1, 'not sent again by itself')
   assert.deepEqual(server.polled, [], 'the job stopping is not followed')
+})
+
+it('a job is asked alike when its kept job, or its split and parts, and the drawings both said match', () => {
+  const mine = { head: true, body: false, plain: false, fromArchive: null, expressions: true, arms: null }
+  assert.ok(askedAlike(mine, mine))
+  assert.ok(askedAlike(undefined, mine), 'a job that does not say is taken as asked alike')
+  assert.ok(askedAlike({ ...mine, arms: true }, mine), 'a drawing one side did not say does not tell them apart')
+  assert.ok(!askedAlike({ ...mine, head: false, plain: true }, mine), 'a plain split is not a keyed one')
+  assert.ok(!askedAlike({ ...mine, expressions: false }, mine), 'the drawings both said differ')
+  const kept = { ...mine, fromArchive: { id: 'a1', refit: true } }
+  assert.ok(askedAlike(kept, kept))
+  assert.ok(!askedAlike({ ...kept, fromArchive: { id: 'a1', refit: false } }, kept), 'refit or loaded as it was')
+  assert.ok(!askedAlike(mine, kept), 'a kept job used again is not a split anew')
 })

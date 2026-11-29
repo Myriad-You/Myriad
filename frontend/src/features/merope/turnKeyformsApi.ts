@@ -166,7 +166,7 @@ function runningInstead(reason: ApiError): string | null {
  * drawings beside it where both said. A job that does not say is taken as
  * asked the same way (a server before it reported).
  */
-function askedAlike(asked: TurnKeyformsAsked | undefined, mine: TurnKeyformsAsked): boolean {
+export function askedAlike(asked: TurnKeyformsAsked | undefined, mine: TurnKeyformsAsked): boolean {
   if (!asked) return true
   if (asked.fromArchive || mine.fromArchive) {
     if (asked.fromArchive?.id !== mine.fromArchive?.id || asked.fromArchive?.refit !== mine.fromArchive?.refit) return false

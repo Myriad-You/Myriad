@@ -27,12 +27,13 @@ export type RigImportStepState = Partial<
  * `lost`, the server no longer has the job (interrupted by a restart, or its
  * result gone) and nothing else was started; `following`, the start was
  * answered with the portrait's job running with other choices, which is
- * shown instead (`useFollowedSplit`); `followedFailed`, `followedCancelled`
- * (by whoever started it) and `followedLost`, how that job ended, the
- * user's own choices back on the boxes.
+ * shown instead (`useFollowedSplit`); `followedResult`, its result in the
+ * preflight, told with what it was made with (`followedMadeWith`) while the
+ * boxes are the user's own again; `followedFailed`, `followedCancelled` (by
+ * whoever started it) and `followedLost`, how that job ended, the user's own
+ * choices back on the boxes.
  */
-export type RigSplitNotice = 'cancelling' | 'cancelFailed' | 'finishedFirst' | 'cancelled' | 'lost'
-  | 'following' | 'followedFailed' | 'followedCancelled' | 'followedLost'
+export type RigSplitNotice = 'cancelling' | 'cancelFailed' | 'finishedFirst' | 'cancelled' | 'lost' | 'following' | 'followedResult' | 'followedFailed' | 'followedCancelled' | 'followedLost'
 
 export interface RigImportSummary {
   partCount: number
@@ -207,9 +208,7 @@ export function useRigImport({
   const followedSplit = useFollowedSplit({ setTurn: setEnhanceTurn, setBody: setEnhanceBody,
     setExpressions: setEnhanceExpressions, setArms: setEnhanceArms, setFromArchive: setLastFromArchive })
   const enhanceParts: EnhanceParts = { head: enhanceTurn, body: bodyKeysOffered && enhanceBody }
-  // While a followed job's choices show, Start is the user's own choices (`decomposePsd` takes them).
-  const own = followedSplit.own() ?? { turn: enhanceTurn, body: enhanceBody, expressions: enhanceExpressions, arms: enhanceArms }
-  const enhanceChosen = own.turn || (bodyKeysOffered && own.body) || (expressionsOffered && own.expressions) || (armsOffered && own.arms)
+  const enhanceChosen = enhanceParts.head || enhanceParts.body || (expressionsOffered && enhanceExpressions) || (armsOffered && enhanceArms)
   // The PSD last preflighted here, and whether with the redrawn expressions
   // and the gesture arms, so fresh ones can be tried on it at once.
   const lastRigPsdRef = useRef<File | null>(null)
@@ -557,6 +556,8 @@ export function useRigImport({
       beginDrawings()
       await drawings
       splitReturned()
+      // Its result is in: the boxes say what Start sends next, the notice what this was made with.
+      if (followed.yes && followedSplit.returned(followed.asked) && !cancelAskedRef.current) setSplitNotice('followedResult')
       // A followed job's result goes in as it was made: with the drawings it was
       // asked to carry, the expressions only once there are some (drawn before).
       const made = followed.yes ? besideOfPickedUp(followed.asked, beside) : null
@@ -707,6 +708,7 @@ export function useRigImport({
     splitNotice,
     // The split shown is the portrait's job started elsewhere with other choices.
     following: followedSplit.following,
+    followedMadeWith: followedSplit.madeWith,
     cancelSplit,
     retrySplit,
     // A kept job loaded as it was needs nothing of the Space; anything else does.

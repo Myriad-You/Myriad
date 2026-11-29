@@ -42,12 +42,16 @@ export function showAsked(setters: ChoiceSetters, asked: TurnKeyformsAsked) {
 export function useFollowedSplit(setters: ChoiceSetters) {
   // Whether the split shown is a followed one.
   const [following, setFollowing] = useState(false)
+  // What a followed job's result in the preflight was made with (`returned`);
+  // 'unknown' when the job did not say.
+  const [madeWith, setMadeWith] = useState<TurnKeyformsAsked | 'unknown' | null>(null)
   const own = useRef<OwnChoices | null>(null)
   const pressed = useRef<OwnChoices | null>(null)
   const restore = () => {
     const choices = own.current
     own.current = null
     setFollowing(false)
+    setMadeWith(null)
     if (!choices) return null
     setters.setTurn(choices.turn)
     setters.setBody(choices.body)
@@ -58,8 +62,16 @@ export function useFollowedSplit(setters: ChoiceSetters) {
   }
   return {
     following,
-    /** The user's own choices kept apart while a followed job's show; null otherwise. */
-    own: () => own.current,
+    madeWith,
+    /**
+     * The followed job's result is back: the boxes are the user's own again
+     * (what Start sends), and what the result was made with is told apart.
+     */
+    returned: (asked: TurnKeyformsAsked | undefined) => {
+      restore()
+      setMadeWith(asked ?? 'unknown')
+      return true
+    },
     /** The boxes as a job this page did not start was asked (`showAsked`). */
     show: (asked: TurnKeyformsAsked) => showAsked(setters, asked),
     /** A start pressed with `choices`: what is given back should it follow another job. */

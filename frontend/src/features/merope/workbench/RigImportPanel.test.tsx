@@ -536,15 +536,18 @@ it('a split that follows a job made with other choices imports it as made, draws
   assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: false }], 'with what that job was asked to carry')
   assert.deepEqual(drawn, [], 'none of the page\'s own paid drawings began for a job that leaves them out')
   assert.ok(text().includes(merope.motionPsdCommit), `its result is shown: ${text()}`)
-  assert.ok(!turnBox().checked, 'its result shown, the boxes say what it was')
-  // Start stays the way out: it starts the user's own choices, not the followed job's.
+  // The boxes say what Start sends; the notice says what this result was made with.
+  assert.ok(turnBox().checked, 'its result in, the boxes are the user\'s own again')
+  assert.ok(
+    text().includes(merope.rigJobFollowedResult.replace('{choices}', merope.rigJobChoicePlain)),
+    `the result told as made with a plain split: ${text()}`,
+  )
   const start = button(merope.rigEnhanceGenerate)
-  assert.ok(start && !start.disabled, 'Start is offered for the user\'s own choices')
+  assert.ok(start && !start.disabled, 'Start is offered for the choices shown')
   await click(merope.rigEnhanceGenerate)
   await pass(2)
   assert.equal(server.starts.length, 2)
   assertOwnStart(server.starts[1])
-  assert.ok(turnBox().checked, 'the boxes are the user\'s own again')
   assert.deepEqual(drawn.sort(), ['arms', 'expressions'], 'its drawings begin once the start is its own')
 })
 
@@ -635,4 +638,26 @@ it('a job of the page\'s own whose first status is failed begins none of its pai
   await startEnhancing()
   await pass(2)
   assert.deepEqual(drawn, [])
+})
+
+it('the page\'s own job found after a lost answer is not followed, and its drawings begin', async () => {
+  const drawn: string[] = []
+  // Asked as this page asks: a keyed bust with the expressions and arms on it.
+  const own = { head: true, body: false, plain: false, fromArchive: null, expressions: true, arms: true }
+  const spec: Parameters<typeof serve>[0] = {
+    poll: () => ({ ...running('job1'), asked: own }),
+    refuseStart: () => new ApiError('Bad Gateway', 502),
+  }
+  serve(spec)
+  await open(undefined, {
+    expressions: async () => { drawn.push('expressions') },
+    arms: async () => { drawn.push('arms') },
+  })
+  spec.pickUp = { ...running('job1'), asked: own, sourceMasterAssetId: PORTRAIT, outfitId: null }
+  await click(merope.rigModeBustEnhanced)
+  await click(merope.rigEnhanceGenerate)
+  await pass(3)
+  assert.ok(!text().includes(merope.rigJobFollowingOther), `not told as followed: ${text()}`)
+  assert.ok(turnBox().checked)
+  assert.deepEqual(drawn.sort(), ['arms', 'expressions'], 'its own drawings begin')
 })
