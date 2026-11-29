@@ -926,6 +926,7 @@ async fn a_tenants_job_taken_up_again_keeps_to_the_prompts_and_cache_version_it_
         pinned: Some(std::sync::Arc::new(live::Pinned {
             cache_version: super::super::cache::CACHE_VERSION.to_owned(),
             prompts: started_with.clone(),
+            body: super::super::body_turn::BodyPins::current(),
         })),
         ..live::tests::this_run("pinned-cache")
     };
@@ -979,6 +980,44 @@ async fn a_tenants_job_taken_up_again_keeps_to_the_prompts_and_cache_version_it_
         ),
         "{ended}"
     );
+    // Started with another canvas: ended the same way, before anything runs.
+    let (id, _) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{canvas}}', '\"640x640\"') \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["status"], &ended["error"]["code"]),
+        (&json!("failed"), &json!("rig_api_job_interrupted")),
+        "{ended}"
+    );
+    // A spec from before it kept its cache version, body prompts, canvas or
+    // options (a job in flight as this deploys, or one an older process
+    // started): read as the first version and this build's, and run again.
+    let (id, split) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = run_spec - 'cacheVersion' - 'body' - 'canvas' - 'decompose' \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
     let _ = std::fs::remove_dir_all(storage.root());
     let_go_jobs();
     schema.drop().await;

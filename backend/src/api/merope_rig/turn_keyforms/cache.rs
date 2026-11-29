@@ -11,8 +11,32 @@ use crate::services::{image_generation, rig_jobs::Storage, see_through};
 pub(super) const CACHE_VERSION: &str = "turn-keyforms-cache-v1";
 
 /// The cache versions this build reads: a job started under another one
-/// cannot be taken up again by it (`launch::resume`).
+/// cannot be taken up again by it (`launch::resume`). When `CACHE_VERSION`
+/// is bumped, each earlier version is either kept here or listed in
+/// `CACHE_VERSIONS_DROPPED` (a test holds every one to that choice).
 pub(super) const CACHE_VERSIONS_READ: &[&str] = &[CACHE_VERSION];
+
+/// Earlier cache versions this build no longer reads: a job started under
+/// one ends as it is taken up again.
+pub(super) const CACHE_VERSIONS_DROPPED: &[&str] = &[];
+
+/// The only cache version there was before a job's spec kept its own
+/// (`launch::RunSpec::cache_version`).
+pub(super) const FIRST_CACHE_VERSION: &str = "turn-keyforms-cache-v1";
+
+/// The canvas and decomposition options a cache key is made with, as this
+/// build makes them: kept in a job's spec, and a job started with others is
+/// not taken up again by it.
+pub(super) fn decompose_key() -> (String, String) {
+    let options = see_through::DecomposeOptions::default();
+    (
+        see_through::CANVAS.to_owned(),
+        format!(
+            "{}/{}/{}",
+            options.resolution, options.seed, options.split_arms_and_legs
+        ),
+    )
+}
 
 /// The cache version a key is made under: in a run taken up again, the one
 /// its job started with (`live::pinned`); otherwise this build's.
@@ -187,6 +211,33 @@ mod tests {
 
     /// The site's cache is `merope/turn-keyforms` under the data directory,
     /// keyed by `SITE_KEY` for this master, providers and Space.
+    #[test]
+    fn every_earlier_cache_version_is_either_still_read_or_dropped_on_purpose() {
+        let (name, number) = CACHE_VERSION.rsplit_once("-v").expect("a numbered version");
+        let current: u32 = number.parse().expect("a numbered version");
+        assert_eq!(FIRST_CACHE_VERSION, format!("{name}-v1"));
+        assert!(CACHE_VERSIONS_READ.contains(&CACHE_VERSION));
+        assert!(!CACHE_VERSIONS_DROPPED.contains(&CACHE_VERSION));
+        // A bump names what becomes of the version before it: read still, or dropped.
+        for n in 1..current {
+            let earlier = format!("{name}-v{n}");
+            let read = CACHE_VERSIONS_READ.contains(&earlier.as_str());
+            let dropped = CACHE_VERSIONS_DROPPED.contains(&earlier.as_str());
+            assert!(
+                read != dropped,
+                "{earlier}: list it in CACHE_VERSIONS_READ or CACHE_VERSIONS_DROPPED, not both or neither"
+            );
+        }
+        // And neither list names a version there never was.
+        for listed in CACHE_VERSIONS_READ.iter().chain(CACHE_VERSIONS_DROPPED) {
+            let n: u32 = listed
+                .strip_prefix(&format!("{name}-v"))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(u32::MAX);
+            assert!(n <= current, "{listed} is not a version of {name}");
+        }
+    }
+
     #[test]
     fn the_sites_cache_is_under_the_data_directory_by_its_key() {
         let options = see_through::DecomposeOptions::default();

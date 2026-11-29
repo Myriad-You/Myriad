@@ -107,7 +107,10 @@ pub(super) async fn start_claimed(
         provider: providers.generation.provider.clone(),
         model: providers.generation.model.clone(),
         space: providers.space_name.clone(),
-        cache_version: Some(cache::CACHE_VERSION.to_owned()),
+        cache_version: cache::CACHE_VERSION.to_owned(),
+        body: Some(body_turn::BodyPins::current()),
+        canvas: Some(cache::decompose_key().0),
+        decompose: Some(cache::decompose_key().1),
     };
     let claim = Claim {
         run_spec: Some(
@@ -148,8 +151,12 @@ fn targets_of(providers: &Providers) -> live::Targets {
 /// hold, the archive it is to be kept as (with the prompts its drawings were
 /// made with), the providers it was started with (named only: their
 /// credentials are the site's settings, read again by the run that resumes
-/// it), and the version its cache keys were made under. A run taken up
-/// again keeps to these (`pinned_of`).
+/// it), the version its cache keys were made under, its body drawings'
+/// prompts and cache tags, and the canvas and decomposition options its
+/// cache keys and splits were made with. A run taken up again keeps to these
+/// (`pinned_of`). A spec from before a field was kept is read as the only
+/// value there was then: the first cache version, and this build's body
+/// prompts, canvas and options.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RunSpec {
@@ -158,22 +165,48 @@ pub(super) struct RunSpec {
     provider: String,
     model: String,
     space: String,
+    #[serde(default = "first_cache_version")]
+    cache_version: String,
     #[serde(default)]
-    cache_version: Option<String>,
+    body: Option<body_turn::BodyPins>,
+    #[serde(default)]
+    canvas: Option<String>,
+    #[serde(default)]
+    decompose: Option<String>,
+}
+
+fn first_cache_version() -> String {
+    cache::FIRST_CACHE_VERSION.to_owned()
 }
 
 /// What a run taken up again keeps to, from its job's spec: its cache
-/// version, when this build reads it (`cache::CACHE_VERSIONS_READ`), and its
-/// four prompts. None when this build cannot keep to the spec.
+/// version, when this build reads it (`cache::CACHE_VERSIONS_READ`), its
+/// four prompts and its body drawings' (`body_turn::BodyPins`). The canvas
+/// and decomposition options are not kept to but checked: a Space asked for
+/// another canvas, or splits at other options, would not fit what the run
+/// before made, and this build bakes and fits for its own; a job started
+/// with others is not run again. None when this build cannot keep to the spec.
 fn pinned_of(spec: &RunSpec) -> Option<live::Pinned> {
-    let cache_version = spec.cache_version.clone()?;
-    if !cache::CACHE_VERSIONS_READ.contains(&cache_version.as_str()) {
+    if !cache::CACHE_VERSIONS_READ.contains(&spec.cache_version.as_str()) {
+        return None;
+    }
+    let (canvas, decompose) = cache::decompose_key();
+    if spec.canvas.as_ref().is_some_and(|kept| *kept != canvas)
+        || spec
+            .decompose
+            .as_ref()
+            .is_some_and(|kept| *kept != decompose)
+    {
         return None;
     }
     let prompts: [String; 4] = spec.archive.prompts.clone().try_into().ok()?;
     Some(live::Pinned {
-        cache_version,
+        cache_version: spec.cache_version.clone(),
         prompts,
+        body: spec
+            .body
+            .clone()
+            .unwrap_or_else(body_turn::BodyPins::current),
     })
 }
 
@@ -245,7 +278,8 @@ async fn resume_one(
     // Nothing of it runs, nor is paid for, unless this build can keep to
     // what its job started with.
     let Some(pinned) = pinned_of(&spec) else {
-        tracing::error!(job = %id, cache_version = ?spec.cache_version, "a rig job put back started with what this build cannot keep to; ended");
+        let dropped = cache::CACHE_VERSIONS_DROPPED.contains(&spec.cache_version.as_str());
+        tracing::error!(job = %id, cache_version = %spec.cache_version, dropped, canvas = ?spec.canvas, decompose = ?spec.decompose, "a rig job put back started with what this build cannot keep to; ended");
         unresumable(
             db,
             &id,

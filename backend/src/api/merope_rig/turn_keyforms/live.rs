@@ -131,6 +131,7 @@ pub(super) struct ThisRun {
 pub(super) struct Pinned {
     pub cache_version: String,
     pub prompts: [String; 4],
+    pub body: super::body_turn::BodyPins,
 }
 
 /// What the run this future works for keeps to (`ThisRun::pinned`).
