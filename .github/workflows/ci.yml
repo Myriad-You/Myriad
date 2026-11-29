@@ -163,6 +163,9 @@ jobs:
     name: Frontend unit and static checks
     needs: changes
     if: needs.changes.outputs.frontend_contracts == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md); empty, the job has none and reads the repository secret.
+    environment: ${{ vars.FIGURE_CLOSED_ENVIRONMENT }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -194,6 +197,9 @@ jobs:
     name: Frontend build and first-paint budget
     needs: changes
     if: needs.changes.outputs.frontend_build == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md); empty, the job has none and reads the repository secret.
+    environment: ${{ vars.FIGURE_CLOSED_ENVIRONMENT }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -223,6 +229,9 @@ jobs:
     name: Frontend browser regression (${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.frontend_browser == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md); empty, the job has none and reads the repository secret.
+    environment: ${{ vars.FIGURE_CLOSED_ENVIRONMENT }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -360,6 +369,9 @@ jobs:
     name: Real backend business smoke
     needs: changes
     if: needs.changes.outputs.smoke == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md); empty, the job has none and reads the repository secret.
+    environment: ${{ vars.FIGURE_CLOSED_ENVIRONMENT }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:

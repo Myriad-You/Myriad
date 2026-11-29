@@ -161,15 +161,18 @@ repository runs this repository's workflows as the branch has them, with its
 secrets, so anyone who can push a branch here can change a workflow on it and
 read `FIGURE_CLOSED_DEPLOY_KEY` (and the closed figure's source with it). To
 put a person between a branch and the key, keep the key as a secret of a
-protected environment instead of a repository secret: create an environment,
-say `figure-closed`, under Settings → Environments, add required reviewers,
-store `FIGURE_CLOSED_DEPLOY_KEY` there, and add `environment: figure-closed`
-to each job that uses `.github/actions/figure-closed` (`frontend-contracts`,
-`frontend-build`, `frontend-browser` and `business-smoke` in `ci.yml`,
-`frontend-assets` in `docker-publish.yml` and `release.yml`). Each run of
-those jobs then waits for a reviewer to approve it before the key is handed
-to it; the workflow files read `secrets.FIGURE_CLOSED_DEPLOY_KEY` as they do
-now. When the
+protected environment instead of a repository secret; the workflows are ready
+for it, with no change to them: create an environment, say `figure-closed`,
+under Settings → Environments, add required reviewers, store
+`FIGURE_CLOSED_DEPLOY_KEY` there (and delete the repository secret), and set
+the repository variable `FIGURE_CLOSED_ENVIRONMENT` (Settings → Secrets and
+variables → Actions → Variables) to `figure-closed`. Each job that uses
+`.github/actions/figure-closed` (`frontend-contracts`, `frontend-build`,
+`frontend-browser` and `business-smoke` in `ci.yml`, `frontend-assets` in
+`docker-publish.yml` and `release.yml`) takes its `environment:` from that
+variable, so each run of them then waits for a reviewer to approve it before
+the key is handed to it. With the variable unset they have no environment and
+read the repository secret. When the
 submodule or the bundle moves the player version, re-lock
 `frontend/pnpm-lock.yaml` in the same change that moves `figure/`, or
 `pnpm install --frozen-lockfile` fails. `pnpm test:unit` and `pnpm typecheck`

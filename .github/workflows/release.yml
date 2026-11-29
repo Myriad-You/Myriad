@@ -164,6 +164,9 @@ jobs:
     name: Build frontend assets
     needs: [resolve, frontend-runtime-check]
     if: needs.resolve.outputs.has_frontend == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md); empty, the job has none and reads the repository secret.
+    environment: ${{ vars.FIGURE_CLOSED_ENVIRONMENT }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

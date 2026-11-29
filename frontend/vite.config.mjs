@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
+import { minify as terserMinify } from 'terser'
 import { defineConfig, searchForWorkspaceRoot } from 'vite'
 import { backendDevProxyPlugin } from './scripts/vite/backendDevProxy.mjs'
 import { BACKEND_TARGET, CSP_NONCE_PLACEHOLDER } from './scripts/vite/constants.mjs'
@@ -111,6 +112,39 @@ function appBuild(embed) {
   }
 }
 
+/** How terser minifies what ships: the main bundle (build.terserOptions) and the workers (workerTerserPlugin). */
+const TERSER_OPTIONS = {
+  compress: {
+    // eslint-disable-next-line node/prefer-global/process
+    drop_console: process.env.NODE_ENV === 'production',
+    drop_debugger: true,
+    passes: 2,
+  },
+}
+
+/**
+ * Workers are bundled on their own, and build.minify's terser pass does not reach them (Vite minifies a worker only
+ * for build.minify 'oxc', and prints the worker after its own plugins' renderChunk). This minifies each worker file
+ * the main build emits, with the main bundle's options, so a worker (the PSD import's, with the rig tools in it) ships
+ * no more readable than the main bundle.
+ */
+function workerTerserPlugin() {
+  return {
+    name: 'myriad:worker-terser',
+    apply: 'build',
+    async generateBundle(_options, bundle) {
+      for (const file of Object.values(bundle)) {
+        if (file.type !== 'asset' || !/\.worker-[\w-]+\.js$/.test(file.fileName)) continue
+        const source = typeof file.source === 'string' ? file.source : new TextDecoder().decode(file.source)
+        // Vite's workers are classic scripts (iife) unless worker.format says es.
+        const module = /^\s*(?:import|export)\b/m.test(source)
+        const result = await terserMinify(source, { ...TERSER_OPTIONS, module, sourceMap: false })
+        if (result.code) file.source = result.code
+      }
+    },
+  }
+}
+
 export default defineConfig(({ command }) => ({
   appType: 'spa',
   envPrefix: 'PUBLIC_',
@@ -202,6 +236,7 @@ export default defineConfig(({ command }) => ({
     ],
   },
   plugins: [
+    workerTerserPlugin(),
     react(),
     documentPlugin(),
     tailwindcss(),
@@ -245,14 +280,7 @@ export default defineConfig(({ command }) => ({
     target: 'es2025',
     cssCodeSplit: true,
     minify: 'terser',
-    terserOptions: {
-      compress: {
-        // eslint-disable-next-line node/prefer-global/process
-        drop_console: process.env.NODE_ENV === 'production',
-        drop_debugger: true,
-        passes: 2,
-      },
-    },
+    terserOptions: TERSER_OPTIONS,
     assetsInlineLimit: 4096,
     reportCompressedSize: true,
     chunkSizeWarningLimit: 1000,
