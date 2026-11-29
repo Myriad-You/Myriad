@@ -859,6 +859,13 @@ pub(crate) fn tables() -> Vec<TableDef> {
                     default_value: None,
                     not_null: false,
                 },
+                // The rig job's paid call a row is of (`rig_jobs.sql`).
+                ColumnDef {
+                    name: "call_id".into(),
+                    data_type: "character varying".into(),
+                    default_value: None,
+                    not_null: false,
+                },
             ],
         },
         // Daily AI quota per subject and scope (a Tapp id, or site:<name>).

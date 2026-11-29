@@ -158,7 +158,12 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 2026.11.29.3：删站点账号时，`ai_cost_ledger` 里带 `tenant_id` 的行不再跟着删，改记在 0 名下、租户 id 不变，
 /// 租户的花费在它的管理账号没了之后也查得到（`user_lifecycle.sql` 的 `delete_user_subject_rows`，每次启动
 /// 都会重写）。旧二进制不认识它也照常启动。
-pub const SCHEMA_VERSION: &str = "2026.11.29.3";
+/// 2026.11.30.1：形象任务的付费调用记录 `rig_job_calls`（发出去之前先写下、提交：为哪一步、做什么、发给谁、
+/// 第几次尝试、没回答时账上记多少估计；回答了、失败了、进程没了还没回答（`unsettled`）），
+/// `ai_cost_ledger` 加 `call_id`（这行是哪一笔调用的：一笔一行，估计被迟到的回答替换；带唯一部分索引
+/// `idx_ai_cost_call`，没回答的调用的部分索引 `idx_rig_job_calls_sent`，都不进 `get_expected_indexes`）
+/// （`rig_jobs.sql`，随 004 与 `ensure_rig_jobs_tables` 一起建，旧库走同一份文件）。旧二进制不认识它们也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.11.30.1";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);

@@ -42,6 +42,10 @@ pub struct AiLedgerAttribution {
     /// subject is then the site account that keeps the tenant.
     pub tenant_id: Option<String>,
     pub task_id: String,
+    /// The rig job's paid call this is (`rig_job_calls.id`), recorded before
+    /// it was sent: its ledger row is the one of that id, an estimate written
+    /// meanwhile replaced by the answer.
+    pub call_id: Option<String>,
 }
 
 impl AiLedgerAttribution {
@@ -57,6 +61,7 @@ impl AiLedgerAttribution {
             task_id: operation.clone(),
             source,
             operation,
+            call_id: None,
         }
     }
 }
@@ -479,9 +484,10 @@ async fn record_tokens(
     let Ok(db) = crate::services::process_db::database() else {
         return;
     };
-    record_ai_cost_for(
+    record_ai_cost_of_call(
         &db,
         attr.tenant_id.as_deref(),
+        attr.call_id.as_deref(),
         AiCostLedgerEntry {
             subject_id: attr.subject_id,
             owner_id: attr.owner_id,
@@ -534,6 +540,18 @@ pub async fn record_ai_cost_for(
     tenant_id: Option<&str>,
     entry: AiCostLedgerEntry<'_>,
 ) {
+    record_ai_cost_of_call(db, tenant_id, None, entry).await;
+}
+
+/// `record_ai_cost_for`, the row of the rig job's paid call `call_id` when it
+/// is one: written over that call's estimate (`unsettled`, written when its
+/// job's process went away before the answer), never over an answer.
+async fn record_ai_cost_of_call(
+    db: &DatabaseConnection,
+    tenant_id: Option<&str>,
+    call_id: Option<&str>,
+    entry: AiCostLedgerEntry<'_>,
+) {
     let result = db
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -541,8 +559,16 @@ pub async fn record_ai_cost_for(
                 INSERT INTO ai_cost_ledger
                     (subject_id, owner_id, tapp_id, task_id, source, operation,
                      provider, model, input_tokens, output_tokens,
-                     tokens_estimated, cost_micro_usd, status, error_code, tenant_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                     tokens_estimated, cost_micro_usd, status, error_code, tenant_id, call_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                ON CONFLICT (call_id) WHERE call_id IS NOT NULL DO UPDATE SET
+                    input_tokens = EXCLUDED.input_tokens,
+                    output_tokens = EXCLUDED.output_tokens,
+                    tokens_estimated = EXCLUDED.tokens_estimated,
+                    cost_micro_usd = EXCLUDED.cost_micro_usd,
+                    status = EXCLUDED.status,
+                    error_code = EXCLUDED.error_code
+                WHERE ai_cost_ledger.status = 'unsettled'
             "#,
             vec![
                 SeaValue::Int(Some(entry.subject_id)),
@@ -560,6 +586,7 @@ pub async fn record_ai_cost_for(
                 SeaValue::String(Some(entry.status.to_string())),
                 SeaValue::String(entry.error_code.map(|code| code.to_string())),
                 SeaValue::String(tenant_id.map(str::to_string)),
+                SeaValue::String(call_id.map(str::to_string)),
             ],
         ))
         .await;
@@ -1209,6 +1236,7 @@ mod tests {
                     tapp_id: None,
                     tenant_id: None,
                     task_id: "recipe_1".into(),
+                    call_id: None,
                 },
                 async {
                     record_ai_call_from_attribution("openai", "m", 8_000, 0, "completed", None)
@@ -1333,6 +1361,7 @@ mod tests {
             tapp_id: None,
             tenant_id: None,
             task_id: "t1".into(),
+            call_id: None,
         };
         let seen = with_ai_ledger_attribution(attr, async {
             super::current_attribution().map(|a| a.subject_id)

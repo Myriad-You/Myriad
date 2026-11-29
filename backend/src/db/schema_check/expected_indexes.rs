@@ -34,6 +34,12 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             is_unique: false,
         },
         IndexDef {
+            name: "idx_rig_job_calls_job".into(),
+            table: "rig_job_calls".into(),
+            columns: vec!["job_id".into(), "sent_at".into()],
+            is_unique: false,
+        },
+        IndexDef {
             name: "idx_merope_stickers_created".into(),
             table: "merope_stickers".into(),
             columns: vec!["created_at".into()],

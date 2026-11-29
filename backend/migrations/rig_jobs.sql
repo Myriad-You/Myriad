@@ -106,3 +106,39 @@ CREATE TABLE IF NOT EXISTS rig_job_steps (
     gpu_seconds DOUBLE PRECISION,
     PRIMARY KEY (job_id, seq)
 );
+
+-- Every paid call a job sends, recorded and committed before it is sent:
+-- what it is for, and whether it was answered. A call still `sent` when its
+-- job's process went away is `unsettled` (`services::rig_jobs::interrupt`),
+-- and an estimate of it is written to the ledger under its id, which a late
+-- answer then replaces (`ai_cost_ledger.call_id`).
+CREATE TABLE IF NOT EXISTS rig_job_calls (
+    id VARCHAR(40) PRIMARY KEY,
+    job_id VARCHAR(32) NOT NULL REFERENCES rig_jobs(id) ON DELETE CASCADE,
+    -- The job's attempt (`rig_jobs.attempts`) that sent it.
+    attempt INTEGER NOT NULL,
+    -- The step it was sent for (`rig_job_steps.name`), and what it makes
+    -- (`turn-0` …, `redraw-1` …).
+    step VARCHAR(64) NOT NULL,
+    artefact VARCHAR(64) NOT NULL,
+    -- Where it went: `<provider>/<model>`.
+    target VARCHAR(255) NOT NULL,
+    -- What the ledger is told of it should no answer come (the provider's
+    -- usage is only known from its answer).
+    estimated_input_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_output_tokens INTEGER NOT NULL DEFAULT 0,
+    state VARCHAR(16) NOT NULL DEFAULT 'sent'
+        CHECK (state IN ('sent', 'answered', 'failed', 'unsettled')),
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    settled_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_rig_job_calls_job ON rig_job_calls (job_id, sent_at);
+-- The calls not yet answered, for a job interrupted.
+CREATE INDEX IF NOT EXISTS idx_rig_job_calls_sent
+    ON rig_job_calls (job_id) WHERE state = 'sent';
+
+-- The paid call a ledger row is of (`rig_job_calls.id`), for a job's: one row
+-- a call, its estimate replaced by its answer.
+ALTER TABLE ai_cost_ledger ADD COLUMN IF NOT EXISTS call_id VARCHAR(40);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_cost_call
+    ON ai_cost_ledger (call_id) WHERE call_id IS NOT NULL;

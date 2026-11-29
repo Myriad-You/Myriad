@@ -154,11 +154,14 @@ async fn supply_now(app: &Router, key: &str, picture: Vec<u8>) -> Answer {
     .await
 }
 
-/// A picture of a size the API takes, its content its own.
+/// A picture of a size the API takes, its content its own: no two alike (a
+/// whole random id in its first row, not one byte of it, which two pictures
+/// of a test shared once in 256 runs).
 fn portrait() -> Vec<u8> {
-    let seed = uuid::Uuid::new_v4().as_bytes()[0];
+    let id = *uuid::Uuid::new_v4().as_bytes();
     let mut picture = image::RgbaImage::new(512, 640);
     for (x, y, pixel) in picture.enumerate_pixels_mut() {
+        let seed = if y == 0 { id[x as usize % 16] } else { id[0] };
         *pixel = image::Rgba([(x % 251) as u8, (y % 241) as u8, seed, 255]);
     }
     let mut bytes = Vec::new();
@@ -1329,5 +1332,269 @@ async fn what_a_tenant_gone_with_its_account_left_is_swept() {
     assert!(rig_jobs::get(&db, "job-gone").await.unwrap().is_none());
     assert!(rig_jobs::get(&db, "job-kept").await.unwrap().is_some());
     let _ = std::fs::remove_dir_all(tenant_storage(&kept).root());
+    schema.drop().await;
+}
+
+/// An image provider at a local address that reads each request whole,
+/// counts it, and answers only once `answer` is notified (never, if it is
+/// not): a drawing, as an OpenAI-shaped answer. Its address, how many
+/// requests reached it, and the notifier.
+async fn held_provider() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (counting, answering) = (reached.clone(), answer.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (counting, answering) = (counting.clone(), answering.clone());
+            tokio::spawn(async move {
+                let mut read = Vec::new();
+                let mut chunk = [0u8; 64 * 1024];
+                let body_at = loop {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    read.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&read[..body_at]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while read.len() < body_at + length {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    read.extend_from_slice(&chunk[..n]);
+                }
+                counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                answering.notified().await;
+                use base64::Engine;
+                let png = base64::engine::general_purpose::STANDARD.encode(portrait());
+                let body = json!({ "data": [{ "b64_json": png }] }).to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (address, reached, answer)
+}
+
+/// A tenant's bust job started against `provider`: its id, the tenant and its key.
+async fn bust_started(db: &DatabaseConnection, provider: &str) -> (String, String, String, Router) {
+    let config = configured(provider);
+    let app = app_with(db, config.clone());
+    let (tenant_id, key) = tenant(db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS front").await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "bust" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    (id, tenant_id, key, app)
+}
+
+/// The job's paid calls by state.
+async fn call_states(db: &DatabaseConnection, id: &str) -> Vec<String> {
+    rig_jobs::calls(db, id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|call| call.state)
+        .collect()
+}
+
+/// The job's paid calls all sent and each request at the provider: how many.
+async fn all_sent(
+    db: &DatabaseConnection,
+    id: &str,
+    reached: &std::sync::atomic::AtomicUsize,
+) -> usize {
+    for _ in 0..400 {
+        let states = call_states(db, id).await;
+        let at = reached.load(std::sync::atomic::Ordering::SeqCst);
+        if states.len() == 4 && at == 4 && states.iter().all(|state| state == "sent") {
+            return at;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the drawings were not all sent");
+}
+
+/// The job's process goes away while its drawings wait (its entry here
+/// dropped, its runner another's), and another process's sweep fails it as
+/// interrupted once its lease lapsed. What lets its work here go: called
+/// once what a gone process leaves is checked, so that nothing of it runs on
+/// (nor asks the Space) after its drawings answer. A work let go writes its
+/// end (as a process that ran on would, its count taken again); the
+/// drawings already sent are seen to their ends, as `live::detached` has them.
+async fn interrupted_elsewhere(db: &DatabaseConnection, id: &str) -> impl FnOnce() {
+    let cancel = live::with_job(id, |job| job.cancel.clone()).expect("running here");
+    live::JOBS.lock().unwrap().remove(id);
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour' \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    rig_jobs::fail_interrupted(db).await.unwrap();
+    let row = rig_jobs::get(db, id).await.unwrap().unwrap();
+    assert!(row.interrupted(), "{:?}", row.error_code);
+    move || cancel.notify_one()
+}
+
+/// The ledger rows of the job's: their status, and whether they carry the
+/// tenant and a call id.
+async fn ledger_of(db: &DatabaseConnection, id: &str, tenant_id: &str) -> Vec<(String, bool)> {
+    let rows = db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT status, tenant_id, call_id FROM ai_cost_ledger WHERE task_id = $1 ORDER BY id",
+            [rig_jobs::ledger_task_id(id).into()],
+        ))
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| {
+            let tenant: Option<String> = row.try_get("", "tenant_id").unwrap();
+            let call: Option<String> = row.try_get("", "call_id").unwrap();
+            (
+                row.try_get::<String>("", "status").unwrap(),
+                tenant.as_deref() == Some(tenant_id) && call.is_some(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn drawings_sent_when_their_process_goes_away_are_in_the_ledger_as_estimates_and_given_back()
+{
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_calls_unsettled").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let _pointed = crate::services::process_db::pointed_for_test(db.clone()).await;
+    let (provider, reached, _never) = held_provider().await;
+    let (id, tenant_id, key, app) = bust_started(&db, &provider).await;
+    // Each drawing recorded before it reached the provider, and none answered.
+    let sent = all_sent(&db, &id, &reached).await;
+    let let_go = interrupted_elsewhere(&db, &id).await;
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_eq!(job.body["job"]["status"], json!("failed"), "{}", job.body);
+    assert_eq!(
+        job.body["job"]["error"]["code"],
+        json!("rig_api_job_interrupted")
+    );
+    assert_eq!(job.body["job"]["refunded"], json!(true));
+    assert!(
+        job.body["job"].get("calls").is_none(),
+        "the tenant is shown no paid call"
+    );
+    assert_eq!(call_states(&db, &id).await, vec!["unsettled"; sent]);
+    // One estimate a call, under the tenant and the call.
+    assert_eq!(
+        ledger_of(&db, &id, &tenant_id).await,
+        vec![("unsettled".to_owned(), true); sent]
+    );
+    let_go();
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn an_answer_after_its_job_was_interrupted_replaces_the_estimate_with_no_second_row() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_calls_late").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let _pointed = crate::services::process_db::pointed_for_test(db.clone()).await;
+    let (provider, reached, answer) = held_provider().await;
+    let (id, tenant_id, _, _) = bust_started(&db, &provider).await;
+    let sent = all_sent(&db, &id, &reached).await;
+    (interrupted_elsewhere(&db, &id).await)();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(ledger_of(&db, &id, &tenant_id).await.len(), sent);
+    // The provider answers now: each answer is seen to its end, written over its estimate.
+    answer.notify_waiters();
+    for _ in 0..400 {
+        if call_states(&db, &id)
+            .await
+            .iter()
+            .all(|state| state == "answered")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(call_states(&db, &id).await, vec!["answered"; sent]);
+    assert_eq!(
+        ledger_of(&db, &id, &tenant_id).await,
+        vec![("completed".to_owned(), true); sent],
+        "one row a call: the estimate replaced, never added to"
+    );
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_drawing_whose_record_cannot_be_written_is_never_sent() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_calls_unrecorded").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    // Its record refused: the table it is written to is not there.
+    db.execute_unprepared("DROP TABLE rig_job_calls")
+        .await
+        .unwrap();
+    let (provider, reached, _never) = held_provider().await;
+    let (id, tenant_id, key, app) = bust_started(&db, &provider).await;
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("failed"), "{ended}");
+    assert_eq!(ended["refunded"], json!(true), "the platform's own failure");
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.error_code.as_deref(), Some("rig_call_unrecorded"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no request reached the provider"
+    );
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
     schema.drop().await;
 }

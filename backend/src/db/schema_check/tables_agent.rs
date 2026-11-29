@@ -1210,6 +1210,30 @@ pub(crate) fn tables() -> Vec<TableDef> {
             ],
         },
         TableDef {
+            name: "rig_job_calls".to_string(),
+            columns: vec![
+                ColumnDef::new("id", "character varying").not_null(),
+                ColumnDef::new("job_id", "character varying").not_null(),
+                ColumnDef::new("attempt", "integer").not_null(),
+                ColumnDef::new("step", "character varying").not_null(),
+                ColumnDef::new("artefact", "character varying").not_null(),
+                ColumnDef::new("target", "character varying").not_null(),
+                ColumnDef::new("estimated_input_tokens", "integer")
+                    .not_null()
+                    .default_value("0"),
+                ColumnDef::new("estimated_output_tokens", "integer")
+                    .not_null()
+                    .default_value("0"),
+                ColumnDef::new("state", "character varying")
+                    .not_null()
+                    .default_value("'sent'"),
+                ColumnDef::new("sent_at", "timestamp with time zone")
+                    .not_null()
+                    .default_value("now()"),
+                ColumnDef::new("settled_at", "timestamp with time zone"),
+            ],
+        },
+        TableDef {
             name: "agent_forgotten".to_string(),
             columns: vec![
                 ColumnDef::new("user_id", "integer").not_null(),

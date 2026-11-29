@@ -875,9 +875,148 @@ async fn interrupt(
             [ids.clone().into()],
         ))
         .await?;
+        unsettle_calls(db, &ids).await?;
     }
     txn.commit().await?;
     Ok(ids.len() as u64)
+}
+
+/// The source and operation a job's paid drawing is written under in the
+/// ledger (`live::drawing_attribution`), and so its estimate too.
+pub const DRAWING_SOURCE: &str = "merope";
+pub const DRAWING_OPERATION: &str = "turn-reference";
+
+/// The paid calls of `jobs` still waiting for an answer, in `db`'s
+/// transaction with the jobs' interruption: `unsettled`, and each written
+/// to the ledger under its id as the estimate it was sent with, under the
+/// job's ledger id and whom it is paid under (the site account, or the
+/// account keeping the tenant, with the tenant). An answer that still comes
+/// writes over the estimate (`ai_cost_ledger::record_ai_cost_of_call`); one
+/// already in the ledger is left as it is.
+async fn unsettle_calls(db: &impl ConnectionTrait, jobs: &[String]) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "WITH unsettled AS (\
+             UPDATE rig_job_calls SET state = 'unsettled' \
+             WHERE job_id = ANY($1) AND state = 'sent' \
+             RETURNING id, job_id, target, estimated_input_tokens, estimated_output_tokens) \
+         INSERT INTO ai_cost_ledger \
+             (subject_id, owner_id, task_id, source, operation, provider, model, \
+              input_tokens, output_tokens, tokens_estimated, status, tenant_id, call_id) \
+         SELECT COALESCE(j.owner_user_id, t.owner_user_id, 0), \
+                COALESCE(j.owner_user_id, t.owner_user_id, 0), \
+                j.ledger_task_id, $2, $3, \
+                split_part(c.target, '/', 1), \
+                substr(c.target, length(split_part(c.target, '/', 1)) + 2), \
+                c.estimated_input_tokens, c.estimated_output_tokens, TRUE, 'unsettled', \
+                t.id, c.id \
+         FROM unsettled c JOIN rig_jobs j ON j.id = c.job_id \
+         LEFT JOIN rig_api_tenants t ON j.owner_scope = 'tenant:' || t.id \
+         ON CONFLICT (call_id) WHERE call_id IS NOT NULL DO NOTHING",
+        [
+            jobs.to_vec().into(),
+            DRAWING_SOURCE.into(),
+            DRAWING_OPERATION.into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// A paid call of job `job_id`'s about to be sent, recorded first: for
+/// `step` (as the job's steps are named), making `artefact`, to `target`
+/// (`<provider>/<model>`), under the job's current attempt, with what the
+/// ledger is to be told of it if no answer comes (`estimate`, input and
+/// output tokens). Its id, for the ledger row of its answer
+/// (`AiLedgerAttribution::call_id`) and `call_settled`. A job that is gone
+/// records none: nothing is to be sent for it.
+pub async fn call_sent(
+    db: &impl ConnectionTrait,
+    job_id: &str,
+    step: &str,
+    artefact: &str,
+    target: &str,
+    estimate: (i32, i32),
+) -> Result<String, DbErr> {
+    let id = format!("call_{}", uuid::Uuid::new_v4().simple());
+    db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO rig_job_calls \
+             (id, job_id, attempt, step, artefact, target, \
+              estimated_input_tokens, estimated_output_tokens) \
+         SELECT $1, id, attempts, $3, $4, $5, $6, $7 FROM rig_jobs WHERE id = $2 \
+         RETURNING id",
+        [
+            id.clone().into(),
+            job_id.into(),
+            cut(step, 64).into(),
+            cut(artefact, 64).into(),
+            backend_target(target).into(),
+            estimate.0.max(0).into(),
+            estimate.1.max(0).into(),
+        ],
+    ))
+    .await?
+    .ok_or_else(|| DbErr::RecordNotFound(format!("rig job {job_id}")))?;
+    Ok(id)
+}
+
+/// Paid call `id`'s answer come: `answered`, or failed. A call let go as
+/// unsettled meanwhile is settled too: its answer replaced the estimate.
+pub async fn call_settled(
+    db: &impl ConnectionTrait,
+    id: &str,
+    answered: bool,
+) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE rig_job_calls SET state = $2, settled_at = NOW() \
+         WHERE id = $1 AND state IN ('sent', 'unsettled')",
+        [
+            id.into(),
+            if answered { "answered" } else { "failed" }.into(),
+        ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// A job's paid calls, oldest first, as its record shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallRow {
+    pub id: String,
+    pub attempt: i32,
+    pub step: String,
+    pub artefact: String,
+    pub target: String,
+    pub state: String,
+    pub sent_at: DateTime<Utc>,
+    pub settled_at: Option<DateTime<Utc>>,
+}
+
+pub async fn calls(db: &impl ConnectionTrait, job_id: &str) -> Result<Vec<CallRow>, DbErr> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id, attempt, step, artefact, target, state, sent_at, settled_at \
+             FROM rig_job_calls WHERE job_id = $1 ORDER BY sent_at, id",
+            [job_id.into()],
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(CallRow {
+                id: row.try_get("", "id")?,
+                attempt: row.try_get("", "attempt")?,
+                step: row.try_get("", "step")?,
+                artefact: row.try_get("", "artefact")?,
+                target: row.try_get("", "target")?,
+                state: row.try_get("", "state")?,
+                sent_at: row.try_get("", "sent_at")?,
+                settled_at: row.try_get("", "settled_at")?,
+            })
+        })
+        .collect()
 }
 
 /// `fail_interrupted`, when this process has not swept for `SWEEP_EVERY`.
@@ -1252,7 +1391,8 @@ pub async fn finish(
 /// image provider out of credits, refusing the site's key, not set up,
 /// limiting the site's rate or failing on its side; the See-through Space
 /// down, waking, out of quota, refusing the site's token or failing on its
-/// side; an internal error, or an end that could not be written. Every
+/// side; an internal error, an end that could not be written, or a paid
+/// call that could not be recorded before it was sent (and so was not). Every
 /// other failure is the caller's own, and its count stays: what it handed
 /// in was refused or could not be made (`image_provider_rejected`,
 /// `see_through_invalid_input`, a fit that failed), or it ran past its
@@ -1277,6 +1417,7 @@ const PLATFORM_FAILURES: &[&str] = &[
     "turn_keyforms_crashed",
     "turn_keyforms_untracked",
     "turn_keyforms_end_unwritable",
+    "rig_call_unrecorded",
 ];
 
 /// Whether a failure is the platform's own (`PLATFORM_FAILURES`), its
@@ -1434,11 +1575,13 @@ pub struct Calls {
 }
 
 /// What a job's paid calls cost: those that completed, and apart from them
-/// those that failed (a provider may or may not bill a failed call).
+/// those that failed (a provider may or may not bill a failed call) and
+/// those sent with no answer known (their process went away: estimates).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Spend {
     pub completed: Calls,
     pub failed: Calls,
+    pub unsettled: Calls,
 }
 
 /// The ledger rows written under the job's ledger id since it was claimed.
@@ -1462,7 +1605,7 @@ pub async fn spend(db: &DatabaseConnection, job: &JobRow) -> Result<Spend, DbErr
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
-                "SELECT status = 'completed' AS completed, COUNT(*) AS calls, \
+                "SELECT status, COUNT(*) AS calls, \
                  COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens, \
                  COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens, \
                  COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS priced, \
@@ -1482,11 +1625,18 @@ pub async fn spend(db: &DatabaseConnection, job: &JobRow) -> Result<Spend, DbErr
             priced_micro_usd: row.try_get("", "priced")?,
             unpriced_calls: row.try_get("", "unpriced")?,
         };
-        if row.try_get::<bool>("", "completed")? {
-            spend.completed = calls;
-        } else {
-            spend.failed = calls;
-        }
+        let status: String = row.try_get("", "status")?;
+        let into = match status.as_str() {
+            "completed" => &mut spend.completed,
+            "unsettled" => &mut spend.unsettled,
+            _ => &mut spend.failed,
+        };
+        // Any status other than these is a failure, added up with them.
+        into.calls += calls.calls;
+        into.input_tokens += calls.input_tokens;
+        into.output_tokens += calls.output_tokens;
+        into.priced_micro_usd += calls.priced_micro_usd;
+        into.unpriced_calls += calls.unpriced_calls;
     }
     Ok(spend)
 }

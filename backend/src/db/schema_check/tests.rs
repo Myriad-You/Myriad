@@ -26,7 +26,10 @@ fn media_source_check_matches_parser_and_003() {
     for source in MediaSource::ALL {
         let quoted = format!("'{}'", source.as_str());
         assert!(heal.contains(&quoted), "heal CHECK must include {quoted}");
-        assert!(greenfield.contains(&quoted), "003 CHECK must include {quoted}");
+        assert!(
+            greenfield.contains(&quoted),
+            "003 CHECK must include {quoted}"
+        );
         assert_eq!(MediaSource::parse(source.as_str()).unwrap(), source);
     }
     assert!(heal.contains("DROP CONSTRAINT media_assets_source_check"));
@@ -36,7 +39,10 @@ fn media_source_check_matches_parser_and_003() {
 fn media_kept_backfill_matches_kept_writer() {
     let prefix = super::ensure_heals::KEPT_STICKER_PRODUCER_PREFIX;
     let writer = include_str!("../../services/agent/merope/stickers/kept.rs");
-    assert!(writer.contains(&format!("\"{prefix}{{id}}\"")), "kept.rs producer key changed");
+    assert!(
+        writer.contains(&format!("\"{prefix}{{id}}\"")),
+        "kept.rs producer key changed"
+    );
     assert!(writer.contains("MediaSource::Kept"));
     let sql = super::ensure_heals::media_kept_backfill_sql();
     assert!(sql.contains("source = 'channel'"));
@@ -117,6 +123,7 @@ fn test_folded_extension_tables_in_expected_schema() {
         "rig_jobs",
         "rig_job_steps",
         "rig_job_keys",
+        "rig_job_calls",
         "rig_api_tenants",
         "rig_api_keys",
         "rig_api_job_usage",
@@ -708,6 +715,7 @@ DROP TABLE agent_affect_events;
 DROP TABLE agent_persona_field_history;
 DROP TABLE agent_node_kept;
 DROP TABLE agent_takeback_check;
+DROP TABLE rig_job_calls;
 DROP TABLE rig_job_keys;
 DROP TABLE rig_job_steps;
 DROP TABLE rig_jobs;
@@ -748,6 +756,7 @@ ALTER TABLE agent_proactive_messages DROP COLUMN say_id, DROP COLUMN metadata;
             "SELECT to_regclass('rig_jobs') IS NOT NULL \
              AND to_regclass('rig_job_steps') IS NOT NULL \
              AND to_regclass('rig_job_keys') IS NOT NULL \
+             AND to_regclass('rig_job_calls') IS NOT NULL \
              AND to_regclass('idx_rig_jobs_active_heartbeat') IS NOT NULL AS there",
         ))
         .await

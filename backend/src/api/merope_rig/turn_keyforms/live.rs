@@ -91,9 +91,20 @@ pub(super) struct Step {
 tokio::task_local! {
     /// The step running in this future: its job and its place among the job's steps.
     static STEP: (String, usize);
-    /// The ledger task id of the job this future works for, and whom its
-    /// paid calls are written under.
-    static LEDGER: (String, rig_jobs::LedgerSubject);
+    /// The job this future works for: what its paid calls are recorded in
+    /// and written under (`for_ledger`).
+    static LEDGER: JobLedger;
+}
+
+/// What a job's paid calls are recorded in and written under: its id (their
+/// record, `rig_job_calls`), the database it is kept in, its ledger task id
+/// and whom they are paid under.
+#[derive(Clone)]
+struct JobLedger {
+    job_id: String,
+    db: DatabaseConnection,
+    task_id: String,
+    subject: rig_jobs::LedgerSubject,
 }
 
 /// Where a step's work runs, by the step: the drawings on the image provider;
@@ -249,10 +260,16 @@ pub(super) async fn as_step<T>(id: &str, seq: usize, work: impl Future<Output = 
 /// scope it is refused, never written under no one.
 pub(super) fn drawing_attribution() -> ApiResult<AiLedgerAttribution> {
     match LEDGER.try_with(Clone::clone) {
-        Ok((task_id, subject)) => Ok(AiLedgerAttribution {
+        Ok(JobLedger {
+            task_id, subject, ..
+        }) => Ok(AiLedgerAttribution {
             task_id,
             tenant_id: subject.tenant_id,
-            ..AiLedgerAttribution::site(subject.subject_id, "merope", "turn-reference")
+            ..AiLedgerAttribution::site(
+                subject.subject_id,
+                rig_jobs::DRAWING_SOURCE,
+                rig_jobs::DRAWING_OPERATION,
+            )
         }),
         // A turned drawing is only ever drawn for a job: one outside its job's
         // scope would be paid for under no one, so it is not sent.
@@ -266,18 +283,37 @@ pub(super) fn drawing_attribution() -> ApiResult<AiLedgerAttribution> {
 }
 
 /// `work` run with the job's ledger id and whom its paid calls are written
-/// under (`Owner::ledger_subject`).
+/// under (`Owner::ledger_subject`), its calls recorded in `db`.
 pub(super) async fn for_ledger<T>(
+    db: &DatabaseConnection,
     id: &str,
     subject: rig_jobs::LedgerSubject,
     work: impl Future<Output = T>,
 ) -> T {
     LEDGER
         .scope(
-            (rig_jobs::ledger_task_id(id), subject),
+            JobLedger {
+                job_id: id.to_owned(),
+                db: db.clone(),
+                task_id: rig_jobs::ledger_task_id(id),
+                subject,
+            },
             rig_jobs::counting_backend_calls(work),
         )
         .await
+}
+
+/// A paid call of a job's whose record could not be written before it was
+/// sent: it is not sent, so that no call goes out that its job would not
+/// know of. The platform's own failure.
+fn call_unrecorded() -> super::ApiError {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({
+            "error": "The paid call could not be recorded before it was sent",
+            "code": "rig_call_unrecorded"
+        })),
+    )
 }
 
 /// A job whose owner is gone (a tenant deleted since its job was claimed):
@@ -289,17 +325,70 @@ fn owner_gone() -> super::ApiError {
     )
 }
 
-/// A paid call run on its own task, under `attribution`: once sent, it is
-/// seen to its end and written to the ledger even when the job waiting for
-/// it is cancelled and stops waiting.
+/// A paid call of the job's, making `artefact` on `target`
+/// (`<provider>/<model>`), run on its own task under `attribution`. It is
+/// recorded first, and the record committed, before anything is sent
+/// (`rig_jobs::call_sent`, with `estimate` for the ledger should no answer
+/// come): a record that cannot be written sends nothing
+/// (`rig_call_unrecorded`). Once sent, it is seen to its end, its record
+/// settled (`answered` tells an answer from a failure) and its ledger row
+/// written under its id, even when the job waiting for it is cancelled and
+/// stops waiting. Outside a job's scope nothing is sent.
 pub(super) async fn detached<T: Send + 'static>(
     attribution: AiLedgerAttribution,
+    artefact: &str,
+    target: &str,
+    estimate: (i32, i32),
+    answered: fn(&T) -> bool,
     call: impl Future<Output = T> + Send + 'static,
-) -> Option<T> {
+) -> ApiResult<Option<T>> {
+    let Ok(ledger) = LEDGER.try_with(Clone::clone) else {
+        return Err(super::internal_error(
+            "a paid call outside its job's ledger scope",
+        ));
+    };
+    let step = STEP
+        .try_with(|(id, seq)| {
+            with_job(id, |job| {
+                job.steps.get(*seq).map(|step| step.row.name.clone())
+            })
+            .flatten()
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "job".to_owned());
+    let call_id = match rig_jobs::call_sent(
+        &ledger.db,
+        &ledger.job_id,
+        &step,
+        artefact,
+        target,
+        estimate,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::warn!(%error, job = %ledger.job_id, artefact, "a paid call could not be recorded; not sent");
+            return Err(call_unrecorded());
+        }
+    };
     // Counted here, for the step that sends it: the task it runs on is not the step's.
     rig_jobs::note_backend_call(rig_jobs::Backend::Image);
-    let call = crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, call);
-    tokio::spawn(call).await.ok()
+    let attribution = AiLedgerAttribution {
+        call_id: Some(call_id.clone()),
+        ..attribution
+    };
+    let db = ledger.db;
+    let call = async move {
+        let out =
+            crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, call).await;
+        if let Err(error) = rig_jobs::call_settled(&db, &call_id, answered(&out)).await {
+            tracing::warn!(%error, call = %call_id, "a paid call's answer could not be recorded");
+        }
+        out
+    };
+    Ok(tokio::spawn(call).await.ok())
 }
 
 /// What was last written of a job.
@@ -495,10 +584,10 @@ pub(super) async fn run_job_within(
         Ok(None) => Err(owner_gone()),
         Err(error) => Err(super::internal_error(error)),
     };
-    let job_id = id.clone();
+    let (job_id, ledger_db) = (id.clone(), db.clone());
     let work = async move {
         match subject {
-            Ok(subject) => for_ledger(&job_id, subject, work).await,
+            Ok(subject) => for_ledger(&ledger_db, &job_id, subject, work).await,
             Err(error) => Err(error),
         }
     };
