@@ -313,21 +313,25 @@ pub(super) async fn load_picture(
 }
 
 /// A picture as its steps see it: one whose metadata says to turn or mirror
-/// it (a JPEG's or WebP's EXIF orientation) turned so, with nothing left to
-/// read otherwise, so that the drawings, the Space and the job's recorded
-/// size all take the same pixels; any other as it is. Turned, an opaque
-/// picture is a JPEG (`UPRIGHT_QUALITIES`, the first that fits under what the
-/// Space takes, `see_through::MAX_IMAGE_BYTES`); one with transparency (a
-/// WebP's) a PNG, refused when it does not fit. Done once per job, when its
-/// run reads its picture (`launch::run_recorded`).
+/// it (EXIF orientation: a JPEG's, a WebP's, or a PNG's `eXIf` chunk, all of
+/// which the `image` crate reads) turned so, with nothing left to read
+/// otherwise, so that the drawings, the Space and the job's recorded size
+/// all take the same pixels; any other as it is. Turned, it is written to fit
+/// under what the Space takes (`see_through::MAX_IMAGE_BYTES`): a PNG source
+/// stays a lossless PNG when that fits; any picture with a pixel that is not
+/// fully opaque is a PNG, refused when it does not fit; any other opaque one
+/// is a JPEG (`UPRIGHT_QUALITIES`, the first that fits). Done once per job,
+/// when its run reads its picture (`launch::run_recorded`).
 pub(super) fn upright(
     reference: image_generation::ImageReference,
 ) -> ApiResult<image_generation::ImageReference> {
     use image::{ImageDecoder, metadata::Orientation};
     let unreadable = || bad_request("The supplied picture is not available");
-    let orientation = image::ImageReader::new(Cursor::new(reference.bytes.as_ref()))
+    let reader = image::ImageReader::new(Cursor::new(reference.bytes.as_ref()))
         .with_guessed_format()
-        .map_err(internal_error)?
+        .map_err(internal_error)?;
+    let was_png = reader.format() == Some(image::ImageFormat::Png);
+    let orientation = reader
         .into_decoder()
         .map_err(|_| unreadable())?
         .orientation()
@@ -337,32 +341,61 @@ pub(super) fn upright(
     }
     let mut picture = image::load_from_memory(&reference.bytes).map_err(|_| unreadable())?;
     picture.apply_orientation(orientation);
-    let too_large = || bad_request("The supplied picture is too large once turned upright");
-    let (bytes, media_type) = if picture.color().has_alpha() {
+    let fits = |bytes: &[u8]| bytes.len() <= crate::services::see_through::MAX_IMAGE_BYTES;
+    let png = |picture: &image::DynamicImage| -> ApiResult<Vec<u8>> {
         let mut png = Vec::new();
         picture
             .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .map_err(internal_error)?;
-        if png.len() > crate::services::see_through::MAX_IMAGE_BYTES {
-            return Err(too_large());
+        Ok(png)
+    };
+    let too_large = || bad_request("The supplied picture is too large once turned upright");
+    let see_through = !opaque(&picture);
+    let (bytes, media_type) = if was_png || see_through {
+        let lossless = png(&picture)?;
+        match (fits(&lossless), see_through) {
+            (true, _) => (lossless, "image/png"),
+            (false, true) => return Err(too_large()),
+            (false, false) => (
+                jpeg_that_fits(&picture)?.ok_or_else(too_large)?,
+                "image/jpeg",
+            ),
         }
-        (png, "image/png")
     } else {
-        let rgb = image::DynamicImage::ImageRgb8(picture.into_rgb8());
-        let mut fitting = None;
-        for quality in UPRIGHT_QUALITIES {
-            let mut jpeg = Vec::new();
-            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
-            rgb.write_with_encoder(encoder).map_err(internal_error)?;
-            if jpeg.len() <= crate::services::see_through::MAX_IMAGE_BYTES {
-                fitting = Some(jpeg);
-                break;
-            }
-        }
-        (fitting.ok_or_else(too_large)?, "image/jpeg")
+        (
+            jpeg_that_fits(&picture)?.ok_or_else(too_large)?,
+            "image/jpeg",
+        )
     };
     image_generation::ImageReference::new(bytes, media_type)
         .map_err(|error| internal_error(error.to_string()))
+}
+
+/// Whether every pixel of `picture` is fully opaque (one without alpha is).
+fn opaque(picture: &image::DynamicImage) -> bool {
+    if !picture.color().has_alpha() {
+        return true;
+    }
+    match picture {
+        image::DynamicImage::ImageRgba8(rgba) => rgba.pixels().all(|pixel| pixel[3] == u8::MAX),
+        image::DynamicImage::ImageLumaA8(luma) => luma.pixels().all(|pixel| pixel[1] == u8::MAX),
+        other => other.to_rgba16().pixels().all(|pixel| pixel[3] == u16::MAX),
+    }
+}
+
+/// `picture` as a JPEG at the first of `UPRIGHT_QUALITIES` that fits under
+/// what the Space takes; none when none does.
+fn jpeg_that_fits(picture: &image::DynamicImage) -> ApiResult<Option<Vec<u8>>> {
+    let rgb = image::DynamicImage::ImageRgb8(picture.to_rgb8());
+    for quality in UPRIGHT_QUALITIES {
+        let mut jpeg = Vec::new();
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
+        rgb.write_with_encoder(encoder).map_err(internal_error)?;
+        if jpeg.len() <= crate::services::see_through::MAX_IMAGE_BYTES {
+            return Ok(Some(jpeg));
+        }
+    }
+    Ok(None)
 }
 
 /// The JPEG qualities an opaque picture turned upright is written at, in

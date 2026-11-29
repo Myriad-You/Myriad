@@ -273,7 +273,7 @@ async fn a_running_job_whose_lease_lapsed_is_failed_as_interrupted() {
         wall_seconds: None,
         gpu_seconds: None,
     };
-    save_steps(db, "a", std::slice::from_ref(&step))
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
         .await
         .unwrap();
     // Renewed: still running.
@@ -530,12 +530,14 @@ async fn steps_are_written_as_they_change_and_end_with_the_job() {
         name: "head-judging".into(),
         ..fit.clone()
     };
-    save_steps(db, "a", &[fit.clone(), judging]).await.unwrap();
+    save_steps(db, "a", "proc-a", &[fit.clone(), judging])
+        .await
+        .unwrap();
     fit.state = State::Succeeded;
     fit.attempts = 3;
     fit.ended_at = Some(crate::clock::now());
     fit.wall_seconds = Some(12.5);
-    save_steps(db, "a", std::slice::from_ref(&fit))
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&fit))
         .await
         .unwrap();
     ended(db, "a", Ending::Cancelled).await;
@@ -552,6 +554,93 @@ async fn steps_are_written_as_they_change_and_end_with_the_job() {
     // The step still running when the job was cancelled ends cancelled with it.
     assert_eq!(written[1].state, State::Cancelled);
     assert!(written[1].ended_at.is_some());
+    schema.drop().await;
+}
+
+/// A step as the process running its job last read it: running.
+fn running_step(name: &str) -> StepRow {
+    StepRow {
+        seq: 0,
+        name: name.into(),
+        state: State::Running,
+        attempts: 1,
+        backend: "hf_space".into(),
+        backend_target: Some("owner/space".into()),
+        started_at: crate::clock::now(),
+        ended_at: None,
+        wall_seconds: None,
+        gpu_seconds: None,
+    }
+}
+
+#[tokio::test]
+async fn a_reading_from_before_a_jobs_end_never_sets_its_steps_running_again() {
+    let Some(schema) = schema("rig_jobs_steps_after_end").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    let step = running_step("decomposition");
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    // Its end ends the step still running; the keeper's tick after it
+    // writes the reading it had.
+    assert_eq!(ended(db, "a", succeeded()).await, Ended::Written);
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    let written = steps(db, "a").await.unwrap();
+    assert_eq!(written[0].state, State::Cancelled, "{written:?}");
+    assert!(written[0].ended_at.is_some());
+    // A step that ended is still written as it ended.
+    let done = StepRow {
+        state: State::Succeeded,
+        ended_at: Some(crate::clock::now()),
+        ..step
+    };
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&done))
+        .await
+        .unwrap();
+    assert_eq!(steps(db, "a").await.unwrap()[0].state, State::Succeeded);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_reading_from_before_a_sweep_never_sets_its_steps_running_but_a_retake_does() {
+    let Some(schema) = schema("rig_jobs_steps_after_sweep").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    let step = running_step("decomposition");
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    // Another process's sweep takes it for interrupted and fails its steps;
+    // its own process, still at it, writes back what it holds.
+    lapse(db, "a").await;
+    assert_eq!(fail_interrupted(db).await.unwrap(), 1);
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    assert_eq!(steps(db, "a").await.unwrap()[0].state, State::Failed);
+    // Taken back, the job's runner is the one retaking it: its steps are
+    // written again as they stand.
+    assert!(retake(db, "a", 1).await.unwrap());
+    save_steps(db, "a", this_process(), std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    assert_eq!(steps(db, "a").await.unwrap()[0].state, State::Running);
+    // The run it replaced writes nothing running any more.
+    let stale = StepRow {
+        attempts: 7,
+        ..step
+    };
+    save_steps(db, "a", "proc-a", std::slice::from_ref(&stale))
+        .await
+        .unwrap();
+    assert_eq!(steps(db, "a").await.unwrap()[0].attempts, 1);
     schema.drop().await;
 }
 

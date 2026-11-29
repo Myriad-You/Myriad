@@ -1264,35 +1264,53 @@ pub struct StepRow {
     pub gpu_seconds: Option<f64>,
 }
 
-/// Steps written as they stand now.
+/// The job's steps written to its record. A step that has ended is written
+/// as it ended. One still running is written only while the job itself
+/// runs under `runner` (running or queued, `runner` its runner): once
+/// its end, or another process's sweep, has ended the job and its steps,
+/// no reading taken before that sets them running again. A run that takes
+/// its job back (`retake`) is the job's runner again, so it rewrites as
+/// they stand the steps its interruption ended.
 pub async fn save_steps(
     db: &impl ConnectionTrait,
     job_id: &str,
+    runner: &str,
     steps: &[StepRow],
 ) -> Result<(), DbErr> {
+    const COLUMNS: &str = "INSERT INTO rig_job_steps (job_id, seq, name, state, attempts, backend, \
+         backend_target, started_at, ended_at, wall_seconds, gpu_seconds) ";
+    const UPDATE: &str = " ON CONFLICT (job_id, seq) DO UPDATE SET state = EXCLUDED.state, \
+         attempts = EXCLUDED.attempts, backend = EXCLUDED.backend, \
+         backend_target = EXCLUDED.backend_target, ended_at = EXCLUDED.ended_at, \
+         wall_seconds = EXCLUDED.wall_seconds, gpu_seconds = EXCLUDED.gpu_seconds";
     for step in steps {
+        let mut values: Vec<SeaValue> = vec![
+            job_id.into(),
+            step.seq.into(),
+            step.name.clone().into(),
+            step.state.as_str().into(),
+            step.attempts.into(),
+            step.backend.clone().into(),
+            step.backend_target.as_deref().map(backend_target).into(),
+            step.started_at.into(),
+            step.ended_at.into(),
+            step.wall_seconds.into(),
+            step.gpu_seconds.into(),
+        ];
+        let sql = if step.state.ended() {
+            format!("{COLUMNS}VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11){UPDATE}")
+        } else {
+            values.push(runner.into());
+            format!(
+                "{COLUMNS}SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 \
+                 WHERE EXISTS (SELECT 1 FROM rig_jobs WHERE id = $1 \
+                 AND state IN ('queued', 'running') AND runner = $12){UPDATE}"
+            )
+        };
         db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "INSERT INTO rig_job_steps (job_id, seq, name, state, attempts, backend, \
-             backend_target, started_at, ended_at, wall_seconds, gpu_seconds) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-             ON CONFLICT (job_id, seq) DO UPDATE SET state = EXCLUDED.state, \
-             attempts = EXCLUDED.attempts, backend = EXCLUDED.backend, \
-             backend_target = EXCLUDED.backend_target, ended_at = EXCLUDED.ended_at, \
-             wall_seconds = EXCLUDED.wall_seconds, gpu_seconds = EXCLUDED.gpu_seconds",
-            [
-                job_id.into(),
-                step.seq.into(),
-                step.name.clone().into(),
-                step.state.as_str().into(),
-                step.attempts.into(),
-                step.backend.clone().into(),
-                step.backend_target.as_deref().map(backend_target).into(),
-                step.started_at.into(),
-                step.ended_at.into(),
-                step.wall_seconds.into(),
-                step.gpu_seconds.into(),
-            ],
+            sql,
+            values,
         ))
         .await?;
     }

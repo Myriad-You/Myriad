@@ -39,15 +39,21 @@ pid=$!
 trap 'kill -TERM -- "-$pid" 2>/dev/null' TERM INT
 
 # Until setsid has run in the started process, it is still in this shell's
-# session: give it a moment before taking it as not its session's leader.
+# session. It is waited for as long as a loaded machine could take to start
+# a process (a minute), and no longer than it takes: a healthy start passes
+# as soon as setsid has run.
 sid=""
-for _ in $(seq 1 30); do
+for _ in $(seq 1 600); do
   sid=$(session_of "$pid")
   [ -z "$sid" ] || [ "$sid" = "$pid" ] && break
   sleep 0.1
 done
 if [ -n "$sid" ] && [ "$sid" != "$pid" ]; then
-  echo "::error::'$*' (pid $pid) is not its session's leader (session $sid); not watching it" >&2
+  echo "::error::'$*' (pid $pid) is not its session's leader (session $sid); ending it, not watching it" >&2
+  kill -TERM "$pid" 2>/dev/null
+  sleep 5
+  kill -KILL "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
   exit 2
 fi
 
