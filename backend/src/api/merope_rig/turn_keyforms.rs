@@ -78,6 +78,7 @@ mod figure_picture;
 mod fit_turns;
 mod hair_misfit;
 mod head_first;
+mod holding;
 mod input;
 mod judge;
 mod launch;
