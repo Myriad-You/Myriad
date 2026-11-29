@@ -539,7 +539,7 @@ it('a split that follows a job made with other choices imports it as made, draws
   // The boxes say what Start sends; the notice says what this result was made with.
   assert.ok(turnBox().checked, 'its result in, the boxes are the user\'s own again')
   assert.ok(
-    text().includes(merope.rigJobFollowedResult.replace('{choices}', merope.rigJobChoicePlain)),
+    text().includes(merope.rigJobFollowedResult.replace('{made}', merope.rigJobMadePlain)),
     `the result told as made with a plain split: ${text()}`,
   )
   const start = button(merope.rigEnhanceGenerate)
@@ -549,6 +549,67 @@ it('a split that follows a job made with other choices imports it as made, draws
   assert.equal(server.starts.length, 2)
   assertOwnStart(server.starts[1])
   assert.deepEqual(drawn.sort(), ['arms', 'expressions'], 'its drawings begin once the start is its own')
+})
+
+const preflightDone = async () => ({ partCount: 1, report: { score: 1, issues: [] }, prepared: { reconciliation: null, source: {} }, partSearch: null })
+const plainDone = () => ({ jobId: 'plain1', stage: 'done', phase: 'plain', done: 1, total: 1, seconds: 40, asked: plainAsked })
+const followedNotice = () => merope.rigJobFollowedResult.replace('{made}', merope.rigJobMadePlain)
+
+/** A PSD chosen in the panel's own file input, as a user uploads one. */
+async function upload() {
+  const input = dom.window.document.querySelector('input[type="file"][accept^=".psd"]') as HTMLInputElement
+  const file = new dom.window.File([new Uint8Array([1])], 'own.psd')
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+  await act(async () => { input.dispatchEvent(new dom.window.Event('change', { bubbles: true })) })
+}
+
+it('a followed result put in is no longer told as made elsewhere', async () => {
+  await followPlain(plainDone, preflightDone)
+  await pass(4)
+  assert.ok(text().includes(followedNotice()), `told while in the preflight: ${text()}`)
+  await click(merope.motionPsdCommit)
+  await pass(1)
+  assert.ok(!text().includes(followedNotice()), `not told once put in: ${text()}`)
+  assert.ok(!text().includes(merope.rigJobMadeUnknown), 'nor told as made with choices not reported')
+})
+
+it('a PSD uploaded over a followed result, and its preflight cancelled, leaves no notice of the followed one', async () => {
+  let uploads = 0
+  await followPlain(plainDone, (file) => (file.name === 'own.psd' ? (uploads++, new Promise(() => {})) : preflightDone()))
+  await pass(4)
+  assert.ok(text().includes(followedNotice()))
+  await upload()
+  await pass(1)
+  assert.equal(uploads, 1, 'the upload is preflighted')
+  assert.ok(!text().includes(followedNotice()), `not told once another PSD is preflighted: ${text()}`)
+  await click(merope.motionSeeThroughTokenCancel)
+  await pass(1)
+  assert.ok(!text().includes(followedNotice()), `nor once that preflight is cancelled: ${text()}`)
+  assert.ok(!text().includes(merope.rigJobMadeUnknown))
+})
+
+it('a followed kept job is told as loaded as it was, with what it is imported with: expressions asked but none to put on are left out', async () => {
+  const preflighted: Array<{ aiExpressions: boolean; armVariants: boolean }> = []
+  const keptAsked = { head: false, body: false, plain: false, fromArchive: { id: 'a1', refit: false }, expressions: true, arms: true }
+  const server = serve({
+    poll: (polls) => (polls < 4
+      ? { ...running('kept1'), asked: keptAsked }
+      : { jobId: 'kept1', stage: 'done', done: 1, total: 1, seconds: 5, asked: keptAsked }),
+    refuseStart: () => (server.starts.length === 1 ? otherRunning('kept1') : null),
+  })
+  const drawn: string[] = []
+  await open(async (_file, _stage, _signal, options) => {
+    preflighted.push(options)
+    return preflightDone()
+  }, { expressions: async () => { drawn.push('expressions') }, arms: async () => { drawn.push('arms') } })
+  await startEnhancing()
+  await pass(4)
+  // No expressions are made for this portrait yet: the preflight takes the arms only.
+  assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: true }])
+  const told = merope.rigJobFollowedResultWith.replace('{made}', merope.rigJobMadeKept).replace('{extras}', merope.rigJobImportedArms)
+  assert.ok(text().includes(told), `${told} in: ${text()}`)
+  assert.ok(!text().includes(merope.rigJobImportedExpressions), 'the expressions it asked for are not said to go in')
+  assert.deepEqual(drawn, [], 'none of the page\'s own drawings for a followed job')
 })
 
 for (const [kind, end, notice] of [

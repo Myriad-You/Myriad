@@ -12,6 +12,18 @@ export interface OwnChoices {
   fromArchive: TurnArchiveUse | undefined
 }
 
+/**
+ * A followed job's result as it goes into the preflight: how it was made
+ * (`asked`, as the job said; undefined when it did not), and the redrawn
+ * expressions and gesture arms it is imported with, as the preflight is
+ * asked for them (not as the job asked).
+ */
+export interface FollowedImport {
+  asked: TurnKeyformsAsked | undefined
+  expressions: boolean
+  arms: boolean
+}
+
 /** The setters the page shows its choices with. */
 export interface ChoiceSetters {
   setTurn: (value: boolean) => void
@@ -42,9 +54,9 @@ export function showAsked(setters: ChoiceSetters, asked: TurnKeyformsAsked) {
 export function useFollowedSplit(setters: ChoiceSetters) {
   // Whether the split shown is a followed one.
   const [following, setFollowing] = useState(false)
-  // What a followed job's result in the preflight was made with (`returned`);
-  // 'unknown' when the job did not say.
-  const [madeWith, setMadeWith] = useState<TurnKeyformsAsked | 'unknown' | null>(null)
+  // A followed job's result in the preflight, told beside it (`returned`) until
+  // it is let go: the one place the notice of it is kept, so that it goes with it.
+  const [madeWith, setMadeWith] = useState<FollowedImport | null>(null)
   const own = useRef<OwnChoices | null>(null)
   const pressed = useRef<OwnChoices | null>(null)
   const restore = () => {
@@ -65,12 +77,12 @@ export function useFollowedSplit(setters: ChoiceSetters) {
     madeWith,
     /**
      * The followed job's result is back: the boxes are the user's own again
-     * (what Start sends), and what the result was made with is told apart.
+     * (what Start sends), and what goes in (`made`) is told beside it until
+     * it is let go; null tells nothing (a cancel was asked: it finished first).
      */
-    returned: (asked: TurnKeyformsAsked | undefined) => {
+    returned: (made: FollowedImport | null) => {
       restore()
-      setMadeWith(asked ?? 'unknown')
-      return true
+      setMadeWith(made)
     },
     /** The boxes as a job this page did not start was asked (`showAsked`). */
     show: (asked: TurnKeyformsAsked) => showAsked(setters, asked),
@@ -85,9 +97,11 @@ export function useFollowedSplit(setters: ChoiceSetters) {
       if (asked) showAsked(setters, asked)
     },
     /**
-     * The followed job's result is let go (put in, or another start), or it
-     * ended without one: the user's own choices are the boxes again, and
-     * what a start now is pressed with. Null when nothing was followed.
+     * The followed job's result is let go (put in, its preflight cancelled,
+     * another PSD preflighted, or another start), or it ended without one:
+     * the user's own choices are the boxes again, and what a start now is
+     * pressed with; what it was made with is no longer told. Null when
+     * nothing was followed.
      */
     release: restore,
     /** A box's setter for the user: once they set one, the boxes as they are are theirs. */

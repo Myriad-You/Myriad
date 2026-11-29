@@ -28,8 +28,9 @@ export type RigImportStepState = Partial<
  * result gone) and nothing else was started; `following`, the start was
  * answered with the portrait's job running with other choices, which is
  * shown instead (`useFollowedSplit`); `followedResult`, its result in the
- * preflight, told with what it was made with (`followedMadeWith`) while the
- * boxes are the user's own again; `followedFailed`, `followedCancelled` (by
+ * preflight, told with how it was made and what goes in (`followedMadeWith`)
+ * while the boxes are the user's own again, until it is let go (kept by
+ * `useFollowedSplit` alone, never by the notice state here); `followedFailed`, `followedCancelled` (by
  * whoever started it) and `followedLost`, how that job ended, the user's own
  * choices back on the boxes.
  */
@@ -556,17 +557,16 @@ export function useRigImport({
       beginDrawings()
       await drawings
       splitReturned()
-      // Its result is in: the boxes say what Start sends next, the notice what this was made with.
-      if (followed.yes && followedSplit.returned(followed.asked) && !cancelAskedRef.current) setSplitNotice('followedResult')
       // A followed job's result goes in as it was made: with the drawings it was
       // asked to carry, the expressions only once there are some (drawn before).
       const made = followed.yes ? besideOfPickedUp(followed.asked, beside) : null
-      await preflightSplit(
-        file,
-        made ? expressionsOffered && made.expressions && aiExpressionsReadyRef.current : expressions,
-        made ? armsOffered && made.arms : arms,
-        controller,
-      )
+      const withExpressions = made ? expressionsOffered && made.expressions && aiExpressionsReadyRef.current : expressions
+      const withArms = made ? armsOffered && made.arms : arms
+      // Its result is in: the boxes say what Start sends next, the notice how it was made and what goes in.
+      const told = followed.yes && !cancelAskedRef.current
+      if (followed.yes) followedSplit.returned(told ? { asked: followed.asked, expressions: withExpressions, arms: withArms } : null)
+      if (told) setSplitNotice(null)
+      await preflightSplit(file, withExpressions, withArms, controller)
     } catch (reason) {
       if (controller.signal.aborted) return
       // A followed job's end is told as the job this page followed; once it returned, a failure is the
@@ -705,7 +705,7 @@ export function useRigImport({
     expressionsOffered,
     stage,
     decomposeStatus,
-    splitNotice,
+    splitNotice: followedSplit.madeWith ? 'followedResult' as const : splitNotice,
     // The split shown is the portrait's job started elsewhere with other choices.
     following: followedSplit.following,
     followedMadeWith: followedSplit.madeWith,

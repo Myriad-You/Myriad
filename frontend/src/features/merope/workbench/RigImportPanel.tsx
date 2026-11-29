@@ -1,5 +1,4 @@
 import type { AuthoredExpressionKind } from '@myriad/figure/rig'
-import type { TurnKeyformsAsked } from '../turnKeyformsApi'
 import type { RigImport, RigMode } from './useRigImport'
 import { ANIME25D_PROJECT_NAME, ANIME25D_PROJECT_URL, CREDITED_AUTHORS } from '@myriad/figure/workbench'
 import { useRef } from 'react'
@@ -15,7 +14,7 @@ import { ARM_VARIANT_KEYS } from '../armVariantsApi'
 import { enhancePlanOf } from './enhanceEstimate'
 import { EnhanceProgress } from './EnhanceProgress'
 import { FaceTabs } from './FaceTabs'
-import { aiExpressionLabel, turnKeysProgress } from './rigImportCopy'
+import { aiExpressionLabel, followedImportWords, turnKeysProgress } from './rigImportCopy'
 import { RigImportProgress } from './RigImportProgress'
 import { useOpeningRigMode } from './rigMode'
 import {
@@ -28,21 +27,6 @@ import { useStrandedFocus } from './strandedFocus'
 import { TurnArchiveList } from './TurnArchiveList'
 
 type MeropeLabels = ReturnType<typeof useI18n>['t']['merope']
-
-/** What a followed job's result was made with, in words. */
-function madeWithWords(labels: MeropeLabels, locale: string, asked: TurnKeyformsAsked | 'unknown' | null): string {
-  if (!asked || asked === 'unknown') return labels.rigJobChoicesUnknown
-  if (asked.fromArchive) return labels.rigJobChoiceKept
-  const parts = [
-    asked.plain && labels.rigJobChoicePlain,
-    asked.head && labels.rigEnhanceTurn,
-    asked.body && labels.rigEnhanceBody,
-    asked.expressions && labels.rigEnhanceExpressions,
-    asked.arms && labels.rigEnhanceArms,
-  ].filter((part): part is string => Boolean(part))
-  if (parts.length === 0) return labels.rigJobChoicePlain
-  return new Intl.ListFormat(locale, { style: 'long', type: 'conjunction' }).format(parts)
-}
 
 function modeLabel(labels: MeropeLabels, figure: 'bust' | 'fullBody', mode: RigMode): string {
   if (figure === 'bust') return mode === 'plain' ? labels.rigModeBust : labels.rigModeBustEnhanced
@@ -114,7 +98,7 @@ export function RigImportPanel({
   figure = 'bust',
   activeMode = null,
 }: Props) {
-  const { t, format, locale } = useI18n()
+  const { t, format } = useI18n()
   const labels = t.merope
   const rigPsdInputRef = useRef<HTMLInputElement>(null)
   // A split's progress (and its cancel button) gone, the focus it had goes to what is said of its end.
@@ -215,10 +199,8 @@ export function RigImportPanel({
           <p className="merope-motion-rig__hint" role="status">{labels.rigJobFinishedFirst}</p>
         ) : notice === 'following' ? (
           <p className="merope-motion-rig__hint" role="status">{labels.rigJobFollowingOther}</p>
-        ) : notice === 'followedResult' ? (
-          <p className="merope-motion-rig__hint" role="status">
-            {format(labels.rigJobFollowedResult, { choices: madeWithWords(labels, locale, rig.followedMadeWith) })}
-          </p>
+        ) : notice === 'followedResult' && rig.followedMadeWith ? (
+          <p className="merope-motion-rig__hint" role="status">{followedImportWords(labels, rig.followedMadeWith)}</p>
         ) : notice === 'followedFailed' ? (
           <p className="merope-motion-rig__hint" role="alert">{labels.rigJobFollowedFailed}</p>
         ) : notice === 'followedCancelled' ? (
