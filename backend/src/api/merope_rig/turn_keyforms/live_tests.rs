@@ -1050,7 +1050,7 @@ async fn a_paid_call_once_sent_is_seen_to_its_end_when_the_job_stops_waiting() {
 }
 
 #[tokio::test]
-async fn a_paid_call_that_panics_is_settled_failed() {
+async fn a_paid_call_that_panics_is_unsettled_with_its_estimate_unless_its_answer_is_in() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_live_call_panics").await else {
         return;
@@ -1066,29 +1066,77 @@ async fn a_paid_call_that_panics_is_settled_failed() {
     )
     .await
     .unwrap();
-    let call = async {
-        panic!("the provider's client panicked");
-        #[allow(unreachable_code)]
-        Ok::<(), ()>(())
+    // One call panics before any answer; the other after its answer was written.
+    let send = |answered_first: bool| {
+        let (db, id) = (db.clone(), id.clone());
+        let (ledger_db, ledger_id) = (db.clone(), id.clone());
+        let call = async move {
+            if answered_first {
+                let calls = rig_jobs::calls(&db, &id).await.unwrap();
+                let call_id = calls.last().unwrap().id.clone();
+                db.execute_unprepared(&format!(
+                    "INSERT INTO ai_cost_ledger (subject_id, owner_id, task_id, source, operation, \
+                     provider, model, input_tokens, output_tokens, tokens_estimated, status, call_id) \
+                     VALUES (7, 7, 'answered', 'merope', 'turn-reference', 'openai', 'm', 10, 20, \
+                     FALSE, 'completed', '{call_id}')"
+                ))
+                .await
+                .unwrap();
+            }
+            panic!("the provider's client panicked");
+            #[allow(unreachable_code)]
+            Ok::<(), ()>(())
+        };
+        async move {
+            for_ledger(&ledger_db, &ledger_id, site_subject(7), async {
+                detached(
+                    drawing_attribution().unwrap(),
+                    "turn-0",
+                    "openai/m",
+                    (1000, 2000),
+                    Result::is_ok,
+                    call,
+                )
+                .await
+            })
+            .await
+        }
     };
-    let out = for_ledger(&db, &id, site_subject(7), async {
-        detached(
-            drawing_attribution().unwrap(),
-            "turn-0",
-            "openai/m",
-            (1, 1),
-            Result::is_ok,
-            call,
-        )
-        .await
-    })
-    .await;
+    let out = send(false).await;
     assert!(matches!(out, Ok(None)), "the call's result is lost with it");
+    assert!(matches!(send(true).await, Ok(None)));
     let calls = rig_jobs::calls(&db, &id).await.unwrap();
-    assert_eq!(calls.len(), 1);
+    let states: Vec<_> = calls.iter().map(|call| call.state.as_str()).collect();
     assert_eq!(
-        calls[0].state, "failed",
+        states,
+        ["unsettled", "answered"],
         "never left sent behind a task that is gone"
+    );
+    let rows = db
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT call_id, status, tokens_estimated, input_tokens FROM ai_cost_ledger ORDER BY id",
+        ))
+        .await
+        .unwrap();
+    let ledger: Vec<(String, String, bool, i32)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "call_id").unwrap(),
+                row.try_get("", "status").unwrap(),
+                row.try_get("", "tokens_estimated").unwrap(),
+                row.try_get("", "input_tokens").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ledger,
+        [
+            (calls[0].id.clone(), "unsettled".to_owned(), true, 1000),
+            (calls[1].id.clone(), "completed".to_owned(), false, 10),
+        ],
+        "the lost call's estimate, and the answered one's row alone"
     );
     schema.drop().await;
 }

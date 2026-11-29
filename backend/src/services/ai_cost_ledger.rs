@@ -143,7 +143,7 @@ impl Reported {
 
     /// Micro-dollars, when every answer had a cost.
     pub fn cost_micro_usd(&self) -> Option<i64> {
-        (!self.unpriced).then(|| (self.cost_usd * 1_000_000.0).round() as i64)
+        (!self.unpriced).then(|| micro_usd(self.cost_usd))
     }
 }
 
@@ -433,6 +433,37 @@ pub async fn record_ai_tokens_from_attribution(
             output: output_tokens,
             estimated: true,
             cost_micro_usd: None,
+        },
+        status,
+        error_code,
+    )
+    .await;
+}
+
+/// Dollars as the ledger keeps them: micro-dollars, never below zero.
+fn micro_usd(cost_usd: f64) -> i64 {
+    (cost_usd.max(0.0) * 1_000_000.0).round() as i64
+}
+
+/// `record_ai_tokens_from_attribution` of an answer that reported a cost
+/// but no usage: its tokens the estimate it was sent with, its cost the one
+/// it reported (`ai_pricing::answered`), none when it reported none.
+pub async fn record_ai_estimate_from_attribution(
+    provider: &str,
+    model: &str,
+    (input_tokens, output_tokens): (i32, i32),
+    cost_usd: Option<f64>,
+    status: &str,
+    error_code: Option<&str>,
+) {
+    record_tokens(
+        provider,
+        model,
+        Tokens {
+            input: input_tokens,
+            output: output_tokens,
+            estimated: true,
+            cost_micro_usd: cost_usd.map(micro_usd),
         },
         status,
         error_code,

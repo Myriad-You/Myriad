@@ -31,7 +31,7 @@ pub struct Price {
 /// published table by the coordinating session, 2026-11-11; what a cache
 /// read costs, on 2026-11-24). A model not
 /// here has no price: a capped run refuses to start on it, and the ledger
-/// keeps its cost empty rather than guess.
+/// keeps its cost empty unless its provider reported one (`answered`).
 pub const PRICES: &[(&str, Price)] = &[
     (
         "claude-haiku-5-5",
@@ -193,14 +193,46 @@ pub fn cost_usd(model: &str, usage: &Usage) -> Option<f64> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Answered {
     pub usage: Option<Usage>,
-    /// Dollars: the source's figure, else priced from `usage`.
+    /// Dollars: the source's figure within bounds, else priced from `usage`.
     pub cost_usd: Option<f64>,
     /// The model it names, or the one asked for.
     pub model: String,
 }
 
-/// An answer's usage and cost. `asked` is the model the call named, for an
-/// answer that does not say which model answered.
+/// The most one call is taken to have cost, in dollars: a provider's figure
+/// past it is kept as this much (`reported_cost`).
+pub const MAX_CALL_COST_USD: f64 = 50.0;
+
+/// A cost a provider reported for one call, as the ledger keeps it: one
+/// below zero as zero, one past `MAX_CALL_COST_USD` as that much. Each kind
+/// of figure out of range is logged the first time it is seen.
+fn reported_cost(cost: f64) -> f64 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BELOW_ZERO: AtomicBool = AtomicBool::new(false);
+    static TOO_LARGE: AtomicBool = AtomicBool::new(false);
+    let once = |seen: &AtomicBool, what: &str| {
+        if !seen.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                cost,
+                "a provider reported a call's cost {what}; kept within bounds"
+            );
+        }
+    };
+    if cost < 0.0 {
+        once(&BELOW_ZERO, "below zero");
+        0.0
+    } else if cost > MAX_CALL_COST_USD {
+        once(&TOO_LARGE, "past the most one call is taken to cost");
+        MAX_CALL_COST_USD
+    } else {
+        cost
+    }
+}
+
+/// An answer's usage and cost: the cost its provider reported
+/// (`reported_cost`), else, when it reported usage, its model's list price
+/// (`PRICES`) for that usage; none when neither is known. `asked` is the
+/// model the call named, for an answer that does not say which model answered.
 pub fn answered(answer: &Value, asked: Option<&str>) -> Answered {
     let model = answer
         .get("model")
@@ -212,7 +244,8 @@ pub fn answered(answer: &Value, asked: Option<&str>) -> Answered {
     let said = answer
         .get("usage")
         .and_then(|usage| usage.get("cost"))
-        .and_then(Value::as_f64);
+        .and_then(Value::as_f64)
+        .map(reported_cost);
     let cost_usd = said.or_else(|| usage.as_ref().and_then(|usage| cost_usd(&model, usage)));
     Answered {
         usage,

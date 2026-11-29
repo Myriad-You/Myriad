@@ -50,7 +50,7 @@ Base URL:
 | 密钥 | `POST /api/admin/rig-api/tenants/{id}/keys`，`DELETE …/keys/{key_id}` | 签发时响应里的 `secret` 只出现这一次（`Cache-Control: no-store`）；删除即吊销 |
 | 配额 | `PUT /api/admin/rig-api/tenants/{id}/limits`，`GET`/`PUT /api/admin/rig-api/defaults` | 租户自己的一项为 null 时用站点默认；`defaults` 还带 `tenantsJobsAtOnce`：所有租户的任务合起来同时最多几个（默认 0：站长设之前租户一个任务也不跑；站点自己的任务另算，不被租户占用） |
 
-管理员在租户详情里多看到 `spendThisPeriod`：这期里这个租户的任务向服务商发出的调用，按费用账本（`ai_cost_ledger.tenant_id`）算：`calls`、`failedCalls`、`unsettledCalls`（发出去了、进程没了也没等到回答的调用：token 是估计、没有费用）、`costMicroUsd`（服务商报了费用的那些调用之和，单位百万分之一美元；一笔都没报时是 `null`，不是 0：没配价格的不猜）、`callsWithoutCost`（没报费用、不在 `costMicroUsd` 里的调用数）、`callsWithEstimatedTokens`（token 是估计的调用数：回答里没说用量，或者没等到回答）、`inputTokens`、`outputTokens`。生图调用的用量和费用照服务商回答里自己说的记（OpenRouter 的 `usage.cost`，或回答带的 `usage`）；回答不说的，token 按估计记、费用留空。账本里这些调用记在管这个租户的站点账号名下，旁边带租户 id，不记成 0；不在任务范围里的生图调用直接不发。**See-through Space 的 GPU 调用不进账本**，所以这个数少算了拆层那部分。只在 `GET /api/admin/rig-api/tenants/{id}` 的 `usage` 里有，`/me` 里没有。
+管理员在租户详情里多看到 `spendThisPeriod`：这期里这个租户的任务向服务商发出的调用，按费用账本（`ai_cost_ledger.tenant_id`）算：`calls`、`failedCalls`、`unsettledCalls`（发出去了、进程没了也没等到回答的调用：token 是估计、没有费用）、`costMicroUsd`（有费用的那些调用之和，单位百万分之一美元；一笔都没有时是 `null`，不是 0）、`callsWithoutCost`（没报费用、不在 `costMicroUsd` 里的调用数）、`callsWithEstimatedTokens`（token 是估计的调用数：回答里没说用量，或者没等到回答）、`inputTokens`、`outputTokens`。一笔调用的费用：服务商在回答里报了的（OpenRouter 的 `usage.cost`）就用它，低于 0 的记 0，超过一笔 50 美元的记 50 美元（服务端日志里各记一次）；没报费用但报了用量的，按站点内置的价目表（`ai_pricing::PRICES`，目前只有 Anthropic 的模型，没有生图模型）算；价目表里没有这个模型的留空，不猜。生图调用的 token 照回答带的 `usage` 记；回答没说用量的，token 按估计记，报了费用的费用照记。账本里这些调用记在管这个租户的站点账号名下，旁边带租户 id，不记成 0；不在任务范围里的生图调用直接不发。**See-through Space 的 GPU 调用不进账本**，所以这个数少算了拆层那部分。只在 `GET /api/admin/rig-api/tenants/{id}` 的 `usage` 里有，`/me` 里没有。
 
 配额按数据库的时钟算。每分钟请求数是固定窗口：每个整分钟从零数起，所以一个租户可以在一分钟的最后几秒用满限额、下一分钟开头再用满一次，两分钟交界处最多连着打出两倍限额。每期任务数按 UTC 日记，一期（一天或一个月）是这期里各天之和。同一地址在 `/rig-api` 上一分钟内被密钥关口拒掉（401/403），或者请求了没有的路径（404），满 60 次后，这一分钟里它那些本会这样被拒的请求都改答 429 `rig_api_ip_rate_limited`；带对的密钥、由接口自己答的 401/403/404 不算在内，也不会被改成 429：没带密钥或密钥形状不对的不查库就拒；形状对的要查一次才知道，这样的查询这个地址一分钟最多 60 次，超出的不查库直接答 429。本进程十分钟内放行过的密钥（最多记一万把）不占这 60 次，所以一个租户在被别人刷爆的地址后面，只要第一次请求在这 60 次之内被放行过，之后就一直能用；带对的密钥的请求只受租户自己的每分钟限额。超了限额的密钥在这一分钟剩下的时间里由本进程直接答 429，不再查库：所以站长调高了限额、或者密钥被吊销、到期、租户被停用之后，这把密钥在每个后端进程上可能还会收到 429，直到当前这一分钟结束。
 
@@ -80,6 +80,7 @@ Base URL:
 - `Idempotency-Key` 1–255 个字符，24 小时内有效。同一把键换了请求答 422。
 - 任务结束后保留 90 天，同一张图最多留最近 2 个结果；一个租户最多留最近 20 个结果、不超过 90 天，拆层和生图的缓存最多留最近 4 张图的。结果被清掉之后取结果答 `rig_api_result_missing`。
 - 开任务、取消的 JSON 请求体最多 4 KiB。
+- 拆层在站点配置的 See-through Space 上做：交来的图、转身图和拆层结果要上传到那里。这个 Space 是站点所有调用方（站点自己和每个租户）共用的同一个；传上去的文件在 Space 那边按它自己的方式留着，Myriad 默认的 Space 留到它重启为止，不随任务结束、租户被删或本站的清理而删（站长换成别的 Space 时，留多久看那个 Space 的设置，不在本站控制内）。本站只在租户自己的存储里记它的文件在 Space 上的路径，别的租户和站点读不到。
 
 生命周期：
 - 任务在 web 进程里跑。跑它的进程没了（重启、部署），任务就是 `failed`，`error.code` 为 `rig_api_job_interrupted`：**不会续跑**，要结果就再开一个（会重新记一次数）。

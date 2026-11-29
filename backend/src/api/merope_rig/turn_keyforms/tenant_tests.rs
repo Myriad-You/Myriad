@@ -1640,9 +1640,6 @@ fn files_under(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            if relative.starts_with("turn-archive") {
-                continue;
-            }
             if path.is_dir() {
                 walk(root, &path, out);
             } else {
@@ -1656,8 +1653,34 @@ fn files_under(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Set in the process `a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was`
+/// runs itself in.
+const ALONE: &str = "MYRIAD_RIG_TEST_ALONE";
+
 #[tokio::test]
 async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
+    // Run again in a process of its own, alone: its data root
+    // (`rig_jobs::test_data_root`, by process) then holds only what this
+    // test makes, and the whole tree is compared.
+    if std::env::var_os(ALONE).is_none() {
+        if crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]).is_none() {
+            return;
+        }
+        let test = format!(
+            "{}::a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut alone = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1"])
+            .env(ALONE, "1")
+            .spawn()
+            .unwrap();
+        let data = std::env::temp_dir().join(format!("myriad-test-data-{}", alone.id()));
+        let status = alone.wait().unwrap();
+        let _ = std::fs::remove_dir_all(data);
+        assert!(status.success(), "run alone: {status}");
+        return;
+    }
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_api_jobs_site_untouched").await else {
         return;
@@ -1675,8 +1698,8 @@ async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
         client.files_kept_at(),
         Some(storage.root().join("see-through/remote-files.json"))
     );
-    let site = rig_jobs::Storage::site();
-    let before = files_under(site.root());
+    let data = rig_jobs::test_data_root();
+    let before = files_under(&data);
     let whole = portrait();
     let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
         .as_str()
@@ -1703,9 +1726,9 @@ async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
     assert!(removed.is_some());
     assert!(!storage.root().exists(), "its storage went with it");
     assert_eq!(
-        files_under(site.root()),
+        files_under(&data),
         before,
-        "nothing of the tenant's was written to the site's storage, nor left there"
+        "nothing of the tenant's was written to the site's storage, nor left anywhere"
     );
     let_go_jobs();
     schema.drop().await;
