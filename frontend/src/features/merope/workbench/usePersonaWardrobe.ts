@@ -36,6 +36,7 @@ import {
   withCharacter,
   writeOutfit,
 } from '../persona/wardrobe'
+import { useSessionChoice } from './sessionChoice'
 import { generationPending, useServerGeneration } from './useServerGeneration'
 import { reportMeropeError, structuredFromSnapshot } from './workbenchShared'
 
@@ -49,6 +50,9 @@ interface Options {
  * Her persona and wardrobe as the workbench edits them. Every write goes
  * through `saveVisualProfile`, which persists and then reloads the face.
  */
+/** An outfit's id, as kept for the one being managed. */
+const isOutfitId = (value: string): value is string => value !== ''
+
 export function usePersonaWardrobe({ face, onPortraitReplaced }: Options) {
   const { t, locale } = useI18n()
   const o = t.agentPersona.onboarding
@@ -57,7 +61,8 @@ export function usePersonaWardrobe({ face, onPortraitReplaced }: Options) {
   const [activeOutfitId, setActiveOutfitId] = useState<string | null>(null)
   // The full body worn is kept apart from the bust worn on the panel.
   const [activeFullBodyId, setActiveFullBodyId] = useState<string | null>(null)
-  const [managingOutfitId, setManagingOutfitId] = useState<string | null>(null)
+  // Kept across a reload, as the tab is: the outfit being managed opens again.
+  const [managingOutfitId, setManagingOutfitId] = useSessionChoice('merope.wardrobe.managing', isOutfitId)
   const [generating, setGenerating] = useState(false)
   const [visualIdentity, setVisualIdentity] =
     useState<UpperBodyVisualIdentity | null>(null)

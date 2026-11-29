@@ -6,6 +6,7 @@ import react from '@vitejs/plugin-react'
 import { defineConfig, searchForWorkspaceRoot } from 'vite'
 import { backendDevProxyPlugin } from './scripts/vite/backendDevProxy.mjs'
 import { BACKEND_TARGET, CSP_NONCE_PLACEHOLDER } from './scripts/vite/constants.mjs'
+import { devServerHost } from './scripts/vite/devHost.mjs'
 import { documentPlugin } from './scripts/vite/documentPlugin.ts'
 import {
   buildBothEnvironments,
@@ -116,7 +117,8 @@ export default defineConfig(({ command }) => ({
   cacheDir: path.resolve(__dirname, 'node_modules/.vite', command),
   server: {
     port: 1102,
-    host: true,
+    // eslint-disable-next-line node/prefer-global/process
+    host: devServerHost(process.env),
     // figure/ is a submodule beside frontend/; tests load figure modules by /@fs path.
     // tapp/runtime/ is a workspace package beside frontend/ too; it imports tapp/shared/.
     fs: {
@@ -128,7 +130,8 @@ export default defineConfig(({ command }) => ({
       ],
     },
   },
-  preview: { port: 1102, host: true },
+  // eslint-disable-next-line node/prefer-global/process
+  preview: { port: 1102, host: devServerHost(process.env) },
   // 产物文档的脚本带 nonce 占位，spa-server 每次请求换成真 nonce 并发 CSP。开发服务器不发 CSP。
   ...(command === 'build' ? { html: { cspNonce: CSP_NONCE_PLACEHOLDER } } : {}),
 

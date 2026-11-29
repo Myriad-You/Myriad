@@ -31,10 +31,10 @@ pub(crate) async fn remove_tenant(
     let owner = Owner::Tenant {
         tenant_id: id.clone(),
     };
-    let jobs = match remove_rows(db, id, &owner.scope()).await {
+    let jobs = match remove_rows(db, id).await {
         Err(error) if crate::services::rig_jobs::deadlocked(&error) => {
             tracing::warn!(tenant = %id, "[rig-api] tenant removal broke off as a deadlock; made again");
-            remove_rows(db, id, &owner.scope()).await
+            remove_rows(db, id).await
         }
         removed => removed,
     }?;
@@ -59,18 +59,19 @@ pub(crate) async fn remove_tenant(
 /// its job rows locked first, then its row deleted (from then on no job of
 /// it is let in or claimed), then its job records deleted. That last
 /// statement reads anew (read committed), so a job a claim inserted
-/// meanwhile goes too. The removed jobs' ids; None, rolled back, when there
-/// is no such tenant.
-async fn remove_rows(
+/// meanwhile goes too. Its jobs are found by their caller (indexed), which
+/// for a tenant is its scope. The removed jobs' ids; None, rolled back, when
+/// there is no such tenant.
+pub(crate) async fn remove_rows(
     db: &DatabaseConnection,
     id: &TenantId,
-    scope: &str,
 ) -> Result<Option<Vec<String>>, DbErr> {
+    let caller = Owner::tenant_caller(id);
     let txn = db.begin().await?;
     txn.query_all_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT id FROM rig_jobs WHERE owner_scope = $1 FOR UPDATE",
-        [scope.into()],
+        "SELECT id FROM rig_jobs WHERE caller = $1 FOR UPDATE",
+        [caller.as_str().into()],
     ))
     .await?;
     let deleted = txn
@@ -85,7 +86,7 @@ async fn remove_rows(
         txn.rollback().await?;
         return Ok(None);
     }
-    let jobs = forget_jobs(&txn, scope).await?;
+    let jobs = forget_jobs(&txn, &caller).await?;
     txn.commit().await?;
     Ok(Some(jobs))
 }
@@ -115,13 +116,13 @@ async fn bytes_under(root: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// The job records of `scope`, removed: their ids.
-async fn forget_jobs(db: &impl ConnectionTrait, scope: &str) -> Result<Vec<String>, DbErr> {
+/// The job records of `caller`, removed: their ids.
+async fn forget_jobs(db: &impl ConnectionTrait, caller: &str) -> Result<Vec<String>, DbErr> {
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "DELETE FROM rig_jobs WHERE owner_scope = $1 RETURNING id",
-            [scope.into()],
+            "DELETE FROM rig_jobs WHERE caller = $1 RETURNING id",
+            [caller.into()],
         ))
         .await?;
     rows.iter()

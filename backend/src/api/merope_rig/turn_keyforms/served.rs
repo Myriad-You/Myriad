@@ -29,6 +29,18 @@ pub async fn cancel_turn_keyforms(
     Ok(Json(cancel(&db, &caller, &id).await?))
 }
 
+/// Sets aside how a job ended without a result, so that no page opened
+/// later shows it again (`pickup::dismiss`).
+pub async fn dismiss_turn_keyforms(
+    State(db): State<DatabaseConnection>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let caller = owner_caller(&db, &claims).await?;
+    pickup::dismiss(&db, &caller, &id).await?;
+    Ok(Json(json!({ "dismissed": true })))
+}
+
 /// A job's record as the generation service keeps it: what it was asked,
 /// where it stands, each step with its time and compute, and what its paid
 /// calls cost as the ledger has them, those that completed apart from those
@@ -228,7 +240,7 @@ pub async fn list_turn_archives(
         archives.push(entry);
     }
     Ok(Json(
-        json!({ "archives": archives, "keepPerMaster": archive::KEEP_PER_MASTER }),
+        json!({ "archives": archives, "advisedPerMaster": archive::ADVISED_PER_MASTER }),
     ))
 }
 

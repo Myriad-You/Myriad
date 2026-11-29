@@ -185,15 +185,15 @@ pub(super) async fn result_available(job: &JobRow) -> bool {
 
 /// Whether a page opened now has something of this job to pick up: it
 /// still runs, it is done with a file no page has fetched and still to be
-/// had, or it failed and no page was told. A page leaving is not the job's
-/// end; a result fetched or a failure told once is not handed out a second
-/// time, so that a reload does not preflight the same result again.
+/// had, or it ended without a result (failed, cancelled, or interrupted with
+/// its process) and the user has not set that end aside (`dismiss`). A page
+/// leaving is not the job's end; a result fetched once is not handed out a
+/// second time, so that a reload does not preflight the same result again.
 async fn awaits_a_page(job: &JobRow) -> bool {
     match job.state() {
         JobState::Succeeded => {
             !(job.delivered("psd") && job.delivered("keys")) && result_available(job).await
         }
-        JobState::Failed if job.interrupted() => false,
         JobState::Failed | JobState::Cancelled => !job.delivered("failure"),
         JobState::Queued | JobState::Running => true,
     }
@@ -227,19 +227,32 @@ pub(super) async fn to_pick_up(db: &DatabaseConnection, caller: &str) -> ApiResu
     Ok(awaits_a_page(&job).await.then(|| job_status(&job)))
 }
 
-/// A job's status for the page asking by its id; a failure it reads is told.
+/// A job's status for the page asking by its id. Reading how it ended does
+/// not set that end aside: a page opened later shows it too, until the user
+/// dismisses it (`dismiss`) or starts another.
 pub(super) async fn status_for_its_page(
     db: &DatabaseConnection,
     caller: &str,
     id: &str,
 ) -> ApiResult<Value> {
-    let job = job_of(db, caller, id).await?;
+    Ok(job_status(&job_of(db, caller, id).await?))
+}
+
+/// The end of the caller's job `id` without a result (failed, cancelled,
+/// interrupted) set aside by the user: no page opened later picks it up.
+/// One still running, or one that succeeded, is left as it is.
+pub(super) async fn dismiss(db: &DatabaseConnection, caller: &str, id: &str) -> ApiResult<()> {
+    let job = rig_jobs::get(db, id)
+        .await
+        .map_err(internal_error)?
+        .filter(|job| job.caller == caller)
+        .ok_or_else(served::missing_job)?;
     if matches!(job.state(), JobState::Failed | JobState::Cancelled) && !job.delivered("failure") {
         rig_jobs::deliver(db, id, "failure")
             .await
             .map_err(internal_error)?;
     }
-    Ok(job_status(&job))
+    Ok(())
 }
 
 /// One of a finished job's files for the page asking by its id, counted as fetched.

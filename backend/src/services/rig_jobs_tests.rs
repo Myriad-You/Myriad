@@ -1374,7 +1374,8 @@ async fn a_tenant_removed_while_its_job_ends_in_a_refundable_failure_never_deadl
         let removing = {
             let db = db.clone();
             let tenant_id = crate::services::rig_jobs::TenantId::parse(&tenant_id).unwrap();
-            async move { crate::api::merope_rig::remove_rig_api_tenant(&db, &tenant_id).await }
+            // Its rows alone, with no retry: a deadlock would be the test's failure, not retried away.
+            async move { crate::api::merope_rig::remove_rig_api_tenant_rows(&db, &tenant_id).await }
         };
         let (ending, removing) = if end_first {
             let ending = tokio::spawn(ending);
@@ -1401,7 +1402,11 @@ async fn a_tenant_removed_while_its_job_ends_in_a_refundable_failure_never_deadl
             .unwrap()
             .expect("the removal is never broken off as a deadlock")
             .expect("the tenant was there");
-        assert_eq!(removed.jobs, 1, "round {round}: its job went with it");
+        assert_eq!(
+            removed,
+            vec![id.clone()],
+            "round {round}: its job went with it"
+        );
         // Ended before the removal took the job, it was written; after, it was gone already.
         assert_eq!(
             ended,

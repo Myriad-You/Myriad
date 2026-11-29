@@ -132,16 +132,23 @@ interface Server {
   pickUp?: unknown
   /** Thrown at a start instead of its job's id: a refusal. */
   refuseStart?: () => unknown
+  /** The kept jobs the archive list reads. */
+  archives?: unknown[]
 }
 
 function serve(server: Server) {
   const starts: Array<{ path: string; body: unknown; key: string | undefined }> = []
   const cancels: string[] = []
+  const dismissed: string[] = []
   let polls = 0
   mock.method(apiService, 'post', async (path: string, _body: unknown, options?: ApiRequestOptions) => {
     if (path.endsWith('/cancel')) {
       cancels.push(path)
       return server.cancel?.()
+    }
+    if (path.endsWith('/dismiss')) {
+      dismissed.push(path)
+      return { dismissed: true }
     }
     starts.push({ path, body: _body, key: (options?.headers as Record<string, string> | undefined)?.['Idempotency-Key'] })
     const refused = server.refuseStart?.()
@@ -150,13 +157,13 @@ function serve(server: Server) {
   })
   mock.method(apiService, 'get', async (path: string) => {
     if (path.endsWith('/see-through/turn-keyforms')) return { job: server.pickUp ?? null }
-    if (path.endsWith('/see-through/turn-archives')) return { archives: [], keepPerMaster: 2 }
+    if (path.endsWith('/see-through/turn-archives')) return { archives: server.archives ?? [], advisedPerMaster: 4 }
     if (path.endsWith('/psd')) return new Blob([new Uint8Array([1])])
     if (path.endsWith('/keyforms')) return {}
     if (/\/turn-keyforms\/[^/]+$/.test(path)) return server.poll(++polls)
     return {}
   })
-  return { starts, cancels, polls: () => polls }
+  return { starts, cancels, dismissed, polls: () => polls }
 }
 
 const running = (jobId = 'job1') => ({ jobId, stage: 'generating', phase: 'bust', done: 1, total: 4, seconds: 30 })
@@ -219,6 +226,46 @@ async function startEnhancing() {
   await click(merope.rigEnhanceGenerate)
   await pass(1)
 }
+
+function keptOf(n: number) {
+  return {
+    id: `20261129-00000${n}-abcdef0${n}`,
+    createdAt: new Date(1_800_000_000_000 + n * 1000).toISOString(),
+    outfitId: null,
+    sourceMasterAssetId: PORTRAIT,
+    parent: null,
+    redrawn: [],
+    bytes: 1024 * 1024,
+    current: true,
+  }
+}
+
+it('past the advised count of kept packages the owner is asked to delete some, and a job removes none', async () => {
+  const deletes: string[] = []
+  mock.method(apiService, 'delete', async (path: string) => { deletes.push(path) })
+  serve({
+    poll: (polls) => (polls < 2 ? running() : { jobId: 'job1', stage: 'done', done: 4, total: 4, seconds: 60 }),
+    archives: [1, 2, 3, 4, 5].map(keptOf),
+  })
+  await open(async () => ({ partCount: 1, report: { score: 1, issues: [] }, prepared: { reconciliation: null, source: {} }, partSearch: null }))
+  await click(merope.rigModeBustEnhanced)
+  await pass(1)
+  const over = merope.turnArchivesOverAdvised.replace('{count}', '5').replace('{advised}', '4')
+  assert.ok(text().includes(over), `asked to delete some: ${text()}`)
+  await click(merope.rigEnhanceGenerate)
+  await pass(5)
+  assert.ok(text().includes(merope.motionPsdCommit), `the job's result is delivered: ${text()}`)
+  assert.deepEqual(deletes, [], 'nothing deleted but by the owner')
+})
+
+it('within the advised count the list says how many are kept', async () => {
+  serve({ poll: () => running(), archives: [1, 2].map(keptOf) })
+  await open()
+  await click(merope.rigModeBustEnhanced)
+  await pass(1)
+  assert.ok(text().includes(merope.turnArchivesCount.replace('{count}', '2')), text())
+  assert.ok(!text().includes(merope.turnArchivesOverAdvised.slice(0, 10)))
+})
 
 it('a double press of start sends one start, under a key', async () => {
   const server = serve({ poll: () => running() })
@@ -440,6 +487,41 @@ it('a job picked up after a reload that was interrupted shows the retry, and sta
   assert.ok(text().includes(merope.rigJobLostTitle), text())
   assert.ok(button(merope.rigJobRetry))
   assert.equal(server.starts.length, 0)
+})
+
+it('a job interrupted while the page was closed is shown on opening it until it is dismissed', async () => {
+  // As the server keeps it: failed as interrupted, its process gone, and not set aside.
+  const server = serve({
+    pickUp: { jobId: 'run1', stage: 'failed', error: { error: 'gone', code: 'job_interrupted' }, sourceMasterAssetId: PORTRAIT, outfitId: null },
+    poll: interrupted,
+  })
+  await open()
+  await pass(3)
+  assert.ok(text().includes(merope.rigJobLostTitle), `its end is shown: ${text()}`)
+  await click(merope.rigJobDismiss)
+  await pass(1)
+  assert.equal(server.dismissed.length, 1, 'set aside on the server too')
+  assert.ok(server.dismissed[0].endsWith('/turn-keyforms/run1/dismiss'), server.dismissed[0])
+  assert.ok(!text().includes(merope.rigJobLostTitle), `no longer shown: ${text()}`)
+  assert.ok(!button(merope.rigJobDismiss))
+  assert.equal(server.starts.length, 0)
+})
+
+it('a job\'s end without a result stays until another start, which clears it', async () => {
+  const server = serve({
+    // The first job ends cancelled; the next one runs.
+    poll: (polls) => (polls === 2 ? cancelledStatus : running(polls < 2 ? 'job1' : 'job2')),
+  })
+  await open()
+  await startEnhancing()
+  await pass(3)
+  assert.ok(text().includes(merope.rigJobCancelled), text())
+  assert.ok(button(merope.rigJobDismiss), 'it can be dismissed')
+  await click(merope.rigEnhanceGenerate)
+  await pass(1)
+  assert.equal(server.starts.length, 2)
+  assert.ok(!button(merope.rigJobDismiss), 'a new start clears it')
+  assert.deepEqual(server.dismissed, [], 'nothing set aside but by the user')
 })
 
 it('a start refused because the portrait runs with other choices shows that job, and Cancel goes to it', async () => {

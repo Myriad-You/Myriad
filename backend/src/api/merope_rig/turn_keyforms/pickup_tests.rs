@@ -14,7 +14,7 @@ use super::super::{
     together::JOB_TESTS,
     update,
 };
-use super::{Asked, Beside, Part, fetched, status_for_its_page, to_pick_up};
+use super::{Asked, Beside, Part, dismiss, fetched, status_for_its_page, to_pick_up};
 use crate::services::rig_jobs::Ending;
 
 const MASTER: &str = "/media/assets/m/portrait.png";
@@ -244,7 +244,7 @@ async fn a_result_no_page_fetched_waits_for_one_and_is_handed_out_once() {
 }
 
 #[tokio::test]
-async fn a_failure_no_page_saw_is_told_once() {
+async fn an_end_without_a_result_is_shown_until_it_is_dismissed() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("pickup_failed").await else {
         return;
@@ -262,34 +262,71 @@ async fn a_failure_no_page_saw_is_told_once() {
         },
     )
     .await;
-    // Pages of any portrait ask what there is to pick up: that tells none of them.
+    // Pages of any portrait ask what there is to pick up; the page whose job
+    // it is reads it by id: neither sets it aside, however often.
     for _ in 0..2 {
         let waiting = to_pick_up(db, &caller())
             .await
             .unwrap()
-            .expect("a failure no page was told");
+            .expect("a failure the user has not dismissed");
         assert_eq!(waiting["stage"], json!("failed"));
         assert_eq!(waiting["error"]["code"], json!("see_through_timeout"));
         assert_eq!(waiting["sourceMasterAssetId"], json!(MASTER));
         assert_eq!(waiting["outfitId"], json!("pickup-failed"));
+        let read = status_for_its_page(db, &caller(), &id).await.unwrap();
+        assert_eq!(read["error"]["code"], json!("see_through_timeout"));
     }
-    // Another job's id reads nothing and tells nothing.
-    assert!(
-        status_for_its_page(db, &caller(), "another-job")
-            .await
-            .is_err()
-    );
+    // Another caller dismisses nothing of it; another job's id is no job.
+    assert!(dismiss(db, "user:8", &id).await.is_err());
+    assert!(dismiss(db, &caller(), "another-job").await.is_err());
     assert!(to_pick_up(db, &caller()).await.unwrap().is_some());
-    // The page whose job it is reads it by id, and is the one told.
-    let told = status_for_its_page(db, &caller(), &id).await.unwrap();
-    assert_eq!(told["error"]["code"], json!("see_through_timeout"));
-    assert!(
-        to_pick_up(db, &caller()).await.unwrap().is_none(),
-        "told: not shown to a reloaded page again"
-    );
+    // Dismissed by the user: no page opened later shows it.
+    dismiss(db, &caller(), &id).await.unwrap();
+    assert!(to_pick_up(db, &caller()).await.unwrap().is_none());
     assert_eq!(
         status_for_its_page(db, &caller(), &id).await.unwrap()["stage"],
         json!("failed")
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_interrupted_while_no_page_was_there_is_shown_until_dismissed_or_another_starts() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("pickup_interrupted").await else {
+        return;
+    };
+    let db = &schema.db;
+    let id = claimed(db, None, Asked::default()).await;
+    // Its process went away: the next one lets it go as interrupted.
+    crate::services::rig_jobs::release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
+    let waiting = to_pick_up(db, &caller())
+        .await
+        .unwrap()
+        .expect("the interrupted job, for a page opened now");
+    assert_eq!(waiting["jobId"], json!(id));
+    assert_eq!(waiting["stage"], json!("failed"));
+    assert_eq!(
+        waiting["error"]["code"],
+        json!(crate::services::rig_jobs::INTERRUPTED)
+    );
+    // Read by its id it says interrupted, and stays to be shown.
+    let polled = status_for_its_page(db, &caller(), &id).await.unwrap_err();
+    assert_eq!(polled.1["code"], json!("turn_keyforms_interrupted"));
+    assert!(to_pick_up(db, &caller()).await.unwrap().is_some());
+    dismiss(db, &caller(), &id).await.unwrap();
+    assert!(to_pick_up(db, &caller()).await.unwrap().is_none());
+    // Another interrupted, then another started: the new one is what a page picks up.
+    let lost = claimed(db, Some("pickup-again"), Asked::default()).await;
+    crate::services::rig_jobs::release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
+    assert_eq!(
+        to_pick_up(db, &caller()).await.unwrap().unwrap()["jobId"],
+        json!(lost)
+    );
+    let next = claimed(db, None, Asked::default()).await;
+    assert_eq!(
+        to_pick_up(db, &caller()).await.unwrap().unwrap()["jobId"],
+        json!(next)
     );
     schema.drop().await;
 }

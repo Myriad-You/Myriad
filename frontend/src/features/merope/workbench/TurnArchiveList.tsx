@@ -29,7 +29,7 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
   const { t, format } = useI18n()
   const labels = t.merope
   const [archives, setArchives] = useState<TurnArchive[] | null>(null)
-  const [keep, setKeep] = useState(2)
+  const [advised, setAdvised] = useState<number | null>(null)
   const [working, setWorking] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
@@ -46,7 +46,7 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
         if (!live) return
         setArchives(found.archives.filter((archive) =>
           (archive.outfitId ?? null) === outfitId && archive.sourceMasterAssetId === masterAssetId))
-        setKeep(found.keepPerMaster)
+        setAdvised(found.advisedPerMaster)
       },
       () => {
         if (live) setError(labels.turnArchiveError)
@@ -94,9 +94,16 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
   return (
     <section className="merope-motion-rig__status merope-turn-archives">
       <strong>{labels.turnArchivesTitle}</strong>
-      <p className="merope-motion-rig__hint">{format(labels.turnArchivesHint, { keep: String(keep) })}</p>
+      <p className="merope-motion-rig__hint">{labels.turnArchivesHint}</p>
       {archives && archives.length === 0 ? (
         <p className="merope-motion-rig__hint">{labels.turnArchivesEmpty}</p>
+      ) : archives && advised !== null && archives.length > advised ? (
+        // Past the advised count nothing is removed: the owner is asked which to delete.
+        <p className="merope-motion-rig__hint" role="status">
+          {format(labels.turnArchivesOverAdvised, { count: String(archives.length), advised: String(advised) })}
+        </p>
+      ) : archives ? (
+        <p className="merope-motion-rig__hint">{format(labels.turnArchivesCount, { count: String(archives.length) })}</p>
       ) : null}
       {archives?.map((archive) => (
         <div key={archive.id} className="merope-turn-archives__row">

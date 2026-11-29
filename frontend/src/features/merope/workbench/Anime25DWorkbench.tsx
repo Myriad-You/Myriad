@@ -5,7 +5,7 @@ import type { RigCharacterHandle } from '../character/RigCharacter'
 import type { MovingPartsSearch } from './MovingPartsPanel'
 import type { StoredPoseCorrections } from './poseCorrectionPackage'
 import type { RigImportSource, RigMode } from './useRigImport'
-import { useState, useSyncExternalStore } from 'react'
+import { useSyncExternalStore } from 'react'
 import { SettingGroup } from '../../../components/settings'
 import {
   getTourSnapshot,
@@ -16,6 +16,7 @@ import { useI18n } from '../../../contexts/I18nContext'
 import { FaceTabs } from './FaceTabs'
 import { MotionPanel } from './MotionPanel'
 import { RigImportPanel, RigModeTags } from './RigImportPanel'
+import { useSessionChoice } from './sessionChoice'
 import { useRigImport } from './useRigImport'
 import { useWorkbenchDriver } from './useWorkbenchDriver'
 
@@ -48,6 +49,8 @@ interface Props extends RigImportSource {
 }
 
 type FacePanel = 'overview' | 'persona' | 'mind' | 'wardrobe' | 'motion'
+const FACE_PANELS: readonly string[] = ['overview', 'persona', 'mind', 'wardrobe', 'motion'] satisfies FacePanel[]
+const isFacePanel = (value: string): value is FacePanel => FACE_PANELS.includes(value)
 
 export default function Anime25DWorkbench({
   characterRef,
@@ -72,7 +75,9 @@ export default function Anime25DWorkbench({
 }: Props) {
   const { t } = useI18n()
   const labels = t.merope
-  const [userPanel, setUserPanel] = useState<FacePanel>('overview')
+  // Kept across a reload: a job that ends after one shows its result where the user was.
+  const [chosenPanel, setUserPanel] = useSessionChoice<FacePanel>('merope.workbench.panel', isFacePanel)
+  const userPanel = chosenPanel ?? 'overview'
   const tourPanel = useSyncExternalStore(
     subscribeTour,
     () =>

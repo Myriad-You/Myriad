@@ -69,8 +69,8 @@ mod archive;
 mod body_turn;
 mod cache;
 mod claim;
-mod ending;
 mod drawing;
+mod ending;
 mod figure;
 mod figure_picture;
 mod fit_turns;
@@ -91,34 +91,34 @@ mod upload;
 use archive::{ArchiveFiles, ArchiveMeta, FigureFiles, FigureMeta};
 use cache::{CACHE_KEEP, TurnCache, cache_root, prune_cache};
 #[cfg(test)]
+use claim::claim_for;
+use claim::{Claim, Submission, claim, claim_as, idempotency_key, site_claim_error};
+#[cfg(test)]
+use claim::{claim_job, the_job};
+#[cfg(test)]
 use drawing::fit_to;
 use drawing::{
     TRANSIENT_RETRIES, TURN_SIDES, TURNED_REDOS, decompose_checked, decompose_waiting,
     decomposition, draw_turn, retried, retried_when, transient, turn_prompts,
 };
+use ending::{Holds, cancelled, end, finish};
 #[cfg(test)]
 use figure::alongside;
 pub(super) use figure::{enlarged_figure, super_resolved};
 use figure::{fit, plain, put_back, run_figure};
 pub use figure_picture::get_full_body_figure_picture;
 use head_first::{HeadSplit, TileSteps, Way, head_first, in_tiles};
-#[cfg(test)]
-use claim::{claim_job, the_job};
-#[cfg(test)]
-use claim::claim_for;
-use claim::{Claim, Submission, claim, claim_as, idempotency_key, site_claim_error};
-use ending::{Holds, cancelled, end, finish};
 use input::{JobInput, Make, PictureRef, Providers, SuppliedPicture, load_picture};
 use launch::{Lineage, StartError, start_claimed, start_supplied};
 #[cfg(test)]
 use launch::{recorded, run_recorded};
 use pickup::{Asked, Beside};
-use served::{missing_job, space_client};
 pub use served::{
-    cancel_turn_keyforms, delete_turn_archive, download_turn_archive, get_turn_keyforms,
-    get_turn_keyforms_keys, get_turn_keyforms_psd, get_turn_keyforms_record, list_turn_archives,
-    load_turn_archive, refit_turn_archive, running_turn_keyforms,
+    cancel_turn_keyforms, delete_turn_archive, dismiss_turn_keyforms, download_turn_archive,
+    get_turn_keyforms, get_turn_keyforms_keys, get_turn_keyforms_psd, get_turn_keyforms_record,
+    list_turn_archives, load_turn_archive, refit_turn_archive, running_turn_keyforms,
 };
+use served::{missing_job, space_client};
 use together::{all_or_first_error, kept_or_made, turns_beside_front};
 pub use upload::{
     UPLOAD_PIECE_MAX, finish_full_body_turn_archive_upload, finish_turn_archive_upload,

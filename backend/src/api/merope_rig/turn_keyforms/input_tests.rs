@@ -425,6 +425,57 @@ async fn a_finished_job_is_kept_in_its_owners_archive_and_fetched_from_it_after_
 
 const OWNER: i32 = 7;
 
+#[tokio::test]
+async fn jobs_finished_with_more_than_the_advised_count_already_kept_remove_none_of_the_owners() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = without_persona("rig_input_kept_all").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    // Not a tenant: the site's rule, under a storage of the test's own.
+    let owner = isolated("kept-all");
+    let storage = owner.storage();
+    let picture = PictureRef::SiteMedia {
+        url: "/media/assets/m/kept-all.png".into(),
+    };
+    let mut saved = Vec::new();
+    for _ in 0..=archive::ADVISED_PER_MASTER {
+        saved.push(
+            archive::save(&storage, meta_of(&picture), &kept_bust().files)
+                .await
+                .unwrap(),
+        );
+    }
+    // Two jobs of the same portrait started and finished: each is kept beside them.
+    for _ in 0..2 {
+        let id = claimed_bust(&db, &owner, &picture, Holds::AsMade).await;
+        let work = async { ApiResult::Ok(kept_bust()) };
+        live::run_job(db.clone(), id.clone(), work, meta_of(&picture)).await;
+        let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+        assert_eq!(
+            row.state(),
+            rig_jobs::State::Succeeded,
+            "{:?}",
+            row.error_detail
+        );
+        saved.push(
+            row.result_ref
+                .as_deref()
+                .and_then(archive::of_result_ref)
+                .expect("kept")
+                .to_owned(),
+        );
+    }
+    for id in &saved {
+        assert!(
+            archive::archive_root(&storage).join(id).is_dir(),
+            "{id}: nothing the owner kept is removed by a job"
+        );
+    }
+    let _ = std::fs::remove_dir_all(storage.root());
+    schema.drop().await;
+}
+
 fn claims() -> Claims {
     Claims {
         sub: OWNER.to_string(),

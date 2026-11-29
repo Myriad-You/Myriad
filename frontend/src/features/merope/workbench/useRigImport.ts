@@ -11,6 +11,7 @@ import { showStickyToast } from '../../../utils/toastManager'
 import { userFacingError } from '../../../utils/userFacingError'
 import { rigPreviewRetryOf } from '../assets/compiler'
 import { cancelTurnKeyforms, isTurnKeyformsCancelled, isTurnKeyformsLost } from '../turnKeyformsApi'
+import { useEndedJob } from './endedJob'
 import { useFollowedSplit } from './followedSplit'
 import { ownDrawings } from './optionalDrawing'
 import { besideOfPickedUp } from './pickedUpSplit'
@@ -166,9 +167,12 @@ export function useRigImport({
   const cancelAskedRef = useRef(false)
   // The job whose progress shows while it runs on the server: what a cancel goes to, read when the cancel is pressed.
   const liveJobRef = useRef<string | null>(null)
+  // The end without a result shown until it is dismissed or another job starts.
+  const endedJob = useEndedJob(() => { setSplitNotice(null); clearError() })
   const showStatus = (status: TurnKeyformsStatus) => {
     const running = status.stage !== 'done' && status.stage !== 'failed'
     liveJobRef.current = running ? status.jobId : null
+    endedJob.shown(status.jobId)
     // A cancel asked elsewhere (another tab, before a reload) shows as stopping here too.
     if (running && status.cancelRequested && !cancelAskedRef.current) {
       cancelAskedRef.current = true
@@ -246,6 +250,7 @@ export function useRigImport({
     setSteps({})
     setResult(null)
     setSplitNotice(null)
+    endedJob.clear()
     clearError()
     return () => { importAbortRef.current?.abort() }
   }, [sourceGenerationFingerprint, sourceMasterAssetId])
@@ -348,10 +353,7 @@ export function useRigImport({
     // That a drawing failed is said beside the preflight that asked for it, not beside one that did not.
     if (!aiExpressions) setAiExpressionsError(null)
     if (!armVariants) setArmVariantsError(null)
-    await runPreflight(
-      (onStage, signal) => onPreflightRigPsd(file, onStage, signal, { aiExpressions, armVariants }),
-      true,
-    )
+    await runPreflight((onStage, signal) => onPreflightRigPsd(file, onStage, signal, { aiExpressions, armVariants }), true)
   }
 
   /** Sends a failed preview again with what the Worker already made: the PSD is not read and packed a second time. */
@@ -388,6 +390,7 @@ export function useRigImport({
   const endSplit = (reason: unknown, followedEnd?: RigSplitNotice) => {
     liveJobRef.current = null
     setDecomposeStatus(null)
+    endedJob.end()
     if (followedEnd) {
       setSplitNotice(followedEnd)
       if (followedEnd === 'followedFailed') failSplit(reason)
@@ -464,12 +467,7 @@ export function useRigImport({
         await Promise.all([awaitAiExpressions?.(), awaitArmVariants?.()])
         if (controller.signal.aborted) return
         const beside = besideOfPickedUp(asked, { expressions: enhanceExpressions, arms: enhanceArms })
-        await preflightSplit(
-          file,
-          expressionsOffered && beside.expressions && aiExpressionsReadyRef.current,
-          armsOffered && beside.arms,
-          controller,
-        )
+        await preflightSplit(file, expressionsOffered && beside.expressions && aiExpressionsReadyRef.current, armsOffered && beside.arms, controller)
       } catch (reason) {
         if (controller.signal.aborted || !picked) return
         endSplit(reason)
@@ -508,6 +506,7 @@ export function useRigImport({
     followedSplit.pressed({ ...chosen, fromArchive })
     cancelAskedRef.current = false
     liveJobRef.current = null
+    endedJob.clear()
     setSplitNotice(null)
     setOperation('decompose')
     setDecomposeStatus(null)
@@ -706,6 +705,7 @@ export function useRigImport({
     stage,
     decomposeStatus,
     splitNotice: followedSplit.madeWith ? 'followedResult' as const : splitNotice,
+    endedJob,
     // The split shown is the portrait's job started elsewhere with other choices.
     following: followedSplit.following,
     followedMadeWith: followedSplit.madeWith,

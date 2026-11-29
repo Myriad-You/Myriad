@@ -100,12 +100,19 @@ pub fn decode_hex_audio(hex: &str) -> Result<Vec<u8>, MiniMaxSpeechError> {
             "TTS hex audio had an odd length".to_string(),
         ));
     }
-    (0..compact.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&compact[i..i + 2], 16).map_err(|_| {
-                MiniMaxSpeechError::InvalidAudioData("TTS hex audio was not hex".to_string())
-            })
+    // Two hex digits a byte, read as bytes: a character of more than one byte
+    // (not a hex digit) is refused, never sliced through.
+    compact
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .filter(|pair| pair.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| {
+                    MiniMaxSpeechError::InvalidAudioData("TTS hex audio was not hex".to_string())
+                })
         })
         .collect()
 }
@@ -313,6 +320,21 @@ fn minimax_error_message(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hex_audio_with_a_character_of_more_than_one_byte_is_refused_not_a_panic() {
+        assert_eq!(super::decode_hex_audio("ff00").unwrap(), vec![0xff, 0x00]);
+        // "é" is two bytes: an even length whose pairs fall across it.
+        for hex in ["0é0", "é0", "aé", "+1"] {
+            assert!(
+                matches!(
+                    super::decode_hex_audio(hex),
+                    Err(super::MiniMaxSpeechError::InvalidAudioData(_))
+                ),
+                "{hex}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

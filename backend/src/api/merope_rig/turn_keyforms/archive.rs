@@ -12,8 +12,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::rig_jobs::{Storage, remove_within};
 
-/// Jobs kept for one master (one portrait in one slot); older ones are removed.
-pub(super) const KEEP_PER_MASTER: usize = 2;
+/// A tenant's jobs kept for one picture; older ones are removed
+/// (`prune_tenant`).
+const TENANT_KEPT_PER_MASTER: usize = 2;
+/// The site's kept jobs of one master (one portrait in one slot) past which
+/// the owner is asked which to delete. None of the site's is ever removed
+/// but by the owner: each is a package they may have kept on purpose, and
+/// nothing on record tells one kept so from one a job left.
+pub(super) const ADVISED_PER_MASTER: usize = 4;
 const META: &str = "archive.json";
 /// The files of a job, in the order the fit takes them.
 pub(super) const TURNED: [&str; 4] = [
@@ -142,15 +148,19 @@ fn figure_file(media_type: &str) -> &'static str {
 }
 
 /// Writes a job whole in its owner's storage (into a temporary directory,
-/// then renamed) and drops the oldest jobs of the same master past
-/// KEEP_PER_MASTER.
+/// then renamed). A tenant's older jobs are pruned (`prune_tenant`); the
+/// site's are all kept, however many (`ADVISED_PER_MASTER`).
 pub(super) async fn save(
     storage: &Storage,
     mut meta: ArchiveMeta,
     files: &ArchiveFiles,
 ) -> std::io::Result<String> {
-    let id = save_in(&archive_root(storage), &mut meta, files).await?;
-    prune_tenant(storage).await;
+    let root = archive_root(storage);
+    let id = save_in(&root, &mut meta, files).await?;
+    if storage.tenant_id().is_some() {
+        prune_master(storage, &meta).await;
+        prune_tenant(storage).await;
+    }
     Ok(id)
 }
 
@@ -216,12 +226,13 @@ async fn save_in(
     let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
     tokio::fs::write(partial.join(META), json).await?;
     tokio::fs::rename(&partial, root.join(&meta.id)).await?;
-    prune_master(root, meta).await;
     Ok(meta.id.clone())
 }
 
-async fn prune_master(root: &Path, kept: &ArchiveMeta) {
-    let mut same: Vec<ArchiveMeta> = list_in(root)
+/// A tenant's jobs of `kept`'s picture past `TENANT_KEPT_PER_MASTER`, the
+/// oldest, removed.
+async fn prune_master(storage: &Storage, kept: &ArchiveMeta) {
+    let mut same: Vec<ArchiveMeta> = list_in(&archive_root(storage))
         .await
         .into_iter()
         .filter(|meta| {
@@ -230,8 +241,8 @@ async fn prune_master(root: &Path, kept: &ArchiveMeta) {
         })
         .collect();
     same.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    for old in same.into_iter().skip(KEEP_PER_MASTER) {
-        if let Err(error) = remove_within(root, &[&old.id]).await {
+    for old in same.into_iter().skip(TENANT_KEPT_PER_MASTER) {
+        if let Err(error) = storage.remove_within(&[ARCHIVE_DIR, &old.id]).await {
             tracing::warn!(%error, archive = %old.id, "old turn keys archive could not be removed");
         }
     }
@@ -700,33 +711,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_two_newest_jobs_of_a_master_are_kept() {
-        let root = scratch();
-        for seconds in 1..=3 {
-            save_in(&root, &mut meta("/m/one.png", seconds), &files(1))
-                .await
-                .unwrap();
+    async fn the_sites_jobs_are_all_kept_and_a_tenants_only_its_two_newest_of_a_picture() {
+        let site = Storage::site();
+        let master = format!("/m/{}.png", uuid::Uuid::new_v4().simple());
+        let mut saved = Vec::new();
+        for seconds in 1..=(ADVISED_PER_MASTER as i64 + 2) {
+            let made = ArchiveMeta {
+                id: new_id(),
+                ..meta(&master, seconds)
+            };
+            saved.push(save(&site, made, &files(1)).await.unwrap());
         }
-        save_in(&root, &mut meta("/m/two.png", 4), &files(2))
-            .await
-            .unwrap();
-        let kept: Vec<_> = list_in(&root)
+        let kept: Vec<_> = list_in(&site_root())
             .await
             .into_iter()
-            .map(|m| (m.source_master_asset_id, m.id))
+            .filter(|meta| meta.source_master_asset_id == master)
+            .map(|meta| meta.id)
             .collect();
-        assert_eq!(kept.len(), 3);
         assert_eq!(
-            kept.iter()
-                .filter(|(master, _)| master == "/m/one.png")
-                .count(),
-            2
+            kept.len(),
+            saved.len(),
+            "past the advised count, none of the site's goes"
         );
+        for id in &saved {
+            remove_within(&site_root(), &[id]).await.unwrap();
+        }
+        let tenant = Storage::tenant(
+            &crate::services::rig_jobs::TenantId::parse(&format!(
+                "ten_{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .unwrap(),
+        );
+        let now = crate::clock::now().timestamp();
+        for n in 1..=3 {
+            let mut made = meta("supplied:one", n);
+            made.created_at = chrono::DateTime::from_timestamp(now - 100 + n, 0).unwrap();
+            save(&tenant, made, &files(1)).await.unwrap();
+        }
+        let left = list_in(&archive_root(&tenant)).await;
+        assert_eq!(left.len(), TENANT_KEPT_PER_MASTER);
         assert!(
-            !kept.iter().any(|(_, id)| id.ends_with("abcdef01")),
-            "the oldest of one.png is gone"
+            !left.iter().any(|meta| meta.id.ends_with("abcdef01")),
+            "the tenant's oldest of it went"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(tenant.root()).unwrap();
     }
 
     fn kept_files() -> ArchiveFiles {
