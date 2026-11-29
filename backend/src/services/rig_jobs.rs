@@ -1505,7 +1505,12 @@ pub async fn save_steps(
         values.push(run.runner.clone().into());
         values.push(run.epoch.into());
         // An ended step lands while no later attempt runs the job; a running
-        // one only while this run runs it.
+        // one only while this run runs it. The job's row is read locked
+        // (`FOR SHARE`): an end or a sweep that has changed it and its steps
+        // but not committed is waited for, and the fence is read again over
+        // what it committed, rather than over the row as it was. Every writer
+        // takes the job's row before its steps' (`finish`, `interrupt`), so
+        // the two never wait on each other the other way round.
         let fence = if step.state.ended() {
             "attempts = $13 AND (state <> 'running' OR runner = $12)"
         } else {
@@ -1513,7 +1518,7 @@ pub async fn save_steps(
         };
         let sql = format!(
             "{COLUMNS}SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 \
-             WHERE EXISTS (SELECT 1 FROM rig_jobs WHERE id = $1 AND {fence}){UPDATE}"
+             WHERE EXISTS (SELECT 1 FROM rig_jobs WHERE id = $1 AND {fence} FOR SHARE){UPDATE}"
         );
         db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,

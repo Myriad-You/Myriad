@@ -687,6 +687,65 @@ async fn a_reading_from_before_a_sweep_never_sets_its_steps_running_but_a_retake
 }
 
 #[tokio::test]
+async fn a_step_write_waits_for_an_end_under_way_and_then_lands_nowhere() {
+    use sea_orm::TransactionTrait;
+    let Some(schema) = schema("rig_jobs_steps_end_under_way").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    let step = running_step("decomposition");
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    // An end under way, as `finish` writes it: the job's row, then its
+    // running steps, not yet committed.
+    let ending = db.begin().await.unwrap();
+    ending
+        .execute_unprepared(
+            "SELECT 1 FROM rig_jobs WHERE id = 'a' FOR UPDATE; \
+             UPDATE rig_jobs SET state = 'succeeded', runner = NULL, ended_at = NOW() WHERE id = 'a'; \
+             UPDATE rig_job_steps SET state = 'cancelled', ended_at = NOW() \
+             WHERE job_id = 'a' AND state = 'running'",
+        )
+        .await
+        .unwrap();
+    // The keeper's write of the reading it had, meanwhile.
+    let writing = {
+        let (db, step) = (db.clone(), step.clone());
+        tokio::spawn(async move {
+            save_steps(&db, "a", &proc_a(), std::slice::from_ref(&step)).await
+        })
+    };
+    // It waits on the end, as the database shows.
+    let mut waited = false;
+    for _ in 0..200 {
+        let waiting = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT COUNT(*) AS n FROM pg_stat_activity \
+                 WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO rig_job_steps%'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap();
+        if waiting > 0 {
+            waited = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(waited, "the write waits on the end under way");
+    ending.commit().await.unwrap();
+    writing.await.unwrap().unwrap();
+    let written = steps(db, "a").await.unwrap();
+    assert_eq!(written[0].state, State::Cancelled, "{written:?}");
+    schema.drop().await;
+}
+
+#[tokio::test]
 async fn ended_jobs_past_their_retention_are_removed_at_a_claim() {
     let Some(schema) = schema("rig_jobs_retention").await else {
         return;
