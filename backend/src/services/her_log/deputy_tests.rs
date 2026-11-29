@@ -505,7 +505,8 @@ async fn a_grant_not_taken_goes_again_until_it_is() {
     schema.drop().await;
 }
 
-/// A row the server refuses for good (a kind only a newer core reads)
+/// A row the server refuses for good (a known kind in a row version only a
+/// newer core reads)
 /// keeps its place there: the count of the side that wrote it goes on past
 /// it, it is not sent again on every link, and another computer that gets
 /// its place from the server keeps up, so it is given its deputy.
@@ -518,9 +519,10 @@ async fn a_row_refused_for_good_keeps_its_place_and_its_end_keeps_up() {
     // Her lease stands, the server's: only then is a deputy given at all.
     let standing = lease::current(db).await.unwrap();
     let mut mac = Side::new("dev_mac");
-    // A newer Mac's row of a kind this core does not read, in its own log.
+    // A newer Mac's row in a row version this core does not read, in its
+    // own log.
     let mut newer = mac.write(OWN, "node:newer", "node.noted", Author::Owner, None, T0);
-    newer.kind = "node.from_a_newer_core".into();
+    newer.version = LOG_VERSION + 1;
     mac.logs.insert(OWN.to_string(), vec![newer.clone()]);
     let frame = mac.rows_frame(OWN, vec![newer.clone()]);
     exchange(db, &mut mac, vec![frame], T0 + MINUTE).await;
