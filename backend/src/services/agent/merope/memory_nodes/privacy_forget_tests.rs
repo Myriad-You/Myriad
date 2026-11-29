@@ -797,10 +797,6 @@ async fn a_forgotten_memory_leaves_no_byte_of_itself_or_its_line_anywhere() {
 /// opens to its words on any end, even once her records are compared
 /// again.
 #[tokio::test]
-#[ignore = "bug: forgetting a line deletes the owner's chat-diary note of it on the site \
-            (origins::forget_line_traces) but not in her log: its state.write row on \
-            state:diary:<id> keeps a payload with the words, and comparing again only adds a \
-            Deleted state.write, so every end keeps them"]
 async fn a_forgotten_lines_diary_note_leaves_her_log_too() {
     let Some(schema) = owned("p11_residue_diary").await else {
         return;
@@ -848,7 +844,6 @@ async fn a_forgotten_lines_diary_note_leaves_her_log_too() {
 /// (`said`) and known to come from that answer, goes with the line: no word
 /// of it is left.
 #[tokio::test]
-#[ignore = "covered by #829 (fix/forget-said-cascade)"]
 async fn what_she_said_in_her_answer_leaves_no_byte_when_their_line_goes() {
     let Some(schema) = owned("p11_residue_said").await else {
         return;
