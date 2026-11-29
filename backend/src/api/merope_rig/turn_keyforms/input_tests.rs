@@ -167,6 +167,7 @@ fn claim_of(
         input,
         holds,
         requires: None,
+        run_spec: None,
     }
 }
 

@@ -17,6 +17,9 @@ pub(super) struct Claim {
     pub(super) holds: Holds,
     /// The file the job runs from, checked under the claim lock (`rig_jobs::NewJob::requires`).
     pub(super) requires: Option<std::path::PathBuf>,
+    /// What a run of it needs besides its input, for one run again from its
+    /// record (`launch::RunSpec`); None for one that is not.
+    pub(super) run_spec: Option<Value>,
 }
 
 /// What the site's persona page asks a job for: who, under which key, of
@@ -95,6 +98,7 @@ impl Submission {
             input: self.job_input(phase),
             holds: Holds::PersonaMaster,
             requires: None,
+            run_spec: None,
         }
     }
 
@@ -220,6 +224,8 @@ pub(super) async fn claim_as(
             ledger_task_id: rig_jobs::ledger_task_id(&id),
             runner: live::runner(),
             requires: claim.requires,
+            run_spec: claim.run_spec,
+            deadline: live::JOB_DEADLINE,
         },
         live::at_once(),
     )

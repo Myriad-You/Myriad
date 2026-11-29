@@ -61,11 +61,11 @@ const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// tens of minutes a figure with its body takes, short of holding the place
 /// for good.
 #[cfg(not(test))]
-const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60 * 60);
+pub(super) const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60 * 60);
 /// In a test build, a job a test left running against a provider that never
 /// answers ends within minutes, not hours.
 #[cfg(test)]
-const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60);
+pub(super) const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60);
 
 /// Where a job's steps run.
 #[derive(Clone, Debug, Default)]
@@ -138,11 +138,12 @@ impl Job {
     ) -> usize {
         let seq = self.steps.len();
         let (backend, target) = backend_of(name, &self.targets);
+        let place = self.first_step + seq;
         let started_at =
             crate::clock::now() - chrono::Duration::from_std(began.elapsed()).unwrap_or_default();
         self.steps.push(Step {
             row: rig_jobs::StepRow {
-                seq: seq as i32,
+                seq: place as i32,
                 name: name.to_owned(),
                 state: rig_jobs::State::Running,
                 attempts: 1,
@@ -215,6 +216,11 @@ impl Job {
     /// cache, asking no backend (`NO_BACKEND`); false for a job of no steps.
     pub(super) fn all_from_cache(&self) -> bool {
         !self.steps.is_empty() && self.steps.iter().all(|step| step.row.backend == NO_BACKEND)
+    }
+
+    /// This run of the job: this process, at the job's attempt it runs.
+    pub(super) fn run(&self) -> rig_jobs::Run {
+        rig_jobs::Run::here(self.epoch)
     }
 
     /// Steps changed since they were written, with the version each is at.
@@ -327,6 +333,31 @@ fn call_unrecorded() -> super::ApiError {
     )
 }
 
+/// A paid call an earlier run of its job made already (answered, or lost
+/// past `rig_jobs::PAID_RESENDS`): not sent again, so that the job never pays
+/// twice for one. The platform's own failure.
+fn resend_refused() -> super::ApiError {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({
+            "error": "The paid call was made by an earlier run of the job and is not made again",
+            "code": "rig_call_resend_refused"
+        })),
+    )
+}
+
+/// A paid call of a run its job was taken from (run again by another run):
+/// nothing is sent for it.
+fn superseded() -> super::ApiError {
+    (
+        axum::http::StatusCode::CONFLICT,
+        axum::Json(json!({
+            "error": "The job is run by another run now",
+            "code": "turn_keyforms_superseded"
+        })),
+    )
+}
+
 /// A job whose owner is gone (a tenant deleted since its job was claimed):
 /// nothing is run, nor paid for, for no one.
 fn owner_gone() -> super::ApiError {
@@ -368,9 +399,13 @@ pub(super) async fn detached<T: Send + 'static>(
         .ok()
         .flatten()
         .unwrap_or_else(|| "job".to_owned());
+    let Some(run) = with_job(&ledger.job_id, Job::run) else {
+        return Err(owner_gone());
+    };
     let call_id = match rig_jobs::call_sent(
         &ledger.db,
         &ledger.job_id,
+        &run,
         &step,
         artefact,
         target,
@@ -378,7 +413,18 @@ pub(super) async fn detached<T: Send + 'static>(
     )
     .await
     {
-        Ok(id) => id,
+        Ok(rig_jobs::CallRecorded::Sent(id)) => id,
+        Ok(rig_jobs::CallRecorded::Superseded) => {
+            tracing::warn!(job = %ledger.job_id, artefact, "a paid call of a run its job was taken from; not sent");
+            return Err(superseded());
+        }
+        Ok(
+            refused
+            @ (rig_jobs::CallRecorded::AnsweredBefore | rig_jobs::CallRecorded::ResendsUsed),
+        ) => {
+            tracing::warn!(job = %ledger.job_id, artefact, ?refused, "a paid call earlier runs of its job already made; not sent again");
+            return Err(resend_refused());
+        }
         Err(error) => {
             tracing::warn!(%error, job = %ledger.job_id, artefact, "a paid call could not be recorded; not sent");
             return Err(call_unrecorded());
@@ -477,7 +523,10 @@ async fn write(db: &DatabaseConnection, id: &str, written: &mut Written) -> Keep
         let rows: Vec<_> = steps.iter().map(|(_, _, row)| row.clone()).collect();
         #[cfg(test)]
         tests::between_reading_and_writing(id, &rows).await;
-        match rig_jobs::save_steps(db, id, rig_jobs::this_process(), &rows).await {
+        let Some(run) = with_job(id, Job::run) else {
+            return keep;
+        };
+        match rig_jobs::save_steps(db, id, &run, &rows).await {
             Ok(()) => super::update_quietly(id, |job| {
                 for (seq, at, _) in &steps {
                     if let Some(step) = job.steps.get_mut(*seq) {
@@ -505,7 +554,10 @@ async fn renew(
     progress: Option<&Value>,
     ending: bool,
 ) -> Keep {
-    match rig_jobs::heartbeat(db, id, rig_jobs::this_process(), progress).await {
+    let Some(run) = with_job(id, Job::run) else {
+        return Keep::Stop;
+    };
+    match rig_jobs::heartbeat(db, id, &run, progress).await {
         Ok(rig_jobs::Beat::Renewed { cancel_requested }) => {
             written.version = version;
             written.renewed = Some(Instant::now());
@@ -519,7 +571,7 @@ async fn renew(
         // Read again: its work may have ended since this tick began, and a
         // job whose work is over is never taken back.
         Ok(rig_jobs::Beat::Lost) if with_job(id, |job| job.ending).unwrap_or(true) => Keep::Go,
-        Ok(rig_jobs::Beat::Lost) => match rig_jobs::retake(db, id, at_once()).await {
+        Ok(rig_jobs::Beat::Lost) => match rig_jobs::retake(db, id, &run, at_once()).await {
             Ok(true) => {
                 tracing::warn!(job = %id, "turn keyforms lease was lost while the job ran; taken back");
                 // Its steps were ended with it: written again as they stand.
@@ -563,7 +615,10 @@ pub(super) async fn write_steps(db: &DatabaseConnection, id: &str) -> Result<(),
         return Ok(());
     };
     let rows: Vec<_> = steps.into_iter().map(|(_, _, row)| row).collect();
-    rig_jobs::save_steps(db, id, rig_jobs::this_process(), &rows).await
+    let Some(run) = with_job(id, Job::run) else {
+        return Ok(());
+    };
+    rig_jobs::save_steps(db, id, &run, &rows).await
 }
 
 /// Keeps a job's record up while it runs and ends, on its own task, until
@@ -670,15 +725,19 @@ pub(super) async fn run_job_within(
 pub(super) struct Holding {
     db: DatabaseConnection,
     id: String,
+    /// The run it holds the job for: what is written of it is fenced by it.
+    run: Option<rig_jobs::Run>,
     ended: bool,
 }
 
 impl Holding {
     pub(super) fn new(db: DatabaseConnection, id: String) -> Self {
         rig_jobs::hold(&id);
+        let run = with_job(&id, Job::run);
         Self {
             db,
             id,
+            run,
             ended: false,
         }
     }
@@ -701,6 +760,9 @@ impl Drop for Holding {
             return;
         };
         let (db, id) = (self.db.clone(), self.id.clone());
+        let Some(run) = self.run.clone() else {
+            return;
+        };
         runtime.spawn(async move {
             // Let go as interrupted already (this process stopping, its jobs let
             // go at its exit; or a sweep): that is its end, nothing went wrong here.
@@ -717,7 +779,7 @@ impl Drop for Holding {
                 message: json["error"].as_str().map(str::to_owned),
                 detail: json.0,
             };
-            if let Err(error) = rig_jobs::finish(&db, &id, ending, &json!({})).await {
+            if let Err(error) = rig_jobs::finish(&db, &id, &run, ending, &json!({})).await {
                 tracing::warn!(%error, job = %id, "turn keyforms job that stopped could not be written failed");
             }
         });

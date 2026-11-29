@@ -724,6 +724,8 @@ async fn a_job_whose_lease_was_lost_and_place_taken_stops() {
         ledger_task_id: rig_jobs::ledger_task_id("again"),
         runner: "proc-next".into(),
         requires: None,
+        run_spec: None,
+        deadline: std::time::Duration::from_secs(3 * 60 * 60),
     };
     assert_eq!(
         rig_jobs::claim(&db, again, 1).await.unwrap(),
@@ -883,6 +885,8 @@ async fn a_page_reads_a_stopping_processs_job_running_until_the_process_lets_it_
             ledger_task_id: rig_jobs::ledger_task_id("late"),
             runner: rig_jobs::this_process().into(),
             requires: None,
+            run_spec: None,
+            deadline: std::time::Duration::from_secs(3 * 60 * 60),
         },
         2,
         &stopping,
@@ -1712,5 +1716,172 @@ async fn a_step_that_asked_its_backend_nothing_is_recorded_as_asking_none() {
     );
     update(&id, |job| job.stage = Stage::Done);
     super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    schema.drop().await;
+}
+
+/// Runs of a picture's job held as they start, by the picture's name: each
+/// told it is held, then held for good (its future is only ever dropped),
+/// as a run whose process stopped answering (`held_at_start`).
+static HELD_AT_START: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<Notify>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The next run of a job of picture `name` held as it starts; told on what
+/// is returned once it is.
+pub(in crate::api::merope_rig::turn_keyforms) fn hold_next_run_of(name: &str) -> Arc<Notify> {
+    let held = Arc::new(Notify::new());
+    HELD_AT_START
+        .lock()
+        .unwrap()
+        .insert(name.to_owned(), held.clone());
+    held
+}
+
+/// A run of a job of picture `name` as it starts: held for good when a test
+/// asked so (`hold_next_run_of`), once.
+pub(in crate::api::merope_rig::turn_keyforms) async fn held_at_start(name: &str) {
+    let held = HELD_AT_START.lock().unwrap().remove(name);
+    if let Some(held) = held {
+        held.notify_one();
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The process running job `id` gone, as the record has it then: another
+/// runner's, its lease long lapsed, a step it was at left running. This
+/// process lets its own run of it go, as a process that stopped would.
+pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone(
+    db: &DatabaseConnection,
+    id: &str,
+) {
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour' \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    let gone = rig_jobs::Run {
+        runner: "proc-gone".into(),
+        epoch: 1,
+    };
+    let step = rig_jobs::StepRow {
+        seq: 0,
+        name: "decomposition".into(),
+        state: rig_jobs::State::Running,
+        attempts: 1,
+        backend: "hf_space".into(),
+        backend_target: None,
+        started_at: crate::clock::now(),
+        ended_at: None,
+        wall_seconds: None,
+        gpu_seconds: None,
+    };
+    rig_jobs::save_steps(db, id, &gone, std::slice::from_ref(&step))
+        .await
+        .unwrap();
+    // Its keeper finds no entry, stops the run, and lets the job go.
+    JOBS.lock().unwrap().remove(id);
+    for _ in 0..100 {
+        if !rig_jobs::held_here(id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("this process's run of the job was not let go");
+}
+
+#[tokio::test]
+async fn a_paid_call_an_earlier_run_made_is_not_made_again_past_its_resends() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_resends").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, false),
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let draw = |artefact: &'static str| {
+        let (db, id, sent) = (db.clone(), id.clone(), sent.clone());
+        async move {
+            let call = {
+                let sent = sent.clone();
+                async move {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), ()>(())
+                }
+            };
+            for_ledger(&db, &id, site_subject(7), async {
+                detached(
+                    drawing_attribution().unwrap(),
+                    artefact,
+                    "openai/m",
+                    (1, 1),
+                    Result::is_ok,
+                    call,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|(_, body)| body["code"].as_str().unwrap_or_default().to_owned())
+            })
+            .await
+        }
+    };
+    // The first run: one drawing answered, one sent and lost with its run.
+    assert_eq!(draw("turn-0").await, Ok(()));
+    assert_eq!(draw("turn-1").await, Ok(()));
+    let lose = |artefact: &str| {
+        let db = db.clone();
+        let sql = format!(
+            "UPDATE rig_job_calls SET state = 'unsettled' WHERE job_id = '{id}' AND artefact = '{artefact}'"
+        );
+        async move { db.execute_unprepared(&sql).await.unwrap() }
+    };
+    lose("turn-1").await;
+    // Its process went away; the job is run again as its next attempt.
+    let again = |epoch: i32| {
+        let (db, id) = (db.clone(), id.clone());
+        async move {
+            db.execute_unprepared(&format!(
+                "UPDATE rig_jobs SET state = 'queued', runner = NULL WHERE id = '{id}'"
+            ))
+            .await
+            .unwrap();
+            let taken = rig_jobs::pick_up(&db, 1).await.unwrap().unwrap();
+            assert_eq!(taken.attempts, epoch);
+            update(&id, |job| job.epoch = epoch);
+        }
+    };
+    again(2).await;
+    // The answered one is not paid for twice; the lost one is sent once more.
+    assert_eq!(
+        draw("turn-0").await,
+        Err("rig_call_resend_refused".to_owned())
+    );
+    assert_eq!(draw("turn-1").await, Ok(()));
+    assert_eq!(sent.load(Ordering::SeqCst), 3);
+    // Lost again, it has had its one resend.
+    lose("turn-1").await;
+    again(3).await;
+    assert_eq!(
+        draw("turn-1").await,
+        Err("rig_call_resend_refused".to_owned())
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), 3);
+    // A run fenced out sends nothing either.
+    update(&id, |job| job.epoch = 2);
+    assert_eq!(
+        draw("turn-2").await,
+        Err("turn_keyforms_superseded".to_owned())
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), 3);
+    update(&id, |job| job.stage = Stage::Done);
     schema.drop().await;
 }

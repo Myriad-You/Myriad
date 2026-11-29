@@ -678,6 +678,129 @@ async fn a_result_kept_nowhere_is_served_while_its_process_holds_it_and_not_adve
     schema.drop().await;
 }
 
+/// A tenant's plain job of a picture of its own whose split is cached, its
+/// run held as it starts: the app, the tenant's key, its id and the job's.
+async fn held_tenant_job(
+    db: &DatabaseConnection,
+    config: &crate::config::DynamicConfig,
+) -> (Router, String, String, String, Vec<u8>) {
+    let app = app_with(db, config.clone());
+    let (tenant_id, key) = tenant(db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    front_cached(config, &tenant_storage(&tenant_id), &whole, &split).await;
+    let held = live::tests::hold_next_run_of(&format!("supplied:{picture}"));
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), held.notified())
+        .await
+        .expect("its run started");
+    (app, key, tenant_id, id, split)
+}
+
+#[tokio::test]
+async fn a_tenants_job_whose_process_went_away_mid_step_is_run_again_and_finishes() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_resumed").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, split) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_gone(&db, &id).await;
+    // Another process's sweep puts it back; this one takes it up and runs it.
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.attempts, 2, "run again as its next attempt");
+    assert_eq!(counted(&db).await, 1, "the same job, counted once");
+    assert_eq!(ended["refunded"], json!(false));
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    // The step its first run was at ended with that run.
+    let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert_eq!(steps[0].state, rig_jobs::State::Failed, "{steps:?}");
+    // What the run it replaced still writes lands nowhere.
+    let gone = rig_jobs::Run {
+        runner: "proc-gone".into(),
+        epoch: 1,
+    };
+    let late = rig_jobs::finish(&db, &id, &gone, rig_jobs::Ending::Cancelled, &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(late, rig_jobs::Ended::Superseded);
+    let ended_step = rig_jobs::StepRow {
+        state: rig_jobs::State::Running,
+        ended_at: None,
+        ..steps[0].clone()
+    };
+    rig_jobs::save_steps(&db, &id, &gone, std::slice::from_ref(&ended_step))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig_jobs::steps(&db, &id).await.unwrap()[0].state,
+        rig_jobs::State::Failed
+    );
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_eq!(job.body["job"]["status"], json!("succeeded"));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_whose_deadline_passed_while_it_was_down_fails_and_is_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_deadline_down").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, _) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_gone(&db, &id).await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        super::super::resume(&db, &config).await,
+        0,
+        "nothing to run again"
+    );
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (
+            &ended["status"],
+            &ended["error"]["code"],
+            &ended["refunded"]
+        ),
+        (
+            &json!("failed"),
+            &json!("rig_api_job_interrupted"),
+            &json!(true)
+        ),
+        "{ended}"
+    );
+    assert_eq!(counted(&db).await, 0, "given back");
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
 #[tokio::test]
 async fn a_square_results_canvas_places_the_picture_padded_to_a_square() {
     let _slot = JOB_TESTS.lock().await;
@@ -1795,8 +1918,9 @@ async fn all_sent(
 }
 
 /// The job's process goes away while its drawings wait (its entry here
-/// dropped, its runner another's), and another process's sweep fails it as
-/// interrupted once its lease lapsed. What lets its work here go: called
+/// dropped, its runner another's), past the job's deadline, so that another
+/// process's sweep fails it as interrupted once its lease lapsed rather than
+/// putting it back to be run again. What lets its work here go: called
 /// once what a gone process leaves is checked, so that nothing of it runs on
 /// (nor asks the Space) after its drawings answer. A work let go writes its
 /// end (as a process that ran on would, its count taken again); the
@@ -1805,8 +1929,8 @@ async fn interrupted_elsewhere(db: &DatabaseConnection, id: &str) -> impl FnOnce
     let cancel = live::with_job(id, |job| job.cancel.clone()).expect("running here");
     live::JOBS.lock().unwrap().remove(id);
     db.execute_unprepared(&format!(
-        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour' \
-         WHERE id = '{id}'"
+        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour', \
+         deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{id}'"
     ))
     .await
     .unwrap();

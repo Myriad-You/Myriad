@@ -36,6 +36,8 @@ fn job(id: &str, subject: &str, key: Option<&str>) -> NewJob {
         ledger_task_id: ledger_task_id(id),
         runner: "proc-a".into(),
         requires: None,
+        run_spec: None,
+        deadline: std::time::Duration::from_secs(3 * 60 * 60),
     }
 }
 
@@ -49,7 +51,37 @@ async fn lapse(db: &DatabaseConnection, id: &str) {
 }
 
 async fn ended(db: &DatabaseConnection, id: &str, ending: Ending) -> Ended {
-    finish(db, id, ending, &json!({})).await.unwrap()
+    finish(db, id, &run_now(db, id).await, ending, &json!({}))
+        .await
+        .unwrap()
+}
+
+/// The run its record says the job is at: its runner, or this process for
+/// one no run holds, at its attempt; `proc_a`'s for a job that is gone.
+async fn run_now(db: &DatabaseConnection, id: &str) -> Run {
+    let Some(row) = get(db, id).await.unwrap() else {
+        return proc_a();
+    };
+    Run {
+        runner: row.runner.unwrap_or_else(|| this_process().to_owned()),
+        epoch: row.attempts,
+    }
+}
+
+/// The id of a paid call recorded as sent.
+fn sent_id(recorded: CallRecorded) -> String {
+    match recorded {
+        CallRecorded::Sent(id) => id,
+        other => panic!("not recorded as sent: {other:?}"),
+    }
+}
+
+/// The run of the jobs `job` makes: by `proc-a`, its first attempt.
+fn proc_a() -> Run {
+    Run {
+        runner: "proc-a".into(),
+        epoch: 1,
+    }
 }
 
 fn failure() -> Ending {
@@ -273,11 +305,11 @@ async fn a_running_job_whose_lease_lapsed_is_failed_as_interrupted() {
         wall_seconds: None,
         gpu_seconds: None,
     };
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
     // Renewed: still running.
-    let beat = heartbeat(db, "a", "proc-a", Some(&json!({ "stage": "decomposing" })))
+    let beat = heartbeat(db, "a", &proc_a(), Some(&json!({ "stage": "decomposing" })))
         .await
         .unwrap();
     assert_eq!(
@@ -292,7 +324,17 @@ async fn a_running_job_whose_lease_lapsed_is_failed_as_interrupted() {
     );
     // Another process does not renew it.
     assert_eq!(
-        heartbeat(db, "a", "proc-b", None).await.unwrap(),
+        heartbeat(
+            db,
+            "a",
+            &Run {
+                runner: "proc-b".into(),
+                epoch: 1
+            },
+            None
+        )
+        .await
+        .unwrap(),
         Beat::Lost
     );
     // Its process went away: the lease lapses, and the sweep finds it interrupted.
@@ -309,7 +351,7 @@ async fn a_running_job_whose_lease_lapsed_is_failed_as_interrupted() {
         Claimed::New("b".into())
     );
     assert_eq!(
-        heartbeat(db, "a", "proc-a", None).await.unwrap(),
+        heartbeat(db, "a", &proc_a(), None).await.unwrap(),
         Beat::Lost
     );
     // Failing or cancelling it after does not change how it ended.
@@ -415,7 +457,7 @@ async fn a_lost_lease_is_taken_back_only_when_nothing_took_the_jobs_place() {
     // Nothing took its place: taken back, running, this process's.
     claim(db, job("a", "m1", None), 1).await.unwrap();
     interrupt_elsewhere("a").await;
-    assert!(retake(db, "a", 1).await.unwrap());
+    assert!(retake(db, "a", &Run::here(1), 1).await.unwrap());
     let row = get(db, "a").await.unwrap().unwrap();
     assert_eq!(row.state(), State::Running);
     assert_eq!(row.runner.as_deref(), Some(this_process()));
@@ -423,15 +465,15 @@ async fn a_lost_lease_is_taken_back_only_when_nothing_took_the_jobs_place() {
     // A page started it again meanwhile: the place is taken, it stays ended.
     interrupt_elsewhere("a").await;
     claim(db, job("b", "m1", None), 1).await.unwrap();
-    assert!(!retake(db, "a", 1).await.unwrap());
+    assert!(!retake(db, "a", &Run::here(1), 1).await.unwrap());
     assert!(get(db, "a").await.unwrap().unwrap().interrupted());
     // Another master holds the one place: the limit holds, it stays ended.
     ended(db, "b", Ending::Cancelled).await;
     claim(db, job("c", "m2", None), 1).await.unwrap();
-    assert!(!retake(db, "a", 1).await.unwrap());
+    assert!(!retake(db, "a", &Run::here(1), 1).await.unwrap());
     assert!(get(db, "a").await.unwrap().unwrap().interrupted());
     // A job that ended otherwise is never taken back.
-    assert!(!retake(db, "b", 2).await.unwrap());
+    assert!(!retake(db, "b", &Run::here(1), 2).await.unwrap());
     schema.drop().await;
 }
 
@@ -448,7 +490,7 @@ async fn a_job_whose_account_is_deleted_is_gone_to_its_runner() {
     assert!(get(db, "a").await.unwrap().is_none());
     assert_eq!(by_key(db, &user_caller(7), "k1").await.unwrap(), None);
     assert_eq!(
-        heartbeat(db, "a", "proc-a", None).await.unwrap(),
+        heartbeat(db, "a", &proc_a(), None).await.unwrap(),
         Beat::Gone
     );
     assert_eq!(ended(db, "a", succeeded()).await, Ended::Already);
@@ -470,7 +512,7 @@ async fn cancel_is_seen_at_the_next_renewal_and_ends_the_job_cancelled() {
             .is_none()
     );
     assert_eq!(
-        heartbeat(db, "a", "proc-a", None).await.unwrap(),
+        heartbeat(db, "a", &proc_a(), None).await.unwrap(),
         Beat::Renewed {
             cancel_requested: false
         }
@@ -482,7 +524,7 @@ async fn cancel_is_seen_at_the_next_renewal_and_ends_the_job_cancelled() {
     assert!(asked.cancel_requested_at.is_some());
     assert_eq!(asked.state(), State::Running, "the runner ends it");
     assert_eq!(
-        heartbeat(db, "a", "proc-a", None).await.unwrap(),
+        heartbeat(db, "a", &proc_a(), None).await.unwrap(),
         Beat::Renewed {
             cancel_requested: true
         }
@@ -530,14 +572,14 @@ async fn steps_are_written_as_they_change_and_end_with_the_job() {
         name: "head-judging".into(),
         ..fit.clone()
     };
-    save_steps(db, "a", "proc-a", &[fit.clone(), judging])
+    save_steps(db, "a", &proc_a(), &[fit.clone(), judging])
         .await
         .unwrap();
     fit.state = State::Succeeded;
     fit.attempts = 3;
     fit.ended_at = Some(crate::clock::now());
     fit.wall_seconds = Some(12.5);
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&fit))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&fit))
         .await
         .unwrap();
     ended(db, "a", Ending::Cancelled).await;
@@ -581,13 +623,13 @@ async fn a_reading_from_before_a_jobs_end_never_sets_its_steps_running_again() {
     let db = &schema.db;
     claim(db, job("a", "m1", None), 1).await.unwrap();
     let step = running_step("decomposition");
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
     // Its end ends the step still running; the keeper's tick after it
     // writes the reading it had.
     assert_eq!(ended(db, "a", succeeded()).await, Ended::Written);
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
     let written = steps(db, "a").await.unwrap();
@@ -599,7 +641,7 @@ async fn a_reading_from_before_a_jobs_end_never_sets_its_steps_running_again() {
         ended_at: Some(crate::clock::now()),
         ..step
     };
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&done))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&done))
         .await
         .unwrap();
     assert_eq!(steps(db, "a").await.unwrap()[0].state, State::Succeeded);
@@ -614,21 +656,21 @@ async fn a_reading_from_before_a_sweep_never_sets_its_steps_running_but_a_retake
     let db = &schema.db;
     claim(db, job("a", "m1", None), 1).await.unwrap();
     let step = running_step("decomposition");
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
     // Another process's sweep takes it for interrupted and fails its steps;
     // its own process, still at it, writes back what it holds.
     lapse(db, "a").await;
     assert_eq!(fail_interrupted(db).await.unwrap(), 1);
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&step))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
     assert_eq!(steps(db, "a").await.unwrap()[0].state, State::Failed);
     // Taken back, the job's runner is the one retaking it: its steps are
     // written again as they stand.
-    assert!(retake(db, "a", 1).await.unwrap());
-    save_steps(db, "a", this_process(), std::slice::from_ref(&step))
+    assert!(retake(db, "a", &Run::here(1), 1).await.unwrap());
+    save_steps(db, "a", &Run::here(1), std::slice::from_ref(&step))
         .await
         .unwrap();
     assert_eq!(steps(db, "a").await.unwrap()[0].state, State::Running);
@@ -637,7 +679,7 @@ async fn a_reading_from_before_a_sweep_never_sets_its_steps_running_but_a_retake
         attempts: 7,
         ..step
     };
-    save_steps(db, "a", "proc-a", std::slice::from_ref(&stale))
+    save_steps(db, "a", &proc_a(), std::slice::from_ref(&stale))
         .await
         .unwrap();
     assert_eq!(steps(db, "a").await.unwrap()[0].attempts, 1);
@@ -942,19 +984,19 @@ async fn a_tenants_job_is_taken_back_only_while_its_tenant_has_room() {
     db.execute_unprepared(interrupted).await.unwrap();
     claim(db, mine("t2"), 1).await.unwrap();
     assert!(
-        !retake(db, "t1", 1).await.unwrap(),
+        !retake(db, "t1", &Run::here(1), 1).await.unwrap(),
         "its tenant has no room"
     );
     // With the other job ended, it is taken back.
     ended(db, "t2", Ending::Cancelled).await;
-    assert!(retake(db, "t1", 1).await.unwrap());
+    assert!(retake(db, "t1", &Run::here(1), 1).await.unwrap());
     // Not while its tenant is disabled.
     db.execute_unprepared(interrupted).await.unwrap();
     db.execute_unprepared("UPDATE rig_api_tenants SET disabled_at = NOW()")
         .await
         .unwrap();
     assert!(
-        !retake(db, "t1", 1).await.unwrap(),
+        !retake(db, "t1", &Run::here(1), 1).await.unwrap(),
         "its tenant is disabled"
     );
     schema.drop().await;
@@ -1181,7 +1223,7 @@ async fn a_tenants_interrupted_job_is_given_back_and_counted_again_when_it_runs_
     ))
     .await
     .unwrap();
-    assert!(retake(db, "a2", 1).await.unwrap());
+    assert!(retake(db, "a2", &Run::here(1), 1).await.unwrap());
     assert_eq!(count_of(db, "ten_a", "a2").await, (2, false));
     ended(db, "a2", outage()).await;
     assert_eq!(count_of(db, "ten_a", "a2").await, (1, true));
@@ -1466,7 +1508,10 @@ async fn a_tenant_removed_while_its_job_ends_in_a_refundable_failure_never_deadl
         let ending = {
             let db = db.clone();
             let id = id.clone();
-            async move { finish(&db, &id, outage(), &json!({})).await }
+            async move {
+                let run = run_now(&db, &id).await;
+                finish(&db, &id, &run, outage(), &json!({})).await
+            }
         };
         let removing = {
             let db = db.clone();
@@ -1580,9 +1625,19 @@ async fn calls_still_out_are_unsettled_at_exit_and_at_the_sweep_whatever_became_
     // A tenant's job, its tenant gone since (its row deleted).
     tenants(db, &["ten_gone"], 5, 5).await;
     claim(db, owned("t1", tenant("ten_gone")), 1).await.unwrap();
-    let out = call_sent(db, "t1", "bust", "redraw-0", "openai/m", (10, 100))
+    let out = sent_id(
+        call_sent(
+            db,
+            "t1",
+            &proc_a(),
+            "bust",
+            "redraw-0",
+            "openai/m",
+            (10, 100),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+    );
     db.execute_unprepared("DELETE FROM rig_api_tenants WHERE id = 'ten_gone'")
         .await
         .unwrap();
@@ -1597,9 +1652,11 @@ async fn calls_still_out_are_unsettled_at_exit_and_at_the_sweep_whatever_became_
     );
     // Sent by a process gone without saying, longer ago than an answer can come.
     claim(db, job("s1", "m1", None), 1).await.unwrap();
-    let lost = call_sent(db, "s1", "bust", "turn-0", "openai/m", (10, 100))
-        .await
-        .unwrap();
+    let lost = sent_id(
+        call_sent(db, "s1", &proc_a(), "bust", "turn-0", "openai/m", (10, 100))
+            .await
+            .unwrap(),
+    );
     db.execute_unprepared(&format!(
         "UPDATE rig_job_calls SET runner = 'proc-gone', sent_at = NOW() - INTERVAL '2 hours' \
          WHERE id = '{lost}'"
@@ -1607,9 +1664,11 @@ async fn calls_still_out_are_unsettled_at_exit_and_at_the_sweep_whatever_became_
     .await
     .unwrap();
     // Answered, but its settling was never written: the ledger says how it went.
-    let answered = call_sent(db, "s1", "bust", "turn-1", "openai/m", (10, 100))
-        .await
-        .unwrap();
+    let answered = sent_id(
+        call_sent(db, "s1", &proc_a(), "bust", "turn-1", "openai/m", (10, 100))
+            .await
+            .unwrap(),
+    );
     db.execute_unprepared(&format!(
         "INSERT INTO ai_cost_ledger (subject_id, owner_id, task_id, source, operation, provider, \
          model, status, call_id) VALUES (7, 7, 'rig-job:s1', 'merope', 'turn-reference', 'openai', \
@@ -1618,9 +1677,11 @@ async fn calls_still_out_are_unsettled_at_exit_and_at_the_sweep_whatever_became_
     .await
     .unwrap();
     // Just sent, and its sender here: left as it is.
-    let fresh = call_sent(db, "s1", "bust", "turn-2", "openai/m", (10, 100))
-        .await
-        .unwrap();
+    let fresh = sent_id(
+        call_sent(db, "s1", &proc_a(), "bust", "turn-2", "openai/m", (10, 100))
+            .await
+            .unwrap(),
+    );
     reconcile_calls(db).await.unwrap();
     assert_eq!(state_of_call(db, &lost).await, "unsettled");
     assert_eq!(

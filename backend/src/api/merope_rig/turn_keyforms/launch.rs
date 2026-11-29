@@ -32,6 +32,7 @@ pub(super) async fn start_supplied(
         input,
         holds: Holds::AsMade,
         requires,
+        run_spec: None,
     };
     start_claimed(db, claim, providers, Lineage::default()).await
 }
@@ -79,20 +80,7 @@ pub(super) async fn start_claimed(
         )));
     };
     let (stage, total) = make.first_stage();
-    let targets = live::Targets {
-        space: Some(providers.space_name.clone()),
-        image: Some(format!(
-            "{}/{}",
-            providers.generation.provider, providers.generation.model
-        )),
-    };
-    let (id, new) = claim_as(&db, claim, make.phase(), stage, total, targets)
-        .await
-        .map_err(StartError::Claim)?;
-    if !new {
-        return Ok((id, false));
-    }
-    tracing::info!(job = %id, outfit = ?lineage.outfit_id, "turn keyforms started");
+    let targets = targets_of(&providers);
     let meta = ArchiveMeta {
         id: archive::new_id(),
         created_at: crate::clock::now(),
@@ -113,12 +101,191 @@ pub(super) async fn start_claimed(
         picture_size: None,
         canvas: None,
     };
+    let spec = RunSpec {
+        holds: claim.holds,
+        archive: meta.clone(),
+        provider: providers.generation.provider.clone(),
+        model: providers.generation.model.clone(),
+        space: providers.space_name.clone(),
+    };
+    let claim = Claim {
+        run_spec: Some(
+            serde_json::to_value(&spec).map_err(|error| StartError::Api(internal_error(error)))?,
+        ),
+        ..claim
+    };
+    let (id, new) = claim_as(&db, claim, make.phase(), stage, total, targets)
+        .await
+        .map_err(StartError::Claim)?;
+    if !new {
+        return Ok((id, false));
+    }
+    tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
     let task_id = id.clone();
     tokio::spawn(async move {
         let work = run_recorded(db.clone(), task_id.clone(), providers);
         live::run_job(db.clone(), task_id.clone(), work, meta).await;
     });
     Ok((id, true))
+}
+
+/// Where a job's steps run, as its providers have them.
+fn targets_of(providers: &Providers) -> live::Targets {
+    live::Targets {
+        space: Some(providers.space_name.clone()),
+        image: Some(format!(
+            "{}/{}",
+            providers.generation.provider, providers.generation.model
+        )),
+    }
+}
+
+/// What a run of a job of a picture needs besides its input
+/// (`rig_jobs::NewJob::run_spec`), kept at its start: what its result must
+/// hold, the archive it is to be kept as, and the providers it was started
+/// with (named only: their credentials are the site's settings, read again
+/// by the run that resumes it).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RunSpec {
+    holds: Holds,
+    archive: ArchiveMeta,
+    provider: String,
+    model: String,
+    space: String,
+}
+
+/// The jobs put back to be run again (their process went away while they
+/// ran: `rig_jobs::interrupt`) taken up by this process one by one and run
+/// from their records, with the site's providers as `config` has them, each
+/// within what is left of its deadline. The jobs whose lease lapsed are put
+/// back first (`rig_jobs::fail_interrupted`). How many were taken up.
+pub(crate) async fn resume(
+    db: &DatabaseConnection,
+    config: &crate::config::DynamicConfig,
+) -> usize {
+    if let Err(error) = rig_jobs::fail_interrupted(db).await {
+        tracing::warn!(%error, "rig jobs whose process went away could not be swept");
+    }
+    let mut taken = 0;
+    loop {
+        let row = match rig_jobs::pick_up(db, live::at_once()).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return taken,
+            Err(error) => {
+                tracing::warn!(%error, "a rig job put back could not be taken up");
+                return taken;
+            }
+        };
+        taken += 1;
+        resume_one(db, config, row).await;
+    }
+}
+
+/// One job taken up again (`rig_jobs::pick_up`) set running from its record:
+/// tracked as this process's at the attempt it took, and run as at its
+/// start. One its record cannot run, or whose providers the site no longer
+/// has as they were, ends failed for the platform's reasons.
+async fn resume_one(
+    db: &DatabaseConnection,
+    config: &crate::config::DynamicConfig,
+    row: rig_jobs::JobRow,
+) {
+    let id = row.id.clone();
+    let spec = row
+        .run_spec
+        .clone()
+        .and_then(|spec| serde_json::from_value::<RunSpec>(spec).ok());
+    let input = row
+        .pipeline_input
+        .clone()
+        .and_then(|input| serde_json::from_value::<JobInput>(input).ok());
+    let (Some(owner), Some(spec), Some(JobInput::Picture { make, .. })) =
+        (row.owner(), spec, input)
+    else {
+        tracing::error!(job = %id, "a rig job put back has no record to run it from");
+        return;
+    };
+    let (stage, total) = make.first_stage();
+    let providers = resumed_providers(config, &owner, &spec).await;
+    let targets = match &providers {
+        Ok(providers) => targets_of(providers),
+        Err(_) => live::Targets::default(),
+    };
+    let mut job = Job::new(
+        id.clone(),
+        make.phase(),
+        stage,
+        total,
+        targets,
+        owner,
+        spec.holds,
+    );
+    job.epoch = row.attempts;
+    // Its steps follow those of the runs before it in its record.
+    job.first_step = rig_jobs::steps(db, &id)
+        .await
+        .map(|steps| steps.len())
+        .unwrap_or(0);
+    live::track(job);
+    let deadline = row
+        .deadline_at
+        .and_then(|at| (at - crate::clock::now()).to_std().ok())
+        .unwrap_or_default();
+    tracing::info!(job = %id, attempt = row.attempts, ?deadline, "turn keyforms taken up again");
+    let db = db.clone();
+    let meta = spec.archive;
+    tokio::spawn(async move {
+        match providers {
+            Ok(providers) => {
+                let work = run_recorded(db.clone(), id.clone(), providers);
+                live::run_job_within(db, id, work, meta, deadline).await;
+            }
+            Err(error) => {
+                let work = async move { Err::<Made, _>(error) };
+                live::run_job_within(db, id, work, meta, deadline).await;
+            }
+        }
+    });
+}
+
+/// The providers a job taken up again runs with: the site's, as `config`
+/// has them for the job's owner, when they are still the ones it started
+/// with; else the platform's own failure.
+async fn resumed_providers(
+    config: &crate::config::DynamicConfig,
+    owner: &rig_jobs::Owner,
+    spec: &RunSpec,
+) -> ApiResult<Providers> {
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "The site's providers are not the ones the job started with",
+                "code": "service_unavailable"
+            })),
+        )
+    };
+    let generation = image_generation::config_from_dynamic(config).map_err(|_| unavailable())?;
+    let (client, space_name) = served::space_client_of(config, &owner.storage())
+        .await
+        .map_err(|_| unavailable())?;
+    if (
+        generation.provider.as_str(),
+        generation.model.as_str(),
+        space_name.as_str(),
+    ) != (
+        spec.provider.as_str(),
+        spec.model.as_str(),
+        spec.space.as_str(),
+    ) {
+        return Err(unavailable());
+    }
+    Ok(Providers {
+        generation,
+        client,
+        space_name,
+    })
 }
 
 /// A claimed job of a picture run from its record alone: whose it is (the
@@ -131,6 +298,10 @@ pub(super) async fn run_recorded(
     providers: Providers,
 ) -> ApiResult<Made> {
     let (owner, input) = recorded(&db, &id).await?;
+    #[cfg(test)]
+    if let JobInput::Picture { picture, .. } = &input {
+        super::live::tests::held_at_start(&picture.name()).await;
+    }
     let JobInput::Picture { picture, make } = input else {
         return Err(internal_error("a kept job is not run from a picture"));
     };

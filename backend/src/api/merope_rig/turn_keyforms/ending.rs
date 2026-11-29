@@ -5,7 +5,8 @@
 use super::*;
 
 /// What a finished job's result must still be true of to be kept and handed out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) enum Holds {
     /// The site persona's master in the job's slot is still the one the job
     /// was made from (`ArchiveMeta`'s), as the import requires: the site's
@@ -184,10 +185,18 @@ pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::End
         if let Err(error) = live::write_steps(db, id).await {
             tracing::warn!(%error, job = %id, "turn keyforms steps could not be written at its end");
         }
-        match rig_jobs::finish(db, id, ending.clone(), &progress).await {
+        let Some(run) = run_ending(db, id).await else {
+            tracing::error!(job = %id, "turn keyforms end of a job this process does not run");
+            return;
+        };
+        match rig_jobs::finish(db, id, &run, ending.clone(), &progress).await {
             Ok(rig_jobs::Ended::Written) => return,
             Ok(rig_jobs::Ended::Reconciled) => {
                 tracing::warn!(job = %id, "turn keyforms job ended after it was taken for interrupted; its success is recorded");
+                return;
+            }
+            Ok(rig_jobs::Ended::Superseded) => {
+                tracing::warn!(job = %id, "turn keyforms end of a run its job was taken from; not written");
                 return;
             }
             Ok(rig_jobs::Ended::Already) => {
@@ -222,6 +231,18 @@ pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::End
             }
         }
     }
+}
+
+/// The run whose end is being written: this process's entry's, or, for a
+/// job it has no entry for, what its record says this process runs. None
+/// for a job this process does not run, or whose record cannot be read.
+async fn run_ending(db: &DatabaseConnection, id: &str) -> Option<rig_jobs::Run> {
+    if let Some(run) = live::with_job(id, Job::run) {
+        return Some(run);
+    }
+    let row = rig_jobs::get(db, id).await.ok().flatten()?;
+    (row.runner.as_deref() == Some(rig_jobs::this_process()))
+        .then(|| rig_jobs::Run::here(row.attempts))
 }
 
 /// How often an end refused the same way for good is tried before it is

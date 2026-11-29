@@ -42,6 +42,26 @@ mod style_source;
 mod style_source_tests;
 mod turn_keyforms;
 pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
+
+/// How often this process looks for rig jobs put back to be run again.
+const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Rig jobs whose process went away, run again here from their records
+/// (`turn_keyforms::launch::resume`), every `RESUME_EVERY`, with the site's
+/// settings as they are then. Stopped with the process's job runner.
+pub(crate) fn start_rig_job_resumer() -> crate::services::jobs::JobHandle {
+    crate::services::jobs::jobs().periodic(
+        "rig job resume",
+        crate::services::jobs::Every::new(RESUME_EVERY),
+        || async {
+            let Ok(db) = crate::services::process_db::database() else {
+                return;
+            };
+            let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
+            turn_keyforms::resume(&db, &config).await;
+        },
+    )
+}
 /// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
 pub(crate) use turn_keyforms::tenant as rig_api_jobs;
 #[cfg(test)]

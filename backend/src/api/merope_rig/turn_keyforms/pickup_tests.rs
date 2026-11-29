@@ -564,3 +564,118 @@ async fn a_sites_finished_split_is_served_from_its_record_after_a_restart() {
     settings.put_back().await;
     schema.drop().await;
 }
+
+#[tokio::test]
+async fn a_sites_job_whose_process_went_away_mid_step_is_run_again_and_finishes() {
+    use axum::{
+        Extension, Json,
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+    };
+    use sea_orm::ConnectionTrait;
+
+    let _slot = JOB_TESTS.lock().await;
+    let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "rig_pickup_resumed").await;
+    let db = schema.db.clone();
+    let mut master = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 80, |x, y| {
+        image::Rgba([x as u8, y as u8, rand::random(), 255])
+    }))
+    .write_to(
+        &mut std::io::Cursor::new(&mut master),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let super::super::PictureRef::SiteMedia { url: master_url } =
+        super::super::input::tests::in_site_media(&master)
+    else {
+        unreachable!("a picture of the site's media");
+    };
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_admin, is_owner) VALUES (7, 'owner', true, true); \
+         INSERT INTO agent_persona (id, name, updated_at, portrait_asset_id) \
+         VALUES ('site', 'Merope', NOW(), '{master_url}')"
+    ))
+    .await
+    .unwrap();
+    let config = site_config();
+    let settings = SiteSettings::set(config.clone()).await;
+    let cache = super::super::TurnCache::for_master(
+        &crate::services::rig_jobs::Storage::site(),
+        &master,
+        &crate::services::image_generation::config_from_dynamic(&config).unwrap(),
+        crate::services::see_through::configured_space(&config).name(),
+        crate::services::see_through::DecomposeOptions::default(),
+    );
+    let split = format!("8BPS resumed {}", uuid::Uuid::new_v4()).into_bytes();
+    cache.write("decomposition-0.psd", &split).await;
+    cache.write("decomposition-0.checked", b"checked").await;
+
+    let held = live::tests::hold_next_run_of(&master_url);
+    let payload: TurnKeyformsRequest =
+        serde_json::from_value(json!({ "sourceMasterAssetId": master_url, "plain": true }))
+            .unwrap();
+    let Json(started) = super::super::start_turn_keyforms(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Query(Beside::default()),
+        HeaderMap::new(),
+        Json(payload),
+    )
+    .await
+    .unwrap();
+    let id = started["jobId"].as_str().unwrap().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
+        .await
+        .expect("its run started");
+    live::tests::its_process_gone(&db, &id).await;
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let mut ended = Value::Null;
+    for _ in 0..200 {
+        let Json(status) = super::super::get_turn_keyforms(
+            State(db.clone()),
+            Extension(owner_claims()),
+            Path(id.clone()),
+        )
+        .await
+        .unwrap();
+        if status["stage"] == json!("done") || status["stage"] == json!("failed") {
+            ended = status;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(ended["stage"], json!("done"), "{ended}");
+    let psd = super::super::get_turn_keyforms_psd(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Path(id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(psd.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(psd.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), split.as_slice());
+    assert_eq!(
+        crate::services::rig_jobs::get(&db, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempts,
+        2
+    );
+
+    let (kept, _) =
+        super::super::results::paths(&crate::services::rig_jobs::Storage::site(), &id).unwrap();
+    let _ = std::fs::remove_dir_all(kept.parent().unwrap());
+    cache.remove();
+    super::super::input::tests::out_of_site_media(&master_url);
+    settings.put_back().await;
+    schema.drop().await;
+}
