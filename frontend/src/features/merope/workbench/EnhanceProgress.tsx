@@ -20,12 +20,15 @@ export function EnhanceProgress({
   status,
   onCancel,
   cancelling = false,
+  startedElsewhere = false,
 }: {
   plan: EnhancePlan
   status: TurnKeyformsStatus
   onCancel?: () => void
   /** A cancel is asked and the job is stopping. */
   cancelling?: boolean
+  /** The job is the portrait's started elsewhere, followed here: its cancel says so. */
+  startedElsewhere?: boolean
 }) {
   const { t, format } = useI18n()
   const labels = t.merope
@@ -96,7 +99,7 @@ export function EnhanceProgress({
             size="sm"
             variant="danger"
             disabled={cancelling}
-            confirm={labels.rigJobCancelConfirm}
+            confirm={startedElsewhere ? labels.rigJobCancelFollowedConfirm : labels.rigJobCancelConfirm}
             onClick={onCancel}
           >
             {labels.rigJobCancel}

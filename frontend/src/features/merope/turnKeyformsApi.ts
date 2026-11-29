@@ -66,6 +66,12 @@ export interface TurnKeyformsStatus {
    * runs). Absent from a server that does not report it.
    */
   cancelRequested?: boolean
+  /**
+   * Set by this client, not the server: the job is the portrait's job running
+   * with other choices, followed in place of the start this page asked for
+   * (TURN_KEYFORMS_OTHER_RUNNING). What it makes is what `asked` says.
+   */
+  followedInstead?: boolean
 }
 
 /** A finished turn-keys job kept on the server: its drawings, decompositions and keys. */
@@ -154,6 +160,23 @@ function runningInstead(reason: ApiError): string | null {
   return typeof jobId === 'string' && jobId !== '' ? jobId : null
 }
 
+/**
+ * Whether a job the server has for the portrait was asked as this start
+ * asks (`mine`): the same kept job, or the same split and parts; and the same
+ * drawings beside it where both said. A job that does not say is taken as
+ * asked the same way (a server before it reported).
+ */
+export function askedAlike(asked: TurnKeyformsAsked | undefined, mine: TurnKeyformsAsked): boolean {
+  if (!asked) return true
+  if (asked.fromArchive || mine.fromArchive) {
+    if (asked.fromArchive?.id !== mine.fromArchive?.id || asked.fromArchive?.refit !== mine.fromArchive?.refit) return false
+  } else if (asked.plain !== mine.plain || asked.head !== mine.head || asked.body !== mine.body) {
+    return false
+  }
+  const differs = (a: boolean | null, b: boolean | null) => a !== null && b !== null && a !== b
+  return !differs(asked.expressions, mine.expressions) && !differs(asked.arms, mine.arms)
+}
+
 /** Whether `reason` is a job the server no longer has (TURN_KEYFORMS_LOST). */
 export function isTurnKeyformsLost(reason: unknown): boolean {
   return reason instanceof MeropeApiError && reason.code === TURN_KEYFORMS_LOST
@@ -227,8 +250,9 @@ interface TurnKeyformsChoices {
  * The start goes under an `Idempotency-Key` (turnKeyformsStartKey): sent
  * again with no answer, or pressed again before one came, it gives the same
  * job. A job of the same portrait already running with other choices is
- * followed in its place (TURN_KEYFORMS_OTHER_RUNNING): its progress shows and
- * a cancel goes to it. A job the server no longer has (interrupted by a
+ * followed in its place (TURN_KEYFORMS_OTHER_RUNNING): its progress shows, a
+ * cancel goes to it, and each of its statuses carries `followedInstead`, so
+ * that the page takes what it was asked rather than its own boxes. A job the server no longer has (interrupted by a
  * restart, its result gone) throws TURN_KEYFORMS_LOST and nothing else is
  * started; one cancelled throws TURN_KEYFORMS_CANCELLED.
  */
@@ -242,6 +266,10 @@ export async function decomposeWithTurnKeyforms(
     signal?: AbortSignal
   } = {},
 ): Promise<File> {
+  // The job followed is another than the one asked for: every status of it says so.
+  let followed = false
+  const tell = (status: TurnKeyformsStatus) =>
+    options.onStatus?.(followed ? { ...status, followedInstead: true } : status)
   const begin = async () => {
     const start = options.fromArchive
       ? `${ARCHIVES}/${encodeURIComponent(options.fromArchive.id)}/${options.fromArchive.refit ? 'refit' : 'load'}`
@@ -262,11 +290,25 @@ export async function decomposeWithTurnKeyforms(
     const subject = startSubject(input.sourceMasterAssetId, options.outfitId)
     const key = startKeyFor(request, subject)
     const firstSent = Date.now()
-    /** The job the server has for the portrait, when it may be the one an unanswered try made. */
+    // What this start asks, as the server keeps it on a job (`asked`).
+    const plain = !options.outfitId && Boolean(options.plain)
+    const mine: TurnKeyformsAsked = {
+      head: (options.outfitId ? options.parts?.head ?? true : true) && !plain,
+      body: Boolean(options.outfitId) && (options.parts?.body ?? true),
+      plain,
+      fromArchive: options.fromArchive ?? null,
+      expressions: options.beside?.expressions ?? null,
+      arms: options.beside?.arms ?? null,
+    }
+    /**
+     * The job the server has for the portrait, when it may be the one an
+     * unanswered try made. One still running may be this start's, or one asked
+     * another way (a start now would be told so, TURN_KEYFORMS_OTHER_RUNNING):
+     * that one is followed as such. One ended only if begun since the first try.
+     */
     const madeMeanwhile = async () => {
       const found = await runningTurnKeyformsFor(input.sourceMasterAssetId, options.outfitId).catch(() => null)
       if (!found) return null
-      // One still running is the job a start now would join anyway; one ended only if begun since the first try.
       if (found.stage !== 'done' && found.stage !== 'failed') return found
       const since = (Date.now() - firstSent) / 1000
       return found.seconds <= since + TURN_KEYFORMS_FOUND_SLACK_S ? found : null
@@ -283,6 +325,7 @@ export async function decomposeWithTurnKeyforms(
         const running = runningInstead(reason)
         if (running) {
           startAnswered(request, key)
+          followed = true
           return jobPath(running)
         }
         // Refused (the same key given for other choices, too many jobs, the Space not reached): no job under this key.
@@ -296,7 +339,9 @@ export async function decomposeWithTurnKeyforms(
         if (found) {
           startAnswered(request, key)
           startsPickedUp(subject)
-          options.onStatus?.(found)
+          // A job asked another way is followed in this start's place, as one the server names.
+          followed = !askedAlike(found.asked, mine)
+          tell(found)
           return jobPath(found.jobId)
         }
         // Given up: the key stays, so the next press of the same choices asks for the same job.
@@ -325,7 +370,7 @@ export async function decomposeWithTurnKeyforms(
         }
         throw reason
       }
-      options.onStatus?.(status)
+      tell(status)
       if (status.stage === 'done') break
       if (status.stage === 'failed') {
         throw seeThroughError(500, status.error ?? {}, currentCopy().merope.motionSeeThroughUpstream)

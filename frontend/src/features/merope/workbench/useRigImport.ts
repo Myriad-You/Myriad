@@ -11,8 +11,9 @@ import { showStickyToast } from '../../../utils/toastManager'
 import { userFacingError } from '../../../utils/userFacingError'
 import { rigPreviewRetryOf } from '../assets/compiler'
 import { cancelTurnKeyforms, isTurnKeyformsCancelled, isTurnKeyformsLost } from '../turnKeyformsApi'
-import { optionalDrawing } from './optionalDrawing'
-import { besideOfPickedUp, boxesOfPickedUp } from './pickedUpSplit'
+import { useFollowedSplit } from './followedSplit'
+import { ownDrawings } from './optionalDrawing'
+import { besideOfPickedUp } from './pickedUpSplit'
 
 export type RigImportStepState = Partial<
   Record<RigAssetCompileEvent['stage'], RigAssetCompileEvent['status']>
@@ -24,9 +25,16 @@ export type RigImportStepState = Partial<
  * through and the job runs on; `finishedFirst`, it had finished before the
  * cancel reached it, so its result goes on to the preflight; `cancelled`;
  * `lost`, the server no longer has the job (interrupted by a restart, or its
- * result gone) and nothing else was started.
+ * result gone) and nothing else was started; `following`, the start was
+ * answered with the portrait's job running with other choices, which is
+ * shown instead (`useFollowedSplit`); `followedResult`, its result in the
+ * preflight, told with how it was made and what goes in (`followedMadeWith`)
+ * while the boxes are the user's own again, until it is let go (kept by
+ * `useFollowedSplit` alone, never by the notice state here); `followedFailed`, `followedCancelled` (by
+ * whoever started it) and `followedLost`, how that job ended, the user's own
+ * choices back on the boxes.
  */
-export type RigSplitNotice = 'cancelling' | 'cancelFailed' | 'finishedFirst' | 'cancelled' | 'lost'
+export type RigSplitNotice = 'cancelling' | 'cancelFailed' | 'finishedFirst' | 'cancelled' | 'lost' | 'following' | 'followedResult' | 'followedFailed' | 'followedCancelled' | 'followedLost'
 
 export interface RigImportSummary {
   partCount: number
@@ -197,9 +205,11 @@ export function useRigImport({
   const expressionsOffered = Boolean(onGenerateAiExpressions)
   const [enhanceArms, setEnhanceArms] = useState(Boolean(onGenerateArmVariants))
   const armsOffered = Boolean(onGenerateArmVariants)
+  // A start answered with the portrait's job running with other choices: the user's own choices kept apart.
+  const followedSplit = useFollowedSplit({ setTurn: setEnhanceTurn, setBody: setEnhanceBody,
+    setExpressions: setEnhanceExpressions, setArms: setEnhanceArms, setFromArchive: setLastFromArchive })
   const enhanceParts: EnhanceParts = { head: enhanceTurn, body: bodyKeysOffered && enhanceBody }
-  const enhanceChosen = enhanceParts.head || enhanceParts.body || (expressionsOffered && enhanceExpressions)
-    || (armsOffered && enhanceArms)
+  const enhanceChosen = enhanceParts.head || enhanceParts.body || (expressionsOffered && enhanceExpressions) || (armsOffered && enhanceArms)
   // The PSD last preflighted here, and whether with the redrawn expressions
   // and the gesture arms, so fresh ones can be tried on it at once.
   const lastRigPsdRef = useRef<File | null>(null)
@@ -228,6 +238,8 @@ export function useRigImport({
   useEffect(() => {
     importAbortRef.current?.abort()
     importAbortRef.current = null
+    // Another portrait: a job followed for the last one is let go, the user's own choices back.
+    followedSplit.release()
     setOperation(null)
     setPreflight(null)
     setStage(null)
@@ -329,6 +341,7 @@ export function useRigImport({
 
   const preflightPsd = async (file: File, aiExpressions = false, armVariants = false) => {
     if (importing || !sourceMasterAssetId) return
+    followedSplit.release()
     lastRigPsdRef.current = file
     lastWithExpressionsRef.current = aiExpressions
     lastWithArmsRef.current = armVariants
@@ -372,9 +385,14 @@ export function useRigImport({
   }
 
   /** A split that ended without its result: cancelled or lost are said beside its progress, any other failure is an error. */
-  const endSplit = (reason: unknown) => {
+  const endSplit = (reason: unknown, followedEnd?: RigSplitNotice) => {
     liveJobRef.current = null
     setDecomposeStatus(null)
+    if (followedEnd) {
+      setSplitNotice(followedEnd)
+      if (followedEnd === 'followedFailed') failSplit(reason)
+      return
+    }
     if (isTurnKeyformsCancelled(reason)) {
       setSplitNotice('cancelled')
       return
@@ -428,13 +446,8 @@ export function useRigImport({
       setSplitNotice(null)
       setMode('enhanced')
       setOperation('decompose')
-      setLastFromArchive(asked?.fromArchive ?? undefined)
-      if (!asked) return
-      const boxes = boxesOfPickedUp(asked)
-      if (boxes.turn !== null) setEnhanceTurn(boxes.turn)
-      if (boxes.body !== null) setEnhanceBody(boxes.body)
-      if (boxes.expressions !== null) setEnhanceExpressions(boxes.expressions)
-      if (boxes.arms !== null) setEnhanceArms(boxes.arms)
+      if (asked) followedSplit.show(asked)
+      else setLastFromArchive(undefined)
     }
     void (async () => {
       try {
@@ -476,20 +489,23 @@ export function useRigImport({
    * refits a kept job) and redraws the expressions as chosen, the two at
    * once, then uses what was made. Only the expressions: one plain split.
    */
-  const decomposePsd = async (fromArchive?: TurnArchiveUse) => {
+  const decomposePsd = async (fromArchive?: TurnArchiveUse, released = followedSplit.release()) => {
+    // A followed job's choices on the boxes are not the user's: a start is pressed with their own.
+    const chosen = released ?? { turn: enhanceTurn, body: enhanceBody, expressions: enhanceExpressions, arms: enhanceArms }
     // A kept job loaded as it was needs nothing of the Space.
     if (importing || !sourceMasterAssetId || (!seeThroughTokenConfigured && fromArchive?.refit !== false)) {
       return
     }
     const enhanced = mode === 'enhanced' || fromArchive !== undefined
-    const turn = enhanced && (enhanceTurn || fromArchive !== undefined)
-    const body = enhanced && enhanceParts.body && fromArchive === undefined
-    const expressions = enhanced && expressionsOffered && enhanceExpressions
-    const arms = enhanced && armsOffered && enhanceArms
+    const turn = enhanced && (chosen.turn || fromArchive !== undefined)
+    const body = enhanced && bodyKeysOffered && chosen.body && fromArchive === undefined
+    const expressions = enhanced && expressionsOffered && chosen.expressions
+    const arms = enhanced && armsOffered && chosen.arms
     if (!enhanced || (!turn && !body && !expressions && !arms)) return
     const controller = new AbortController()
     importAbortRef.current = controller
     setLastFromArchive(fromArchive)
+    followedSplit.pressed({ ...chosen, fromArchive })
     cancelAskedRef.current = false
     liveJobRef.current = null
     setSplitNotice(null)
@@ -499,46 +515,63 @@ export function useRigImport({
     setSteps({})
     setResult(null)
     clearError()
+    const beside = { expressions, arms }
+    // The portrait's job running with other choices, followed instead of this start: what it was asked.
+    const followed: { yes: boolean; asked?: TurnKeyformsAsked; returned?: boolean } = { yes: false }
+    // The page's own paid drawings begin once the start is answered with a job of this page's own
+    // (its first status): a start that follows another job draws nothing it would leave out.
+    let drawings: Promise<unknown> | null = null
+    const beginDrawings = () => {
+      if (drawings || followed.yes) return
+      // Redrawn once per portrait (kept ones used as they are), and only the gestures the portrait
+      // lacks. One that could not be drawn does not throw the split away: the page says it failed.
+      drawings = ownDrawings(
+        expressions && !aiExpressionsReady ? () => onGenerateAiExpressions?.() : null,
+        arms ? () => onGenerateArmVariants?.() : null,
+        { expressions: setAiExpressionsError, arms: setArmVariantsError },
+        {
+          expressions: (reason) => userFacingError(reason, labels.aiExpressionsFailed),
+          arms: (reason) => userFacingError(reason, labels.armVariantsFailed),
+        },
+      )
+    }
+    const onStatus = (status: TurnKeyformsStatus) => {
+      if (controller.signal.aborted) return
+      if (status.followedInstead) {
+        if (!followed.yes) setSplitNotice((now) => now ?? 'following')
+        followed.yes = true
+        followed.asked = status.asked ?? followed.asked
+        // The boxes show what is being made, as for a split picked up after a reload.
+        followedSplit.follow(status.asked)
+      } else if (status.stage !== 'failed') {
+        // A job of this page's own that has not failed: its drawings begin.
+        beginDrawings()
+      }
+      showStatus(status)
+    }
     try {
-      const beside = { expressions, arms }
-      const split = turn || body || !onDecomposePlainPsd
-        ? onDecomposeRigPsd(
-            (status) => {
-              if (!controller.signal.aborted) showStatus(status)
-            },
-            controller.signal,
-            fromArchive,
-            { head: turn, body },
-            beside,
-          )
-        : onDecomposePlainPsd(
-            controller.signal,
-            (status) => {
-              if (!controller.signal.aborted) showStatus(status)
-            },
-            beside,
-          )
-      // Redrawn once per portrait; kept ones are used as they are. One that
-      // could not be drawn does not throw the split away either: the rig goes
-      // in with the ones it has, and the page says the drawing failed.
-      setAiExpressionsError(null)
-      const redraw = optionalDrawing(
-        expressions && !aiExpressionsReady ? onGenerateAiExpressions?.() : undefined,
-        (reason) => setAiExpressionsError(userFacingError(reason, labels.aiExpressionsFailed)),
-      )
-      // Only the gestures this portrait lacks are drawn. None drawn does not
-      // throw the split away: the rig goes in with the ones it has.
-      setArmVariantsError(null)
-      const gestures = optionalDrawing(
-        arms ? onGenerateArmVariants?.() : undefined,
-        (reason) => setArmVariantsError(userFacingError(reason, labels.armVariantsFailed)),
-      )
-      const [file] = await Promise.all([split, redraw, gestures])
+      const file = await (turn || body || !onDecomposePlainPsd
+        ? onDecomposeRigPsd(onStatus, controller.signal, fromArchive, { head: turn, body }, beside)
+        : onDecomposePlainPsd(controller.signal, onStatus, beside))
+      followed.returned = true
+      beginDrawings()
+      await drawings
       splitReturned()
-      await preflightSplit(file, expressions, arms, controller)
+      // A followed job's result goes in as it was made: with the drawings it was
+      // asked to carry, the expressions only once there are some (drawn before).
+      const made = followed.yes ? besideOfPickedUp(followed.asked, beside) : null
+      const withExpressions = made ? expressionsOffered && made.expressions && aiExpressionsReadyRef.current : expressions
+      const withArms = made ? armsOffered && made.arms : arms
+      // Its result is in: the boxes say what Start sends next, the notice how it was made and what goes in.
+      const told = followed.yes && !cancelAskedRef.current
+      if (followed.yes) followedSplit.returned(told ? { asked: followed.asked, expressions: withExpressions, arms: withArms } : null)
+      if (told) setSplitNotice(null)
+      await preflightSplit(file, withExpressions, withArms, controller)
     } catch (reason) {
       if (controller.signal.aborted) return
-      endSplit(reason)
+      // A followed job's end is told as the job this page followed; once it returned, a failure is the
+      // preflight's. Either way the user's choices are back on the boxes.
+      endSplit(reason, followedSplit.ended(reason, cancelAskedRef.current, followed.yes && !followed.returned))
     } finally {
       if (importAbortRef.current === controller && !controller.signal.aborted) {
         importAbortRef.current = null
@@ -574,10 +607,15 @@ export function useRigImport({
    * what it was asked) and the kept job it used, a split the server lost.
    * Only a press does: a lost split is never started again on its own.
    */
-  const retrySplit = () => decomposePsd(lastFromArchive)
+  const retrySplit = () => {
+    const own = followedSplit.release()
+    return decomposePsd(own ? own.fromArchive : lastFromArchive, own)
+  }
 
   /** Stop an upload's preflight; the PSD stays unimported. */
   const cancelPreflight = () => {
+    // A followed job's result let go: the boxes are the user's own again.
+    followedSplit.release()
     importAbortRef.current?.abort()
     importAbortRef.current = null
     setOperation(null)
@@ -626,6 +664,8 @@ export function useRigImport({
     clearError()
     try {
       const imported = await onCommitRigPsd(preflight, recordStage)
+      // A followed job's result is put in: the boxes are the user's own again.
+      followedSplit.release()
       setResult({
         partCount: imported.partCount,
         score: imported.score,
@@ -654,18 +694,21 @@ export function useRigImport({
     mode,
     setMode,
     enhanceTurn,
-    setEnhanceTurn,
+    setEnhanceTurn: followedSplit.byUser(setEnhanceTurn),
     enhanceBody,
-    setEnhanceBody,
+    setEnhanceBody: followedSplit.byUser(setEnhanceBody),
     bodyKeysOffered,
     enhanceParts,
     enhanceChosen,
     enhanceExpressions,
-    setEnhanceExpressions,
+    setEnhanceExpressions: followedSplit.byUser(setEnhanceExpressions),
     expressionsOffered,
     stage,
     decomposeStatus,
-    splitNotice,
+    splitNotice: followedSplit.madeWith ? 'followedResult' as const : splitNotice,
+    // The split shown is the portrait's job started elsewhere with other choices.
+    following: followedSplit.following,
+    followedMadeWith: followedSplit.madeWith,
     cancelSplit,
     retrySplit,
     // A kept job loaded as it was needs nothing of the Space; anything else does.
@@ -692,7 +735,7 @@ export function useRigImport({
     aiExpressionsError,
     generateAiExpressions,
     enhanceArms,
-    setEnhanceArms,
+    setEnhanceArms: followedSplit.byUser(setEnhanceArms),
     armsOffered,
     armVariantsReady,
     armVariantsBusy: armVariantsBusy || armVariantsDrawing,

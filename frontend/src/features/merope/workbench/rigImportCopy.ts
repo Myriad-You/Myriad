@@ -2,8 +2,32 @@ import type { AuthoredExpressionKind } from '@myriad/figure/rig'
 import type { TranslationKeys } from '../../../i18n'
 import type { RigAssetCompileEvent } from '../assets/pipeline'
 import type { TurnKeyformsStatus } from '../turnKeyformsApi'
+import type { FollowedImport } from './followedSplit'
 
 type Labels = TranslationKeys['merope']
+
+/**
+ * A followed job's result in the preflight, in one sentence for its notice:
+ * how it was made (a kept job refitted or loaded as it was; the keys it was
+ * split with; a plain split; or that the job did not say), and the redrawn
+ * expressions and gesture arms it goes in with, as the preflight takes them.
+ */
+export function followedImportWords(labels: Labels, made: FollowedImport): string {
+  const { asked } = made
+  const how = !asked
+    ? labels.rigJobMadeUnknown
+    : asked.fromArchive
+      ? (asked.fromArchive.refit ? labels.rigJobMadeRefit : labels.rigJobMadeKept)
+      : asked.head && asked.body
+        ? labels.rigJobMadeHeadBody
+        : asked.head ? labels.rigJobMadeHead : asked.body ? labels.rigJobMadeBody : labels.rigJobMadePlain
+  const extras = made.expressions && made.arms
+    ? labels.rigJobImportedBoth
+    : made.expressions ? labels.rigJobImportedExpressions : made.arms ? labels.rigJobImportedArms : null
+  return extras
+    ? labels.rigJobFollowedResultWith.replace('{made}', how).replace('{extras}', extras)
+    : labels.rigJobFollowedResult.replace('{made}', how)
+}
 
 export const RIG_IMPORT_STEP_ORDER: RigAssetCompileEvent['stage'][] = [
   'validate-source',
