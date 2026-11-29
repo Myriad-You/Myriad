@@ -58,6 +58,8 @@ export function useFollowedSplit(setters: ChoiceSetters) {
   }
   return {
     following,
+    /** The user's own choices kept apart while a followed job's show; null otherwise. */
+    own: () => own.current,
     /** The boxes as a job this page did not start was asked (`showAsked`). */
     show: (asked: TurnKeyformsAsked) => showAsked(setters, asked),
     /** A start pressed with `choices`: what is given back should it follow another job. */

@@ -27,14 +27,16 @@ import { RigImportPanel } from './RigImportPanel'
 import { useRigImport } from './useRigImport'
 export { SettingsButton } from '../../../components/settings/items/SettingsButton'
 
-export function Harness({ onPreflight, drawings }) {
-  const input = { sourceMasterAssetId: ${JSON.stringify(PORTRAIT)} }
+export function Harness({ onPreflight, drawings, portrait }) {
+  const input = { sourceMasterAssetId: portrait ?? ${JSON.stringify(PORTRAIT)} }
   const rig = useRigImport({
     sourceMasterAssetId: input.sourceMasterAssetId,
     seeThroughTokenConfigured: true,
     onSaveSeeThroughToken: async () => {},
     onDecomposeRigPsd: (onStatus, signal, fromArchive, _parts, beside) =>
       decomposeWithTurnKeyforms(input, { fromArchive, beside, onStatus, signal }),
+    onDecomposePlainPsd: (signal, onStatus, beside) =>
+      decomposeWithTurnKeyforms(input, { plain: true, beside, onStatus, signal }),
     onResumeRigPsd: (onStatus, signal) => resumeTurnKeyforms(input, { onStatus, signal }),
     onPreflightRigPsd: onPreflight,
     onGenerateAiExpressions: drawings?.expressions,
@@ -85,7 +87,7 @@ function format(template: string, values: Record<string, string | number>) {
 type Preflight = (file: File, onStage: unknown, signal: AbortSignal, options: { aiExpressions: boolean; armVariants: boolean }) => Promise<unknown>
 interface Drawings { expressions?: () => Promise<void>; arms?: () => Promise<void> }
 
-async function harness(): Promise<(props: { onPreflight: Preflight; drawings?: Drawings }) => ReactNode> {
+async function harness(): Promise<(props: { onPreflight: Preflight; drawings?: Drawings; portrait?: string }) => ReactNode> {
   const bundle = await build({
     stdin: { contents: HARNESS, resolveDir: new URL('.', import.meta.url).pathname, loader: 'tsx', sourcefile: 'harness.tsx' },
     bundle: true,
@@ -113,7 +115,7 @@ async function harness(): Promise<(props: { onPreflight: Preflight; drawings?: D
     if (path.endsWith('/utils/toastManager')) return { showStickyToast: ({ message }: { message: string }) => toasts.push(message) }
     return require(path)
   }
-  const module = { exports: {} as { Harness: (props: { onPreflight: Preflight; drawings?: Drawings }) => ReactNode; SettingsButton: unknown } }
+  const module = { exports: {} as { Harness: (props: { onPreflight: Preflight; drawings?: Drawings; portrait?: string }) => ReactNode; SettingsButton: unknown } }
   compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])(mockRequire, module, module.exports)
   settings.SettingsButton = module.exports.SettingsButton
   return module.exports.Harness
@@ -133,7 +135,7 @@ interface Server {
 }
 
 function serve(server: Server) {
-  const starts: Array<{ path: string; key: string | undefined }> = []
+  const starts: Array<{ path: string; body: unknown; key: string | undefined }> = []
   const cancels: string[] = []
   let polls = 0
   mock.method(apiService, 'post', async (path: string, _body: unknown, options?: ApiRequestOptions) => {
@@ -141,7 +143,7 @@ function serve(server: Server) {
       cancels.push(path)
       return server.cancel?.()
     }
-    starts.push({ path, key: (options?.headers as Record<string, string> | undefined)?.['Idempotency-Key'] })
+    starts.push({ path, body: _body, key: (options?.headers as Record<string, string> | undefined)?.['Idempotency-Key'] })
     const refused = server.refuseStart?.()
     if (refused) throw refused
     return { jobId: `job${starts.length}` }
@@ -490,6 +492,13 @@ function followed(polls: number, end: () => unknown) {
 }
 const turnBox = () => dom.window.document.querySelector(`input[aria-label="${merope.rigEnhanceTurn}"]`) as HTMLInputElement
 
+/** The user's keyed bust, with its expressions and arms: not the followed plain split. */
+function assertOwnStart(start: { path: string; body: unknown }) {
+  assert.ok(!(start.body as Record<string, unknown>).plain, `a keyed split, not a plain one: ${JSON.stringify(start.body)}`)
+  assert.match(start.path, /expressions=true/)
+  assert.match(start.path, /arms=true/)
+}
+
 /**
  * A keyed bust with the expressions and arms asked for, answered by the
  * portrait's plain split running elsewhere; the next start is the page's own.
@@ -520,21 +529,22 @@ it('a split that follows a job made with other choices imports it as made, draws
     () => ({ jobId: 'plain1', stage: 'done', phase: 'plain', done: 1, total: 1, seconds: 40, asked: plainAsked }),
     async (_file, _stage, _signal, options) => {
       preflighted.push(options)
-      // While its result is preflighted the boxes still say what it was.
-      assert.ok(!turnBox().checked)
-      throw new Error('preflight refused')
+      return { partCount: 1, report: { score: 1, issues: [] }, prepared: { reconciliation: null, source: {} }, partSearch: null }
     },
   )
   await pass(4)
   assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: false }], 'with what that job was asked to carry')
   assert.deepEqual(drawn, [], 'none of the page\'s own paid drawings began for a job that leaves them out')
-  assert.ok(!text().includes(merope.rigJobFollowedFailed), 'a failed preflight is not told as the followed job failing')
-  assert.ok(turnBox().checked, 'its result let go, the boxes are the user\'s own again')
-  // The next start is the user's own: the keyed bust, with its drawings.
+  assert.ok(text().includes(merope.motionPsdCommit), `its result is shown: ${text()}`)
+  assert.ok(!turnBox().checked, 'its result shown, the boxes say what it was')
+  // Start stays the way out: it starts the user's own choices, not the followed job's.
+  const start = button(merope.rigEnhanceGenerate)
+  assert.ok(start && !start.disabled, 'Start is offered for the user\'s own choices')
   await click(merope.rigEnhanceGenerate)
   await pass(2)
-  assert.equal(server.starts.length, 2, 'the user\'s own choices start a job, not the followed one\'s')
-  assert.ok(turnBox().checked, 'the boxes stay the user\'s own')
+  assert.equal(server.starts.length, 2)
+  assertOwnStart(server.starts[1])
+  assert.ok(turnBox().checked, 'the boxes are the user\'s own again')
   assert.deepEqual(drawn.sort(), ['arms', 'expressions'], 'its drawings begin once the start is its own')
 })
 
@@ -554,6 +564,7 @@ for (const [kind, end, notice] of [
     await click(retry)
     await pass(2)
     assert.equal(server.starts.length, 2, 'the next start sends the user\'s choices')
+    assertOwnStart(server.starts[1])
   })
 }
 
@@ -573,6 +584,53 @@ it('cancelling a followed job says it was started elsewhere', async () => {
 it('a start the server refuses begins none of the page\'s own paid drawings', async () => {
   const drawn: string[] = []
   serve({ poll: () => running(), refuseStart: () => new ApiError('Forbidden', 403) })
+  await open(undefined, { expressions: async () => { drawn.push('expressions') }, arms: async () => { drawn.push('arms') } })
+  await startEnhancing()
+  await pass(2)
+  assert.deepEqual(drawn, [])
+})
+
+it('a start whose answer was lost and that finds the portrait\'s job asked another way follows it as such', async () => {
+  const drawn: string[] = []
+  const spec: Parameters<typeof serve>[0] = {
+    poll: () => ({ ...running('plain1'), phase: 'plain', asked: plainAsked }),
+    // No answer to the start: the page looks for the job it may have made.
+    refuseStart: () => new ApiError('Bad Gateway', 502),
+  }
+  serve(spec)
+  await open(undefined, {
+    expressions: async () => { drawn.push('expressions') },
+    arms: async () => { drawn.push('arms') },
+  })
+  // What the server has for the portrait is another tab's plain split.
+  spec.pickUp = { ...running('plain1'), phase: 'plain', asked: plainAsked, sourceMasterAssetId: PORTRAIT, outfitId: null }
+  await click(merope.rigModeBustEnhanced)
+  await click(merope.rigEnhanceGenerate)
+  await pass(3)
+  assert.ok(text().includes(merope.rigJobFollowingOther), `followed as asked another way: ${text()}`)
+  assert.ok(!turnBox().checked, 'the boxes show that job')
+  assert.deepEqual(drawn, [], 'no drawings of the page\'s own for it')
+})
+
+it('another portrait while following lets the followed job go and gives the user their choices back', async () => {
+  serve({
+    poll: () => ({ ...running('plain1'), phase: 'plain', asked: plainAsked }),
+    refuseStart: () => otherRunning('plain1'),
+  })
+  await open()
+  await click(merope.rigModeBustEnhanced)
+  await click(merope.rigEnhanceGenerate)
+  await pass(1)
+  assert.ok(!turnBox().checked)
+  await act(async () => root?.render(createElement(Harness, { onPreflight: () => new Promise(() => {}), portrait: '/media/assets/c/d.png' })))
+  await pass(1)
+  assert.ok(turnBox().checked, 'the user\'s own choices are back')
+  assert.ok(!text().includes(merope.rigJobFollowingOther))
+})
+
+it('a job of the page\'s own whose first status is failed begins none of its paid drawings', async () => {
+  const drawn: string[] = []
+  serve({ poll: () => ({ jobId: 'job1', stage: 'failed', phase: 'bust', error: { error: 'Upstream', code: 'see_through_upstream_failed' } }) })
   await open(undefined, { expressions: async () => { drawn.push('expressions') }, arms: async () => { drawn.push('arms') } })
   await startEnhancing()
   await pass(2)

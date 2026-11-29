@@ -160,6 +160,23 @@ function runningInstead(reason: ApiError): string | null {
   return typeof jobId === 'string' && jobId !== '' ? jobId : null
 }
 
+/**
+ * Whether a job the server has for the portrait was asked as this start
+ * asks (`mine`): the same kept job, or the same split and parts; and the same
+ * drawings beside it where both said. A job that does not say is taken as
+ * asked the same way (a server before it reported).
+ */
+function askedAlike(asked: TurnKeyformsAsked | undefined, mine: TurnKeyformsAsked): boolean {
+  if (!asked) return true
+  if (asked.fromArchive || mine.fromArchive) {
+    if (asked.fromArchive?.id !== mine.fromArchive?.id || asked.fromArchive?.refit !== mine.fromArchive?.refit) return false
+  } else if (asked.plain !== mine.plain || asked.head !== mine.head || asked.body !== mine.body) {
+    return false
+  }
+  const differs = (a: boolean | null, b: boolean | null) => a !== null && b !== null && a !== b
+  return !differs(asked.expressions, mine.expressions) && !differs(asked.arms, mine.arms)
+}
+
 /** Whether `reason` is a job the server no longer has (TURN_KEYFORMS_LOST). */
 export function isTurnKeyformsLost(reason: unknown): boolean {
   return reason instanceof MeropeApiError && reason.code === TURN_KEYFORMS_LOST
@@ -273,11 +290,25 @@ export async function decomposeWithTurnKeyforms(
     const subject = startSubject(input.sourceMasterAssetId, options.outfitId)
     const key = startKeyFor(request, subject)
     const firstSent = Date.now()
-    /** The job the server has for the portrait, when it may be the one an unanswered try made. */
+    // What this start asks, as the server keeps it on a job (`asked`).
+    const plain = !options.outfitId && Boolean(options.plain)
+    const mine: TurnKeyformsAsked = {
+      head: (options.outfitId ? options.parts?.head ?? true : true) && !plain,
+      body: Boolean(options.outfitId) && (options.parts?.body ?? true),
+      plain,
+      fromArchive: options.fromArchive ?? null,
+      expressions: options.beside?.expressions ?? null,
+      arms: options.beside?.arms ?? null,
+    }
+    /**
+     * The job the server has for the portrait, when it may be the one an
+     * unanswered try made. One still running may be this start's, or one asked
+     * another way (a start now would be told so, TURN_KEYFORMS_OTHER_RUNNING):
+     * that one is followed as such. One ended only if begun since the first try.
+     */
     const madeMeanwhile = async () => {
       const found = await runningTurnKeyformsFor(input.sourceMasterAssetId, options.outfitId).catch(() => null)
       if (!found) return null
-      // One still running is the job a start now would join anyway; one ended only if begun since the first try.
       if (found.stage !== 'done' && found.stage !== 'failed') return found
       const since = (Date.now() - firstSent) / 1000
       return found.seconds <= since + TURN_KEYFORMS_FOUND_SLACK_S ? found : null
@@ -308,7 +339,9 @@ export async function decomposeWithTurnKeyforms(
         if (found) {
           startAnswered(request, key)
           startsPickedUp(subject)
-          options.onStatus?.(found)
+          // A job asked another way is followed in this start's place, as one the server names.
+          followed = !askedAlike(found.asked, mine)
+          tell(found)
           return jobPath(found.jobId)
         }
         // Given up: the key stays, so the next press of the same choices asks for the same job.

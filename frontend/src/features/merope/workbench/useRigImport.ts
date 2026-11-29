@@ -207,8 +207,9 @@ export function useRigImport({
   const followedSplit = useFollowedSplit({ setTurn: setEnhanceTurn, setBody: setEnhanceBody,
     setExpressions: setEnhanceExpressions, setArms: setEnhanceArms, setFromArchive: setLastFromArchive })
   const enhanceParts: EnhanceParts = { head: enhanceTurn, body: bodyKeysOffered && enhanceBody }
-  const enhanceChosen = enhanceParts.head || enhanceParts.body || (expressionsOffered && enhanceExpressions)
-    || (armsOffered && enhanceArms)
+  // While a followed job's choices show, Start is the user's own choices (`decomposePsd` takes them).
+  const own = followedSplit.own() ?? { turn: enhanceTurn, body: enhanceBody, expressions: enhanceExpressions, arms: enhanceArms }
+  const enhanceChosen = own.turn || (bodyKeysOffered && own.body) || (expressionsOffered && own.expressions) || (armsOffered && own.arms)
   // The PSD last preflighted here, and whether with the redrawn expressions
   // and the gesture arms, so fresh ones can be tried on it at once.
   const lastRigPsdRef = useRef<File | null>(null)
@@ -237,6 +238,8 @@ export function useRigImport({
   useEffect(() => {
     importAbortRef.current?.abort()
     importAbortRef.current = null
+    // Another portrait: a job followed for the last one is let go, the user's own choices back.
+    followedSplit.release()
     setOperation(null)
     setPreflight(null)
     setStage(null)
@@ -540,7 +543,8 @@ export function useRigImport({
         followed.asked = status.asked ?? followed.asked
         // The boxes show what is being made, as for a split picked up after a reload.
         followedSplit.follow(status.asked)
-      } else {
+      } else if (status.stage !== 'failed') {
+        // A job of this page's own that has not failed: its drawings begin.
         beginDrawings()
       }
       showStatus(status)
