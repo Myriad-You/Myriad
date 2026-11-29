@@ -351,12 +351,12 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
         );
     }
 
-    let mut changes_made = 0;
+    let mut seeded_rows = 0;
 
     // 1. 同步默认平台种子行（表由 Migrator 创建；此处只补业务目录数据）
     let seeded_platforms = ensure_default_platforms(db).await?;
     if seeded_platforms > 0 {
-        changes_made += seeded_platforms;
+        seeded_rows += seeded_platforms;
     }
 
     // Old AI settings move to their new keys before seeding: a
@@ -364,14 +364,14 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
     let upgraded = crate::services::config_service::ConfigService::upgrade_legacy_ai_settings(db)
         .await
         .map_err(|error| DbErr::Custom(format!("upgrade AI settings: {error:#}")))?;
-    changes_made += upgraded;
+    seeded_rows += upgraded;
     let dropped = crate::services::retired_configuration::drop_retired_rows(db).await?;
     if dropped > 0 {
         tracing::info!(dropped, "Dropped retired configuration rows");
     }
     // Environment variables are first values only; from here on the
     // database is where settings are read.
-    changes_made += crate::services::config_service::ConfigService::seed_from_env(db)
+    seeded_rows += crate::services::config_service::ConfigService::seed_from_env(db)
         .await
         .map_err(|error| DbErr::Custom(format!("seed settings from env: {error:#}")))?;
 
@@ -380,7 +380,7 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
     // choice via ON CONFLICT DO NOTHING.
     let seeded_config = ensure_default_config(db).await?;
     if seeded_config > 0 {
-        changes_made += seeded_config;
+        seeded_rows += seeded_config;
     }
 
     // 2/3. 比对期望列与索引（整表创建已不再由 schema_check 兜底）
@@ -396,7 +396,6 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
         );
     }
     let ddl_statements: Vec<String> = drift.ddl_statements();
-    changes_made += ddl_statements.len();
 
     // 4. 执行所有 DDL
     if !ddl_statements.is_empty() {
@@ -410,9 +409,15 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
                 .map_err(|e| DbErr::Custom(format!("schema repair DDL failed: {ddl}: {e}")))?;
         }
 
-        tracing::info!("✅ Applied {} schema changes", changes_made);
+        tracing::info!("✅ Applied {} schema changes", ddl_statements.len());
     } else {
         tracing::info!("✅ Database schema is up to date (no changes needed)");
+    }
+    if seeded_rows > 0 {
+        tracing::info!(
+            rows = seeded_rows,
+            "Seeded or upgraded settings and platform rows"
+        );
     }
 
     // Ongoing heals. Structure older than the support floor came with 0.6.1.
