@@ -523,11 +523,25 @@ pub async fn get_result(
         )
     };
     // Served from the file its record names: in its archive, or kept apart
-    // when its archive could not be saved (`results`).
+    // when its archive could not be saved (`results`). One kept in neither
+    // is served whole from this process while it still holds it.
     let Some((psd, keys)) = pickup::result_paths(&job) else {
-        return gone();
+        let Some(Some((psd, keys))) =
+            live::with_job(&job.id, |live| live.psd.clone().zip(live.keyforms.clone()))
+        else {
+            return gone();
+        };
+        let response = if part == "psd" {
+            Body::from(psd.as_ref().clone()).into_response()
+        } else {
+            match versioned_keys(&keys) {
+                Ok(bytes) => Body::from(bytes).into_response(),
+                Err(error) => return internal("could not read a job's keys", error),
+            }
+        };
+        return as_result(response, content_type, &part, &job.id);
     };
-    let mut response = if part == "psd" {
+    let response = if part == "psd" {
         if tokio::fs::metadata(&psd).await.is_err() {
             return gone();
         }
@@ -576,6 +590,17 @@ pub async fn get_result(
             Err(error) => return internal("could not read a job's keys", error),
         }
     };
+    as_result(response, content_type, &part, &job.id)
+}
+
+/// A result's answer with the headers every result has: its type, never
+/// cached or sniffed, and a download named after its job.
+fn as_result(
+    mut response: Response,
+    content_type: &'static str,
+    part: &str,
+    job_id: &str,
+) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
@@ -586,9 +611,9 @@ pub async fn get_result(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    let name = match part.as_str() {
-        "psd" => format!("attachment; filename=\"{}.psd\"", job.id),
-        _ => format!("attachment; filename=\"{}.keys.json\"", job.id),
+    let name = match part {
+        "psd" => format!("attachment; filename=\"{job_id}.psd\""),
+        _ => format!("attachment; filename=\"{job_id}.keys.json\""),
     };
     if let Ok(name) = HeaderValue::from_str(&name) {
         headers.insert(header::CONTENT_DISPOSITION, name);
