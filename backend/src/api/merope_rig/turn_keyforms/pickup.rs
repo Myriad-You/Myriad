@@ -144,6 +144,8 @@ pub(super) fn job_status(job: &JobRow) -> Value {
         "seconds": seconds,
         "error": error,
         "archiveId": job.result_ref.as_deref().and_then(archive::of_result_ref),
+        // Done with a result that was to be kept but could not be saved.
+        "notKept": progress["notKept"].as_bool().unwrap_or(false),
         "cancelRequested": job.cancel_requested_at.is_some(),
         "asked": job.input["asked"],
     })

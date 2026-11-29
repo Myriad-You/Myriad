@@ -110,6 +110,8 @@ pub(super) async fn start_claimed(
         bytes: 0,
         figure: None,
         body_motions: None,
+        picture_size: None,
+        canvas: None,
     };
     let task_id = id.clone();
     tokio::spawn(async move {
@@ -134,6 +136,11 @@ pub(super) async fn run_recorded(
     };
     let storage = owner.storage();
     let reference = load_picture(&owner, &picture).await?;
+    let picture_size = image::ImageReader::new(Cursor::new(reference.bytes.as_ref()))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok());
+    update_quietly(&id, |job| job.picture_size = picture_size);
     let Providers {
         generation,
         client,

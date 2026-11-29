@@ -30,11 +30,14 @@ use crate::{
     },
 };
 
-/// A picture with something drawn on it, its content its own.
+/// A picture with something drawn on it, unlike any other this helper
+/// makes: its first row holds all sixteen bytes of a fresh random id, so two
+/// pictures share a content id only if two ids do.
 fn portrait() -> Vec<u8> {
-    let seed = uuid::Uuid::new_v4().as_bytes()[0];
+    let id = *uuid::Uuid::new_v4().as_bytes();
     let mut picture = image::RgbaImage::new(512, 640);
     for (x, y, pixel) in picture.enumerate_pixels_mut() {
+        let seed = if y == 0 { id[x as usize % 16] } else { id[0] };
         *pixel = image::Rgba([(x * 5) as u8, (y * 3) as u8, seed, 255]);
     }
     let mut bytes = Vec::new();
@@ -351,6 +354,8 @@ fn meta_of(picture: &PictureRef) -> ArchiveMeta {
         bytes: 0,
         figure: None,
         body_motions: None,
+        picture_size: None,
+        canvas: None,
     }
 }
 

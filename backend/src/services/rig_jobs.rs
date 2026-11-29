@@ -1277,7 +1277,8 @@ pub async fn save_steps(
              backend_target, started_at, ended_at, wall_seconds, gpu_seconds) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT (job_id, seq) DO UPDATE SET state = EXCLUDED.state, \
-             attempts = EXCLUDED.attempts, ended_at = EXCLUDED.ended_at, \
+             attempts = EXCLUDED.attempts, backend = EXCLUDED.backend, \
+             backend_target = EXCLUDED.backend_target, ended_at = EXCLUDED.ended_at, \
              wall_seconds = EXCLUDED.wall_seconds, gpu_seconds = EXCLUDED.gpu_seconds",
             [
                 job_id.into(),

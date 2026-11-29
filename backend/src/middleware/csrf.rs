@@ -11,8 +11,6 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-#[cfg(test)]
-use std::env;
 use subtle::ConstantTimeEq;
 
 use crate::middleware::auth::{CredentialSource, SessionCredential};
@@ -495,20 +493,14 @@ mod tests {
     use crate::middleware::auth::{AUTH_TOKEN_COOKIE, Claims};
     use axum::body::to_bytes;
     use jsonwebtoken::{EncodingKey, Header, encode};
-    use std::sync::Once;
 
-    static INIT_JWT: Once = Once::new();
+    /// The tests' session signing key, set for each test through the seam
+    /// (`signed`), never in the process's environment.
+    const SIGNING_KEY: &str = "csrf-unit-test-jwt-signing-key-of-32b";
 
-    fn ensure_jwt_secret() {
-        INIT_JWT.call_once(|| {
-            if env::var("JWT_SECRET")
-                .map(|secret| secret.is_empty())
-                .unwrap_or(true)
-            {
-                // SAFETY: tests single-process; set once before concurrent use.
-                unsafe { env::set_var("JWT_SECRET", "csrf-unit-test-jwt-signing-key-of-32b") };
-            }
-        });
+    /// `work` with `SIGNING_KEY` as the session signing secret.
+    fn signed<T>(work: impl FnOnce() -> T) -> T {
+        crate::middleware::auth::with_test_session_secret_blocking(SIGNING_KEY, work)
     }
 
     fn mint_test_jwt(sub: &str, username: &str) -> String {
@@ -516,8 +508,6 @@ mod tests {
     }
 
     fn mint_test_jwt_with_epoch(sub: &str, username: &str, epoch: i64) -> String {
-        ensure_jwt_secret();
-        let secret = env::var("JWT_SECRET").expect("JWT_SECRET");
         let now = crate::clock::now().timestamp();
         let claims = Claims {
             sub: sub.to_string(),
@@ -532,135 +522,142 @@ mod tests {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(SIGNING_KEY.as_bytes()),
         )
         .expect("encode jwt")
     }
 
     #[test]
     fn csrf_token_is_versioned_and_randomized_without_process_state() {
-        ensure_jwt_secret();
-        let session = verified_session_from_jwt(&mint_test_jwt("1", "alice")).expect("session");
-        let now = unix_now();
-        let token1 = issue_csrf_token(&session, now).expect("token 1");
-        let token2 = issue_csrf_token(&session, now).expect("token 2");
+        signed(|| {
+            let session = verified_session_from_jwt(&mint_test_jwt("1", "alice")).expect("session");
+            let now = unix_now();
+            let token1 = issue_csrf_token(&session, now).expect("token 1");
+            let token2 = issue_csrf_token(&session, now).expect("token 2");
 
-        assert!(token1.starts_with("v1."));
-        assert!(token1.len() < CSRF_TOKEN_MAX_LEN);
-        assert_ne!(token1, token2);
-        assert!(verify_csrf_token(&token1, &session, now).is_ok());
-        assert!(verify_csrf_token(&token2, &session, now).is_ok());
+            assert!(token1.starts_with("v1."));
+            assert!(token1.len() < CSRF_TOKEN_MAX_LEN);
+            assert_ne!(token1, token2);
+            assert!(verify_csrf_token(&token1, &session, now).is_ok());
+            assert!(verify_csrf_token(&token2, &session, now).is_ok());
+        })
     }
 
     #[test]
     fn csrf_token_tamper_is_rejected() {
-        ensure_jwt_secret();
-        let session = verified_session_from_jwt(&mint_test_jwt("2", "bob")).expect("session");
-        let token = issue_csrf_token(&session, unix_now()).expect("token");
-        let mut tampered = token.clone();
-        let signature_start = tampered.rfind('.').expect("signature separator") + 1;
-        let replacement = if tampered.as_bytes()[signature_start] == b'A' {
-            'B'
-        } else {
-            'A'
-        };
-        tampered.replace_range(
-            signature_start..signature_start + 1,
-            &replacement.to_string(),
-        );
+        signed(|| {
+            let session = verified_session_from_jwt(&mint_test_jwt("2", "bob")).expect("session");
+            let token = issue_csrf_token(&session, unix_now()).expect("token");
+            let mut tampered = token.clone();
+            let signature_start = tampered.rfind('.').expect("signature separator") + 1;
+            let replacement = if tampered.as_bytes()[signature_start] == b'A' {
+                'B'
+            } else {
+                'A'
+            };
+            tampered.replace_range(
+                signature_start..signature_start + 1,
+                &replacement.to_string(),
+            );
 
-        assert_eq!(
-            verify_csrf_token(&tampered, &session, unix_now()),
-            Err(CsrfTokenError::Invalid)
-        );
+            assert_eq!(
+                verify_csrf_token(&tampered, &session, unix_now()),
+                Err(CsrfTokenError::Invalid)
+            );
+        })
     }
 
     #[test]
     fn csrf_token_is_bound_to_session_and_epoch() {
-        ensure_jwt_secret();
-        let session_a = verified_session_from_jwt(&mint_test_jwt("3", "carol")).expect("session");
-        let session_b = verified_session_from_jwt(&mint_test_jwt("4", "dave")).expect("session");
-        let now = unix_now();
-        let token = issue_csrf_token(&session_a, now).expect("token");
+        signed(|| {
+            let session_a =
+                verified_session_from_jwt(&mint_test_jwt("3", "carol")).expect("session");
+            let session_b =
+                verified_session_from_jwt(&mint_test_jwt("4", "dave")).expect("session");
+            let now = unix_now();
+            let token = issue_csrf_token(&session_a, now).expect("token");
 
-        assert_eq!(
-            verify_csrf_token(&token, &session_b, now),
-            Err(CsrfTokenError::Invalid)
-        );
-        let epoch_mismatch = VerifiedSession {
-            session_id: session_a.session_id,
-            epoch: session_a.epoch + 1,
-        };
-        assert_eq!(
-            verify_csrf_token(&token, &epoch_mismatch, now),
-            Err(CsrfTokenError::Invalid)
-        );
+            assert_eq!(
+                verify_csrf_token(&token, &session_b, now),
+                Err(CsrfTokenError::Invalid)
+            );
+            let epoch_mismatch = VerifiedSession {
+                session_id: session_a.session_id,
+                epoch: session_a.epoch + 1,
+            };
+            assert_eq!(
+                verify_csrf_token(&token, &epoch_mismatch, now),
+                Err(CsrfTokenError::Invalid)
+            );
+        })
     }
 
     #[test]
     fn csrf_token_expiry_is_checked_from_signed_unix_time() {
-        ensure_jwt_secret();
-        let session = verified_session_from_jwt(&mint_test_jwt("5", "erin")).expect("session");
-        let now = unix_now();
-        let token = issue_csrf_token(&session, now - CSRF_TOKEN_TTL_SECS - 1).expect("token");
+        signed(|| {
+            let session = verified_session_from_jwt(&mint_test_jwt("5", "erin")).expect("session");
+            let now = unix_now();
+            let token = issue_csrf_token(&session, now - CSRF_TOKEN_TTL_SECS - 1).expect("token");
 
-        assert_eq!(
-            verify_csrf_token(&token, &session, now),
-            Err(CsrfTokenError::Expired)
-        );
+            assert_eq!(
+                verify_csrf_token(&token, &session, now),
+                Err(CsrfTokenError::Expired)
+            );
+        })
     }
 
     #[test]
     fn csrf_token_rejects_malformed_and_version_mismatch() {
-        ensure_jwt_secret();
-        let session = verified_session_from_jwt(&mint_test_jwt("6", "frank")).expect("session");
-        let now = unix_now();
+        signed(|| {
+            let session = verified_session_from_jwt(&mint_test_jwt("6", "frank")).expect("session");
+            let now = unix_now();
 
-        for malformed in [
-            "",
-            "v1",
-            "v1..sig",
-            "v2.payload.signature",
-            "v1.payload.sig.extra",
-        ] {
+            for malformed in [
+                "",
+                "v1",
+                "v1..sig",
+                "v2.payload.signature",
+                "v1.payload.sig.extra",
+            ] {
+                assert_eq!(
+                    verify_csrf_token(malformed, &session, now),
+                    Err(CsrfTokenError::Malformed),
+                    "malformed token should fail closed: {malformed:?}"
+                );
+            }
+
+            let key = configured_csrf_key().expect("key");
+            let payload = CsrfTokenPayload {
+                v: CSRF_TOKEN_VERSION + 1,
+                sid: URL_SAFE_NO_PAD.encode(session.session_id),
+                tv: session.epoch,
+                iat: now,
+                exp: now + CSRF_TOKEN_TTL_SECS,
+                n: random_csrf_nonce(),
+            };
+            let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("payload"));
+            let body = format!("{CSRF_TOKEN_VERSION_PREFIX}.{encoded}");
+            let signature = sign_csrf_body(&key, &body).expect("signature");
+            let mismatched = format!("{body}.{}", URL_SAFE_NO_PAD.encode(signature));
             assert_eq!(
-                verify_csrf_token(malformed, &session, now),
-                Err(CsrfTokenError::Malformed),
-                "malformed token should fail closed: {malformed:?}"
+                verify_csrf_token(&mismatched, &session, now),
+                Err(CsrfTokenError::Malformed)
             );
-        }
-
-        let key = configured_csrf_key().expect("key");
-        let payload = CsrfTokenPayload {
-            v: CSRF_TOKEN_VERSION + 1,
-            sid: URL_SAFE_NO_PAD.encode(session.session_id),
-            tv: session.epoch,
-            iat: now,
-            exp: now + CSRF_TOKEN_TTL_SECS,
-            n: random_csrf_nonce(),
-        };
-        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("payload"));
-        let body = format!("{CSRF_TOKEN_VERSION_PREFIX}.{encoded}");
-        let signature = sign_csrf_body(&key, &body).expect("signature");
-        let mismatched = format!("{body}.{}", URL_SAFE_NO_PAD.encode(signature));
-        assert_eq!(
-            verify_csrf_token(&mismatched, &session, now),
-            Err(CsrfTokenError::Malformed)
-        );
+        })
     }
 
     #[test]
     fn csrf_token_verifies_after_fresh_verifier_state() {
-        ensure_jwt_secret();
-        let session = verified_session_from_jwt(&mint_test_jwt("7", "grace")).expect("session");
-        let token = issue_csrf_token(&session, unix_now()).expect("token");
+        signed(|| {
+            let session = verified_session_from_jwt(&mint_test_jwt("7", "grace")).expect("session");
+            let token = issue_csrf_token(&session, unix_now()).expect("token");
 
-        // There is deliberately no store to carry over. Re-derive the key as
-        // a fresh instance/restart would, then verify the prior token.
-        let secret = env::var("JWT_SECRET").expect("JWT_SECRET");
-        let fresh_key = csrf_signing_key(&secret).expect("fresh key");
-        assert_eq!(fresh_key, configured_csrf_key().expect("configured key"));
-        assert!(verify_csrf_token_with_key(&fresh_key, &token, &session, unix_now()).is_ok());
+            // There is deliberately no store to carry over. Re-derive the key as
+            // a fresh instance/restart would, then verify the prior token.
+            let fresh_key = csrf_signing_key(SIGNING_KEY).expect("fresh key");
+            assert_eq!(fresh_key, configured_csrf_key().expect("configured key"));
+            assert!(verify_csrf_token_with_key(&fresh_key, &token, &session, unix_now()).is_ok());
+        })
     }
 
     #[tokio::test]
@@ -678,55 +675,59 @@ mod tests {
 
     #[test]
     fn session_id_requires_verified_jwt_not_shape_alone() {
-        ensure_jwt_secret();
-        // Unverified three-part garbage must not become a session context.
-        let mut forged = HeaderMap::new();
-        forged.insert(
-            "Authorization",
-            "Bearer same.header.signature-one".parse().unwrap(),
-        );
-        assert!(extract_session_id(&forged).is_none());
+        signed(|| {
+            // Unverified three-part garbage must not become a session context.
+            let mut forged = HeaderMap::new();
+            forged.insert(
+                "Authorization",
+                "Bearer same.header.signature-one".parse().unwrap(),
+            );
+            assert!(extract_session_id(&forged).is_none());
 
-        let jwt_a = mint_test_jwt("1", "alice");
-        // Distinct iat is not guaranteed if called same second; mint with delay via different sub.
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let jwt_b = mint_test_jwt("2", "bob");
+            let jwt_a = mint_test_jwt("1", "alice");
+            // Distinct iat is not guaranteed if called same second; mint with delay via different sub.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let jwt_b = mint_test_jwt("2", "bob");
 
-        let mut first = HeaderMap::new();
-        first.insert("Authorization", format!("Bearer {jwt_a}").parse().unwrap());
-        let mut second = HeaderMap::new();
-        second.insert("Authorization", format!("Bearer {jwt_b}").parse().unwrap());
+            let mut first = HeaderMap::new();
+            first.insert("Authorization", format!("Bearer {jwt_a}").parse().unwrap());
+            let mut second = HeaderMap::new();
+            second.insert("Authorization", format!("Bearer {jwt_b}").parse().unwrap());
 
-        let id_a = extract_session_id(&first).expect("verified jwt a");
-        let id_b = extract_session_id(&second).expect("verified jwt b");
-        assert_ne!(id_a, id_b);
-        // Test helper returns the JWT signature segment; CSRF `sid` is its SHA-256 digest.
-        assert_eq!(id_a, jwt_signature_segment(&jwt_a).unwrap());
-        assert_eq!(id_b, jwt_signature_segment(&jwt_b).unwrap());
+            let id_a = extract_session_id(&first).expect("verified jwt a");
+            let id_b = extract_session_id(&second).expect("verified jwt b");
+            assert_ne!(id_a, id_b);
+            // Test helper returns the JWT signature segment; CSRF `sid` is its SHA-256 digest.
+            assert_eq!(id_a, jwt_signature_segment(&jwt_a).unwrap());
+            assert_eq!(id_b, jwt_signature_segment(&jwt_b).unwrap());
+        })
     }
 
     #[tokio::test]
     async fn get_csrf_token_issues_for_verified_jwt_cookie() {
-        let jwt = mint_test_jwt("42", "csrf-user");
-        let headers = cookie_headers(&jwt);
-        let response = get_csrf_token(headers).await.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), 2048).await.expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        let token = value["csrf_token"].as_str().expect("csrf_token string");
-        assert!(token.starts_with("v1."));
-        assert_eq!(value["expires_in"].as_i64(), Some(CSRF_TOKEN_TTL_SECS));
+        crate::middleware::auth::with_test_session_secret(SIGNING_KEY, async {
+            let jwt = mint_test_jwt("42", "csrf-user");
+            let headers = cookie_headers(&jwt);
+            let response = get_csrf_token(headers).await.into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 2048).await.expect("body");
+            let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            let token = value["csrf_token"].as_str().expect("csrf_token string");
+            assert!(token.starts_with("v1."));
+            assert_eq!(value["expires_in"].as_i64(), Some(CSRF_TOKEN_TTL_SECS));
 
-        let session = verified_session_from_jwt(&jwt).expect("session");
-        assert!(verify_csrf_token(token, &session, unix_now()).is_ok());
+            let session = verified_session_from_jwt(&jwt).expect("session");
+            assert!(verify_csrf_token(token, &session, unix_now()).is_ok());
 
-        // Stateless issuance does not depend on the first instance's memory.
-        let headers2 = cookie_headers(&jwt);
-        let response2 = get_csrf_token(headers2).await.into_response();
-        let body2 = to_bytes(response2.into_body(), 2048).await.expect("body");
-        let value2: serde_json::Value = serde_json::from_slice(&body2).expect("json");
-        let token2 = value2["csrf_token"].as_str().expect("csrf_token string");
-        assert!(verify_csrf_token(token2, &session, unix_now()).is_ok());
+            // Stateless issuance does not depend on the first instance's memory.
+            let headers2 = cookie_headers(&jwt);
+            let response2 = get_csrf_token(headers2).await.into_response();
+            let body2 = to_bytes(response2.into_body(), 2048).await.expect("body");
+            let value2: serde_json::Value = serde_json::from_slice(&body2).expect("json");
+            let token2 = value2["csrf_token"].as_str().expect("csrf_token string");
+            assert!(verify_csrf_token(token2, &session, unix_now()).is_ok());
+        })
+        .await
     }
 
     #[tokio::test]
@@ -894,205 +895,216 @@ mod tests {
     /// exactly when that session came from the cookie.
     #[test]
     fn csrf_binds_to_the_credential_auth_selects() {
-        let cookie_jwt = mint_test_jwt("10", "cookie-user");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let bearer_jwt = mint_test_jwt("11", "bearer-user");
-        let jwt_for = |sub: &str| match sub {
-            "10" => cookie_jwt.clone(),
-            "11" => bearer_jwt.clone(),
-            other => panic!("unexpected subject {other}"),
-        };
+        signed(|| {
+            let cookie_jwt = mint_test_jwt("10", "cookie-user");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let bearer_jwt = mint_test_jwt("11", "bearer-user");
+            let jwt_for = |sub: &str| match sub {
+                "10" => cookie_jwt.clone(),
+                "11" => bearer_jwt.clone(),
+                other => panic!("unexpected subject {other}"),
+            };
 
-        let cookie = format!("{AUTH_TOKEN_COOKIE}={cookie_jwt}");
-        let bearer = format!("Bearer {bearer_jwt}");
-        let cases: Vec<(&str, Vec<(header::HeaderName, String)>)> = vec![
-            ("cookie only", vec![(header::COOKIE, cookie.clone())]),
-            ("bearer only", vec![(header::AUTHORIZATION, bearer.clone())]),
-            (
-                "bearer and cookie",
-                vec![
-                    (header::COOKIE, cookie.clone()),
-                    (header::AUTHORIZATION, bearer.clone()),
-                ],
-            ),
-            (
-                "non-bearer scheme and cookie",
-                vec![
-                    (header::COOKIE, cookie.clone()),
-                    (header::AUTHORIZATION, "Basic dXNlcjpwYXNz".into()),
-                ],
-            ),
-            (
-                "tombstone first",
-                vec![(
-                    header::COOKIE,
-                    format!("{AUTH_TOKEN_COOKIE}=deleted; {cookie}"),
-                )],
-            ),
-            (
-                "split cookie headers",
-                vec![
-                    (header::COOKIE, "other=1".into()),
-                    (header::COOKIE, cookie.clone()),
-                ],
-            ),
-            (
-                "empty bearer and cookie",
-                vec![
-                    (header::COOKIE, cookie.clone()),
-                    (header::AUTHORIZATION, "Bearer ".into()),
-                ],
-            ),
-        ];
+            let cookie = format!("{AUTH_TOKEN_COOKIE}={cookie_jwt}");
+            let bearer = format!("Bearer {bearer_jwt}");
+            let cases: Vec<(&str, Vec<(header::HeaderName, String)>)> = vec![
+                ("cookie only", vec![(header::COOKIE, cookie.clone())]),
+                ("bearer only", vec![(header::AUTHORIZATION, bearer.clone())]),
+                (
+                    "bearer and cookie",
+                    vec![
+                        (header::COOKIE, cookie.clone()),
+                        (header::AUTHORIZATION, bearer.clone()),
+                    ],
+                ),
+                (
+                    "non-bearer scheme and cookie",
+                    vec![
+                        (header::COOKIE, cookie.clone()),
+                        (header::AUTHORIZATION, "Basic dXNlcjpwYXNz".into()),
+                    ],
+                ),
+                (
+                    "tombstone first",
+                    vec![(
+                        header::COOKIE,
+                        format!("{AUTH_TOKEN_COOKIE}=deleted; {cookie}"),
+                    )],
+                ),
+                (
+                    "split cookie headers",
+                    vec![
+                        (header::COOKIE, "other=1".into()),
+                        (header::COOKIE, cookie.clone()),
+                    ],
+                ),
+                (
+                    "empty bearer and cookie",
+                    vec![
+                        (header::COOKIE, cookie.clone()),
+                        (header::AUTHORIZATION, "Bearer ".into()),
+                    ],
+                ),
+            ];
 
-        for (name, pairs) in cases {
-            let mut headers = HeaderMap::new();
-            for (header_name, value) in pairs {
-                headers.append(header_name, value.parse().unwrap());
-            }
-            let auth = crate::middleware::auth::verify_request_signature(&headers);
-            let csrf = extract_session_context(&headers);
-            match auth {
-                Ok(claims) => {
-                    let expected = verified_session_from_jwt(&jwt_for(&claims.sub));
-                    assert_eq!(csrf, expected, "{name}: CSRF bound a different session");
-                    let auth_used_cookie = claims.sub == "10";
-                    assert_eq!(
-                        csrf_check_needed("/api/config", &Method::POST, &headers),
-                        auth_used_cookie,
-                        "{name}: CSRF requirement must follow the selected credential"
-                    );
+            for (name, pairs) in cases {
+                let mut headers = HeaderMap::new();
+                for (header_name, value) in pairs {
+                    headers.append(header_name, value.parse().unwrap());
                 }
-                Err(_) => {
-                    assert!(csrf.is_none(), "{name}: CSRF accepted what auth rejects");
-                    assert!(
-                        !csrf_check_needed("/api/config", &Method::POST, &headers),
-                        "{name}: a rejected Bearer is not a cookie session"
-                    );
+                let auth = crate::middleware::auth::verify_request_signature(&headers);
+                let csrf = extract_session_context(&headers);
+                match auth {
+                    Ok(claims) => {
+                        let expected = verified_session_from_jwt(&jwt_for(&claims.sub));
+                        assert_eq!(csrf, expected, "{name}: CSRF bound a different session");
+                        let auth_used_cookie = claims.sub == "10";
+                        assert_eq!(
+                            csrf_check_needed("/api/config", &Method::POST, &headers),
+                            auth_used_cookie,
+                            "{name}: CSRF requirement must follow the selected credential"
+                        );
+                    }
+                    Err(_) => {
+                        assert!(csrf.is_none(), "{name}: CSRF accepted what auth rejects");
+                        assert!(
+                            !csrf_check_needed("/api/config", &Method::POST, &headers),
+                            "{name}: a rejected Bearer is not a cookie session"
+                        );
+                    }
                 }
             }
-        }
+        })
     }
 
     #[test]
     fn extract_session_id_prefers_bearer_over_cookie() {
-        let cookie_jwt = mint_test_jwt("10", "cookie-user");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let bearer_jwt = mint_test_jwt("11", "bearer-user");
-        let mut h = HeaderMap::new();
-        h.insert(
-            header::COOKIE,
-            format!("{AUTH_TOKEN_COOKIE}={cookie_jwt}").parse().unwrap(),
-        );
-        h.insert(
-            "Authorization",
-            format!("Bearer {bearer_jwt}").parse().unwrap(),
-        );
-        assert_eq!(
-            extract_session_id(&h).as_deref(),
-            jwt_signature_segment(&bearer_jwt).as_deref()
-        );
-        assert!(!csrf_check_needed("/api/config", &Method::POST, &h));
+        signed(|| {
+            let cookie_jwt = mint_test_jwt("10", "cookie-user");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let bearer_jwt = mint_test_jwt("11", "bearer-user");
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::COOKIE,
+                format!("{AUTH_TOKEN_COOKIE}={cookie_jwt}").parse().unwrap(),
+            );
+            h.insert(
+                "Authorization",
+                format!("Bearer {bearer_jwt}").parse().unwrap(),
+            );
+            assert_eq!(
+                extract_session_id(&h).as_deref(),
+                jwt_signature_segment(&bearer_jwt).as_deref()
+            );
+            assert!(!csrf_check_needed("/api/config", &Method::POST, &h));
+        })
     }
 
     /// A request authenticated by Bearer acts as that token even with a
     /// session cookie riding along, so the cookie does not demand a CSRF token.
     #[tokio::test]
     async fn bearer_selected_post_with_cookie_needs_no_csrf_token() {
-        use axum::Router;
-        use axum::body::Body;
-        use axum::middleware::from_fn;
-        use axum::routing::post;
-        use tower::ServiceExt;
+        crate::middleware::auth::with_test_session_secret(SIGNING_KEY, async {
+            use axum::Router;
+            use axum::body::Body;
+            use axum::middleware::from_fn;
+            use axum::routing::post;
+            use tower::ServiceExt;
 
-        async fn ok() -> &'static str {
-            "ok"
-        }
-
-        let app = Router::new()
-            .route("/api/config", post(ok))
-            .layer(from_fn(csrf_middleware));
-        let cookie_jwt = mint_test_jwt("30", "cookie-user");
-        let bearer_jwt = mint_test_jwt("31", "bearer-user");
-        let request = |bearer: bool| {
-            let mut builder = Request::builder()
-                .method("POST")
-                .uri("/api/config")
-                .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={cookie_jwt}"));
-            if bearer {
-                builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer_jwt}"));
+            async fn ok() -> &'static str {
+                "ok"
             }
-            builder.body(Body::empty()).unwrap()
-        };
 
-        let with_bearer = app.clone().oneshot(request(true)).await.expect("response");
-        assert_eq!(with_bearer.status(), StatusCode::OK);
-        let cookie_only = app.oneshot(request(false)).await.expect("response");
-        assert_eq!(cookie_only.status(), StatusCode::FORBIDDEN);
+            let app = Router::new()
+                .route("/api/config", post(ok))
+                .layer(from_fn(csrf_middleware));
+            let cookie_jwt = mint_test_jwt("30", "cookie-user");
+            let bearer_jwt = mint_test_jwt("31", "bearer-user");
+            let request = |bearer: bool| {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={cookie_jwt}"));
+                if bearer {
+                    builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer_jwt}"));
+                }
+                builder.body(Body::empty()).unwrap()
+            };
+
+            let with_bearer = app.clone().oneshot(request(true)).await.expect("response");
+            assert_eq!(with_bearer.status(), StatusCode::OK);
+            let cookie_only = app.oneshot(request(false)).await.expect("response");
+            assert_eq!(cookie_only.status(), StatusCode::FORBIDDEN);
+        })
+        .await
     }
 
     #[tokio::test]
     async fn cookie_private_post_without_csrf_header_is_forbidden() {
-        use axum::Router;
-        use axum::body::Body;
-        use axum::middleware::from_fn;
-        use axum::routing::get;
-        use tower::ServiceExt;
+        crate::middleware::auth::with_test_session_secret(SIGNING_KEY, async {
+            use axum::Router;
+            use axum::body::Body;
+            use axum::middleware::from_fn;
+            use axum::routing::get;
+            use tower::ServiceExt;
 
-        async fn ok() -> &'static str {
-            "ok"
-        }
+            async fn ok() -> &'static str {
+                "ok"
+            }
 
-        let app = Router::new()
-            .route("/api/tapps/{tapp_id}/private/{key}", get(ok).post(ok))
-            .layer(from_fn(csrf_middleware));
-        let jwt = mint_test_jwt("21", "private-writer");
+            let app = Router::new()
+                .route("/api/tapps/{tapp_id}/private/{key}", get(ok).post(ok))
+                .layer(from_fn(csrf_middleware));
+            let jwt = mint_test_jwt("21", "private-writer");
 
-        let denied = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tapps/com.example.app/private/token")
-                    .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={jwt}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .expect("response");
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        let denied_body = to_bytes(denied.into_body(), 2048).await.expect("body");
-        let denied_json: serde_json::Value = serde_json::from_slice(&denied_body).expect("json");
-        assert_eq!(denied_json["error"], "CSRF token missing");
+            let denied = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tapps/com.example.app/private/token")
+                        .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={jwt}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("response");
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let denied_body = to_bytes(denied.into_body(), 2048).await.expect("body");
+            let denied_json: serde_json::Value =
+                serde_json::from_slice(&denied_body).expect("json");
+            assert_eq!(denied_json["error"], "CSRF token missing");
 
-        let allowed_get = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/tapps/com.example.app/private/token")
-                    .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={jwt}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .expect("response");
-        assert_eq!(allowed_get.status(), StatusCode::OK);
+            let allowed_get = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/tapps/com.example.app/private/token")
+                        .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={jwt}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("response");
+            assert_eq!(allowed_get.status(), StatusCode::OK);
 
-        let session = verified_session_from_jwt(&jwt).expect("session");
-        let token = issue_csrf_token(&session, unix_now()).expect("csrf");
-        let allowed_post = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/tapps/com.example.app/private/token")
-                    .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={jwt}"))
-                    .header("X-CSRF-Token", token)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .expect("response");
-        assert_eq!(allowed_post.status(), StatusCode::OK);
+            let session = verified_session_from_jwt(&jwt).expect("session");
+            let token = issue_csrf_token(&session, unix_now()).expect("csrf");
+            let allowed_post = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tapps/com.example.app/private/token")
+                        .header(header::COOKIE, format!("{AUTH_TOKEN_COOKIE}={jwt}"))
+                        .header("X-CSRF-Token", token)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("response");
+            assert_eq!(allowed_post.status(), StatusCode::OK);
+        })
+        .await
     }
 }

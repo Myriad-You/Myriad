@@ -304,9 +304,20 @@ async fn job_json(job: &JobRow) -> Value {
         _ => Value::Null,
     };
     let base = format!("{}/jobs/{}", crate::api::rig_api::PREFIX, job.id);
-    let result = (job.state() == JobState::Succeeded && pickup::result_available(job).await).then(
-        || json!({ "psd": format!("{base}/result/psd"), "keys": format!("{base}/result/keys") }),
-    );
+    let result = match job.state() == JobState::Succeeded && pickup::result_available(job).await {
+        true => {
+            let mut result = json!({
+                "psd": format!("{base}/result/psd"),
+                "keys": format!("{base}/result/keys"),
+            });
+            if let Some((canvas, placement)) = placed(job).await {
+                result["canvas"] = canvas;
+                result["placement"] = placement;
+            }
+            Some(result)
+        }
+        false => None,
+    };
     json!({
         "id": job.id,
         "picture": picture,
@@ -321,12 +332,77 @@ async fn job_json(job: &JobRow) -> Value {
         "cancelRequested": job.cancel_requested_at.is_some(),
         // Given back to the period's count: it failed for the platform's own reasons.
         "refunded": job.refunded_at.is_some(),
+        // Every step taken from what this tenant's earlier jobs made: nothing
+        // was asked of a provider; counted all the same.
+        "servedFromCache": job.progress["fromCache"].as_bool().unwrap_or(false),
+        // Succeeded with a result its archive could not keep: it is not
+        // kept as the tenant's other results are.
+        "notKept": job.progress["notKept"].as_bool().unwrap_or(false),
         "createdAt": job.created_at,
         "startedAt": job.started_at,
         "endedAt": job.ended_at,
         "error": error,
         "result": result,
     })
+}
+
+/// A succeeded job's canvas (the PSD's and the keys', `{width, height}`)
+/// and where the submitted picture lies on it (`{x, y, width, height}`, in
+/// canvas pixels), from its archive; None for one kept without them. The
+/// placement is derived from the size of the picture the Space was sent
+/// (turned upright first, `input::upright`) and the canvas, under the fit
+/// rule the Space is documented to apply (`placement`); it is not measured
+/// from the result.
+async fn placed(job: &JobRow) -> Option<(Value, Value)> {
+    let archive_id = job.result_ref.as_deref().and_then(archive::of_result_ref)?;
+    let meta = archive::read_meta(&job.owner()?.storage(), archive_id).await?;
+    let ([width, height], [picture_width, picture_height]) = (meta.canvas?, meta.picture_size?);
+    let [x, y, placed_width, placed_height] =
+        placement((picture_width, picture_height), (width, height));
+    Some((
+        json!({ "width": width, "height": height }),
+        json!({
+            "x": number(x),
+            "y": number(y),
+            "width": number(placed_width),
+            "height": number(placed_height),
+        }),
+    ))
+}
+
+/// A whole number as an integer, any other as it is.
+fn number(value: f64) -> Value {
+    if value.fract() == 0.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+/// Where the Space puts a picture of `picture` size on a canvas of `canvas`
+/// size, as `[x, y, width, height]`. A square canvas is the picture padded
+/// to a square, centred, then scaled; any other is the picture scaled by one
+/// factor to fit and centred, sizes rounded half up (the Space's
+/// `fit_placement`; `figure/src/rig/psdPlacement.ts` reads PSDs the same way).
+fn placement(picture: (u32, u32), canvas: (u32, u32)) -> [f64; 4] {
+    let (width, height) = (f64::from(picture.0.max(1)), f64::from(picture.1.max(1)));
+    let (canvas_width, canvas_height) = (f64::from(canvas.0), f64::from(canvas.1));
+    if canvas.0 == canvas.1 {
+        let edge = width.max(height);
+        let scale = canvas_width / edge;
+        let pad_x = ((edge - width) / 2.0).floor();
+        let pad_y = ((edge - height) / 2.0).floor();
+        return [pad_x * scale, pad_y * scale, width * scale, height * scale];
+    }
+    let scale = (canvas_width / width).min(canvas_height / height);
+    let placed_width = canvas_width.min((width * scale + 0.5).floor());
+    let placed_height = canvas_height.min((height * scale + 0.5).floor());
+    [
+        ((canvas_width - placed_width) / 2.0).floor(),
+        ((canvas_height - placed_height) / 2.0).floor(),
+        placed_width,
+        placed_height,
+    ]
 }
 
 /// How a failed job's failure is told to its tenant: one of a few codes,

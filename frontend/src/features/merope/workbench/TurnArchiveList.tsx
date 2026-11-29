@@ -30,6 +30,8 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
   const labels = t.merope
   const [archives, setArchives] = useState<TurnArchive[] | null>(null)
   const [advised, setAdvised] = useState<number | null>(null)
+  /** Bytes of every saved package, of every portrait: none is removed by itself. */
+  const [totalBytes, setTotalBytes] = useState<number | null>(null)
   const [working, setWorking] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)
@@ -47,6 +49,7 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
         setArchives(found.archives.filter((archive) =>
           (archive.outfitId ?? null) === outfitId && archive.sourceMasterAssetId === masterAssetId))
         setAdvised(found.advisedPerMaster)
+        setTotalBytes(found.archives.reduce((sum, archive) => sum + archive.bytes, 0))
       },
       () => {
         if (live) setError(labels.turnArchiveError)
@@ -105,6 +108,9 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
       ) : archives ? (
         <p className="merope-motion-rig__hint">{format(labels.turnArchivesCount, { count: String(archives.length) })}</p>
       ) : null}
+      {totalBytes ? (
+        <p className="merope-motion-rig__hint">{format(labels.turnArchivesTotal, { size: megabytes(totalBytes) })}</p>
+      ) : null}
       {archives?.map((archive) => (
         <div key={archive.id} className="merope-turn-archives__row">
           <span className="merope-turn-archives__label">
@@ -112,7 +118,7 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
             {archive.parent ? ` · ${labels.turnArchiveRefitted}` : ''}
             {archive.redrawn.length > 0 ? ` · ${format(labels.turnArchiveRedrawn, { count: String(archive.redrawn.length) })}` : ''}
             {archive.bodyMotions ? ` · ${bodyMotionsLabel(labels, archive.bodyMotions)}` : ''}
-            {` · ${(archive.bytes / 1024 / 1024).toFixed(0)} MB`}
+            {` · ${megabytes(archive.bytes)} MB`}
           </span>
           <span className="merope-turn-archives__actions">
             <SettingsButton
@@ -187,6 +193,11 @@ export function TurnArchiveList({ outfitId, masterAssetId, busy, canRefit, onRef
       ) : null}
     </section>
   )
+}
+
+/** Bytes as whole megabytes, as the list shows sizes. */
+function megabytes(bytes: number): string {
+  return (bytes / 1024 / 1024).toFixed(0)
 }
 
 /** What a figure's archive keyed beside its head: the body's turn and weight shift, or the head alone. */

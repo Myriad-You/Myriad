@@ -190,9 +190,10 @@ impl Job {
         }
     }
 
-    /// Where the job stands, as its record keeps it.
+    /// Where the job stands, as its record keeps it; with `notKept` once a
+    /// result to keep could not be saved.
     pub(super) fn progress(&self) -> Value {
-        json!({
+        let mut progress = json!({
             "stage": self.shown.as_str(),
             "phase": self.phase.as_str(),
             "body": self.body.map(|body| json!({
@@ -203,7 +204,17 @@ impl Job {
             })),
             "done": self.done,
             "total": self.total,
-        })
+        });
+        if self.not_kept {
+            progress["notKept"] = json!(true);
+        }
+        progress
+    }
+
+    /// Whether every step the job ran took what it needed from its owner's
+    /// cache, asking no backend (`NO_BACKEND`); false for a job of no steps.
+    pub(super) fn all_from_cache(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|step| step.row.backend == NO_BACKEND)
     }
 
     /// Steps changed since they were written, with the version each is at.

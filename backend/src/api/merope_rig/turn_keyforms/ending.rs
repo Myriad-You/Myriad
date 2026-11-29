@@ -1,5 +1,6 @@
 //! 任务的结束：做完的存档进主人的存储、交给导入；站点设定的任务在主立绘已经换了时记成失败；
-//! 取消的就此停下；结束的样子和它的步骤写进任务记录。
+//! 取消的就此停下；结束的样子和它的步骤写进任务记录：该存档却没存成的记 `notKept`，
+//! 每一步都从缓存取、什么服务也没问的记 `fromCache`。
 
 use super::*;
 
@@ -65,11 +66,21 @@ pub(super) async fn finish(
             // A tenant's job is kept whatever it made: its result is fetched
             // from the archive, never from a page that held it.
             let kept = made.keep || matches!(owner, rig_jobs::Owner::Tenant { .. });
+            // A job fitted again from a kept one keeps the picture size it had.
+            let picture_size = live::with_job(task_id, |job| job.picture_size)
+                .flatten()
+                .map(|(width, height)| [width, height]);
+            let meta = ArchiveMeta {
+                picture_size: picture_size.or(meta.picture_size),
+                ..meta
+            };
             let archive_id = match kept.then_some(()) {
                 Some(()) => match archive::save(&storage, meta, &made.files).await {
                     Ok(id) => Some(id),
                     Err(error) => {
+                        // Handed out all the same; the record says it was not kept.
                         tracing::warn!(%error, job = %task_id, "turn keys could not be archived");
+                        update(task_id, |job| job.not_kept = true);
                         None
                     }
                 },
@@ -137,11 +148,15 @@ const END_PAUSE_AFTER: Duration = Duration::from_secs(10);
 /// job is then written failed with nothing but a generic code, so that its
 /// place is freed.
 pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::Ending) {
-    let progress = live::with_job(id, Job::progress).unwrap_or_else(|| json!({}));
+    let (progress, from_cache) = live::with_job(id, |job| (job.progress(), job.all_from_cache()))
+        .unwrap_or_else(|| (json!({}), false));
     let mut ending = ending;
     let mut progress = progress;
     if matches!(ending, rig_jobs::Ending::Succeeded { .. }) {
         done(&mut progress);
+        if from_cache {
+            progress["fromCache"] = json!(true);
+        }
     }
     let mut tries = 0usize;
     let mut refused: Option<(String, usize)> = None;

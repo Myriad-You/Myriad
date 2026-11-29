@@ -81,6 +81,13 @@ pub(super) struct ArchiveMeta {
     /// None for a bust, and for figures kept before it was recorded.
     #[serde(default)]
     pub body_motions: Option<Vec<String>>,
+    /// The picture the job was made from, width and height: what `canvas`
+    /// places it in. None for a job that did not record it.
+    #[serde(default)]
+    pub picture_size: Option<[u32; 2]>,
+    /// The baked PSD's canvas, width and height (the keys' too), as saved.
+    #[serde(default)]
+    pub canvas: Option<[u32; 2]>,
 }
 
 /// One job's files, in memory.
@@ -214,6 +221,7 @@ async fn save_in(
         entries.push((FIGURE_DECOMPOSITION, &kept.decomposition));
     }
     meta.bytes = entries.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+    meta.canvas = psd_canvas(&files.baked);
 
     tokio::fs::create_dir_all(root).await?;
     let partial_name = format!(".{}.partial", meta.id);
@@ -227,6 +235,19 @@ async fn save_in(
     tokio::fs::write(partial.join(META), json).await?;
     tokio::fs::rename(&partial, root.join(&meta.id)).await?;
     Ok(meta.id.clone())
+}
+
+/// A PSD's canvas, width and height, from its header: `8BPS`, its version,
+/// six reserved bytes and its channels, then its height and width.
+pub(super) fn psd_canvas(psd: &[u8]) -> Option<[u32; 2]> {
+    if !psd.starts_with(b"8BPS") {
+        return None;
+    }
+    let at = |offset: usize| {
+        psd.get(offset..offset + 4)
+            .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four bytes")))
+    };
+    Some([at(18)?, at(14)?])
 }
 
 /// A tenant's jobs of `kept`'s picture past `TENANT_KEPT_PER_MASTER`, the
@@ -615,6 +636,8 @@ mod tests {
             bytes: 0,
             figure: None,
             body_motions: None,
+            picture_size: None,
+            canvas: None,
         }
     }
 
