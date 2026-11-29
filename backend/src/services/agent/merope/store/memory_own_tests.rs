@@ -131,3 +131,143 @@ async fn what_she_says_of_herself_is_kept_where_she_said_it() {
         assert_eq!(recalled[0].said, "我在读《白塔》，读到一半");
     }
 }
+
+/// What she said of herself is noted on her line it came from, and goes
+/// when that line does, however it goes: with the line of theirs it
+/// answered, in private, or in a group, where it was hers, no one's. It
+/// takes no other line of hers that says the same.
+#[tokio::test]
+async fn what_she_said_of_herself_goes_with_her_line() {
+    use crate::models::entities::agent_messages;
+    use chrono::{DateTime, FixedOffset};
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEROPE_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "store_own_said_gone").await;
+    let db = schema.db.clone();
+    let user_id = (Uuid::new_v4().as_u128() % 1_000_000_000) as i32 + 1;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username) VALUES ({user_id}, 'own_gone_{user_id}'); \
+         INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+           created_at, last_active_at) VALUES \
+         ('s_private', {user_id}, 't', '{{\"mode\":\"chat\"}}', 0, false, NOW(), NOW()), \
+         ('s_group', {user_id}, 't', '{{\"mode\":\"chat\",\"venue\":\"telegram:-100123\"}}', \
+           0, false, NOW(), NOW())"
+    ))
+    .await
+    .unwrap();
+    let (_, state) = update_affect(&db, user_id, true, AffectChange::utterance())
+        .await
+        .unwrap();
+    let input_at = state.last_user_message_at.unwrap();
+    let line = |session: &'static str, role: &'static str, text: &'static str, minutes: i32| {
+        let db = db.clone();
+        async move {
+            let row = db
+                .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "INSERT INTO agent_messages (session_id, role, content, created_at) \
+                     VALUES ($1, $2, $3, NOW() - $4 * INTERVAL '1 minute') \
+                     RETURNING id, created_at",
+                    [session.into(), role.into(), text.into(), minutes.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            let id: i32 = row.try_get("", "id").unwrap();
+            let at: DateTime<FixedOffset> = row.try_get("", "created_at").unwrap();
+            (id, at)
+        }
+    };
+    let apply = |said: &str, evidence: &str, from: (i32, DateTime<FixedOffset>), to: Audience| {
+        let db = db.clone();
+        let mut updates = ChatMemoryUpdates {
+            said: vec![Said {
+                said: said.into(),
+                evidence: evidence.into(),
+                hers: true,
+                concepts: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        updates.said_from.insert(
+            evidence.to_string(),
+            crate::services::agent::merope::chat_remember::Rests {
+                first: from.1,
+                lines: vec![from.0],
+            },
+        );
+        async move {
+            let transaction = db.begin().await.unwrap();
+            let note = Keep::Note;
+            let kept =
+                apply_chat_memory_updates_on(&transaction, user_id, input_at, &updates, &to, note)
+                    .await
+                    .unwrap();
+            transaction.commit().await.unwrap();
+            kept
+        }
+    };
+    let hers = || {
+        agent_memories::Entity::find()
+            .filter(agent_memories::Column::Source.eq(myriad_merope::own_said::SOURCE))
+            .all(&db)
+    };
+    let told = |id: i32| {
+        let db = db.clone();
+        async move {
+            db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT COALESCE(metadata->>'told', '') AS told FROM agent_messages WHERE id = $1",
+                [id.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<String>("", "told")
+            .unwrap()
+        }
+    };
+
+    // In private.
+    let (asked, _) = line("s_private", "user", "你最近在看什么剧", 10).await;
+    let answer = line("s_private", "assistant", "我在追《北窗》，刚看到第五集", 9).await;
+    line("s_private", "user", "好看吗", 5).await;
+    line("s_private", "assistant", "我在追《北窗》，刚看到第五集呢", 4).await;
+    let here = Audience::private(user_id);
+    assert!(apply("我在追《北窗》，看到第五集", "刚看到第五集", answer, here).await);
+    let kept = hers().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(told(answer.0).await.contains(&kept[0].id), "noted on her line");
+    use crate::services::agent::memory::manage::forget_line;
+    let gone = forget_line(&db, user_id, "s_private", asked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gone.iter().any(|line| line.id == answer.0));
+    assert!(hers().await.unwrap().is_empty(), "it went with her line");
+    let left: Vec<String> = agent_messages::Entity::find()
+        .filter(agent_messages::Column::SessionId.eq("s_private"))
+        .all(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|line| line.content)
+        .collect();
+    assert_eq!(left.len(), 2, "her other line saying the same stays: {left:?}");
+
+    // In a group, hers.
+    let (asked, _) = line("s_group", "user", "你在读什么书", 10).await;
+    let answer = line("s_group", "assistant", "我在读《白塔》，读到一半了", 9).await;
+    let there = Audience::group("telegram:-100123", user_id);
+    assert!(apply("我在读《白塔》，读到一半", "读到一半", answer, there).await);
+    let kept = hers().await.unwrap();
+    assert_eq!((kept.len(), kept[0].user_id), (1, None));
+    assert!(told(answer.0).await.contains(&kept[0].id), "noted on her line");
+    forget_line(&db, user_id, "s_group", asked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hers().await.unwrap().is_empty(), "it went with her line");
+    schema.drop().await;
+}

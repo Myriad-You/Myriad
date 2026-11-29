@@ -86,6 +86,27 @@ pub(crate) fn day_of(found_on: &str) -> &str {
 /// without the directives riding on it.
 /// Nothing when it cannot be read.
 pub(crate) async fn private_lines(db: &DatabaseConnection, user_id: i32, latest: i64) -> Vec<Line> {
+    private_lines_in(db, user_id, latest, None).await
+}
+
+/// [`private_lines`] said in `from..to`, however long ago: a day written
+/// again (`chat_days`).
+pub(crate) async fn private_lines_on(
+    db: &DatabaseConnection,
+    user_id: i32,
+    from: DateTime<FixedOffset>,
+    to: DateTime<FixedOffset>,
+) -> Vec<Line> {
+    private_lines_in(db, user_id, i64::MAX, Some((from, to))).await
+}
+
+async fn private_lines_in(
+    db: &DatabaseConnection,
+    user_id: i32,
+    latest: i64,
+    within: Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)>,
+) -> Vec<Line> {
+    let (from, to) = within.unzip();
     let Ok(rows) = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -99,8 +120,10 @@ pub(crate) async fn private_lines(db: &DatabaseConnection, user_id: i32, latest:
                AND COALESCE(s.context->>'mode', 'chat') = 'chat' AND NOT COALESCE(s.archived, false) \
                AND m.role IN ('user', 'assistant') AND (m.metadata->>'piece') IS NULL \
                AND COALESCE(m.metadata->>'withoutHer', '') <> 'true' \
+               AND ($3::timestamptz IS NULL OR m.created_at >= $3) \
+               AND ($4::timestamptz IS NULL OR m.created_at < $4) \
              ORDER BY m.created_at DESC, m.id DESC LIMIT $2",
-            [user_id.into(), latest.into()],
+            [user_id.into(), latest.into(), from.into(), to.into()],
         ))
         .await
     else {

@@ -32,6 +32,15 @@ pub const LINE: &str = "line";
 /// (`persona_sync::merge`), her log on or not.
 pub const DIARY: &str = "diary";
 
+/// A row of the ledger of what she said (`agent_speech_said.id`) gone with
+/// her line it held the words of (`origins`): a device's copy of it does
+/// not land again (`persona_sync::merge`), her log on or not.
+pub const SPEECH: &str = "speech";
+/// A line of her transcript of what she said unasked
+/// (`agent_proactive_messages`) gone with her line, by its id as her moving
+/// names it (`say_<say>`, `pro_<id>`): nor does a device's copy of it.
+pub const PROACTIVE: &str = "proactive_line";
+
 /// A forgotten line, by its id here (`agent_messages.id`): what an intent
 /// that comes after the forgetting may name as its grounds.
 pub const MESSAGE: &str = "message";

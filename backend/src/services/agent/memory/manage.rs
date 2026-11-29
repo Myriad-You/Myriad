@@ -168,7 +168,21 @@ async fn forget_memories(
     }
     finish(&txn, site_owner, &cascade, &[]).await?;
     txn.commit().await?;
+    after_kept(&cascade, None);
     Ok(Some(cascade.lines))
+}
+
+/// Once a forgetting is kept: how talk with each person it took something
+/// of left her goes again (`merope::inner`), as it went in the forgetting,
+/// for a reflection begun before it was kept could still read what went.
+pub(crate) fn after_kept(cascade: &Cascade, user_id: Option<i32>) {
+    let mut people: std::collections::BTreeSet<i32> = (cascade.rows.iter())
+        .filter_map(|row| row.user_id.filter(|id| *id > 0))
+        .collect();
+    people.extend(user_id);
+    for person in people {
+        crate::services::agent::merope::inner::forget_of(person);
+    }
 }
 
 /// What one forgetting takes, gathered on its transaction ([`gather`]) and
@@ -268,10 +282,12 @@ async fn versions<C: ConnectionTrait>(
 /// Lets go of what `cascade` gathered, on `txn`: under the locks of where
 /// it, and `also` (memories gone another way in it), may be named; in her
 /// log (a forget, never a retire, so every end lets every version go; and
-/// every line), on her nodes (its entries, the spans of those lines, a topic
-/// left empty: `merope::memory_nodes::forget`), kept as forgotten so no copy
-/// elsewhere brings them back (under the person, or hers under the site
-/// owner), and its memories deleted.
+/// every line, with what else her log holds of what she said in it), on her
+/// nodes (its entries, the spans of those lines, a topic left empty:
+/// `merope::memory_nodes::forget`), kept as forgotten so no copy elsewhere
+/// brings them back (under the person, or hers under the site owner), and
+/// its memories deleted, as is how the talk just left her with each person
+/// whose they are (`merope::inner`).
 pub(crate) async fn finish(
     txn: &sea_orm::DatabaseTransaction,
     site_owner: Option<i32>,
@@ -298,11 +314,18 @@ pub(crate) async fn finish(
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
     }
+    let said: Vec<String> = (cascade.lines.iter())
+        .flat_map(|line| line.records.iter().cloned())
+        .collect();
+    crate::services::her_log::talk::forget_said_on(txn, site_owner, &said).await;
     crate::services::her_log::talk::forget_lines_on(txn, site_owner, &cascade.lines).await;
     nodes::forget(txn, &named, &ids)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
     for row in &cascade.rows {
+        if let Some(user_id) = row.user_id.filter(|id| *id > 0) {
+            crate::services::agent::merope::inner::forget_of(user_id);
+        }
         if let Some(user_id) = row.user_id.filter(|id| *id > 0).or(site_owner) {
             super::forgotten::keep(txn, user_id, super::forgotten::MEMORY, &[row.id.clone()])
                 .await?;
@@ -390,6 +413,7 @@ pub async fn forget_line(
     };
     let took = let_line_go(&txn, site_owner, user_id, &line, gone[0].clone()).await?;
     txn.commit().await?;
+    crate::services::agent::merope::inner::forget_of(user_id);
     gone[0] = took[0].clone();
     gone.extend(took.into_iter().skip(1));
     let mut seen = std::collections::BTreeSet::new();
@@ -515,6 +539,7 @@ pub(crate) async fn answer_came_late(
     let first = super::origins::Gone::of(&line);
     let gone = let_line_go(&txn, site_owner, user_id, &line, first).await?;
     txn.commit().await?;
+    crate::services::agent::merope::inner::forget_of(user_id);
     crate::services::her_log::talk::forget_lines(db, &gone).await;
     Ok(true)
 }

@@ -669,6 +669,205 @@ async fn a_diary_note_forgotten_here_does_not_come_back_with_a_merge() {
     target.close().await;
 }
 
+/// Her words in a line of hers forgotten on the site stay forgotten when a
+/// device's her that still holds them is merged in: the ledger's row of
+/// what she said (her answer, gone with the line of theirs it answered) and
+/// her transcript's copy of a line she said unasked do not land again.
+#[tokio::test]
+async fn her_words_forgotten_here_do_not_come_back_with_a_merge() {
+    let Some(target) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &target.db;
+    seed(db).await;
+    for statement in [
+        "INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+         created_at, last_active_at) VALUES \
+         ('ses_w', 41, '药', '{\"mode\":\"chat\"}', 3, false, '2025-10-09Z', '2025-10-09Z')",
+        "INSERT INTO agent_messages (id, session_id, role, content, metadata, created_at) VALUES \
+         (7101, 'ses_w', 'user', '我上个月确诊了糖尿病', NULL, to_timestamp(1760000000)), \
+         (7102, 'ses_w', 'assistant', '那你记得每天按时吃药', NULL, to_timestamp(1760000001)), \
+         (7103, 'ses_w', 'assistant', '想起来问问你，药吃了吗', '{\"unprompted\":true}', \
+          to_timestamp(1760000600))",
+        "INSERT INTO agent_speech_said (id, audience, user_id, called, at, payload) VALUES \
+         ('sd_answer', 'personal:41', 41, true, to_timestamp(1760000001), \
+          '{\"line\":\"7102\",\"text\":\"那你记得每天按时吃药\"}'), \
+         ('sd_unasked', 'personal:41', 41, false, to_timestamp(1760000600), \
+          '{\"line\":\"say_mac\",\"text\":\"想起来问问你，药吃了吗\"}')",
+        "INSERT INTO agent_proactive_messages (user_id, role, content, event_key, notified, \
+         created_at, say_id) VALUES (41, 'assistant', '想起来问问你，药吃了吗', 'reach', true, \
+         to_timestamp(1760000600), 'say_mac')",
+    ] {
+        db.execute_unprepared(statement).await.unwrap();
+    }
+    for line in [7101, 7103] {
+        crate::services::agent::memory::manage::forget_line(db, 41, "ses_w", line)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    async fn left(db: &DatabaseConnection) -> (i64, i64) {
+        let said: i64 = one(
+            db,
+            "SELECT COUNT(*)::BIGINT AS n FROM agent_speech_said \
+             WHERE id IN ('sd_answer', 'sd_unasked')",
+            "n",
+        )
+        .await;
+        let transcript: i64 = one(
+            db,
+            "SELECT COUNT(*)::BIGINT AS n FROM agent_proactive_messages WHERE say_id = 'say_mac'",
+            "n",
+        )
+        .await;
+        (said, transcript)
+    }
+    assert_eq!(left(db).await, (0, 0), "gone on the site");
+
+    let (mac, _) = super::super::devices::add(db, 41, "书房的 Mac")
+        .await
+        .unwrap();
+    let mut page = mac_her("0b1e3f6a-mac-born", &mac.id);
+    let rev = format!("001760000600000-000000-{}", mac.id);
+    for entity in [
+        json!({
+            "kind": "speech_said", "id": "said_sd_answer", "origin": mac.id.clone(),
+            "state": "live", "digest": "", "rev": rev.clone(),
+            "body": {
+                "at": 1_760_000_001_000_000i64, "text": "那你记得每天按时吃药", "place": "web",
+                "source": "reply", "called": true, "exit": "chat", "extent": "full",
+                "line": "7102",
+            },
+        }),
+        json!({
+            "kind": "speech_said", "id": "said_sd_unasked", "origin": mac.id.clone(),
+            "state": "live", "digest": "", "rev": rev.clone(),
+            "body": {
+                "at": 1_760_000_600_000_000i64, "text": "想起来问问你，药吃了吗",
+                "place": "web", "source": "reach", "called": false, "exit": "notice",
+                "extent": "full", "line": "say_mac",
+            },
+        }),
+        json!({
+            "kind": "proactive_line", "id": "say_say_mac", "origin": mac.id.clone(),
+            "state": "live", "digest": "", "rev": rev.clone(),
+            "body": {
+                "role": "assistant", "content": "想起来问问你，药吃了吗",
+                "at": 1_760_000_600_000_000i64, "sayId": "say_mac", "eventKey": "reach",
+                "notified": true,
+            },
+        }),
+    ] {
+        page.entities.push(serde_json::from_value(entity).unwrap());
+    }
+    let page = myriad_persona_sync::canonicalize_envelope(page).unwrap();
+    let manifest = Manifest::of_envelopes(std::slice::from_ref(&page)).unwrap();
+    let preview: Vec<EntityVersion> = page
+        .entities
+        .iter()
+        .filter(|entity| matches!(entity.kind, Kind::Persona | Kind::Outfit | Kind::Wearing))
+        .cloned()
+        .collect();
+    let asked = propose(
+        db,
+        41,
+        &mac.id,
+        Proposal {
+            lineage: "0b1e3f6a-mac-born".into(),
+            epoch: 1,
+            name: Some("Luna".into()),
+            manifest: manifest.clone(),
+            kind: Some("merge".into()),
+            subject: Some("device".into()),
+            preview,
+        },
+    )
+    .await
+    .unwrap();
+    confirm(db, 41, &asked.id, Some("合并前".into()), false)
+        .await
+        .unwrap();
+    take_page(db, &asked.id, &mac.id, page).await.unwrap();
+    commit(db, 41, &asked.id, &mac.id, &manifest.digest)
+        .await
+        .unwrap();
+    assert_eq!(left(db).await, (0, 0), "her forgotten words stay forgotten");
+    let sealed = super::super::merge::retired_dir()
+        .join(format!("her-before-merge-{}.her-archive", asked.id));
+    let _ = std::fs::remove_file(&sealed);
+    target.close().await;
+}
+
+/// Her record another end wrote lands only once a forgetting still open
+/// here is kept, and its mark is read then: her transcript's copy of a line
+/// being forgotten does not land again after the forgetting.
+#[tokio::test]
+async fn a_record_landing_waits_for_a_forgetting_still_open() {
+    use sea_orm::TransactionTrait;
+    let Some(target) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &target.db;
+    seed(db).await;
+    // A forgetting under way: the lock on queued memory work held, as every
+    // forgetting takes it first, and the copy kept as forgotten, not yet
+    // committed.
+    let forgetting = db.begin().await.unwrap();
+    crate::services::agent::merope::api::store::lock_persona_on(&forgetting)
+        .await
+        .unwrap();
+    use crate::services::agent::memory::forgotten::{PROACTIVE, keep};
+    keep(&forgetting, 41, PROACTIVE, &["say_say_mac".to_string()])
+        .await
+        .unwrap();
+    let entity: EntityVersion = serde_json::from_value(json!({
+        "kind": "proactive_line", "id": "say_say_mac", "origin": "dev_mac1",
+        "state": "live", "digest": "", "rev": "001760000600000-000000-dev_mac1",
+        "body": {
+            "role": "assistant", "content": "想起来问问你，药吃了吗",
+            "at": 1_760_000_600_000_000i64, "sayId": "say_mac", "eventKey": "reach",
+            "notified": true,
+        },
+    }))
+    .unwrap();
+    let write = myriad_persona_sync::merge::Write {
+        kind: Kind::ProactiveLine,
+        id: "say_say_mac".into(),
+        replaces: false,
+        from: Some(myriad_persona_sync::merge::Side::Other),
+    };
+    let landing = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let txn = db.begin().await.unwrap();
+            let landed = super::super::merge::land_records(
+                &txn,
+                41,
+                vec![entity],
+                vec![write],
+                Vec::new(),
+                &std::collections::BTreeMap::new(),
+                &std::collections::BTreeSet::new(),
+            )
+            .await;
+            txn.commit().await.unwrap();
+            landed.is_ok()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(!landing.is_finished(), "it waits for the forgetting");
+    forgetting.commit().await.unwrap();
+    assert!(landing.await.unwrap());
+    let landed: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_proactive_messages WHERE say_id = 'say_mac'",
+        "n",
+    )
+    .await;
+    assert_eq!(landed, 0, "the copy forgotten meanwhile stays forgotten");
+    target.close().await;
+}
+
 /// A bundle carrying a generation contract of its own (a self-consistent
 /// one naming a recipe, under every name a persona bundle has room for: a
 /// persona field `portraitGeneration` or `portrait_generation`, and a visual

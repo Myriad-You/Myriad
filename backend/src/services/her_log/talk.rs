@@ -380,6 +380,27 @@ pub async fn forget_lines(db: &DatabaseConnection, lines: &[Gone]) {
             tracing::warn!(%error, line = line.id, "[her-log] a line forgotten here is not forgotten on her log");
         }
     }
+    // What she said in them beside their rows, as [`forget_said_on`] would
+    // have: once the rest is kept, should that not have been taken.
+    let records: Vec<String> = (lines.iter())
+        .flat_map(|line| line.records.iter().cloned())
+        .collect();
+    if records.is_empty() {
+        return;
+    }
+    let forgotten: Result<(), Error> = async {
+        let txn = db.begin().await?;
+        forget_said(&txn, site_owner, &records).await?;
+        txn.commit().await.map_err(Error::from)
+    }
+    .await;
+    if let Err(error) = forgotten {
+        tracing::warn!(
+            %error,
+            records = records.len(),
+            "[her-log] what she said in lines forgotten here is not forgotten on her log"
+        );
+    }
 }
 
 /// [`forget_lines`], of the site owner `site_owner`, in the transaction that
@@ -427,6 +448,84 @@ pub async fn forget_lines_on(txn: &DatabaseTransaction, site_owner: Option<i32>,
     if let Err(error) = forgotten {
         tracing::warn!(%error, lines = lines.len(), "[her-log] lines forgotten here are left to be forgotten on her log after");
     }
+}
+
+/// Her log's records of what she said in lines of the site owner's private
+/// talk forgotten here, beside each line's own row (`Gone::records`: a
+/// row of the ledger of what she said that is not the line's,
+/// `speech:<id>`; her transcript's copy of a line said unasked,
+/// `state:proactive_line:<id>`): each still held in that talk forgotten
+/// there too, an owner's `forget` of it, so every end lets its words go,
+/// and comparing no longer knows it. Only while her log is on and the site
+/// owner syncs it; in the forgetting's transaction, once the node locks are
+/// taken (`memory::manage::finish`): a node's lock goes before the log's.
+/// As [`forget_lines_on`], it never fails the forgetting here: not taken by
+/// the log, it is undone alone and tried again once the rest is kept
+/// ([`forget_lines`]).
+pub async fn forget_said_on(
+    txn: &DatabaseTransaction,
+    site_owner: Option<i32>,
+    records: &[String],
+) {
+    let Some(user) = site_owner.filter(|_| super::currently_enabled()) else {
+        return;
+    };
+    if records.is_empty() {
+        return;
+    }
+    let forgotten: Result<(), Error> = async {
+        let alone = txn.begin().await?;
+        match forget_said(&alone, user, records).await {
+            Ok(()) => alone.commit().await.map_err(Error::from),
+            Err(error) => {
+                alone.rollback().await?;
+                Err(error)
+            }
+        }
+    }
+    .await;
+    if let Err(error) = forgotten {
+        tracing::warn!(
+            %error,
+            records = records.len(),
+            "[her-log] what she said in lines forgotten here is left to be forgotten on her log after"
+        );
+    }
+}
+
+/// [`forget_said_on`] in `user`'s log, on `db`: the records still held in
+/// the owner's talk and not forgotten yet (a second time, none).
+async fn forget_said<C: ConnectionTrait>(
+    txn: &C,
+    user: i32,
+    records: &[String],
+) -> Result<(), Error> {
+    if records.is_empty()
+        || !store::account(txn, user)
+            .await?
+            .is_some_and(|account| account.on())
+    {
+        return Ok(());
+    }
+    let owner = super::owner(txn, user).await?;
+    let audience = owner.personal();
+    let held = txn
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT object FROM agent_log_rows \
+             WHERE user_id = $1 AND audience = $2 AND object = ANY($3) AND NOT forgotten \
+             ORDER BY object",
+            [user.into(), audience.clone().into(), records.to_vec().into()],
+        ))
+        .await?;
+    let mut objects = Vec::new();
+    for row in &held {
+        let object: String = row.try_get("", "object")?;
+        super::state::drop_known(txn, user, &object).await?;
+        objects.push(object);
+    }
+    store::forget_all_on(txn, &owner, &audience, &objects).await?;
+    Ok(())
 }
 
 /// [`forget_lines`] of one line, for the site owner `site_owner`: the

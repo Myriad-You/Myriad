@@ -1,8 +1,10 @@
 //! Deleting the lines a forgetting takes, each kept as forgotten
 //! ([`super::super::forgotten`]): a person's lines with her answer to each,
 //! one line whatever it is, a private day, the chat diary's notes. What a
-//! line of hers among them taught her is looked for before it goes
-//! ([`Gone::taught`]), while the note on it is there to tell.
+//! line among them taught her, theirs or hers, is looked for before it goes
+//! ([`Gone::taught`]), while the note on it is there to tell; so is what
+//! else it leaves of itself ([`super::traces`]): its day's line, her words
+//! in the ledger of what she said, the title of its conversation.
 //!
 //! Her answer to a line of theirs is what she said right after it in its
 //! conversation, asked for (not unprompted) and within [`ANSWERED_WITHIN`]:
@@ -151,9 +153,11 @@ pub(crate) async fn delete_day<C: ConnectionTrait>(
 /// Deletes `user_id`'s lines that `select` finds (their ids, and for one of
 /// theirs with no answer, when and in which conversation: `due`,
 /// `session`), keeps each as
-/// forgotten, and has each conversation count what is left in it. The lines
-/// deleted, each of hers with what it taught her ([`Gone::taught`],
-/// [`Gone::alike`]).
+/// forgotten, and has each conversation count what is left in it, and with
+/// them what they leave of themselves ([`super::traces`]). The lines
+/// deleted, each with what it taught her ([`Gone::taught`], [`Gone::alike`]:
+/// its day's line among these) and, of hers, what her log holds of what she
+/// said in it ([`Gone::records`]).
 async fn delete_messages<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
@@ -194,7 +198,12 @@ async fn delete_messages<C: ConnectionTrait>(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut taught = taught_by_hers(db, user_id, &ids).await?;
+    let mut taught = taught_by(db, user_id, &ids).await?;
+    let mut days = super::traces::days_of(db, user_id, &ids).await?;
+    let titled = super::traces::titled_by(db, &ids).await?;
+    let mut said = super::traces::let_said_go(db, user_id, &ids).await?;
+    // How the talk just left her may hold what goes.
+    crate::services::agent::merope::inner::forget_of(user_id);
     let deleted = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -225,14 +234,18 @@ async fn delete_messages<C: ConnectionTrait>(
         .iter()
         .map(|row| {
             let id = row.try_get("", "id")?;
-            let (taught, alike) = taught.remove(&id).unwrap_or_default();
+            let (taught, mut alike) = taught.remove(&id).unwrap_or_default();
+            alike.extend(days.remove(&id).into_iter().flatten());
+            let hers = said.remove(&id).unwrap_or_default();
+            let log_row: Option<String> = row.try_get("", "log_row")?;
             Ok(Gone {
                 id,
                 session_id: row.try_get("", "session_id")?,
                 role: row.try_get("", "role")?,
-                log_row: row.try_get("", "log_row")?,
+                log_row: log_row.or(hers.row),
                 taught,
                 alike,
+                records: hers.records,
             })
         })
         .collect::<Result<Vec<_>, DbErr>>()?;
@@ -252,34 +265,38 @@ async fn delete_messages<C: ConnectionTrait>(
         [sessions.into()],
     ))
     .await?;
+    super::traces::untitle(db, user_id, &titled).await?;
     Ok(lines)
 }
 
-/// What each line of hers among `ids` taught her, while it is here: what is
-/// known to come from it (the note on it, `tell`), and what only says its
-/// words.
-async fn taught_by_hers<C: ConnectionTrait>(
+/// What each line among `ids`, theirs or hers, taught her, while it is
+/// here: what is known to come from it (the note on it, `tell`), and what
+/// only says its words. Of theirs, every memory of what they said there
+/// that it taught, not only the one a forgetting is of: all that rests on
+/// a line goes with it, however it is gone.
+async fn taught_by<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     ids: &[i32],
 ) -> Result<std::collections::BTreeMap<i32, (Vec<String>, Vec<String>)>, DbErr> {
-    let hers = db
+    let said = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT m.id, m.content, m.created_at, s.context->>'venue' AS venue \
+            "SELECT m.id, m.role, m.content, m.created_at, s.context->>'venue' AS venue \
              FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
-             WHERE m.id = ANY($1) AND m.role = 'assistant' AND s.user_id = $2",
+             WHERE m.id = ANY($1) AND m.role IN ('user', 'assistant') AND s.user_id = $2",
             [ids.to_vec().into(), user_id.into()],
         ))
         .await?;
     let mut taught = std::collections::BTreeMap::new();
-    for line in &hers {
+    for line in &said {
         let id: i32 = line.try_get("", "id")?;
+        let role: String = line.try_get("", "role")?;
         let content: String = line.try_get("", "content")?;
         let place: Option<String> = line.try_get("", "venue")?;
         let quotable = Quotable {
             id,
-            role: "assistant",
+            role: &role,
             content: &content,
             at: line.try_get("", "created_at")?,
         };

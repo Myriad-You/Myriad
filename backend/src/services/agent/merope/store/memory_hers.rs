@@ -38,7 +38,9 @@ pub(super) async fn keep_what_she_said<C: ConnectionTrait + sea_orm::Transaction
     }
     // What she said about herself is hers, naming no one: said in a group,
     // heard anywhere; said in private, only there (`own_said::kept_for`).
-    // The same words again are kept once.
+    // The same words again are kept once. Each is noted on her lines it
+    // comes from, as what she told them is, to go when one of them does
+    // (`memory::origins`).
     let mut held_own: Vec<String> = Vec::new();
     if updates.said.iter().any(|said| said.hers) {
         held_own = unified::said_of_herself_heard_by(db, present, 300)
@@ -53,15 +55,19 @@ pub(super) async fn keep_what_she_said<C: ConnectionTrait + sea_orm::Transaction
                 continue;
             }
             let evidence = serde_json::json!({ "said": said.evidence }).to_string();
-            kept |= unified::remember_said_of_herself(
+            let remembered = unified::remember_said_of_herself(
                 db,
                 present,
                 &said.said,
                 &evidence,
                 said.concepts.clone(),
             )
-            .await?
-            .is_some();
+            .await?;
+            if let (Some(id), Some(rests)) = (&remembered, updates.said_from.get(&said.evidence)) {
+                unified::said_first_at(db, id, rests.first).await?;
+                crate::services::agent::memory::origins::tell(db, &rests.lines, id).await?;
+            }
+            kept |= remembered.is_some();
             held_own.push(said.said.clone());
             continue;
         }

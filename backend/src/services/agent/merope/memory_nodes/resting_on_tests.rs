@@ -1322,6 +1322,7 @@ async fn one_written_as_its_line_is_forgotten_waits_and_is_left_out() {
         log_row: None,
         taught: Vec::new(),
         alike: Vec::new(),
+        records: Vec::new(),
     };
     let txn = db.begin().await.unwrap();
     forget_locks::lock_for(&txn, Some(OWNER), &[], &[line])
