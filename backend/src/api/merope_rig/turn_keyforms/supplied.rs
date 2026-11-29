@@ -267,12 +267,13 @@ pub(crate) async fn sweep(db: &DatabaseConnection) {
         }
         *last = Some(std::time::Instant::now());
     }
+    // The site's first: it never waits behind every tenant's.
+    super::results::prune(&Storage::site()).await;
     for owner in tenants_storing().await {
         prune_supplied(db, &owner).await;
         super::archive::prune_tenant(&owner.storage()).await;
         super::results::prune(&owner.storage()).await;
     }
-    super::results::prune(&Storage::site()).await;
     super::tenant_gone::sweep_gone(db).await;
 }
 

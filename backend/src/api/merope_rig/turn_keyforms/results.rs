@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::archive::{BAKED, KEYFORMS, valid_id};
-use crate::services::rig_jobs::{Storage, remove_within};
+use crate::services::rig_jobs::Storage;
 
 /// How long a result kept here is kept after its job ended: past the day a
 /// page that left mid-job comes back within, short of what a saved package is.
@@ -52,9 +52,20 @@ pub(super) async fn save(
     }
     let root = storage.root().join(DIR);
     tokio::fs::create_dir_all(&root).await?;
+    // Written only into a directory of the owner's own, never through a link.
+    if tokio::fs::symlink_metadata(&root)
+        .await?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(std::io::Error::other(format!(
+            "{} is a symlink",
+            root.display()
+        )));
+    }
     let partial_name = format!(".{job_id}.partial");
     let partial = root.join(&partial_name);
-    let _ = remove_within(&root, &[&partial_name]).await;
+    let _ = storage.remove_within(&[DIR, &partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
     tokio::fs::write(partial.join(BAKED), baked).await?;
     tokio::fs::write(partial.join(KEYFORMS), keyforms).await?;
@@ -64,7 +75,9 @@ pub(super) async fn save(
 }
 
 /// The owner's results kept past `KEPT`, and pieces left unfinished as long,
-/// removed.
+/// removed through the owner's guarded removal (`Storage::remove_within`),
+/// which refuses a symlink anywhere from the owner's root down: what a link
+/// at `turn-results` points at is never removed.
 pub(super) async fn prune(storage: &Storage) {
     let root = storage.root().join(DIR);
     let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
@@ -73,7 +86,7 @@ pub(super) async fn prune(storage: &Storage) {
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
         if older_than_kept(&entry.path()).await
-            && let Err(error) = remove_within(&root, &[&name]).await
+            && let Err(error) = storage.remove_within(&[DIR, &name]).await
         {
             tracing::warn!(%error, result = %name, "a turn keys result past its keeping could not be removed");
         }
