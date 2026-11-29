@@ -172,7 +172,20 @@ variables → Actions → Variables) to `figure-closed`. Each job that uses
 `docker-publish.yml` and `release.yml`) takes its `environment:` from that
 variable, so each run of them then waits for a reviewer to approve it before
 the key is handed to it. With the variable unset they have no environment and
-read the repository secret. When the
+read the repository secret. Three things to know when switching it on:
+
+- Create the key **only** in the environment and delete the repository secret:
+  a repository-level copy is handed to every run without a reviewer, which
+  defeats the environment.
+- If the environment restricts its deployment branches, runs for pull requests
+  from this repository (they run on `refs/pull/<n>/merge`) are refused it, and
+  the six jobs fail; allow those refs or do not restrict branches.
+- Pull requests that bots open from this repository (Dependabot security
+  updates, say) get no Actions secrets, so the six jobs fail on them; such a
+  pull request is checked by re-running it from a branch a person pushes.
+
+Pull requests from forks never use the environment (the workflows pass an
+empty one for them): they would only wait for a reviewer to get no secret. When the
 submodule or the bundle moves the player version, re-lock
 `frontend/pnpm-lock.yaml` in the same change that moves `figure/`, or
 `pnpm install --frozen-lockfile` fails. `pnpm test:unit` and `pnpm typecheck`

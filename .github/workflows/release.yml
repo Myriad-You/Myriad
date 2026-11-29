@@ -165,8 +165,9 @@ jobs:
     needs: [resolve, frontend-runtime-check]
     if: needs.resolve.outputs.has_frontend == 'true'
     # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
-    # (docs/development/BUILD.md); empty, the job has none and reads the repository secret.
-    environment: ${{ vars.FIGURE_CLOSED_ENVIRONMENT }}
+    # (docs/development/BUILD.md), but never for a pull request from a fork, which would only wait for a reviewer to
+    # get no secret; empty, the job has none and reads the repository secret.
+    environment: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FIGURE_CLOSED_ENVIRONMENT || '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
