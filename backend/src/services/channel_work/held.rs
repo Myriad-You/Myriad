@@ -206,6 +206,8 @@ async fn lend(
                 mine: line.role == "assistant",
                 who: None,
                 passed: Vec::new(),
+                files: Vec::new(),
+                unread: Vec::new(),
             });
         }
     }
@@ -222,6 +224,8 @@ async fn lend(
         mine: false,
         who: None,
         passed: said.passed,
+        files: said.files,
+        unread: said.unread,
     };
     let place = Place::Chat {
         user: user_id,

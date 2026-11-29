@@ -252,6 +252,12 @@ pub struct Message {
     /// words. Sent as `passed` (`[{start, end, from}]`, byte offsets), which
     /// an end that does not read it leaves aside.
     pub passed: Vec<crate::services::agent::sessions::PassedOn>,
+    /// The files they sent with it, read as text (private chats only): beside
+    /// their words, never in them (`text` only names each). Sent as `files`
+    /// (`[{name, text}]`), at most `chat_attachments::CHANNEL_FILES_READ`.
+    pub files: Vec<myriad_agent_rules::channel::ChannelAttached>,
+    /// The names of files past those, not read (`filesUnread`).
+    pub unread: Vec<String>,
 }
 
 /// What the site knows of a lend besides its lines: what the place is
@@ -283,6 +289,14 @@ impl Message {
         }
         if !group && !self.passed.is_empty() {
             body["passed"] = json!(self.passed);
+        }
+        if !group && !self.files.is_empty() {
+            body["files"] = (self.files.iter())
+                .map(|file| json!({ "name": file.name, "text": file.text }))
+                .collect();
+        }
+        if !group && !self.unread.is_empty() {
+            body["filesUnread"] = json!(self.unread);
         }
         body
     }
@@ -734,6 +748,8 @@ mod tests {
             mine: false,
             who: None,
             passed: Vec::new(),
+            files: Vec::new(),
+            unread: Vec::new(),
         }
     }
 
@@ -759,6 +775,21 @@ mod tests {
         );
         assert!(one.body(true).get("passed").is_none());
         assert!(message("m_2", "在吗").body(false).get("passed").is_none());
+        // The files they sent go beside their words, read or named as not.
+        let with_files = Message {
+            files: vec![myriad_agent_rules::channel::ChannelAttached {
+                name: "a.txt".into(),
+                text: "通知全文".into(),
+            }],
+            unread: vec!["b.txt".into()],
+            ..message("m_3", "看这个\n\n（发来文件「a.txt」）")
+        };
+        let body = with_files.body(false);
+        assert_eq!(body["files"], json!([{"name": "a.txt", "text": "通知全文"}]));
+        assert_eq!(body["filesUnread"], json!(["b.txt"]));
+        assert!(!body["text"].as_str().unwrap().contains("通知全文"));
+        assert!(with_files.body(true).get("files").is_none());
+        assert!(message("m_2", "在吗").body(false).get("files").is_none());
     }
 
     fn say_frame(t: &str, field: &str, audience: &str, lend: Option<&str>) -> Value {
@@ -916,12 +947,16 @@ mod tests {
             name: Some("小林".into()),
             who: Some(json!({ "kind": "member", "user_id": 101, "bound": true })),
             passed: Vec::new(),
+            files: Vec::new(),
+            unread: Vec::new(),
             ..message("m_903", "这周读到哪了？")
         };
         let before = Message {
             to_her: false,
             who: Some(json!({ "kind": "stranger" })),
             passed: Vec::new(),
+            files: Vec::new(),
+            unread: Vec::new(),
             ..message("m_902", "我还在第三章")
         };
         assert!(lend(

@@ -69,6 +69,8 @@ pub(super) async fn lend(message: &GroupLine) -> bool {
                     mine: false,
                     who: None,
                     passed: Vec::new(),
+                    files: Vec::new(),
+                    unread: Vec::new(),
                 })
             })
             .collect();
@@ -103,6 +105,8 @@ pub(super) async fn lend(message: &GroupLine) -> bool {
         mine: false,
         who: senders.who(&message.from).await,
         passed: Vec::new(),
+        files: Vec::new(),
+        unread: Vec::new(),
     };
     let name = title(&venue).await;
     let audience = her::group_audience(&venue);

@@ -1742,6 +1742,8 @@ async fn what_she_is_lent_goes_to_the_computer_holding_her() {
         mine: false,
         who: None,
         passed: Vec::new(),
+        files: Vec::new(),
+        unread: Vec::new(),
     };
     let chat = |inbound: &str| ChatLent {
         platform: "onebot".into(),

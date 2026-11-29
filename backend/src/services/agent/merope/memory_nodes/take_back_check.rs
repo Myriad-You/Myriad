@@ -362,7 +362,6 @@ async fn ask(
         // Their line is gone (or never was theirs), or too long to be read
         // as one: nothing to look at.
         settle(db, user_id, claimed, UNSURE).await?;
-        back_beside_passed(db, user_id, claimed).await?;
         return Ok(Asked::Answered);
     };
     use myriad_merope::take_back_check as check;
@@ -385,10 +384,12 @@ async fn ask(
     );
     match answer {
         Some(check::Says::TakesBack) => confirm(db, user_id, claimed).await?,
-        Some(_) => {
+        // Their line takes nothing of it back: beside a forward, it is back.
+        Some(check::Says::Neither) => {
             settle(db, user_id, claimed, CHANGED).await?;
             back_beside_passed(db, user_id, claimed).await?;
         }
+        Some(_) => settle(db, user_id, claimed, CHANGED).await?,
         None => {
             db.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -405,23 +406,24 @@ async fn ask(
                 ],
             ))
             .await?;
-            back_beside_passed(db, user_id, claimed).await?;
         }
     }
     Ok(Asked::Answered)
 }
 
 /// How long before their line a stretch it was gone over with may begin
-/// (`settle_raw::AT_MOST_SECS`, and the lines shown before it), and after.
+/// (`settle_raw::AT_MOST_SECS`, and the lines shown before it).
 const STRETCH_BEFORE_MINUTES: i64 = 30;
-const STRETCH_AFTER_MINUTES: i64 = 5;
 
-/// One the second look did not agree they took back, let go in a stretch
-/// with words they passed on in it (a message forwarded from someone else,
-/// `sessions::PASSED`): what passed on may have made the taking back, so it
-/// is not left let go but is back, and shown again on her nodes. One still
-/// waiting, confirmed, what they asked her not to keep, or one let go since
-/// in favour of another, is left as it is.
+/// One the second look says their line does not take back at all
+/// (`Says::Neither`), let go with words they passed on (a message forwarded
+/// from someone else, `sessions::PASSED`) after what was kept and before
+/// their line, within the stretch: those words may have made the taking
+/// back, so it is not left let go but is back, and shown again on her
+/// nodes. No answer, a line too long to read, a part taken back or a change
+/// leave it let go, as their own taking back. One confirmed, what they asked
+/// her not to keep, or one let go since in favour of another, is left as it
+/// is.
 async fn back_beside_passed(
     db: &DatabaseConnection,
     user_id: i32,
@@ -442,8 +444,9 @@ async fn back_beside_passed(
                  JOIN agent_messages other ON other.session_id = line.session_id \
                  WHERE line.id = $3 AND other.role = 'user' \
                    AND (other.metadata->'passed') IS NOT NULL \
-                   AND other.created_at BETWEEN line.created_at - $7 * interval '1 minute' \
-                     AND line.created_at + $8 * interval '1 minute') \
+                   AND other.created_at >= GREATEST(m.created_at, \
+                     line.created_at - $7 * interval '1 minute') \
+                   AND other.created_at <= line.created_at) \
              RETURNING m.id",
             [
                 claimed.memory.as_str().into(),
@@ -453,7 +456,6 @@ async fn back_beside_passed(
                 CHANGED.into(),
                 UNSURE.into(),
                 STRETCH_BEFORE_MINUTES.into(),
-                STRETCH_AFTER_MINUTES.into(),
             ],
         ))
         .await?;
