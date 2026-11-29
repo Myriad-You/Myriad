@@ -40,6 +40,72 @@ pub const PIECE_DUE: &str = "piece_due";
 /// piece: by both, digested.
 pub const INTENT_DUE: &str = "intent_due";
 
+/// A line of theirs forgotten with no answer of hers there yet, kept by
+/// the conversation it was said in and the microsecond it was said
+/// ([`answer_due`]): her answer, if it comes after, goes as it lands
+/// (`manage::answer_came_late`). No words. Kept a day at most
+/// ([`let_go_answers_due_before`]).
+pub const ANSWER_DUE: &str = "answer_due";
+
+/// The mark of a line of theirs an answer is due to ([`ANSWER_DUE`]).
+pub fn answer_due(session: &str, at: chrono::DateTime<chrono::FixedOffset>) -> String {
+    format!("{session}|{}", at.timestamp_micros())
+}
+
+/// The answers due to `user_id`'s lines said in `from..to` (micros), in
+/// `session` or any: each mark, its conversation and when its line was
+/// said, the latest first.
+pub async fn answers_due<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    session: Option<&str>,
+    from: i64,
+    to: i64,
+) -> Result<Vec<(String, String, i64)>, DbErr> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT mark, session, said FROM ( \
+           SELECT mark, split_part(mark, '|', 1) AS session, \
+             CASE WHEN split_part(mark, '|', 2) ~ '^[0-9]+$' \
+               THEN split_part(mark, '|', 2)::bigint END AS said \
+           FROM agent_forgotten WHERE user_id = $1 AND what = $2) due \
+         WHERE said >= $3 AND said < $4 AND ($5::text IS NULL OR session = $5) \
+         ORDER BY said DESC",
+        [
+            user_id.into(),
+            ANSWER_DUE.into(),
+            from.into(),
+            to.into(),
+            session.map(str::to_string).into(),
+        ],
+    ))
+    .await?
+    .iter()
+    .map(|row| {
+        Ok((
+            row.try_get("", "mark")?,
+            row.try_get("", "session")?,
+            row.try_get("", "said")?,
+        ))
+    })
+    .collect()
+}
+
+/// Lets go of `user_id`'s answers due kept from before `before`.
+pub async fn let_go_answers_due_before<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    before: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM agent_forgotten WHERE user_id = $1 AND what = $2 AND forgotten_at < $3",
+        [user_id.into(), ANSWER_DUE.into(), before.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The mark of a line: who said it (`role`), when (`at`, micros) and what,
 /// digested; the same for the site's line and a device's copy of it.
 pub fn line_mark(role: &str, at_micros: i64, content: &str) -> String {

@@ -139,7 +139,8 @@ pub async fn forget_any(db: &sea_orm::DatabaseConnection, id: &str) -> Result<bo
 
 /// [`forget_any`], of each of `ids` at once: gone for one of them, what they
 /// quote in the same words is not looked for in another line for the next.
-/// Returns whether there was such a memory.
+/// What lines of hers that went with them taught her goes in the same
+/// forgetting ([`gather`]). Returns whether there was such a memory.
 pub async fn forget_all(db: &sea_orm::DatabaseConnection, ids: &[String]) -> Result<bool, DbErr> {
     let Some(lines) = forget_memories(db, ids).await? else {
         return Ok(false);
@@ -160,17 +161,83 @@ async fn forget_memories(
     crate::services::agent::merope::store::memory_jobs::lock(&txn)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
+    let cascade = gather(&txn, ids, Vec::new()).await?;
+    if cascade.doomed.is_empty() {
+        txn.commit().await?;
+        return Ok(None);
+    }
+    finish(&txn, site_owner, &cascade, &[]).await?;
+    txn.commit().await?;
+    Ok(Some(cascade.lines))
+}
+
+/// What one forgetting takes, gathered on its transaction ([`gather`]) and
+/// then let go of there ([`finish`]): nothing of it is left for after the
+/// transaction, so nothing of it can be left behind.
+#[derive(Default)]
+pub(crate) struct Cascade {
+    /// The memories, with their earlier versions.
+    doomed: Vec<String>,
+    rows: Vec<agent_memories::Model>,
+    /// The lines that went.
+    pub(crate) lines: Vec<super::origins::Gone>,
+}
+
+/// On `txn`, holding the memory-work lock: the memories `ids` (those still
+/// held) with their earlier versions and the words they came from
+/// ([`super::origins::forget`]), and what lines of hers that went (with
+/// them, or in `lines`, gone already) taught her, with theirs, and so on,
+/// at most [`TAKEN_ALONG_STEPS`] times. One found only by a line's words
+/// ([`super::origins::Gone::alike`]) goes but takes no line: another of
+/// hers saying the same may answer something else.
+pub(crate) async fn gather<C: ConnectionTrait>(
+    txn: &C,
+    ids: &[String],
+    lines: Vec<super::origins::Gone>,
+) -> Result<Cascade, DbErr> {
+    let (mut told, mut alike) = super::origins::Gone::taught_by(&lines);
+    told.extend(ids.iter().cloned());
+    let mut cascade = Cascade {
+        lines,
+        ..Cascade::default()
+    };
+    for _ in 0..TAKEN_ALONG_STEPS {
+        let told_rows = versions(txn, &told, &cascade.doomed).await?;
+        cascade.doomed.extend(told_rows.iter().map(|row| row.id.clone()));
+        let alike_rows = versions(txn, &alike, &cascade.doomed).await?;
+        cascade.doomed.extend(alike_rows.iter().map(|row| row.id.clone()));
+        if told_rows.is_empty() && alike_rows.is_empty() {
+            break;
+        }
+        let took = super::origins::forget(txn, &told_rows).await?;
+        (told, alike) = super::origins::Gone::taught_by(&took);
+        cascade.rows.extend(told_rows.into_iter().chain(alike_rows));
+        cascade.lines.extend(took);
+    }
+    Ok(cascade)
+}
+
+/// Of `ids`, those still held and not in `seen`, with their earlier
+/// versions (what they replaced, and what those replaced).
+async fn versions<C: ConnectionTrait>(
+    txn: &C,
+    ids: &[String],
+    seen: &[String],
+) -> Result<Vec<agent_memories::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut doomed: Vec<String> = agent_memories::Entity::find()
         .filter(agent_memories::Column::Id.is_in(ids.iter().cloned()))
+        .filter(agent_memories::Column::Id.is_not_in(seen.iter().cloned()))
         .filter(agent_memories::Column::InvalidAt.is_null())
-        .all(&txn)
+        .all(txn)
         .await?
         .into_iter()
         .map(|row| row.id)
         .collect();
     if doomed.is_empty() {
-        txn.commit().await?;
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut frontier = doomed.clone();
     for _ in 0..LINEAGE_STEPS {
@@ -180,59 +247,72 @@ async fn forget_memories(
         frontier = agent_memories::Entity::find()
             .filter(agent_memories::Column::SupersededBy.is_in(frontier))
             .filter(agent_memories::Column::Id.is_not_in(doomed.clone()))
-            .all(&txn)
+            .filter(agent_memories::Column::Id.is_not_in(seen.iter().cloned()))
+            .all(txn)
             .await?
             .into_iter()
             .map(|earlier| earlier.id)
             .collect();
         doomed.extend(frontier.iter().cloned());
     }
-    let rows = agent_memories::Entity::find()
-        .filter(agent_memories::Column::Id.is_in(doomed.clone()))
-        .all(&txn)
-        .await?;
-    let lines = super::origins::forget(&txn, &rows).await?;
-    let ids: Vec<i32> = lines.iter().map(|line| line.id).collect();
-    forget_locks::lock_for(&txn, site_owner, &doomed, &lines)
+    agent_memories::Entity::find()
+        .filter(agent_memories::Column::Id.is_in(doomed))
+        .all(txn)
+        .await
+}
+
+/// Lets go of what `cascade` gathered, on `txn`: under the locks of where
+/// it, and `also` (memories gone another way in it), may be named; in her
+/// log (a forget, never a retire, so every end lets every version go; and
+/// every line), on her nodes (its entries, the spans of those lines, a topic
+/// left empty: `merope::memory_nodes::forget`), kept as forgotten so no copy
+/// elsewhere brings them back (under the person, or hers under the site
+/// owner), and its memories deleted.
+pub(crate) async fn finish(
+    txn: &sea_orm::DatabaseTransaction,
+    site_owner: Option<i32>,
+    cascade: &Cascade,
+    also: &[String],
+) -> Result<(), DbErr> {
+    let mut named = cascade.doomed.clone();
+    named.extend(also.iter().cloned());
+    let ids: Vec<i32> = cascade.lines.iter().map(|line| line.id).collect();
+    forget_locks::lock_for(txn, site_owner, &named, &cascade.lines)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
-    // In her log too, before the rows go and in this transaction: a forget,
-    // never a retire, so every end lets every version go. Before what rests
-    // on them, which is forgotten with them.
-    let forgotten = crate::services::her_log::memories::forget_on(&txn, site_owner, &doomed)
+    let forgotten = crate::services::her_log::memories::forget_on(txn, site_owner, &cascade.doomed)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
-    crate::services::her_log::talk::forget_lines_on(&txn, site_owner, &lines).await;
-    // On her nodes: its entries, the spans of those lines, a topic left
-    // empty (`merope::memory_nodes::forget`).
-    nodes::forget(&txn, &doomed, &ids)
+    crate::services::her_log::talk::forget_lines_on(txn, site_owner, &cascade.lines).await;
+    nodes::forget(txn, &named, &ids)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
-    // Kept as forgotten, so no copy elsewhere brings them back: under the
-    // person, or hers under the site owner.
-    for row in &rows {
+    for row in &cascade.rows {
         if let Some(user_id) = row.user_id.filter(|id| *id > 0).or(site_owner) {
-            super::forgotten::keep(&txn, user_id, super::forgotten::MEMORY, &[row.id.clone()])
+            super::forgotten::keep(txn, user_id, super::forgotten::MEMORY, &[row.id.clone()])
                 .await?;
         }
     }
     agent_memories::Entity::delete_many()
-        .filter(agent_memories::Column::Id.is_in(doomed))
-        .exec(&txn)
+        .filter(agent_memories::Column::Id.is_in(cascade.doomed.clone()))
+        .exec(txn)
         .await?;
     forgotten
-        .let_go(&txn)
+        .let_go(txn)
         .await
-        .map_err(|error| DbErr::Custom(error.to_string()))?;
-    txn.commit().await?;
-    Ok(Some(lines))
+        .map_err(|error| DbErr::Custom(error.to_string()))
 }
 
 /// Has her forget one line of a conversation of `user_id`'s, truly (D6-g):
 /// the memories it taught her ([`super::origins::quoting`], each as
 /// [`forget_any`] forgets one: with its earlier versions and the words they
 /// came from), the same words in her chat diary and queued work, what rests
-/// on it on her nodes, and the line; then, in her log, every line that went
+/// on it on her nodes, and the line with her answer to it, as a memory
+/// forgotten takes the lines it came from, whether it taught her anything or
+/// not, and in the same forgetting what her answer taught her ([`gather`]).
+/// A line of any kind goes (a card, a line of the system); only theirs and
+/// hers are looked through for what they taught. Then, in her log, every
+/// line that went
 /// ([`crate::services::her_log::talk::forget_lines`]). The lines that went,
 /// the line first, or none when the conversation has no such line of
 /// theirs.
@@ -267,11 +347,16 @@ pub async fn forget_line(
     };
     // Looked for again once nothing else can be written: what going over the
     // talk kept of it meanwhile goes too.
+    let said = ["user", "assistant"].contains(&line.role.as_str());
     let mut tries = 0;
     let txn = loop {
         // At once: gone for one of them, what they quote in the same words is
         // not looked for in another line for the next.
-        let taught = super::origins::quoting(db, user_id, place.as_deref(), &quotable).await?;
+        let taught = if said {
+            super::origins::quoting(db, user_id, place.as_deref(), &quotable).await?
+        } else {
+            Vec::new()
+        };
         gone.extend((forget_memories(db, &taught).await?).into_iter().flatten());
         let txn = db.begin().await?;
         crate::services::agent::merope::store::memory_jobs::lock(&txn)
@@ -279,6 +364,7 @@ pub async fn forget_line(
             .map_err(|error| DbErr::Custom(error.to_string()))?;
         tries += 1;
         if tries >= LOOKS
+            || !said
             || super::origins::quoting(&txn, user_id, place.as_deref(), &quotable)
                 .await?
                 .is_empty()
@@ -287,16 +373,42 @@ pub async fn forget_line(
         }
         txn.rollback().await?;
     };
-    super::origins::forget_line_traces(&txn, user_id, &line.content, line.created_at).await?;
-    forget_locks::lock_for(&txn, site_owner, &[], &gone[..1])
-        .await
-        .map_err(|error| DbErr::Custom(error.to_string()))?;
-    crate::services::her_log::talk::forget_lines_on(&txn, site_owner, &gone[..1]).await;
-    nodes::forget(&txn, &[], &[line.id])
-        .await
-        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    let took = let_line_go(&txn, site_owner, user_id, &line, gone[0].clone()).await?;
+    txn.commit().await?;
+    gone[0] = took[0].clone();
+    gone.extend(took.into_iter().skip(1));
+    let mut seen = std::collections::BTreeSet::new();
+    gone.retain(|line| seen.insert(line.id));
+    crate::services::her_log::talk::forget_lines(db, &gone).await;
+    Ok(Some(gone))
+}
+
+/// The last of [`forget_line`], on `txn` holding the memory-work lock: what
+/// `line` left of itself in her chat diary and queued work, the line
+/// whatever it is with her answer to it when it is theirs (unless a memory
+/// it taught took them already), in this forgetting what lines of hers
+/// among them taught her, and the line kept as forgotten. The lines that
+/// went, the line (`first`, as it was) first.
+async fn let_line_go(
+    txn: &sea_orm::DatabaseTransaction,
+    site_owner: Option<i32>,
+    user_id: i32,
+    line: &agent_messages::Model,
+    first: super::origins::Gone,
+) -> Result<Vec<super::origins::Gone>, DbErr> {
+    super::origins::forget_line_traces(txn, user_id, &line.content, line.created_at).await?;
+    let mut now = vec![first];
+    for took in super::origins::delete_line(txn, user_id, line.id).await? {
+        if took.id == line.id {
+            now[0] = took;
+        } else {
+            now.push(took);
+        }
+    }
+    let cascade = gather(txn, &[], now).await?;
+    finish(txn, site_owner, &cascade, &[]).await?;
     super::forgotten::keep(
-        &txn,
+        txn,
         user_id,
         super::forgotten::LINE,
         &[super::forgotten::line_mark(
@@ -307,22 +419,167 @@ pub async fn forget_line(
     )
     .await?;
     let id = line.id.to_string();
-    super::forgotten::keep(&txn, user_id, super::forgotten::MESSAGE, &[id]).await?;
-    agent_messages::Entity::delete_by_id(line.id)
-        .exec(&txn)
-        .await?;
+    super::forgotten::keep(txn, user_id, super::forgotten::MESSAGE, &[id]).await?;
     txn.execute_raw(sea_orm::Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,
         "UPDATE agent_sessions SET message_count = \
            (SELECT COUNT(*) FROM agent_messages WHERE session_id = $1) WHERE id = $1",
-        [session_id.into()],
+        [line.session_id.clone().into()],
     ))
     .await?;
-    txn.commit().await?;
+    let mut lines = cascade.lines;
     let mut seen = std::collections::BTreeSet::new();
-    gone.retain(|line| seen.insert(line.id));
+    lines.retain(|line| seen.insert(line.id));
+    Ok(lines)
+}
+
+/// Her line `line_id`, just written into `user_id`'s `session_id`: when it is
+/// her answer to a line of theirs in that conversation that was forgotten
+/// before it came (with no answer there to go with it:
+/// [`super::forgotten::ANSWER_DUE`]), it goes as it lands, as forgetting
+/// that line would have taken it ([`forget_line`]), here and in her log, and
+/// what said it was due goes in the same transaction. An answer is one asked
+/// for, said within [`super::origins::ANSWERED_WITHIN`] after that line, with
+/// no line of theirs in the conversation since. Whether it went.
+///
+/// No reply waits on memory work it has nothing to do with: what is due is
+/// looked for first with no lock; when nothing is, only a forgetting of
+/// lines in this same conversation that has not committed yet is waited for
+/// (its hold on the conversation, [`super::origins::hold`]) and what is due
+/// looked for again. Only when something is due is the memory-work lock
+/// taken, and it looked for once more under it.
+pub(crate) async fn answer_came_late(
+    db: &sea_orm::DatabaseConnection,
+    user_id: i32,
+    session_id: &str,
+    line_id: i32,
+) -> Result<bool, DbErr> {
+    let Some(line) = agent_messages::Entity::find_by_id(line_id)
+        .filter(agent_messages::Column::SessionId.eq(session_id))
+        .filter(agent_messages::Column::Role.eq("assistant"))
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let asked = line.metadata.as_ref().is_none_or(|metadata| {
+        metadata.get("piece").is_none_or(|piece| piece.is_null())
+            && metadata.get("unprompted").and_then(|on| on.as_bool()) != Some(true)
+    });
+    if !asked {
+        return Ok(false);
+    }
+    let at = line.created_at.timestamp_micros();
+    let before = crate::clock::now().fixed_offset() - super::origins::ANSWER_DUE_KEPT;
+    super::forgotten::let_go_answers_due_before(db, user_id, before).await?;
+    if answer_due_in(db, user_id, session_id, at).await?.is_none() {
+        let waits = db.begin().await?;
+        super::origins::hold(&waits, &[session_id.to_string()], true).await?;
+        let due = answer_due_in(&waits, user_id, session_id, at).await?;
+        waits.commit().await?;
+        if due.is_none() {
+            return Ok(false);
+        }
+    }
+    let site_owner = crate::services::principal::site_owner_id(db).await?;
+    let txn = db.begin().await?;
+    crate::services::agent::merope::store::memory_jobs::lock(&txn)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    let Some(mark) = answer_due_in(&txn, user_id, session_id, at).await? else {
+        txn.commit().await?;
+        return Ok(false);
+    };
+    let Some(line) = agent_messages::Entity::find_by_id(line_id).one(&txn).await? else {
+        txn.commit().await?;
+        return Ok(false);
+    };
+    super::forgotten::let_go(&txn, user_id, super::forgotten::ANSWER_DUE, &[mark]).await?;
+    let first = super::origins::Gone::of(&line);
+    let gone = let_line_go(&txn, site_owner, user_id, &line, first).await?;
+    txn.commit().await?;
     crate::services::her_log::talk::forget_lines(db, &gone).await;
-    Ok(Some(gone))
+    Ok(true)
+}
+
+/// Of her line said at `at` (micros) in `user_id`'s `session_id`, asked
+/// for: the mark of the line of theirs it answers there, forgotten before
+/// it came ([`super::forgotten::ANSWER_DUE`]), when one is due: said within
+/// [`super::origins::ANSWERED_WITHIN`] before it, with no line of theirs in
+/// the conversation since. Wherever her line comes in (written here, copied
+/// from her log, merged from a device's her): one that answers a line
+/// forgotten does not stay.
+pub(crate) async fn answer_due_in<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    session_id: &str,
+    at: i64,
+) -> Result<Option<String>, DbErr> {
+    let within = super::origins::ANSWERED_WITHIN.num_microseconds().unwrap_or(i64::MAX);
+    let due = super::forgotten::answers_due(db, user_id, Some(session_id), at - within, at).await?;
+    for (mark, _, said) in due {
+        if !theirs_since(db, user_id, Some(session_id), said, at).await? {
+            return Ok(Some(mark));
+        }
+    }
+    Ok(None)
+}
+
+/// For her line said at `at` copied from another end: the conversation of
+/// `user_id`'s it answers a line forgotten in, when it does (a line of
+/// theirs forgotten within [`super::origins::ANSWERED_WITHIN`] before it,
+/// with no answer then, and no line of theirs since in any of their private
+/// talks, where the copy may land: the one it answers is then surely that
+/// line). None when it may answer another: it is copied as ever, and stays.
+pub(crate) async fn answers_in<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    at: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<Option<String>, DbErr> {
+    let at = at.timestamp_micros();
+    let within = super::origins::ANSWERED_WITHIN.num_microseconds().unwrap_or(i64::MAX);
+    let due = super::forgotten::answers_due(db, user_id, None, at - within, at).await?;
+    for (_, session, said) in due {
+        if !theirs_since(db, user_id, None, said, at).await? {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `user_id` said anything in `session` (or, none, in any of their
+/// private talks) after `from` and before `to` (micros).
+async fn theirs_since<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    session: Option<&str>,
+    from: i64,
+    to: i64,
+) -> Result<bool, DbErr> {
+    let micros = |at: i64| {
+        chrono::DateTime::from_timestamp_micros(at)
+            .unwrap_or_default()
+            .fixed_offset()
+    };
+    Ok(db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 AS one FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
+             WHERE s.user_id = $1 AND m.role = 'user' AND m.created_at > $2 AND m.created_at < $3 \
+               AND CASE WHEN $4::text IS NULL \
+                 THEN COALESCE(s.context->>'mode', 'chat') = 'chat' \
+                   AND (s.context->>'venue') IS NULL \
+                 ELSE s.id = $4 END \
+             LIMIT 1",
+            [
+                user_id.into(),
+                micros(from).into(),
+                micros(to).into(),
+                session.map(str::to_string).into(),
+            ],
+        ))
+        .await?
+        .is_some())
 }
 
 /// Confirm a Work lesson or pattern still only tried (drawn from one run):
@@ -334,6 +591,11 @@ pub async fn confirm_tried<C: ConnectionTrait>(db: &C, id: &str) -> Result<bool,
 /// How many times what a line taught is looked for before it goes
 /// ([`forget_line`]), should more be written of it each time.
 const LOOKS: usize = 4;
+
+/// How many times what lines of hers taken along taught her is gathered in
+/// turn ([`gather`]): what those take along of hers may have taught her
+/// more, but not on and on.
+const TAKEN_ALONG_STEPS: usize = 8;
 
 /// Steps followed either way along what replaced what: a loop in old rows
 /// cannot keep it going.
@@ -689,7 +951,7 @@ mod tests {
              VALUES ('s-mei', 34, '{\"mode\":\"chat\"}', 6, NOW(), NOW());
              INSERT INTO agent_messages (session_id, role, content, created_at) VALUES
                ('s-mei', 'user', '我家养了一只猫', NOW() - INTERVAL '50 hours'),
-               ('s-mei', 'assistant', '叫什么呀', NOW() - INTERVAL '49 hours'),
+               ('s-mei', 'assistant', '叫什么呀', NOW() - INTERVAL '50 hours' + INTERVAL '1 minute'),
                ('s-mei', 'user', '它叫年糕', NOW() - INTERVAL '48 hours'),
                ('s-mei', 'user', '今天下雨了', NOW() - INTERVAL '47 hours'),
                ('s-mei', 'user', '我在学吉他', NOW() - INTERVAL '46 hours'),

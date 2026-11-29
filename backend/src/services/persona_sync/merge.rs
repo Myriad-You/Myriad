@@ -1030,6 +1030,22 @@ async fn land(
             {
                 continue;
             }
+            // Her answer to a line of theirs forgotten here before it came
+            // (said on the device, never here): it does not land, it is kept
+            // as forgotten as that line's answer would have been, and what
+            // said it was due goes (`memory::manage::answer_due_in`).
+            use crate::services::agent::memory::{forgotten as kept, manage};
+            if line.role == "assistant"
+                && let Some(due) = manage::answer_due_in(txn, owner, &entity.id, line.at).await?
+            {
+                kept::let_go(txn, owner, kept::ANSWER_DUE, &[due]).await?;
+                let marks = [
+                    mark(&line.role, line.at, &content),
+                    mark(&line.role, line.at, &line.content),
+                ];
+                kept::keep(txn, owner, kept::LINE, &marks).await?;
+                continue;
+            }
             let mut metadata = serde_json::Map::new();
             if let Some(cut) = &line.cut_off {
                 metadata.insert("cutOff".into(), json!(cut));

@@ -411,6 +411,18 @@ async fn persist_message_at(
                 inserted.last_insert_id,
             )
             .await;
+            // Her answer to a line forgotten while she was answering it goes
+            // as it is written.
+            let id = inserted.last_insert_id;
+            let late = crate::services::agent::memory::manage::answer_came_late(
+                db,
+                session.user_id,
+                session_id,
+                id,
+            );
+            if let Err(error) = late.await {
+                tracing::warn!(%error, "[Agent] an answer to a forgotten line was not forgotten");
+            }
         }
         let mut active: agent_sessions::ActiveModel = session.into();
         active.last_active_at = Set(now);

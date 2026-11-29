@@ -13,7 +13,10 @@
 //!   that place, within [`QUOTED_WITHIN`] before the memory was written, go
 //!   with her answer to each, as do the same words in her chat diary and any
 //!   job still queued to go over them. The short notes a stretch was kept
-//!   from are earlier versions of what it kept, so they go too.
+//!   from are earlier versions of what it kept, so they go too. What a line
+//!   of hers taken along taught her (what she said in her answer, kept as
+//!   `said`) is looked for before it goes ([`Gone::taught`]) and forgotten
+//!   after, as any memory is.
 //! - a day with them (`day_with`): written from that whole day of private
 //!   talk, and written again for any day without one, so the day's lines and
 //!   chat diary go.
@@ -49,17 +52,16 @@ use crate::services::agent::merope::{
 
 use super::unified::{ASKED_SOURCE, SHORT_NOTE_SOURCE};
 
+mod deleting;
+mod quoted;
+pub(crate) use deleting::{ANSWER_DUE_KEPT, ANSWERED_WITHIN, delete_line, hold};
+use deleting::{delete_day, delete_diary, delete_lines};
+pub(crate) use quoted::{Quote, folded, quote, quotes};
+use quoted::{SHORTEST_QUOTE, few};
+
 /// How long before a memory was written the words it quotes were said:
 /// a line is gone over within a day (queued work is kept that long).
 pub const QUOTED_WITHIN: Duration = Duration::days(1);
-
-/// Fewer characters than this say too little to be found by: a quote this
-/// short is not looked for.
-const SHORTEST_QUOTE: usize = 2;
-/// Fewer letters or characters than this ('不是', '好的') are said in many
-/// lines: one of several a memory quotes is then a whole line's words, never
-/// found inside another's.
-const TELLS_ALONE: usize = 6;
 
 /// A line deleted with what it taught her: for what else cites it to go
 /// too, here (her nodes) and on the owner's other ends (her log).
@@ -71,6 +73,18 @@ pub struct Gone {
     pub role: String,
     /// The row of her log it is, when it is one (`agent_messages.log_row`).
     pub log_row: Option<String>,
+    /// A line of hers taken along (her answer to a line that went, a line a
+    /// memory of what she said came from, a day's): the memories known to
+    /// come from it ([`quoting`], by the note on it), looked for before it
+    /// went, for them to go in the same forgetting as any memory forgotten
+    /// goes, with the lines they came from. One known to come from several
+    /// lines goes when any of them does; one that only says the same as a
+    /// line still here does not.
+    pub taught: Vec<String>,
+    /// Those of its memories found by its words alone, nothing noted of the
+    /// line they came from: they go, but take no other line, which may have
+    /// answered something else.
+    pub alike: Vec<String>,
 }
 
 impl Gone {
@@ -80,7 +94,22 @@ impl Gone {
             session_id: line.session_id.clone(),
             role: line.role.clone(),
             log_row: line.log_row.clone(),
+            taught: Vec::new(),
+            alike: Vec::new(),
         }
+    }
+
+    /// What the lines `gone` are known to have taught her, and what only
+    /// says their words, each once and once only.
+    pub fn taught_by(gone: &[Self]) -> (Vec<String>, Vec<String>) {
+        let mut taught: Vec<String> = gone.iter().flat_map(|line| line.taught.clone()).collect();
+        taught.sort();
+        taught.dedup();
+        let mut alike: Vec<String> = gone.iter().flat_map(|line| line.alike.clone()).collect();
+        alike.retain(|id| !taught.contains(id));
+        alike.sort();
+        alike.dedup();
+        (taught, alike)
     }
 }
 
@@ -240,6 +269,21 @@ pub async fn quoting<C: ConnectionTrait>(
     place: Option<&str>,
     line: &Quotable<'_>,
 ) -> Result<Vec<String>, DbErr> {
+    Ok(quoting_how(db, user_id, place, line)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// [`quoting`], each with whether it is known to come from the line (by
+/// the note on it) rather than found by its words.
+async fn quoting_how<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    place: Option<&str>,
+    line: &Quotable<'_>,
+) -> Result<Vec<(String, bool)>, DbErr> {
     let said = folded(line.content);
     // Too short to be found by: only what is known to come from it.
     let short = said.chars().count() < SHORTEST_QUOTE;
@@ -274,7 +318,8 @@ pub async fn quoting<C: ConnectionTrait>(
         let id: String = row.try_get("", "id")?;
         let told = told_by(db, user_id, place, &id).await?;
         let written: DateTime<FixedOffset> = row.try_get("", "created_at")?;
-        let mut taught = told.ids.contains(&line.id);
+        let known = told.ids.contains(&line.id);
+        let mut taught = known;
         if !taught && !short && !told.known_before(written) {
             let evidence: Option<String> = row.try_get("", "evidence")?;
             let from = written.min(row.try_get("", "valid_from")?) - QUOTED_WITHIN;
@@ -299,7 +344,7 @@ pub async fn quoting<C: ConnectionTrait>(
             }
         }
         if taught {
-            out.push(id);
+            out.push((id, known));
         }
     }
     Ok(out)
@@ -442,104 +487,6 @@ fn place(venue: &str) -> Option<Option<&str>> {
     }
 }
 
-/// The words as said, with runs of space as one: a quote is plain text (a
-/// record's evidence is JSON and quotes nothing).
-pub(crate) fn quote(evidence: Option<&str>) -> Option<String> {
-    let evidence = evidence?.trim();
-    if evidence.starts_with('{') || evidence.starts_with('[') {
-        return None;
-    }
-    let quote = evidence.split_whitespace().collect::<Vec<_>>().join(" ");
-    (quote.chars().count() >= SHORTEST_QUOTE).then_some(quote)
-}
-
-/// Runs of space as one.
-pub(crate) fn folded(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Whether `text` says too little to tell a line by ([`TELLS_ALONE`]).
-fn few(text: &str) -> bool {
-    text.chars().filter(|ch| ch.is_alphanumeric()).count() < TELLS_ALONE
-}
-
-/// Words a memory quotes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Quote {
-    pub(crate) text: String,
-    /// All a line says, not a part of one: too few to be found inside one.
-    pub(crate) whole: bool,
-}
-
-impl Quote {
-    /// Whether a line saying `said` ([`folded`]) is one it quotes.
-    pub(crate) fn is_in(&self, said: &str) -> bool {
-        let letters =
-            |text: &str| -> Vec<char> { text.chars().filter(|ch| ch.is_alphanumeric()).collect() };
-        said.contains(self.text.as_str()) && (!self.whole || letters(said) == letters(&self.text))
-    }
-
-    /// Of lines saying `said` ([`folded`], each within its reach), which it
-    /// quotes: for a few words alone, those that say only them, else the one
-    /// they are in when they are in no other.
-    pub(crate) fn among(&self, said: &[String]) -> Vec<usize> {
-        let those = |quote: &Self| -> Vec<usize> {
-            (0..said.len())
-                .filter(|at| quote.is_in(&said[*at]))
-                .collect()
-        };
-        let mut of = those(&self.strictly());
-        if of.is_empty() {
-            of = those(self);
-            of.truncate(if of.len() == 1 { 1 } else { 0 });
-        }
-        of
-    }
-
-    /// Whether it is a few words alone: in many lines, it may be.
-    pub(crate) fn few(&self) -> bool {
-        !self.whole && few(&self.text)
-    }
-
-    /// Held to more: few words are a whole line's, alone or not.
-    pub(crate) fn strictly(&self) -> Self {
-        Self {
-            text: self.text.clone(),
-            whole: self.whole || few(&self.text),
-        }
-    }
-}
-
-/// What a memory quotes, each as [`quote`] reads one: one put together from
-/// several lines quotes each of them, with ` / ` between
-/// (`myriad_merope::chat_remember::settle_evidence_holds`), and may be one
-/// line that has that in it.
-pub(crate) fn quotes(evidence: Option<&str>) -> Vec<Quote> {
-    let Some(all) = quote(evidence) else {
-        return Vec::new();
-    };
-    let parts: Vec<String> = all
-        .split(" / ")
-        .filter_map(|part| quote(Some(part)))
-        .collect();
-    let mut quotes = vec![Quote {
-        text: all.clone(),
-        whole: false,
-    }];
-    if all.contains(" / ") {
-        for text in parts {
-            let part = Quote {
-                whole: few(&text),
-                text,
-            };
-            if !quotes.contains(&part) {
-                quotes.push(part);
-            }
-        }
-    }
-    quotes
-}
-
 /// The day a day's line is about, from its first midnight to the next.
 fn day(evidence: Option<&str>) -> Option<(DateTime<FixedOffset>, DateTime<FixedOffset>)> {
     let value: serde_json::Value = serde_json::from_str(evidence?).ok()?;
@@ -587,149 +534,6 @@ async fn lines_holding<C: ConnectionTrait>(
         ))
     })
     .collect()
-}
-
-/// The person's lines `ids` (`agent_messages.id`), and her answer to each
-/// line of theirs: what was said right after it, when that is hers.
-async fn delete_lines<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    ids: &[i32],
-) -> Result<Vec<Gone>, DbErr> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    delete_messages(
-        db,
-        user_id,
-        "WITH quoted AS ( \
-           SELECT m.id, m.role, m.session_id, m.created_at FROM agent_messages m \
-           JOIN agent_sessions s ON s.id = m.session_id \
-           WHERE s.user_id = $1 AND m.id = ANY($2) AND m.role IN ('user', 'assistant') \
-         ), answers AS ( \
-           SELECT r.id FROM quoted q \
-           JOIN LATERAL ( \
-             SELECT a.id, a.role FROM agent_messages a \
-             WHERE a.session_id = q.session_id AND a.role IN ('user', 'assistant') \
-               AND (a.metadata->>'piece') IS NULL \
-               AND (a.created_at, a.id) > (q.created_at, q.id) \
-             ORDER BY a.created_at, a.id LIMIT 1) r ON r.role = 'assistant' \
-           WHERE q.role = 'user' \
-         ) \
-         DELETE FROM agent_messages WHERE id IN ( \
-           SELECT id FROM quoted UNION SELECT id FROM answers WHERE id IS NOT NULL \
-         ) RETURNING session_id, id, role, log_row, content, created_at",
-        vec![user_id.into(), ids.to_vec().into()],
-    )
-    .await
-}
-
-/// Every line of a private day with the person.
-async fn delete_day<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    start: DateTime<FixedOffset>,
-    end: DateTime<FixedOffset>,
-) -> Result<Vec<Gone>, DbErr> {
-    delete_messages(
-        db,
-        user_id,
-        "DELETE FROM agent_messages m USING agent_sessions s \
-         WHERE s.id = m.session_id AND s.user_id = $1 AND s.context->>'mode' = 'chat' \
-           AND (s.context->>'venue') IS NULL \
-           AND m.created_at >= $2 AND m.created_at < $3 \
-         RETURNING m.session_id, m.id, m.role, m.log_row, m.content, m.created_at",
-        vec![user_id.into(), start.into(), end.into()],
-    )
-    .await
-}
-
-/// Runs a delete of `user_id`'s lines returning their conversations, ids,
-/// roles, rows, words and times, keeps each as forgotten
-/// ([`super::forgotten`]), and has each conversation count what is left in
-/// it. The lines deleted.
-async fn delete_messages<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    delete: &str,
-    values: Vec<sea_orm::Value>,
-) -> Result<Vec<Gone>, DbErr> {
-    let deleted = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            delete,
-            values,
-        ))
-        .await?;
-    let marks = deleted
-        .iter()
-        .map(|row| {
-            let at: DateTime<FixedOffset> = row.try_get("", "created_at")?;
-            Ok(super::forgotten::line_mark(
-                &row.try_get::<String>("", "role")?,
-                at.timestamp_micros(),
-                &row.try_get::<String>("", "content")?,
-            ))
-        })
-        .collect::<Result<Vec<_>, DbErr>>()?;
-    super::forgotten::keep(db, user_id, super::forgotten::LINE, &marks).await?;
-    let lines = deleted
-        .iter()
-        .map(|row| {
-            Ok(Gone {
-                id: row.try_get("", "id")?,
-                session_id: row.try_get("", "session_id")?,
-                role: row.try_get("", "role")?,
-                log_row: row.try_get("", "log_row")?,
-            })
-        })
-        .collect::<Result<Vec<_>, DbErr>>()?;
-    let ids: Vec<String> = lines.iter().map(|line| line.id.to_string()).collect();
-    super::forgotten::keep(db, user_id, super::forgotten::MESSAGE, &ids).await?;
-    let mut sessions: Vec<String> = lines.iter().map(|line| line.session_id.clone()).collect();
-    sessions.sort();
-    sessions.dedup();
-    if sessions.is_empty() {
-        return Ok(lines);
-    }
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "UPDATE agent_sessions s SET message_count = \
-           (SELECT COUNT(*) FROM agent_messages m WHERE m.session_id = s.id) \
-         WHERE s.id = ANY($1)",
-        [sessions.into()],
-    ))
-    .await?;
-    Ok(lines)
-}
-
-/// Her chat diary of the person in `from..=to`: the entries holding
-/// `quote`, or all of them.
-async fn delete_diary<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    quote: Option<&Quote>,
-    from: DateTime<FixedOffset>,
-    to: DateTime<FixedOffset>,
-) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "DELETE FROM agent_diary WHERE user_id = $1 AND source = $2 \
-           AND created_at BETWEEN $3 AND $4 \
-           AND ($5::text IS NULL \
-                OR CASE WHEN $6 THEN btrim(regexp_replace(content, '\\s+', ' ', 'g')) = $5 \
-                   ELSE position($5 in regexp_replace(content, '\\s+', ' ', 'g')) > 0 END)",
-        [
-            user_id.into(),
-            DIARY_SOURCE_CHAT.into(),
-            from.into(),
-            to.into(),
-            quote.map(|quote| quote.text.clone()).into(),
-            quote.is_some_and(|quote| quote.whole).into(),
-        ],
-    ))
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]
