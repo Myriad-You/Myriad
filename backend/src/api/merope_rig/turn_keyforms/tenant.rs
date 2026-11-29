@@ -511,13 +511,9 @@ pub async fn get_result(
             "The job's result is no longer kept.",
         )
     };
-    // A tenant's result is always in its archive: served from the file there.
-    let Some((psd, keys)) = job
-        .result_ref
-        .as_deref()
-        .and_then(archive::of_result_ref)
-        .and_then(|archive_id| archive::result_paths(&owner_of(&caller).storage(), archive_id))
-    else {
+    // Served from the file its record names: in its archive, or kept apart
+    // when its archive could not be saved (`results`).
+    let Some((psd, keys)) = pickup::result_paths(&job) else {
         return gone();
     };
     let mut response = if part == "psd" {

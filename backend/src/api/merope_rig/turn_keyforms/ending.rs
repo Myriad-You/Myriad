@@ -1,4 +1,4 @@
-//! 任务的结束：做完的存档进主人的存储、交给导入；站点设定的任务在主立绘已经换了时记成失败；
+//! 任务的结束：做完的存档进主人的存储（不存档的结果另放一处，按记录也取得到：`results`）、交给导入；站点设定的任务在主立绘已经换了时记成失败；
 //! 取消的就此停下；结束的样子和它的步骤写进任务记录：该存档却没存成的记 `notKept`，
 //! 每一步都从缓存取、什么服务也没问的记 `fromCache`。
 
@@ -89,7 +89,19 @@ pub(super) async fn finish(
             let ArchiveFiles {
                 keyforms, baked, ..
             } = made.files;
-            let result_ref = archive_id.as_deref().map(archive::result_ref);
+            // A result not in the archive is kept for serving apart
+            // (`results`), so that it is had from its record and not only
+            // from this process.
+            let result_ref = match archive_id.as_deref() {
+                Some(id) => Some(archive::result_ref(id)),
+                None => match results::save(&storage, task_id, &baked, &keyforms).await {
+                    Ok(()) => Some(results::result_ref(task_id)),
+                    Err(error) => {
+                        tracing::warn!(%error, job = %task_id, "turn keys result could not be kept for serving");
+                        None
+                    }
+                },
+            };
             update(task_id, |job| {
                 job.stage = Stage::Done;
                 job.psd = Some(Arc::new(baked));

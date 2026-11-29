@@ -1,9 +1,10 @@
 //! 页面不在时任务的去向：任务当初的选择，结果有没有被页面取走，失败有没有向页面报过。
 //! 重新打开或刷新的页面据此接上调用方最近的那个任务——还在跑的，做完没被取走的，失败还没
 //! 报过的。这些记在任务记录上（`services::rig_jobs`），进程重启后还在；结果和失败各只自动
-//! 交给页面一次，刷新不会把同一份结果再预检一遍。做完的结果在本进程的内存里，存了档的
-//! 也能从存档取；两处都没有的（没存档、进程重启过或已经开始了下一个任务）不再交给页面，
-//! 按 id 问它也和没有这个任务一样。
+//! 交给页面一次，刷新不会把同一份结果再预检一遍。做完的结果按任务记录从主人的存储里取：
+//! 存了档的在存档里，不存档的在 `results` 里（留 `results::KEPT`），所以别的进程、重启后的
+//! 进程也交得出；跑它的进程还留着的就从内存里取。两处都没有的（存不下来，或已经过了留的时间、
+//! 被删了）不再交给页面，按 id 问它也和没有这个任务一样。
 //! 跑它的进程不在了而中断的任务不会接着跑：按 id 问它的页面得到的是它中断了
 //! （`turn_keyforms_interrupted`），和没有这个任务（`turn_keyforms_missing`）分开说；
 //! 再开始一个时，已经做完的生图和拆层从缓存里取。
@@ -151,23 +152,36 @@ pub(super) fn job_status(job: &JobRow) -> Value {
     })
 }
 
-/// A finished job's two files: from this process, or from the archive its
-/// record names, in its owner's storage. None: neither has them.
+/// A finished job's two files: from this process, or from where its record
+/// says they are kept in its owner's storage (its archive, or `results`).
+/// None: neither has them.
 pub(super) async fn result_of(job: &JobRow) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
     if let Some(Some(files)) =
         live::with_job(&job.id, |live| live.psd.clone().zip(live.keyforms.clone()))
     {
         return Some(files);
     }
-    let archive_id = job.result_ref.as_deref().and_then(archive::of_result_ref)?;
-    let storage = job.owner()?.storage();
-    let meta = archive::read_meta(&storage, archive_id).await?;
-    let (baked, keyforms) = archive::read_result(&storage, &meta).await.ok()?;
+    let (baked, keyforms) = result_paths(job)?;
+    let (baked, keyforms) = (
+        tokio::fs::read(baked).await.ok()?,
+        tokio::fs::read(keyforms).await.ok()?,
+    );
     Some((Arc::new(baked), Arc::new(keyforms)))
 }
 
+/// Where a finished job's record says its files are kept in its owner's
+/// storage: its baked PSD and its keys, in its archive or in `results`.
+pub(super) fn result_paths(job: &JobRow) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let result_ref = job.result_ref.as_deref()?;
+    let storage = job.owner()?.storage();
+    match archive::of_result_ref(result_ref) {
+        Some(archive_id) => archive::result_paths(&storage, archive_id),
+        None => results::paths(&storage, results::of_result_ref(result_ref)?),
+    }
+}
+
 /// Whether a finished job's result can still be had: this process has it,
-/// or the archive its record names does, in its owner's storage.
+/// or its owner's storage does where its record says.
 pub(super) async fn result_available(job: &JobRow) -> bool {
     if live::with_job(&job.id, |live| {
         live.psd.is_some() && live.keyforms.is_some()
@@ -176,13 +190,15 @@ pub(super) async fn result_available(job: &JobRow) -> bool {
     {
         return true;
     }
-    match (
-        job.result_ref.as_deref().and_then(archive::of_result_ref),
-        job.owner(),
-    ) {
-        (Some(archive_id), Some(owner)) => archive::has_result(&owner.storage(), archive_id).await,
-        _ => false,
+    let Some((baked, keyforms)) = result_paths(job) else {
+        return false;
+    };
+    for file in [baked, keyforms] {
+        if !tokio::fs::try_exists(file).await.unwrap_or(false) {
+            return false;
+        }
     }
+    true
 }
 
 /// Whether a page opened now has something of this job to pick up: it

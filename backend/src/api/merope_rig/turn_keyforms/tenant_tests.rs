@@ -317,8 +317,9 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
         ended["result"]["psd"],
         json!(format!("/rig-api/v1/jobs/{id}/result/psd"))
     );
-    // The result, from the tenant's own archive, after this process let it go.
-    live::JOBS.lock().unwrap().remove(&id);
+    // The result, from the tenant's own archive, after a restart: nothing of
+    // the job is left in this process's memory.
+    live::JOBS.lock().unwrap().clear();
     let psd = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
     assert_eq!(psd.status, StatusCode::OK);
     assert_eq!(psd.bytes, split);
@@ -517,6 +518,55 @@ async fn a_tenants_result_its_archive_could_not_keep_is_said_not_kept() {
     );
     let listed = get(&app, "/rig-api/v1/jobs", &key).await;
     assert_eq!(listed.body["jobs"][0]["notKept"], json!(true));
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_result_its_archive_could_not_keep_is_still_served_after_a_restart() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_unarchived").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    front_cached(&config, &storage, &whole, &split).await;
+    // Its archive cannot be written: a file stands where the directory goes.
+    std::fs::write(archive::archive_root(&storage), b"not a directory").unwrap();
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    live::JOBS.lock().unwrap().clear();
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_eq!(
+        job.body["job"]["result"]["psd"],
+        json!(format!("/rig-api/v1/jobs/{id}/result/psd")),
+        "{}",
+        job.body
+    );
+    let psd = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd.status, psd.bytes), (StatusCode::OK, split));
+    let keys = get(&app, &format!("/rig-api/v1/jobs/{id}/result/keys"), &key).await;
+    assert_eq!(keys.status, StatusCode::OK);
+    assert_eq!(keys.body["keys"], Value::Null);
     let _ = std::fs::remove_dir_all(storage.root());
     let_go_jobs();
     schema.drop().await;

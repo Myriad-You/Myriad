@@ -358,3 +358,194 @@ async fn a_result_waiting_for_a_page_does_not_hold_the_slot() {
     assert!(live::with_job(&id, |_| ()).is_none());
     schema.drop().await;
 }
+
+/// The site's settings for a job as a test has them, put in the process's
+/// settings for the site's handlers while it runs; what they were is put
+/// back however the test ends.
+struct SiteSettings {
+    before: Option<crate::config::DynamicConfig>,
+}
+
+impl SiteSettings {
+    async fn set(config: crate::config::DynamicConfig) -> Self {
+        let mut settings = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+        let before = std::mem::replace(&mut *settings, config);
+        Self {
+            before: Some(before),
+        }
+    }
+
+    async fn put_back(mut self) {
+        if let Some(before) = self.before.take() {
+            *crate::GLOBAL_DYNAMIC_CONFIG.write().await = before;
+        }
+    }
+}
+
+impl Drop for SiteSettings {
+    fn drop(&mut self) {
+        if let Some(before) = self.before.take()
+            && let Ok(mut settings) = crate::GLOBAL_DYNAMIC_CONFIG.try_write()
+        {
+            *settings = before;
+        }
+    }
+}
+
+/// Her on, an image provider that is never asked (a plain split draws
+/// nothing) and a Space token of the right shape that is never sent (the
+/// split is in the cache).
+fn site_config() -> crate::config::DynamicConfig {
+    crate::config::DynamicConfig {
+        merope_enabled: true,
+        pro_enabled: true,
+        ai_image_source: "rig-test-images".into(),
+        ai_image_model: "test-image-model".into(),
+        ai_vendor_sources: vec![crate::config::AiVendorSource {
+            slug: "rig-test-images".into(),
+            kind: "openai".into(),
+            display_name: "Test images".into(),
+            enabled: true,
+            credential_mode: "own".into(),
+            api_key: Some("provider-test-key".into()),
+            base_url: "http://127.0.0.1:9".into(),
+            ..crate::config::AiVendorSource::default()
+        }],
+        see_through_hf_token: Some("hf_testtokentesttokentesttoken".into()),
+        ..crate::config::DynamicConfig::default()
+    }
+}
+
+fn owner_claims() -> crate::middleware::auth::Claims {
+    crate::middleware::auth::Claims {
+        sub: "7".into(),
+        username: "owner".into(),
+        is_admin: true,
+        is_owner: true,
+        exp: i64::MAX,
+        iat: 0,
+        tv: 0,
+        subject: crate::middleware::auth::AuthSubject::from_test_sub("7"),
+    }
+}
+
+#[tokio::test]
+async fn a_sites_finished_split_is_served_from_its_record_after_a_restart() {
+    use axum::{
+        Extension, Json,
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+    };
+    use sea_orm::ConnectionTrait;
+
+    let _slot = JOB_TESTS.lock().await;
+    let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "rig_pickup_restart").await;
+    let db = schema.db.clone();
+    // Her master, a picture of the site's media as the test hands it in.
+    let mut master = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 80, |x, y| {
+        image::Rgba([x as u8, y as u8, rand::random(), 255])
+    }))
+    .write_to(
+        &mut std::io::Cursor::new(&mut master),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let super::super::PictureRef::SiteMedia { url: master_url } =
+        super::super::input::tests::in_site_media(&master)
+    else {
+        unreachable!("a picture of the site's media");
+    };
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_admin, is_owner) VALUES (7, 'owner', true, true); \
+         INSERT INTO agent_persona (id, name, updated_at, portrait_asset_id) \
+         VALUES ('site', 'Merope', NOW(), '{master_url}')"
+    ))
+    .await
+    .unwrap();
+    let config = site_config();
+    let settings = SiteSettings::set(config.clone()).await;
+    // Its split is in the site's cache, as an earlier job left it.
+    let cache = super::super::TurnCache::for_master(
+        &crate::services::rig_jobs::Storage::site(),
+        &master,
+        &crate::services::image_generation::config_from_dynamic(&config).unwrap(),
+        crate::services::see_through::configured_space(&config).name(),
+        crate::services::see_through::DecomposeOptions::default(),
+    );
+    let split = format!("8BPS site {}", uuid::Uuid::new_v4()).into_bytes();
+    cache.write("decomposition-0.psd", &split).await;
+    cache.write("decomposition-0.checked", b"checked").await;
+
+    let payload: TurnKeyformsRequest =
+        serde_json::from_value(json!({ "sourceMasterAssetId": master_url, "plain": true }))
+            .unwrap();
+    let Json(started) = super::super::start_turn_keyforms(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Query(Beside::default()),
+        HeaderMap::new(),
+        Json(payload),
+    )
+    .await
+    .unwrap();
+    let id = started["jobId"].as_str().unwrap().to_owned();
+    let mut ended = Value::Null;
+    for _ in 0..200 {
+        let Json(status) = super::super::get_turn_keyforms(
+            State(db.clone()),
+            Extension(owner_claims()),
+            Path(id.clone()),
+        )
+        .await
+        .unwrap();
+        if status["stage"] == json!("done") || status["stage"] == json!("failed") {
+            ended = status;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(ended["stage"], json!("done"), "{ended}");
+
+    // The process restarts: nothing of the job is left in memory.
+    live::JOBS.lock().unwrap().clear();
+    let psd = super::super::get_turn_keyforms_psd(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Path(id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(psd.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(psd.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), split.as_slice());
+    let keys = super::super::get_turn_keyforms_keys(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Path(id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(keys.status(), StatusCode::OK);
+    // A plain split is not a saved package: the archive list does not show it.
+    assert!(
+        super::super::archive::list()
+            .await
+            .iter()
+            .all(|kept| kept.source_master_asset_id != master_url)
+    );
+
+    let (kept, _) =
+        super::super::results::paths(&crate::services::rig_jobs::Storage::site(), &id).unwrap();
+    let _ = std::fs::remove_dir_all(kept.parent().unwrap());
+    cache.remove();
+    super::super::input::tests::out_of_site_media(&master_url);
+    settings.put_back().await;
+    schema.drop().await;
+}
