@@ -440,42 +440,57 @@ async fn let_line_go(
 /// that line would have taken it ([`forget_line`]), here and in her log, and
 /// what said it was due goes in the same transaction. An answer is one asked
 /// for, said within [`super::origins::ANSWERED_WITHIN`] after that line, with
-/// no line of theirs in the conversation since. Read under the memory-work
-/// lock, so a forgetting that has not committed yet is waited for, not
-/// missed. Whether it went.
+/// no line of theirs in the conversation since. Whether it went.
+///
+/// No reply waits on memory work it has nothing to do with: what is due is
+/// looked for first with no lock; when nothing is, only a forgetting of
+/// lines in this same conversation that has not committed yet is waited for
+/// (its hold on the conversation, [`super::origins::hold`]) and what is due
+/// looked for again. Only when something is due is the memory-work lock
+/// taken, and it looked for once more under it.
 pub(crate) async fn answer_came_late(
     db: &sea_orm::DatabaseConnection,
     user_id: i32,
     session_id: &str,
     line_id: i32,
 ) -> Result<bool, DbErr> {
-    let site_owner = crate::services::principal::site_owner_id(db).await?;
-    let txn = db.begin().await?;
-    crate::services::agent::merope::store::memory_jobs::lock(&txn)
-        .await
-        .map_err(|error| DbErr::Custom(error.to_string()))?;
-    let before = crate::clock::now().fixed_offset() - super::origins::ANSWER_DUE_KEPT;
-    super::forgotten::let_go_answers_due_before(&txn, user_id, before).await?;
     let Some(line) = agent_messages::Entity::find_by_id(line_id)
         .filter(agent_messages::Column::SessionId.eq(session_id))
         .filter(agent_messages::Column::Role.eq("assistant"))
-        .one(&txn)
+        .one(db)
         .await?
     else {
-        txn.commit().await?;
         return Ok(false);
     };
     let asked = line.metadata.as_ref().is_none_or(|metadata| {
         metadata.get("piece").is_none_or(|piece| piece.is_null())
             && metadata.get("unprompted").and_then(|on| on.as_bool()) != Some(true)
     });
+    if !asked {
+        return Ok(false);
+    }
     let at = line.created_at.timestamp_micros();
-    let answers = if asked {
-        answer_due_in(&txn, user_id, session_id, at).await?
-    } else {
-        None
+    let before = crate::clock::now().fixed_offset() - super::origins::ANSWER_DUE_KEPT;
+    super::forgotten::let_go_answers_due_before(db, user_id, before).await?;
+    if answer_due_in(db, user_id, session_id, at).await?.is_none() {
+        let waits = db.begin().await?;
+        super::origins::hold(&waits, &[session_id.to_string()], true).await?;
+        let due = answer_due_in(&waits, user_id, session_id, at).await?;
+        waits.commit().await?;
+        if due.is_none() {
+            return Ok(false);
+        }
+    }
+    let site_owner = crate::services::principal::site_owner_id(db).await?;
+    let txn = db.begin().await?;
+    crate::services::agent::merope::store::memory_jobs::lock(&txn)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    let Some(mark) = answer_due_in(&txn, user_id, session_id, at).await? else {
+        txn.commit().await?;
+        return Ok(false);
     };
-    let Some(mark) = answers else {
+    let Some(line) = agent_messages::Entity::find_by_id(line_id).one(&txn).await? else {
         txn.commit().await?;
         return Ok(false);
     };

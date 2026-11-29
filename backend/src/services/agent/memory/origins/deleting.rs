@@ -34,7 +34,7 @@ pub(crate) const ANSWER_DUE_KEPT: Duration = Duration::days(1);
 fn with_answers(quoted: &str) -> String {
     format!(
         "WITH quoted AS ({quoted}), answers AS ( \
-           SELECT q.id AS of, r.id FROM quoted q \
+           SELECT q.id AS of, r.id, q.session_id FROM quoted q \
            JOIN LATERAL ( \
              SELECT a.id, a.role, a.created_at, a.metadata FROM agent_messages a \
              WHERE a.session_id = q.session_id AND a.role IN ('user', 'assistant') \
@@ -50,8 +50,34 @@ fn with_answers(quoted: &str) -> String {
              THEN q.created_at END AS due, \
            q.session_id AS session \
          FROM quoted q \
-         UNION ALL SELECT a.id, NULL::timestamptz, NULL::text FROM answers a"
+         UNION ALL SELECT a.id, NULL::timestamptz, a.session_id FROM answers a"
     )
+}
+
+/// Holds the conversations `sessions` (sorted, each once) until the end of
+/// the transaction: a forgetting of lines in them for good (`shared`
+/// false), before it reads which lines go and which answers are due; her
+/// answer written in one (`shared`), to wait for such a forgetting and only
+/// such a one (`manage::answer_came_late`), never for any other memory work.
+pub(crate) async fn hold<C: ConnectionTrait>(
+    db: &C,
+    sessions: &[String],
+    shared: bool,
+) -> Result<(), DbErr> {
+    let lock = if shared {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('myriad-answer-due:' || $1, 0))"
+    } else {
+        "SELECT pg_advisory_xact_lock(hashtextextended('myriad-answer-due:' || $1, 0))"
+    };
+    for session in sessions {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            lock,
+            [session.clone().into()],
+        ))
+        .await?;
+    }
+    Ok(())
 }
 
 /// The window [`with_answers`] takes as its `$3`, in minutes.
@@ -112,7 +138,8 @@ pub(crate) async fn delete_day<C: ConnectionTrait>(
     delete_messages(
         db,
         user_id,
-        "SELECT m.id FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
+        "SELECT m.id, m.session_id AS session FROM agent_messages m \
+         JOIN agent_sessions s ON s.id = m.session_id \
          WHERE s.user_id = $1 AND s.context->>'mode' = 'chat' \
            AND (s.context->>'venue') IS NULL \
            AND m.created_at >= $2 AND m.created_at < $3",
@@ -133,13 +160,25 @@ async fn delete_messages<C: ConnectionTrait>(
     select: &str,
     values: Vec<sea_orm::Value>,
 ) -> Result<Vec<Gone>, DbErr> {
-    let found = db
-        .query_all_raw(Statement::from_sql_and_values(
+    let find = || {
+        db.query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             select,
-            values,
+            values.clone(),
         ))
-        .await?;
+    };
+    // Their conversations held first, then read again: an answer of hers
+    // written there meanwhile is one of them, or waits for this to be done
+    // and finds what is due ([`hold`]).
+    let mut held: Vec<String> = find()
+        .await?
+        .iter()
+        .filter_map(|row| row.try_get::<Option<String>>("", "session").ok().flatten())
+        .collect();
+    held.sort();
+    held.dedup();
+    hold(db, &held, false).await?;
+    let found = find().await?;
     let mut ids: Vec<i32> = Vec::new();
     let mut due: Vec<String> = Vec::new();
     for row in &found {
