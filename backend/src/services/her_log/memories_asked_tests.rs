@@ -345,3 +345,72 @@ async fn parted(db: &DatabaseConnection, order: [Come; 3]) {
         .unwrap();
     assert_eq!(begun, 2);
 }
+
+/// What another end kept from somewhere that is no one's word to her
+/// (`myriad_nodes::tags::THIRD_PARTY_SOURCES`: brought in, looked up, passed
+/// on, seen on a screen) keeps that word here, though the site never wrote
+/// one: as `sync` it would be the person's own words, or hers.
+#[tokio::test]
+async fn what_is_no_ones_word_to_her_stays_so_when_taken_in() {
+    use myriad_nodes::tags::{SaidBy, THIRD_PARTY_SOURCES, said_by_of};
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_third_party").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username) VALUES ({OWNER}, 'owner')"
+    ))
+    .await
+    .unwrap();
+    store::start(db, OWNER).await.unwrap();
+    super::super::test_partner::give(db, OWNER, PARTNER).await;
+    let root = TestRoot([9; 32]);
+    let owner = super::super::owner(db, OWNER).await.unwrap();
+    let personal = owner.personal();
+    let txn = db.begin().await.unwrap();
+    for (n, source) in THIRD_PARTY_SOURCES.iter().enumerate() {
+        for speaker in ["partner", "her"] {
+            store::write_row_on(
+                &txn,
+                &root,
+                &owner,
+                &personal,
+                None,
+                &format!("memory:{source}_{speaker}"),
+                "memory.write",
+                &json!({"at": n + 1, "kind": "fact", "text": "下周三去上海", "source": source,
+                        "speaker": speaker}),
+                (Author::Owner, None),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    txn.commit().await.unwrap();
+    db.execute_unprepared(
+        "UPDATE agent_log_rows SET origin = 'dev_mac', \
+         envelope = jsonb_set(envelope, '{origin}', '\"dev_mac\"') WHERE object LIKE 'memory:%'",
+    )
+    .await
+    .unwrap();
+    take_in(db, &root, &owner).await.unwrap();
+    let kept = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT id, speaker, source FROM agent_memories ORDER BY id",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), THIRD_PARTY_SOURCES.len() * 2);
+    for row in kept {
+        let id: String = row.try_get("", "id").unwrap();
+        let speaker: String = row.try_get("", "speaker").unwrap();
+        let source: String = row.try_get("", "source").unwrap();
+        assert_eq!(id.split('_').next(), Some(source.as_str()), "{id}");
+        assert_eq!(said_by_of(&speaker, &source), SaidBy::ThirdParty, "{id}");
+    }
+    // And it goes out again as that word.
+    state::sync(db, &root, OWNER).await.unwrap();
+    schema.drop().await;
+}
