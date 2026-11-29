@@ -757,7 +757,8 @@ mod tests {
     }
 
     /// What the bench reported for [`golden_runs`] before it had ablation
-    /// switches (taken from c3f28aa20): the report, and each partial row.
+    /// switches (taken from cd7f00c47, preview with #827): the report, and
+    /// each partial row.
     const REPORTED: &str = "\
         {\"rows\":[{\"answer\":\"answer\",\"bare\":null,\
         \"category\":null,\"concepts\":[[\"旅行\"]],\
@@ -905,7 +906,8 @@ mod tests {
             \"wide\":true,\"wider\":true,\"written\":true}],\
             \"raw\":null,\"reachesBack\":false,\"round\":0,\
             \"type\":\"single-session-user\",\"void\":false,\
-            \"wide\":{\"correct\":true,\"recalled\":[\"旅行: [2026-10-01] 去了成都\"],\
+            \"wide\":{\"correct\":true,\"prompt\":null,\
+            \"recalled\":[\"旅行: [2026-10-01] 去了成都\"],\
             \"recalledChars\":21,\"response\":\"yes\",\
             \"retrieved\":true,\"scrolled\":null,\"standing\":[],\
             \"why\":null},\"wider\":{\"correct\":true,\
@@ -919,9 +921,10 @@ mod tests {
             \"id\":\"q2\",\"needs\":[],\"raw\":null,\
             \"reachesBack\":false,\"round\":0,\"type\":\"single-session-user\",\
             \"void\":false,\"wide\":{\"correct\":false,\
-            \"recalled\":[],\"recalledChars\":0,\"response\":\"no\",\
-            \"retrieved\":false,\"scrolled\":null,\"standing\":[],\
-            \"why\":null},\"wider\":null,\"written\":true}",
+            \"prompt\":null,\"recalled\":[],\"recalledChars\":0,\
+            \"response\":\"no\",\"retrieved\":false,\
+            \"scrolled\":null,\"standing\":[],\"why\":null},\
+            \"wider\":null,\"written\":true}",
         "\
             {\"answering\":[],\"arm\":\"settle\",\"asked\":null,\
             \"failed\":[],\"gated\":{\"correct\":true,\
@@ -929,9 +932,10 @@ mod tests {
             \"id\":\"q3\",\"needs\":[],\"raw\":null,\
             \"reachesBack\":true,\"round\":0,\"type\":\"noise\",\
             \"void\":false,\"wide\":{\"correct\":true,\
-            \"recalled\":[],\"recalledChars\":0,\"response\":\"yes\",\
-            \"retrieved\":true,\"scrolled\":null,\"standing\":[],\
-            \"why\":null},\"wider\":null,\"written\":true}",
+            \"prompt\":null,\"recalled\":[],\"recalledChars\":0,\
+            \"response\":\"yes\",\"retrieved\":true,\
+            \"scrolled\":null,\"standing\":[],\"why\":null},\
+            \"wider\":null,\"written\":true}",
     ];
 
     /// What [`golden_runs`] report as, with `set` as this run's ablation.
