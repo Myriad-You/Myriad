@@ -298,30 +298,41 @@ async fn taught_by_hers<C: ConnectionTrait>(
 }
 
 /// Her chat diary of the person in `from..=to`: the entries holding
-/// `quote`, or all of them.
+/// `quote`, or all of them, each kept as forgotten
+/// ([`super::super::forgotten::DIARY`]). Their ids, for her log to forget
+/// them too once the node locks are taken (`manage::finish`): a node's lock
+/// goes before the log's.
 pub(crate) async fn delete_diary<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     quote: Option<&Quote>,
     from: DateTime<FixedOffset>,
     to: DateTime<FixedOffset>,
-) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "DELETE FROM agent_diary WHERE user_id = $1 AND source = $2 \
-           AND created_at BETWEEN $3 AND $4 \
-           AND ($5::text IS NULL \
-                OR CASE WHEN $6 THEN btrim(regexp_replace(content, '\\s+', ' ', 'g')) = $5 \
-                   ELSE position($5 in regexp_replace(content, '\\s+', ' ', 'g')) > 0 END)",
-        [
-            user_id.into(),
-            DIARY_SOURCE_CHAT.into(),
-            from.into(),
-            to.into(),
-            quote.map(|quote| quote.text.clone()).into(),
-            quote.is_some_and(|quote| quote.whole).into(),
-        ],
-    ))
-    .await?;
-    Ok(())
+) -> Result<Vec<String>, DbErr> {
+    let gone = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM agent_diary WHERE user_id = $1 AND source = $2 \
+               AND created_at BETWEEN $3 AND $4 \
+               AND ($5::text IS NULL \
+                    OR CASE WHEN $6 THEN btrim(regexp_replace(content, '\\s+', ' ', 'g')) = $5 \
+                       ELSE position($5 in regexp_replace(content, '\\s+', ' ', 'g')) > 0 END) \
+             RETURNING id",
+            [
+                user_id.into(),
+                DIARY_SOURCE_CHAT.into(),
+                from.into(),
+                to.into(),
+                quote.map(|quote| quote.text.clone()).into(),
+                quote.is_some_and(|quote| quote.whole).into(),
+            ],
+        ))
+        .await?;
+    let ids = gone
+        .iter()
+        .map(|row| row.try_get::<String>("", "id"))
+        .collect::<Result<Vec<_>, DbErr>>()?;
+    use super::super::forgotten::{DIARY, keep};
+    keep(db, user_id, DIARY, &ids).await?;
+    Ok(ids)
 }

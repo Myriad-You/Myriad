@@ -290,7 +290,8 @@ async fn a_memory_forgotten_elsewhere_takes_its_lines_here() {
         &memory,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     txn.commit().await.unwrap();
     let mut went: Vec<i32> = gone.iter().map(|line| line.id).collect();
     went.sort_unstable();
@@ -311,7 +312,8 @@ async fn a_memory_forgotten_elsewhere_takes_its_lines_here() {
         &theirs,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .lines;
     txn.commit().await.unwrap();
     assert!(gone.is_empty());
     schema.drop().await;

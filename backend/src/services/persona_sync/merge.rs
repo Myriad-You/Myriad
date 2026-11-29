@@ -638,7 +638,23 @@ async fn land(
         }
     }
 
+    // A note forgotten here with the line it was of stays forgotten: a
+    // device's copy of it does not land again, her log on or not
+    // (`memory::forgotten::DIARY`).
+    let ids: Vec<String> = written(Kind::Diary)
+        .map(|write| write.id.clone())
+        .collect();
+    let forgotten_notes = crate::services::agent::memory::forgotten::among(
+        txn,
+        owner,
+        crate::services::agent::memory::forgotten::DIARY,
+        &ids,
+    )
+    .await?;
     for write in written(Kind::Diary) {
+        if forgotten_notes.contains(&write.id) {
+            continue;
+        }
         let entity = entity_of(write)?;
         let note: DiaryBody = entity.body_as().map_err(bad)?;
         txn.execute_raw(statement(

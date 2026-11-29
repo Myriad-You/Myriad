@@ -625,7 +625,7 @@ pub async fn take_in(
                 // The words it came from go with it, as when it is forgotten
                 // here: the lines it quotes and her answers, the same words
                 // in her chat diary and queued work (`memory::origins`).
-                let gone = crate::services::agent::memory::origins::forget_taken_in(
+                let took = crate::services::agent::memory::origins::forget_taken_in(
                     &txn, owner.user, OWN_VENUE, id,
                 )
                 .await?;
@@ -638,7 +638,8 @@ pub async fn take_in(
                 // again (the caller logs why).
                 use crate::services::agent::memory::manage;
                 let memory = [id.to_string()];
-                let cascade = manage::gather(&txn, &[], gone).await?;
+                let mut cascade = manage::gather(&txn, &[], took.lines).await?;
+                cascade.diary.extend(took.diary);
                 manage::finish(&txn, Some(owner.user), &cascade, &memory).await?;
                 txn.execute_raw(Statement::from_sql_and_values(
                     DatabaseBackend::Postgres,

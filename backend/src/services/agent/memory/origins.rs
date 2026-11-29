@@ -121,7 +121,7 @@ impl Gone {
 pub async fn forget<C: ConnectionTrait>(
     db: &C,
     rows: &[agent_memories::Model],
-) -> Result<Vec<Gone>, DbErr> {
+) -> Result<Took, DbErr> {
     // Found for all of them first, then deleted: a line gone for one is
     // still there to tell which line another quotes.
     let mut came_from = Vec::new();
@@ -149,26 +149,40 @@ pub async fn forget<C: ConnectionTrait>(
             _ => {}
         }
     }
-    let mut lines = Vec::new();
+    let mut took = Took::default();
+    let mut notes = Vec::new();
     for (user_id, from) in came_from {
         match from {
             CameFrom::Lines { ids, whole, quotes } => {
-                lines.extend(delete_lines(db, user_id, &ids).await?);
+                took.lines.extend(delete_lines(db, user_id, &ids).await?);
                 for (said, at) in &whole {
-                    forget_line_traces(db, user_id, said, *at).await?;
+                    notes.push((user_id, forget_line_traces(db, user_id, said, *at).await?));
                 }
                 for (quote, from, to) in &quotes {
-                    delete_diary(db, user_id, Some(quote), *from, *to).await?;
+                    let these = delete_diary(db, user_id, Some(quote), *from, *to).await?;
+                    notes.push((user_id, these));
                     memory_jobs::forget_holding(db, user_id, quote).await?;
                 }
             }
             CameFrom::Day(start, end) => {
-                lines.extend(delete_day(db, user_id, start, end).await?);
-                delete_diary(db, user_id, None, start, end).await?;
+                took.lines.extend(delete_day(db, user_id, start, end).await?);
+                notes.push((user_id, delete_diary(db, user_id, None, start, end).await?));
             }
         }
     }
-    Ok(lines)
+    for (user_id, ids) in notes {
+        took.diary.extend(ids.into_iter().map(|id| (user_id, id)));
+    }
+    Ok(took)
+}
+
+/// What a forgetting of memories took: the lines that went, and the notes
+/// of her chat diary that went with them (whose, `agent_diary.id`), for her
+/// log to forget too once the node locks are taken (`manage::finish`).
+#[derive(Debug, Default)]
+pub struct Took {
+    pub lines: Vec<Gone>,
+    pub diary: Vec<(i32, String)>,
 }
 
 /// What a memory came from, to go with it.
@@ -232,14 +246,14 @@ async fn came_from_lines<C: ConnectionTrait>(
 /// [`forget`] for one memory of `user_id`'s (or her own, kept under
 /// `own_venue` with no person) that another end forgot, taken in here:
 /// the memory-work lock first, then the row, then the words it came from,
-/// on the caller's transaction. The lines deleted; none when there is no
-/// such row here or it is a group's.
+/// on the caller's transaction. The lines deleted, and the notes of her
+/// diary; none when there is no such row here or it is a group's.
 pub async fn forget_taken_in<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     own_venue: &str,
     id: &str,
-) -> Result<Vec<Gone>, DbErr> {
+) -> Result<Took, DbErr> {
     use sea_orm::EntityTrait;
     memory_jobs::lock(db)
         .await
@@ -450,21 +464,22 @@ pub(crate) async fn tell<C: ConnectionTrait>(db: &C, lines: &[i32], id: &str) ->
 /// Deletes the rest of what one line, `content` said at `at` and now gone,
 /// left of itself: the same words in the person's chat diary from then until
 /// [`QUOTED_WITHIN`] after, and any queued job still holding them. The caller
-/// holds the memory-work lock ([`memory_jobs::lock`]).
+/// holds the memory-work lock ([`memory_jobs::lock`]). The diary's notes
+/// that went (`agent_diary.id`), for her log to forget too.
 pub async fn forget_line_traces<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     content: &str,
     at: DateTime<FixedOffset>,
-) -> Result<(), DbErr> {
+) -> Result<Vec<String>, DbErr> {
     let Some(said) = quote(Some(content)) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let whole = Quote {
         whole: few(&said),
         text: said,
     };
-    delete_diary(db, user_id, Some(&whole), at, at + QUOTED_WITHIN).await?;
+    let notes = delete_diary(db, user_id, Some(&whole), at, at + QUOTED_WITHIN).await?;
     // Queued a part at a time when it is long.
     for part in myriad_merope::settle_raw::line_parts(content) {
         if let Some(said) = quote(Some(part)) {
@@ -475,7 +490,7 @@ pub async fn forget_line_traces<C: ConnectionTrait>(
             memory_jobs::forget_holding(db, user_id, &part).await?;
         }
     }
-    Ok(())
+    Ok(notes)
 }
 
 /// The place's id as sessions know it: `None` in private, the group's id in
