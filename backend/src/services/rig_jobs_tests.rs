@@ -2173,16 +2173,9 @@ async fn an_end_tried_again_after_its_commit_lost_its_answer_is_found_written_an
     schema.drop().await;
 }
 
-#[test]
-fn a_job_put_back_waits_one_four_then_sixteen_minutes() {
-    let minutes: Vec<_> = (1..=RESUMES + 1)
-        .map(|attempts| backoff(attempts).as_secs() / 60)
-        .collect();
-    assert_eq!(minutes, [1, 4, 16, 16]);
-}
-
 #[tokio::test]
-async fn a_job_put_back_waits_out_its_backoff_once_after_a_lapse_and_up_to_three_after_a_stop() {
+async fn a_job_put_back_waits_a_minute_and_once_after_a_lapse_and_at_once_up_to_three_after_a_stop()
+{
     let Some(schema) = schema("rig_jobs_backoff").await else {
         return;
     };
@@ -2205,8 +2198,8 @@ async fn a_job_put_back_waits_out_its_backoff_once_after_a_lapse_and_up_to_three
         get(db, "a").await.unwrap().unwrap().interrupted(),
         "a second lapse is not run again"
     );
-    // Let go by a process stopping: put back after 1, 4 and 16 minutes,
-    // then, its runs used up, failed.
+    // Let go by a process stopping (a deploy): taken up again at once, up to
+    // three times, then, its runs used up, failed.
     let mine = NewJob {
         runner: this_process().to_owned(),
         ..job("b", "m2", None)
@@ -2215,15 +2208,62 @@ async fn a_job_put_back_waits_out_its_backoff_once_after_a_lapse_and_up_to_three
     db.execute_unprepared("UPDATE rig_jobs SET run_spec = '{}'::jsonb WHERE id = 'b'")
         .await
         .unwrap();
-    for waits in [1, 4, 16] {
+    for _ in 0..RESUMES {
         release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
         assert_eq!(get(db, "b").await.unwrap().unwrap().state(), State::Queued);
-        assert_eq!(waits_minutes(db, "b").await, waits);
-        backoff_waited(db, "b").await;
-        assert!(pick_up(db, 4).await.unwrap().is_some());
+        assert!(pick_up(db, 4).await.unwrap().is_some(), "no wait");
     }
     release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
     assert!(get(db, "b").await.unwrap().unwrap().interrupted());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_lapsed_job_whose_wait_would_outlast_its_deadline_fails_at_once() {
+    let Some(schema) = schema("rig_jobs_backoff_deadline").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET run_spec = '{}'::jsonb, \
+         deadline_at = NOW() + INTERVAL '30 seconds' WHERE id = 'a'",
+    )
+    .await
+    .unwrap();
+    lapse(db, "a").await;
+    interrupt_lapsed(db).await.unwrap();
+    assert!(
+        get(db, "a").await.unwrap().unwrap().interrupted(),
+        "failed now, not left holding its place"
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_taken_back_after_a_sweep_put_it_back_keeps_its_resume_after_a_lapse() {
+    let Some(schema) = schema("rig_jobs_retake_lapse").await else {
+        return;
+    };
+    let db = &schema.db;
+    let mine = NewJob {
+        runner: this_process().to_owned(),
+        ..job("a", "m1", None)
+    };
+    claim(db, mine, 1).await.unwrap();
+    db.execute_unprepared("UPDATE rig_jobs SET run_spec = '{}'::jsonb WHERE id = 'a'")
+        .await
+        .unwrap();
+    // Another process's sweep puts it back while this one's run lives on,
+    // and that run takes it back.
+    lapse(db, "a").await;
+    interrupt_lapsed(db).await.unwrap();
+    assert_eq!(get(db, "a").await.unwrap().unwrap().state(), State::Queued);
+    assert!(retake(db, "a", &Run::here(1), 1).await.unwrap());
+    // Its process then goes away for real: it is still put back once.
+    lapse(db, "a").await;
+    interrupt_lapsed(db).await.unwrap();
+    assert_eq!(get(db, "a").await.unwrap().unwrap().state(), State::Queued);
     schema.drop().await;
 }
 

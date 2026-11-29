@@ -1851,6 +1851,21 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone(
     db: &DatabaseConnection,
     id: &str,
 ) {
+    its_process_went_away(db, id).await;
+    // Another process's sweep puts it back, and its back-off is waited out.
+    rig_jobs::interrupt_lapsed(db).await.unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET not_before = NULL WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+}
+
+/// `its_process_gone`, with no sweep yet.
+pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_went_away(
+    db: &DatabaseConnection,
+    id: &str,
+) {
     db.execute_unprepared(&format!(
         "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour' \
          WHERE id = '{id}'"
@@ -1880,13 +1895,6 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone(
     JOBS.lock().unwrap().remove(id);
     for _ in 0..100 {
         if !rig_jobs::held_here(id) {
-            // Another process's sweep puts it back, and its back-off is waited out.
-            rig_jobs::interrupt_lapsed(db).await.unwrap();
-            db.execute_unprepared(&format!(
-                "UPDATE rig_jobs SET not_before = NULL WHERE id = '{id}'"
-            ))
-            .await
-            .unwrap();
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -721,8 +721,10 @@ enum Room {
 /// (failed as interrupted, or put back to be run again and not run again
 /// yet), taken back as running by it: only while no later attempt has run
 /// it, no other job has taken the place of it (none active for its subject)
-/// and its owner has room for it again (`room`), under the claim lock.
-/// False: it stays as the sweep left it.
+/// and its owner has room for it again (`room`), under the claim lock. A
+/// job put back that is taken back was not run again: its put-back is not
+/// counted against its resumes after a lapse (`LAPSE_RESUMES`), and it waits
+/// no back-off. False: it stays as the sweep left it.
 pub async fn retake(
     db: &DatabaseConnection,
     id: &str,
@@ -775,7 +777,9 @@ async fn retake_unless(
             DbBackend::Postgres,
             "UPDATE rig_jobs SET state = 'running', error_code = NULL, error_message = NULL, \
              ended_at = NULL, runner = $2, heartbeat_at = NOW(), updated_at = NOW(), \
-             refunded_at = NULL, ended_by = NULL \
+             refunded_at = NULL, ended_by = NULL, not_before = NULL, \
+             lapse_resumes = CASE WHEN state = 'queued' THEN GREATEST(lapse_resumes - 1, 0) \
+               ELSE lapse_resumes END \
              WHERE id = $1 AND attempts = $4 AND ((state = 'failed' AND error_code = $3) \
              OR (state = 'queued' AND runner IS NULL))",
             [
@@ -952,12 +956,12 @@ enum Gone {
 /// is put back up to `RESUMES` times.
 pub const LAPSE_RESUMES: i32 = 1;
 
-/// The wait before a job put back may be taken up again: 1, 4 and 16
-/// minutes after its first, second and third run, so that a job that takes
-/// its process down does not take the next one down at once.
-pub fn backoff(attempts: i32) -> Duration {
-    Duration::from_secs(60 * 4u64.pow(attempts.clamp(1, RESUMES) as u32 - 1))
-}
+/// The wait before a job put back after its run's lease lapsed may be taken
+/// up again, so that a job that takes its process down does not take the
+/// next one down at once. A job let go by a process stopping (a deploy) is
+/// taken up again at once. With one resume after a lapse
+/// (`LAPSE_RESUMES`), this is the only wait a job ever has.
+pub const LAPSE_BACKOFF: Duration = Duration::from_secs(60);
 
 async fn interrupt(
     db: &(impl ConnectionTrait + TransactionTrait),
@@ -969,20 +973,18 @@ async fn interrupt(
     // In a transaction of its own (a savepoint in a claim's): a tenant's job
     // interrupted is given back with its failure, or not at all.
     let txn = db.begin().await?;
-    // A job its record can run again, within its deadline and its runs (and,
-    // when its lease lapsed, within `LAPSE_RESUMES` such), is put back to be
-    // run again (`pick_up`) after its back-off (`backoff`): the same job,
-    // counted once, its step under way and its calls still out ended as its
-    // run's. Any other is failed as interrupted.
+    // A job its record can run again, within its runs (and, when its lease
+    // lapsed, within `LAPSE_RESUMES` such), and within its deadline once its
+    // back-off is waited out (`LAPSE_BACKOFF`, after a lapse only), is put
+    // back to be run again (`pick_up`): the same job, counted once, its step
+    // under way and its calls still out ended as its run's. Any other is
+    // failed as interrupted at once, rather than holding its owner's place
+    // until a deadline it can no longer make.
     let lapsed = i32::from(gone == Gone::Lapsed);
-    let backoff_minutes = format!(
-        "(CASE attempts {} ELSE {} END)",
-        (1..=RESUMES)
-            .map(|attempts| format!("WHEN {attempts} THEN {}", backoff(attempts).as_secs() / 60))
-            .collect::<Vec<_>>()
-            .join(" "),
-        backoff(RESUMES).as_secs() / 60
-    );
+    let wait = match gone {
+        Gone::Lapsed => LAPSE_BACKOFF.as_secs(),
+        Gone::Stopped => 0,
+    };
     let rows = txn
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -990,9 +992,9 @@ async fn interrupt(
                 "WITH requeued AS ( \
                    UPDATE rig_jobs SET state = 'queued', runner = NULL, heartbeat_at = NULL, \
                    updated_at = NOW(), lapse_resumes = lapse_resumes + {lapsed}, \
-                   not_before = NOW() + make_interval(mins => {backoff_minutes}) \
+                   not_before = CASE WHEN {wait} > 0 THEN NOW() + make_interval(secs => {wait}) END \
                    WHERE ({which}) AND run_spec IS NOT NULL \
-                   AND deadline_at > NOW() AND attempts <= {RESUMES} \
+                   AND deadline_at > NOW() + make_interval(secs => {wait}) AND attempts <= {RESUMES} \
                    AND lapse_resumes + {lapsed} <= {LAPSE_RESUMES} \
                    RETURNING id), \
                  failed AS ( \
