@@ -23,6 +23,12 @@ pub struct Overrides {
     pub jobs_per_period: Option<i32>,
     pub job_period: Option<Period>,
     pub requests_per_minute: Option<i32>,
+    /// Supplied pictures kept at once (`max_pictures`), and the MiB they may
+    /// take (`max_picture_megabytes`).
+    pub pictures_kept: Option<i32>,
+    pub picture_megabytes_kept: Option<i32>,
+    /// Failed jobs given back in one period (`max_refunds_per_period`).
+    pub refunds_per_period: Option<i32>,
 }
 
 impl Overrides {
@@ -32,6 +38,9 @@ impl Overrides {
             self.concurrent_jobs,
             self.jobs_per_period,
             self.requests_per_minute,
+            self.pictures_kept,
+            self.picture_megabytes_kept,
+            self.refunds_per_period,
         ]
         .into_iter()
         .flatten()
@@ -52,7 +61,8 @@ pub struct Tenant {
 }
 
 pub(super) const COLUMNS: &str = "id, owner_user_id, name, max_concurrent_jobs, \
-     max_jobs_per_period, job_period, requests_per_minute, disabled_at, created_at, updated_at";
+     max_jobs_per_period, job_period, requests_per_minute, max_pictures, max_picture_megabytes, \
+     max_refunds_per_period, disabled_at, created_at, updated_at";
 
 impl Tenant {
     pub(super) fn from_row(row: &QueryResult, prefix: &str) -> Result<Self, DbErr> {
@@ -67,6 +77,9 @@ impl Tenant {
                 jobs_per_period: row.try_get("", &col("max_jobs_per_period"))?,
                 job_period: period.as_deref().and_then(Period::parse),
                 requests_per_minute: row.try_get("", &col("requests_per_minute"))?,
+                pictures_kept: row.try_get("", &col("max_pictures"))?,
+                picture_megabytes_kept: row.try_get("", &col("max_picture_megabytes"))?,
+                refunds_per_period: row.try_get("", &col("max_refunds_per_period"))?,
             },
             disabled_at: row.try_get("", &col("disabled_at"))?,
             created_at: row.try_get("", &col("created_at"))?,
@@ -128,8 +141,9 @@ pub async fn create<C: ConnectionTrait>(
         .query_one_raw(statement(
             &format!(
                 "INSERT INTO rig_api_tenants (id, owner_user_id, name, max_concurrent_jobs, \
-                 max_jobs_per_period, job_period, requests_per_minute, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING {COLUMNS}"
+                 max_jobs_per_period, job_period, requests_per_minute, max_pictures, \
+                 max_picture_megabytes, max_refunds_per_period, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $9, $10, $11, $8, $8) RETURNING {COLUMNS}"
             ),
             vec![
                 id.into(),
@@ -143,6 +157,9 @@ pub async fn create<C: ConnectionTrait>(
                     .into(),
                 overrides.requests_per_minute.into(),
                 now.into(),
+                overrides.pictures_kept.into(),
+                overrides.picture_megabytes_kept.into(),
+                overrides.refunds_per_period.into(),
             ],
         ))
         .await?
@@ -216,7 +233,8 @@ pub async fn set_overrides<C: ConnectionTrait>(
         .query_one_raw(statement(
             &format!(
                 "UPDATE rig_api_tenants SET max_concurrent_jobs = $2, max_jobs_per_period = $3, \
-                 job_period = $4, requests_per_minute = $5, updated_at = $6 \
+                 job_period = $4, requests_per_minute = $5, updated_at = $6, max_pictures = $7, \
+                 max_picture_megabytes = $8, max_refunds_per_period = $9 \
                  WHERE id = $1 RETURNING {COLUMNS}"
             ),
             vec![
@@ -229,6 +247,9 @@ pub async fn set_overrides<C: ConnectionTrait>(
                     .into(),
                 overrides.requests_per_minute.into(),
                 now.into(),
+                overrides.pictures_kept.into(),
+                overrides.picture_megabytes_kept.into(),
+                overrides.refunds_per_period.into(),
             ],
         ))
         .await?;

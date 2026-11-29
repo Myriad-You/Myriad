@@ -99,6 +99,7 @@ pub(crate) async fn ask_model(request: &WriteRequest<'_>) -> Result<ModelReport,
             source: "reports".into(),
             operation: request.purpose.operation().into(),
             tapp_id: None,
+            tenant_id: None,
             task_id: request.purpose.task_id(request.platform),
         };
         let answer = crate::services::ai_cost_ledger::with_ai_ledger_attribution(attr, async {

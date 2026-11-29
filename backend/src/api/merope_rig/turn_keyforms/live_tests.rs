@@ -120,14 +120,18 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
         async move {
             // A step whose call is tried once more, then the drawings, counted as they come.
             timed(&id, "whole", async {
+                rig_jobs::note_backend_call(rig_jobs::Backend::Space);
                 note_retry();
+                rig_jobs::note_backend_call(rig_jobs::Backend::Space);
                 tokio::time::sleep(Duration::from_millis(1200)).await;
                 ApiResult::Ok(())
             })
             .await?;
             update(&id, |job| job.done = 1);
             tokio::time::sleep(Duration::from_millis(2000)).await;
-            super::super::took(&id, "head-drawings", Instant::now());
+            let calls = rig_jobs::backend_calls();
+            rig_jobs::note_backend_call(rig_jobs::Backend::Image);
+            super::super::took(&id, "head-drawings", Instant::now(), calls);
             ApiResult::<Made>::Ok(plain(b"psd".to_vec(), "image/png".into()))
         }
     };
@@ -662,6 +666,7 @@ async fn a_job_whose_lease_was_lost_and_place_taken_stops() {
         progress: json!({}),
         ledger_task_id: rig_jobs::ledger_task_id("again"),
         runner: "proc-next".into(),
+        requires: None,
     };
     assert_eq!(
         rig_jobs::claim(&db, again, 1).await.unwrap(),
@@ -820,6 +825,7 @@ async fn a_page_reads_a_stopping_processs_job_running_until_the_process_lets_it_
             progress: json!({}),
             ledger_task_id: rig_jobs::ledger_task_id("late"),
             runner: rig_jobs::this_process().into(),
+            requires: None,
         },
         2,
         &stopping,
@@ -861,7 +867,7 @@ async fn a_step_that_cannot_be_written_does_not_hold_back_the_lease() {
     .unwrap();
     // A step the database refuses (its name is longer than the column).
     update(&id, |job| {
-        let seq = job.step_began(&"x".repeat(80), Instant::now());
+        let seq = job.step_began(&"x".repeat(80), Instant::now(), None);
         job.step_ended(seq, true);
     });
     let before = rig_jobs::get(&db, &id).await.unwrap().unwrap();
@@ -974,8 +980,8 @@ async fn a_paid_call_once_sent_is_seen_to_its_end_when_the_job_stops_waiting() {
         let task = crate::services::ai_cost_ledger::current_ai_attribution().map(|a| a.task_id);
         let _ = sent.send(task);
     };
-    let waiting = for_ledger("job-1", &rig_jobs::Owner::Site { user_id: 7 }, async {
-        detached(drawing_attribution(), call).await
+    let waiting = for_ledger("job-1", site_subject(7), async {
+        detached(drawing_attribution().unwrap(), call).await
     });
     // The job is cancelled while it waits: it stops waiting.
     assert!(
@@ -990,16 +996,20 @@ async fn a_paid_call_once_sent_is_seen_to_its_end_when_the_job_stops_waiting() {
     assert_eq!(task.as_deref(), Some("rig-job:job-1"));
 }
 
+fn site_subject(user_id: i32) -> rig_jobs::LedgerSubject {
+    rig_jobs::LedgerSubject {
+        subject_id: user_id,
+        tenant_id: None,
+    }
+}
+
 #[tokio::test]
 async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() {
-    // Outside a job, a turned drawing is unattributed.
-    let outside = drawing_attribution();
-    assert_eq!(
-        (outside.task_id.as_str(), outside.subject_id),
-        ("turn-reference", 0)
-    );
-    let site = rig_jobs::Owner::Site { user_id: 7 };
-    let inside = for_ledger("job-1", &site, async { drawing_attribution() }).await;
+    // Outside a job's scope a turned drawing is not sent: it would be paid for under no one.
+    assert!(drawing_attribution().is_err());
+    let inside = for_ledger("job-1", site_subject(7), async { drawing_attribution() })
+        .await
+        .unwrap();
     assert_eq!(inside.task_id, rig_jobs::ledger_task_id("job-1"));
     assert_eq!(
         (
@@ -1009,18 +1019,29 @@ async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() 
         ),
         (7, "merope", "turn-reference")
     );
-    // An owner without a site account has its job's drawings under the job, unattributed to anyone.
-    let isolated = rig_jobs::Owner::Isolated("ledger".into());
-    let apart = for_ledger("job-2", &isolated, async { drawing_attribution() }).await;
+    assert_eq!(inside.tenant_id, None);
+    // A tenant's job has its drawings under the job, the account keeping the
+    // tenant and the tenant.
+    let tenant = rig_jobs::LedgerSubject {
+        subject_id: 8,
+        tenant_id: Some("ten_ledger".into()),
+    };
+    let theirs = for_ledger("job-2", tenant, async { drawing_attribution() })
+        .await
+        .unwrap();
     assert_eq!(
-        (apart.task_id.as_str(), apart.subject_id),
-        ("rig-job:job-2", 0)
+        (
+            theirs.task_id.as_str(),
+            theirs.subject_id,
+            theirs.tenant_id.as_deref()
+        ),
+        ("rig-job:job-2", 8, Some("ten_ledger"))
     );
     // Steps run side by side within the job see the same id.
-    let (a, b) = for_ledger("job-1", &site, async {
-        tokio::join!(async { drawing_attribution().task_id }, async {
+    let (a, b) = for_ledger("job-1", site_subject(7), async {
+        tokio::join!(async { drawing_attribution().unwrap().task_id }, async {
             tokio::task::yield_now().await;
-            drawing_attribution().task_id
+            drawing_attribution().unwrap().task_id
         })
     })
     .await;
@@ -1236,5 +1257,68 @@ async fn a_start_under_a_key_let_go_is_not_refused_for_another_request() {
     super::super::end(&db, &running, rig_jobs::Ending::Cancelled).await;
     let went_on = start("held", true).await.unwrap_err();
     assert_ne!(went_on.1["code"], json!("idempotency_key_reused"));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_step_that_asked_its_backend_nothing_is_recorded_as_asking_none() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_step_backend").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, true),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let steps = rig_jobs::counting_backend_calls(async {
+        let step = |name: &'static str, call: Option<rig_jobs::Backend>| {
+            let before = rig_jobs::backend_calls();
+            let mut seq = 0;
+            update(&id, |job| {
+                seq = job.step_began(name, Instant::now(), before)
+            });
+            if let Some(backend) = call {
+                rig_jobs::note_backend_call(backend);
+            }
+            update(&id, |job| job.step_ended(seq, true));
+            seq
+        };
+        // From the cache: no call. Decomposed on the Space. Drawn, while the
+        // Space was asked for something else meanwhile: no drawing asked.
+        let cached = step("decomposition", None);
+        let asked = step("decomposition", Some(rig_jobs::Backend::Space));
+        let elsewhere = step("head-drawings", Some(rig_jobs::Backend::Space));
+        let drawn = step("head-drawings", Some(rig_jobs::Backend::Image));
+        with_job(&id, |job| {
+            [cached, asked, elsewhere, drawn].map(|seq| {
+                let row = &job.steps[seq].row;
+                (
+                    row.backend.clone(),
+                    row.backend_target.clone(),
+                    row.attempts,
+                )
+            })
+        })
+        .unwrap()
+    })
+    .await;
+    assert_eq!(
+        steps,
+        [
+            ("none".to_owned(), None, 0),
+            ("hf_space".to_owned(), Some("owner/space".to_owned()), 1),
+            ("none".to_owned(), None, 0),
+            ("image_provider".to_owned(), Some("openai/m".to_owned()), 1),
+        ]
+    );
+    update(&id, |job| job.stage = Stage::Done);
+    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
     schema.drop().await;
 }

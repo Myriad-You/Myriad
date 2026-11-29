@@ -76,6 +76,9 @@ pub(super) struct Targets {
 pub(super) struct Step {
     pub row: rig_jobs::StepRow,
     began: Instant,
+    /// The job's backend calls when the step began: what it asked is told
+    /// from them at its end.
+    calls_before: Option<rig_jobs::BackendCalls>,
     version: u64,
     written: u64,
 }
@@ -83,14 +86,17 @@ pub(super) struct Step {
 tokio::task_local! {
     /// The step running in this future: its job and its place among the job's steps.
     static STEP: (String, usize);
-    /// The ledger task id of the job this future works for, and the ledger
-    /// subject of its owner.
-    static LEDGER: (String, i32);
+    /// The ledger task id of the job this future works for, and whom its
+    /// paid calls are written under.
+    static LEDGER: (String, rig_jobs::LedgerSubject);
 }
 
 /// Where a step's work runs, by the step: the drawings on the image provider;
 /// the judging and the fit on the Space, with a turn drawn again on the image
 /// provider when it asks for one; every other step on the Space.
+/// The backend of a step that asked none.
+const NO_BACKEND: &str = "none";
+
 fn backend_of(name: &str, targets: &Targets) -> (&'static str, Option<String>) {
     match name {
         "head-drawings" | "body-drawings" => ("image_provider", targets.image.clone()),
@@ -106,8 +112,14 @@ fn backend_of(name: &str, targets: &Targets) -> (&'static str, Option<String>) {
 }
 
 impl Job {
-    /// A step begun now: its place among the job's steps.
-    pub(super) fn step_began(&mut self, name: &str, began: Instant) -> usize {
+    /// A step begun at `began`, the job's backend calls then being
+    /// `calls_before`: its place among the job's steps.
+    pub(super) fn step_began(
+        &mut self,
+        name: &str,
+        began: Instant,
+        calls_before: Option<rig_jobs::BackendCalls>,
+    ) -> usize {
         let seq = self.steps.len();
         let (backend, target) = backend_of(name, &self.targets);
         let started_at =
@@ -126,6 +138,7 @@ impl Job {
                 gpu_seconds: None,
             },
             began,
+            calls_before,
             version: 1,
             written: 0,
         });
@@ -141,6 +154,22 @@ impl Job {
             };
             step.row.ended_at = Some(crate::clock::now());
             step.row.wall_seconds = Some(step.began.elapsed().as_secs_f64());
+            // A step that asked its backend nothing (what it needed was in
+            // the cache) is not recorded as that backend's work.
+            if let (Some(before), Some(now)) = (step.calls_before, rig_jobs::backend_calls()) {
+                let space = now.space - before.space;
+                let image = now.image - before.image;
+                let asked = match step.row.backend.as_str() {
+                    "image_provider" => image,
+                    "hf_space" => space,
+                    _ => space + image,
+                };
+                if asked == 0 {
+                    step.row.backend = NO_BACKEND.to_owned();
+                    step.row.backend_target = None;
+                    step.row.attempts = 0;
+                }
+            }
             step.version += 1;
         }
     }
@@ -211,28 +240,48 @@ pub(super) async fn as_step<T>(id: &str, seq: usize, work: impl Future<Output = 
 }
 
 /// The ledger attribution of a turned drawing: under the job's ledger id and
-/// its owner's subject when it is drawn for a job, so that the job's spend
-/// adds up; unattributed otherwise.
-pub(super) fn drawing_attribution() -> AiLedgerAttribution {
+/// its owner's subject, so that the job's spend adds up. Outside a job's
+/// scope it is refused, never written under no one.
+pub(super) fn drawing_attribution() -> ApiResult<AiLedgerAttribution> {
     match LEDGER.try_with(Clone::clone) {
-        Ok((task_id, subject)) => AiLedgerAttribution {
+        Ok((task_id, subject)) => Ok(AiLedgerAttribution {
             task_id,
-            ..AiLedgerAttribution::site(subject, "merope", "turn-reference")
-        },
-        Err(_) => AiLedgerAttribution::site(0, "merope", "turn-reference"),
+            tenant_id: subject.tenant_id,
+            ..AiLedgerAttribution::site(subject.subject_id, "merope", "turn-reference")
+        }),
+        // A turned drawing is only ever drawn for a job: one outside its job's
+        // scope would be paid for under no one, so it is not sent.
+        Err(_) => {
+            tracing::error!("a turned drawing outside its job's ledger scope; not sent");
+            Err(super::internal_error(
+                "a paid call outside its job's ledger scope",
+            ))
+        }
     }
 }
 
-/// `work` run with the job's ledger id and its owner's ledger subject for
-/// the paid calls inside it.
+/// `work` run with the job's ledger id and whom its paid calls are written
+/// under (`Owner::ledger_subject`).
 pub(super) async fn for_ledger<T>(
     id: &str,
-    owner: &rig_jobs::Owner,
+    subject: rig_jobs::LedgerSubject,
     work: impl Future<Output = T>,
 ) -> T {
     LEDGER
-        .scope((rig_jobs::ledger_task_id(id), owner.ledger_subject()), work)
+        .scope(
+            (rig_jobs::ledger_task_id(id), subject),
+            rig_jobs::counting_backend_calls(work),
+        )
         .await
+}
+
+/// A job whose owner is gone (a tenant deleted since its job was claimed):
+/// nothing is run, nor paid for, for no one.
+fn owner_gone() -> super::ApiError {
+    (
+        axum::http::StatusCode::GONE,
+        axum::Json(json!({ "error": "The job's owner is gone", "code": "rig_job_owner_gone" })),
+    )
 }
 
 /// A paid call run on its own task, under `attribution`: once sent, it is
@@ -242,6 +291,8 @@ pub(super) async fn detached<T: Send + 'static>(
     attribution: AiLedgerAttribution,
     call: impl Future<Output = T> + Send + 'static,
 ) -> Option<T> {
+    // Counted here, for the step that sends it: the task it runs on is not the step's.
+    rig_jobs::note_backend_call(rig_jobs::Backend::Image);
     let call = crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, call);
     tokio::spawn(call).await.ok()
 }
@@ -432,8 +483,22 @@ pub(super) async fn run_job_within(
     let holding = Holding::new(db.clone(), id.clone());
     let (done, watching) = tokio::sync::watch::channel(false);
     let keeper = tokio::spawn(keep(db.clone(), id.clone(), watching));
+    // Its paid calls are written under someone: a tenant that is gone has
+    // nothing run for it.
+    let subject = match owner.ledger_subject(&db).await {
+        Ok(Some(subject)) => Ok(subject),
+        Ok(None) => Err(owner_gone()),
+        Err(error) => Err(super::internal_error(error)),
+    };
+    let job_id = id.clone();
+    let work = async move {
+        match subject {
+            Ok(subject) => for_ledger(&job_id, subject, work).await,
+            Err(error) => Err(error),
+        }
+    };
     // A panic in the work ends the job as failed, as any failure does.
-    let work = std::panic::AssertUnwindSafe(for_ledger(&id, &owner, work)).catch_unwind();
+    let work = std::panic::AssertUnwindSafe(work).catch_unwind();
     let ran = tokio::select! {
         result = work => Ran::Made(Box::new(result.unwrap_or_else(|_| {
             tracing::error!(job = %id, "turn keyforms job's work panicked");

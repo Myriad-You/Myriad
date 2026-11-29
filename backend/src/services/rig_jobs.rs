@@ -41,7 +41,60 @@ use serde_json::Value;
 
 #[path = "rig_job_owner.rs"]
 mod owner;
-pub use owner::{Owner, Storage};
+pub use owner::{LedgerSubject, Owner, Storage};
+
+/// The calls a job made of its backends so far: the See-through Space, and
+/// the image provider. Counted where the calls are sent, for the job whose
+/// work runs in this future (`counting_backend_calls`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendCalls {
+    pub space: u32,
+    pub image: u32,
+}
+
+/// A backend a job's step calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Space,
+    Image,
+}
+
+#[derive(Default)]
+struct CallCounts {
+    space: std::sync::atomic::AtomicU32,
+    image: std::sync::atomic::AtomicU32,
+}
+
+tokio::task_local! {
+    static BACKEND_CALLS: std::sync::Arc<CallCounts>;
+}
+
+/// One call sent to `backend` for the job whose work runs in this future;
+/// nothing outside one.
+pub fn note_backend_call(backend: Backend) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = BACKEND_CALLS.try_with(|calls| match backend {
+        Backend::Space => calls.space.fetch_add(1, Relaxed),
+        Backend::Image => calls.image.fetch_add(1, Relaxed),
+    });
+}
+
+/// The calls the job whose work runs in this future has sent so far; None
+/// outside one.
+pub fn backend_calls() -> Option<BackendCalls> {
+    use std::sync::atomic::Ordering::Relaxed;
+    BACKEND_CALLS
+        .try_with(|calls| BackendCalls {
+            space: calls.space.load(Relaxed),
+            image: calls.image.load(Relaxed),
+        })
+        .ok()
+}
+
+/// `work` run as a job's work, its backend calls counted from none.
+pub async fn counting_backend_calls<T>(work: impl std::future::Future<Output = T>) -> T {
+    BACKEND_CALLS.scope(Default::default(), work).await
+}
 
 /// How long a running job's lease lasts without being renewed.
 pub const LEASE: Duration = Duration::from_secs(45);
@@ -173,6 +226,10 @@ pub struct NewJob {
     pub ledger_task_id: String,
     /// The process that will run it.
     pub runner: String,
+    /// A file the job runs from (a picture its owner supplied): the claim is
+    /// refused (`ClaimError::InputGone`) when it is not there under the claim
+    /// lock, which is the lock what removes such files holds.
+    pub requires: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +250,12 @@ pub enum ClaimError {
     /// is neither joined nor told as running; a start comes again once it
     /// has stopped.
     Cancelling(String),
+    /// The file the job runs from was not there (`NewJob::requires`).
+    InputGone,
+    /// No place is offered to the owner's jobs at all (the tenants' pool is 0).
+    NotOffered,
+    /// The tenant's quotas do not let the job start.
+    Refused(crate::services::rig_api::admission::Refusal),
     /// The key was used before for something else.
     KeyReused,
     /// This process is stopping.
@@ -330,6 +393,15 @@ async fn claim_once(
 ) -> Result<Claimed, ClaimError> {
     let txn = db.begin().await?;
     lock_claims(&txn).await?;
+    // Under the owner's pictures lock (after the claim lock, before any
+    // tenant row: no prune takes the claim lock), held to the commit: a
+    // prune deciding meanwhile waits, and then finds the job naming it.
+    if let Some(path) = &job.requires {
+        lock_pictures(&txn, &job.owner).await?;
+        if !tokio::fs::try_exists(path).await.unwrap_or(false) {
+            return Err(ClaimError::InputGone);
+        }
+    }
     fail_interrupted(&txn).await?;
     tidy(&txn).await?;
     let caller = job.owner.caller();
@@ -378,8 +450,28 @@ async fn claim_once(
             return Ok(Claimed::Existing(id));
         }
     }
-    if room(&txn, &job.owner, None, site_at_once).await? != Room::Free {
-        return Err(ClaimError::Busy);
+    match room(&txn, &job.owner, None, site_at_once).await? {
+        Room::Free => {}
+        Room::Full => return Err(ClaimError::Busy),
+        Room::NotOffered => return Err(ClaimError::NotOffered),
+        // Told as its quota tells it.
+        Room::AtOwnLimit { limit, running } => {
+            return Err(ClaimError::Refused(
+                crate::services::rig_api::admission::Refusal::Concurrency { limit, running },
+            ));
+        }
+    }
+    // A tenant's job is let start by its quotas in this transaction, under
+    // its row lock taken after the claim lock, and counted in its period;
+    // a transaction that does not commit leaves no count behind.
+    if let Owner::Tenant { tenant_id } = &job.owner {
+        use crate::services::rig_api::admission::{AdmitError, admit_job_in};
+        use crate::services::rig_api::quota::Clock;
+        match admit_job_in(&txn, tenant_id, Clock::Database).await {
+            Ok(admission) => debug_assert_eq!(admission.caller(), caller),
+            Err(AdmitError::Refused(refusal)) => return Err(ClaimError::Refused(refusal)),
+            Err(AdmitError::Db(error)) => return Err(ClaimError::Db(error)),
+        }
     }
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -405,6 +497,31 @@ async fn claim_once(
     keep_key(&txn, job, &job.id).await?;
     txn.commit().await?;
     Ok(Claimed::New(job.id.clone()))
+}
+
+/// A transaction holding `owner`'s pictures lock: what removes or counts
+/// the files its jobs run from runs in it, and a claim of a job that runs
+/// from one checks the file under the same lock (`NewJob::requires`). Lock
+/// order: a claim takes the claim lock, then this one, then a tenant's row;
+/// what takes this one takes neither of the others. Let go when the
+/// transaction commits or is dropped.
+pub async fn pictures_held(
+    db: &DatabaseConnection,
+    owner: &Owner,
+) -> Result<sea_orm::DatabaseTransaction, DbErr> {
+    let txn = db.begin().await?;
+    lock_pictures(&txn, owner).await?;
+    Ok(txn)
+}
+
+async fn lock_pictures(db: &impl ConnectionTrait, owner: &Owner) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [format!("rig_jobs:pictures:{}", owner.scope()).into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 /// Claims wait on one another: one lock for every claim and retake.
@@ -461,6 +578,9 @@ async fn room(
                 return Ok(Room::Full);
             };
             let pool = quota::tenants_at_once(txn).await?;
+            if pool == 0 {
+                return Ok(Room::NotOffered);
+            }
             let all = count(txn.query_one_raw(active(TENANTS, None)).await?)?;
             if all >= i64::from(pool) {
                 return Ok(Room::Full);
@@ -471,7 +591,7 @@ async fn room(
             Ok(if running < i64::from(limit) {
                 Room::Free
             } else {
-                Room::AtOwnLimit
+                Room::AtOwnLimit { limit, running }
             })
         }
         _ => {
@@ -491,8 +611,13 @@ enum Room {
     Free,
     /// The owner's share of places is taken: the site's, or every tenant's.
     Full,
+    /// The tenants have no place at all.
+    NotOffered,
     /// A tenant has its own limit of jobs at once running.
-    AtOwnLimit,
+    AtOwnLimit {
+        limit: i32,
+        running: i64,
+    },
 }
 
 /// A job of this process's, failed as interrupted by a sweep while it ran on,
@@ -517,11 +642,12 @@ async fn retake_unless(
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT j.owner_scope, j.owner_user_id, \
+            "SELECT j.owner_scope, j.owner_user_id, j.refunded_at IS NOT NULL AS refunded, \
+             (j.created_at AT TIME ZONE 'UTC')::date AS counted_on, \
              EXISTS (SELECT 1 FROM rig_jobs o WHERE o.id <> j.id \
                AND o.caller = j.caller AND o.subject IS NOT DISTINCT FROM j.subject \
                AND o.state IN ('queued', 'running')) AS replaced \
-             FROM rig_jobs j WHERE j.id = $1",
+             FROM rig_jobs j WHERE j.id = $1 FOR UPDATE OF j",
             [id.into()],
         ))
         .await?;
@@ -543,13 +669,23 @@ async fn retake_unless(
         .execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "UPDATE rig_jobs SET state = 'running', error_code = NULL, error_message = NULL, \
-             ended_at = NULL, runner = $2, heartbeat_at = NOW(), updated_at = NOW() \
+             ended_at = NULL, runner = $2, heartbeat_at = NOW(), updated_at = NOW(), \
+             refunded_at = NULL \
              WHERE id = $1 AND state = 'failed' AND error_code = $3",
             [id.into(), this_process().into(), INTERRUPTED.into()],
         ))
         .await?
         .rows_affected()
         == 1;
+    // Given back when it was taken for interrupted, it is counted again now
+    // that it runs on.
+    if taken
+        && row.try_get::<bool>("", "refunded")?
+        && let Owner::Tenant { tenant_id } = &owner
+    {
+        let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
+        crate::services::rig_api::quota::count_job(&txn, tenant_id, day).await?;
+    }
     txn.commit().await?;
     Ok(taken)
 }
@@ -628,7 +764,9 @@ pub async fn by_key(
 /// Running jobs whose lease lapsed, failed as interrupted, with their running
 /// steps; never those this process still runs itself (`hold`). How many
 /// there were.
-pub async fn fail_interrupted(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
+pub async fn fail_interrupted(
+    db: &(impl ConnectionTrait + TransactionTrait),
+) -> Result<u64, DbErr> {
     interrupt(
         db,
         "state IN ('queued', 'running') \
@@ -646,13 +784,13 @@ pub async fn fail_interrupted(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
 /// This process's running jobs failed as interrupted at once, so that they do
 /// not hold their places until their leases lapse. Once, at its exit, after
 /// it stopped answering requests; given at most `RELEASE_WITHIN`.
-pub async fn release_at_exit(db: &impl ConnectionTrait) {
+pub async fn release_at_exit(db: &(impl ConnectionTrait + TransactionTrait)) {
     release_once(db, &RELEASED).await;
 }
 
 /// `release_at_exit`, done once per `released`.
 pub(crate) async fn release_once(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
     released: &std::sync::atomic::AtomicBool,
 ) {
     if released.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -680,28 +818,44 @@ pub(crate) async fn release_once(
 }
 
 async fn interrupt(
-    db: &impl ConnectionTrait,
+    db: &(impl ConnectionTrait + TransactionTrait),
     which: &str,
     values: Vec<SeaValue>,
 ) -> Result<u64, DbErr> {
-    let rows = db
+    use sea_orm::TransactionSession;
+    // In a transaction of its own (a savepoint in a claim's): a tenant's job
+    // interrupted is given back with its failure, or not at all.
+    let txn = db.begin().await?;
+    let rows = txn
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
                 "UPDATE rig_jobs SET state = 'failed', error_code = $1, \
                  error_message = 'The job stopped when the process running it went away', \
                  ended_at = NOW(), updated_at = NOW(), runner = NULL \
-                 WHERE {which} RETURNING id"
+                 WHERE {which} \
+                 RETURNING id, owner_scope, (created_at AT TIME ZONE 'UTC')::date AS counted_on"
             ),
             std::iter::once(SeaValue::from(INTERRUPTED))
                 .chain(values)
                 .collect::<Vec<_>>(),
         ))
         .await?;
-    let ids = rows
-        .iter()
-        .map(|row| row.try_get::<String>("", "id"))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: String = row.try_get("", "id")?;
+        // Interrupted is the platform's own failure: given back within the
+        // tenant's refunds (`give_back`). A job running has not been given
+        // back: one taken back is counted again (`retake`).
+        if let Some(Owner::Tenant { tenant_id }) =
+            Owner::of_record(&row.try_get::<String>("", "owner_scope")?, None)
+        {
+            let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
+            give_back(&txn, &id, &tenant_id, day, Some(INTERRUPTED)).await?;
+        }
+        ids.push(id);
+    }
+    let db = &txn;
     if !ids.is_empty() {
         tracing::warn!(jobs = ?ids, "rig jobs interrupted: their process went away");
         db.execute_raw(Statement::from_sql_and_values(
@@ -712,11 +866,12 @@ async fn interrupt(
         ))
         .await?;
     }
+    txn.commit().await?;
     Ok(ids.len() as u64)
 }
 
 /// `fail_interrupted`, when this process has not swept for `SWEEP_EVERY`.
-async fn sweep(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+async fn sweep(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<(), DbErr> {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -750,6 +905,8 @@ pub struct JobRow {
     pub ledger_task_id: String,
     pub runner: Option<String>,
     pub cancel_requested_at: Option<DateTime<Utc>>,
+    /// A tenant's job given back to its period's count (`settle_count`).
+    pub refunded_at: Option<DateTime<Utc>>,
     pub delivered: Value,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
@@ -778,7 +935,8 @@ impl JobRow {
 
 const JOB_COLUMNS: &str = "id, kind, caller, owner_user_id, owner_scope, input, pipeline_input, \
     state, progress, attempts, error_code, error_message, error_detail, result_ref, \
-    ledger_task_id, runner, cancel_requested_at, delivered, created_at, started_at, ended_at";
+    ledger_task_id, runner, cancel_requested_at, refunded_at, delivered, created_at, started_at, \
+    ended_at";
 
 /// The job, the jobs whose lease lapsed failed first (`sweep`).
 pub async fn get(db: &DatabaseConnection, id: &str) -> Result<Option<JobRow>, DbErr> {
@@ -804,6 +962,26 @@ pub async fn latest(db: &DatabaseConnection, caller: &str) -> Result<Option<JobR
         [caller.into()],
     ))
     .one(db)
+    .await
+}
+
+/// The caller's jobs claimed last, newest first, at most `limit`, the jobs
+/// whose lease lapsed failed first (`sweep`).
+pub async fn recent(
+    db: &DatabaseConnection,
+    caller: &str,
+    limit: u32,
+) -> Result<Vec<JobRow>, DbErr> {
+    sweep(db).await?;
+    JobRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "SELECT {JOB_COLUMNS} FROM rig_jobs WHERE caller = $1 \
+             ORDER BY created_at DESC, id DESC LIMIT $2"
+        ),
+        [caller.into(), i64::from(limit).into()],
+    ))
+    .all(db)
     .await
 }
 
@@ -971,13 +1149,17 @@ pub async fn finish(
     let code = code.map(|code| cut(&code, CODE_MAX));
     let result_ref = result_ref.map(|result_ref| cut(&result_ref, TARGET_MAX));
     let txn = db.begin().await?;
-    let was = txn
+    let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT state, error_code FROM rig_jobs WHERE id = $1 FOR UPDATE",
+            "SELECT state, error_code, owner_scope, refunded_at IS NOT NULL AS refunded, \
+             (created_at AT TIME ZONE 'UTC')::date AS counted_on \
+             FROM rig_jobs WHERE id = $1 FOR UPDATE",
             [id.into()],
         ))
-        .await?
+        .await?;
+    let was = row
+        .as_ref()
         .map(|row| {
             Ok::<_, DbErr>((
                 State::parse(&row.try_get::<String>("", "state")?),
@@ -985,7 +1167,7 @@ pub async fn finish(
             ))
         })
         .transpose()?;
-    let ended = match was {
+    let ended = match &was {
         Some((State::Queued | State::Running, _)) => Ended::Written,
         Some((State::Failed, Some(code))) if code == INTERRUPTED && state == State::Succeeded => {
             Ended::Reconciled
@@ -1001,7 +1183,7 @@ pub async fn finish(
             [
                 id.into(),
                 state.as_str().into(),
-                code.into(),
+                code.clone().into(),
                 message.into(),
                 detail.into(),
                 result_ref.into(),
@@ -1009,6 +1191,16 @@ pub async fn finish(
             ],
         ))
         .await?;
+        if let Some(row) = &row {
+            settle_count(&txn, id, row, ended, state, code.as_deref()).await?;
+        }
+    } else if let (Some(row), Some((State::Failed, Some(was_code)))) = (&row, &was)
+        && was_code == INTERRUPTED
+    {
+        // Taken for interrupted while its process ran on to a failure or a
+        // cancel: it stays as it was told, but it spent, so a count given
+        // back for it is taken again.
+        settle_count(&txn, id, row, Ended::Reconciled, state, code.as_deref()).await?;
     }
     // A step still running when the job succeeded is one it went on without.
     let step_state = if state == State::Succeeded {
@@ -1025,6 +1217,134 @@ pub async fn finish(
     .await?;
     txn.commit().await?;
     Ok(ended)
+}
+
+/// The failures that are the platform's own, the only ones a tenant's job
+/// is given back to its period's count for: its process went away; the
+/// image provider out of credits, refusing the site's key, not set up,
+/// limiting the site's rate or failing on its side; the See-through Space
+/// down, waking, out of quota, refusing the site's token or failing on its
+/// side; an internal error, or an end that could not be written. Every
+/// other failure is the caller's own, and its count stays: what it handed
+/// in was refused or could not be made (`image_provider_rejected`,
+/// `see_through_invalid_input`, a fit that failed), or it ran past its
+/// deadline.
+const PLATFORM_FAILURES: &[&str] = &[
+    INTERRUPTED,
+    "image_provider_credits",
+    "image_provider_unauthorized",
+    "image_provider_unconfigured",
+    "image_provider_rate_limited",
+    "image_provider_invalid_response",
+    "ai_not_configured",
+    "see_through_space_unavailable",
+    "see_through_space_waking",
+    "see_through_quota_unavailable",
+    "see_through_busy",
+    "see_through_auth_failed",
+    "see_through_token_required",
+    "see_through_upstream_failed",
+    "service_unavailable",
+    "internal_error",
+    "turn_keyforms_crashed",
+    "turn_keyforms_untracked",
+    "turn_keyforms_end_unwritable",
+];
+
+/// Whether a failure is the platform's own (`PLATFORM_FAILURES`).
+pub fn platform_failure(code: Option<&str>) -> bool {
+    code.is_some_and(|code| PLATFORM_FAILURES.contains(&code))
+}
+
+/// Job `id` of `tenant_id`'s, counted on `day`, that failed with `code`,
+/// given back to the count when the failure is the platform's own and the
+/// tenant has not had `refunds_per_period` given back this period; marked
+/// (`refunded_at`) in `db`'s transaction. Whether it was.
+async fn give_back(
+    db: &impl ConnectionTrait,
+    id: &str,
+    tenant_id: &str,
+    day: chrono::NaiveDate,
+    code: Option<&str>,
+) -> Result<bool, DbErr> {
+    use crate::services::rig_api::{admission, quota, tenants};
+    if !platform_failure(code) {
+        return Ok(false);
+    }
+    let Some(tenant) = tenants::get(db, tenant_id).await? else {
+        return Ok(false);
+    };
+    let limits = quota::limits_for(db, tenant.overrides).await?;
+    let period =
+        quota::period_use(db, tenant_id, limits.job_period, quota::Clock::Database).await?;
+    let given: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
+             WHERE caller = $1 AND refunded_at IS NOT NULL AND refunded_at >= $2",
+            [
+                Owner::Tenant {
+                    tenant_id: tenant_id.to_owned(),
+                }
+                .caller()
+                .into(),
+                period.start.into(),
+            ],
+        ))
+        .await?
+        .map(|row| row.try_get::<i64>("", "n"))
+        .transpose()?
+        .unwrap_or(0);
+    if given >= i64::from(limits.refunds_per_period) {
+        tracing::info!(job = %id, tenant = %tenant_id, given, "tenant's refunds this period used up");
+        return Ok(false);
+    }
+    admission::refund_job_in(db, tenant_id, day).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE rig_jobs SET refunded_at = NOW() WHERE id = $1",
+        [id.into()],
+    ))
+    .await?;
+    Ok(true)
+}
+
+/// A tenant's period count as a job's end leaves it, in the end's
+/// transaction (`row`: the job as it was, locked): a job that failed for the
+/// platform's own reasons given back, once (`give_back`); a job taken for
+/// interrupted, and given back then, whose process ran on to an end of any
+/// kind, counted again: it spent. A cancelled job keeps its count.
+async fn settle_count(
+    txn: &impl ConnectionTrait,
+    id: &str,
+    row: &sea_orm::QueryResult,
+    ended: Ended,
+    state: State,
+    code: Option<&str>,
+) -> Result<(), DbErr> {
+    use crate::services::rig_api::quota;
+    let scope: String = row.try_get("", "owner_scope")?;
+    let Some(Owner::Tenant { tenant_id }) = Owner::of_record(&scope, None) else {
+        return Ok(());
+    };
+    let refunded: bool = row.try_get("", "refunded")?;
+    let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
+    match ended {
+        Ended::Written if state == State::Failed && !refunded => {
+            give_back(txn, id, &tenant_id, day, code).await?;
+        }
+        Ended::Reconciled if refunded => {
+            quota::count_job(txn, &tenant_id, day).await?;
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE rig_jobs SET refunded_at = NULL WHERE id = $1",
+                [id.into()],
+            ))
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Cancel asked of the caller's job. The job as it stands; None: no such

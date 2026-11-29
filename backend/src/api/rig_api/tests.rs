@@ -864,3 +864,89 @@ async fn a_flood_of_forged_keys_from_one_address_costs_at_most_its_lookup_budget
     assert!(good <= 10_000 && over <= 10_000, "{good} {over}");
     schema.drop().await;
 }
+
+#[tokio::test]
+async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the_admin() {
+    let Some(schema) = schema("rig_api_http_spend").await else {
+        return;
+    };
+    let db = &schema.db;
+    let admin = admin_as(db, 1);
+    let site = site(db);
+    let (tenant, _, secret) = tenant_with_key(&admin, json!({})).await;
+    let other = crate::services::rig_api::tenants::create(
+        db,
+        7,
+        "Elsewhere",
+        crate::services::rig_api::tenants::Overrides::default(),
+        crate::clock::now(),
+    )
+    .await
+    .unwrap()
+    .id;
+    let call_for = |tenant: &str, task: &'static str, cost: Option<i64>, status: &'static str| {
+        let db = db.clone();
+        let tenant = tenant.to_owned();
+        async move {
+            crate::services::ai_cost_ledger::record_ai_cost_for(
+                &db,
+                Some(&tenant),
+                crate::services::ai_cost_ledger::AiCostLedgerEntry {
+                    subject_id: 7,
+                    owner_id: 7,
+                    tapp_id: None,
+                    task_id: task,
+                    source: "merope",
+                    operation: "turn-reference",
+                    provider: "openai",
+                    model: "m",
+                    input_tokens: 10,
+                    output_tokens: 20,
+                    tokens_estimated: false,
+                    cost_micro_usd: cost,
+                    status,
+                    error_code: None,
+                },
+            )
+            .await;
+        }
+    };
+    call_for(&tenant, "rig-job:a", Some(400), "completed").await;
+    call_for(&tenant, "rig-job:a", None, "failed").await;
+    call_for(&other, "rig-job:b", Some(9_000), "completed").await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id, refunded_at) \
+         VALUES ('a', 'plain', 'tenant:{tenant}', 'tenant:{tenant}', '{{}}', 'failed', 'rig-job:a', NOW())"
+    ))
+    .await
+    .unwrap();
+    let me = get_me(&site, Some(&secret)).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    let spend = json!({
+        "calls": 2,
+        "failedCalls": 1,
+        "costMicroUsd": 400,
+        "callsWithoutCost": 1,
+        "inputTokens": 20,
+        "outputTokens": 40,
+    });
+    // What the platform paid is not the tenant's to see.
+    assert!(
+        me.body["usage"].get("spendThisPeriod").is_none(),
+        "{}",
+        me.body
+    );
+    assert!(!me.body.to_string().contains("costMicroUsd"));
+    assert_eq!(me.body["usage"]["jobsRefundedThisPeriod"], json!(1));
+    let detail = call(
+        &admin,
+        Method::GET,
+        &format!("/api/admin/rig-api/tenants/{tenant}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(detail.body["usage"]["spendThisPeriod"], spend);
+    assert_eq!(detail.body["usage"]["jobsRefundedThisPeriod"], json!(1));
+    schema.drop().await;
+}

@@ -306,6 +306,15 @@ async fn read_files_in(root: &Path, meta: &ArchiveMeta) -> std::io::Result<Archi
     })
 }
 
+/// Where kept job `id`'s result is in `storage`: its baked PSD and its keys.
+/// None for an id that is not one an archive is kept by.
+pub(super) fn result_paths(storage: &Storage, id: &str) -> Option<(PathBuf, PathBuf)> {
+    valid_id(id).then(|| {
+        let dir = archive_root(storage).join(id);
+        (dir.join(BAKED), dir.join(KEYFORMS))
+    })
+}
+
 /// What a kept job hands the importer: its decomposition and its keys.
 pub(super) async fn read_result(
     storage: &Storage,

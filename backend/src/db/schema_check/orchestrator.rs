@@ -146,7 +146,16 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 2026.11.28.2：`rig_jobs` 加 `owner_scope`（任务归谁、做出来的东西放在谁那里；旧行和旧二进制
 /// 写的行默认 `site`）和 `pipeline_input`（管线自己的输入：哪张图、做成什么；旧行为空）
 /// （`rig_jobs.sql`，旧库走同一份文件里的 ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动。
-pub const SCHEMA_VERSION: &str = "2026.11.28.2";
+/// 2026.11.29.1：`rig_api_tenants` 加 `max_pictures` 和 `max_picture_megabytes`（租户自己的交图上限：
+/// 最多留几张、合起来最多几 MiB；空着用站点默认）（`rig_api.sql`，旧库走同一份文件里的
+/// ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动。
+/// 2026.11.29.2：`rig_jobs` 加 `refunded_at`（租户的任务因平台自己的原因失败、它这期的计数退回去的时候；
+/// 只退一次，和写失败在同一个事务里；旧行为空）（`rig_jobs.sql`），`rig_api_tenants` 加
+/// `max_refunds_per_period`（租户自己的每期退回上限；空着用站点默认），`ai_cost_ledger` 加 `tenant_id`
+/// （这笔调用是替哪个形象 API 租户做的；它的主体记成管这个租户的站点账号，不再是 0；带部分索引
+/// `idx_ai_cost_tenant_time`，不进 `get_expected_indexes`）（`rig_api.sql`，旧库走同一份文件里的
+/// ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.11.29.2";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);

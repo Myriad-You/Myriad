@@ -183,6 +183,7 @@ impl AgentTurnBudget {
                 source: "agent".into(),
                 operation: operation.into(),
                 tapp_id: None,
+                tenant_id: None,
                 task_id,
             },
         })

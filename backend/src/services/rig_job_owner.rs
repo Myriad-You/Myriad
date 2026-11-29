@@ -5,6 +5,15 @@
 
 use std::path::{Path, PathBuf};
 
+/// Whom a job's paid calls are written under in the cost ledger
+/// (`Owner::ledger_subject`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerSubject {
+    pub subject_id: i32,
+    /// The rig API tenant the calls are made for (`ai_cost_ledger.tenant_id`).
+    pub tenant_id: Option<String>,
+}
+
 /// The scope of the site's own jobs, as a record keeps it.
 const SITE: &str = "site";
 
@@ -70,10 +79,39 @@ impl Owner {
         }
     }
 
-    /// The ledger subject the job's paid calls are written under: the site
-    /// account, or none (`0`, as unattributed calls are) for an owner without one.
-    pub fn ledger_subject(&self) -> i32 {
-        self.user_id().unwrap_or(0)
+    /// Whom the job's paid calls are written under in the cost ledger: the
+    /// site account; for a tenant, the site account that keeps it, with the
+    /// tenant beside it, never no one. None: the tenant is gone.
+    pub async fn ledger_subject(
+        &self,
+        db: &impl sea_orm::ConnectionTrait,
+    ) -> Result<Option<LedgerSubject>, sea_orm::DbErr> {
+        match self {
+            Self::Site { user_id } => Ok(Some(LedgerSubject {
+                subject_id: *user_id,
+                tenant_id: None,
+            })),
+            Self::Tenant { tenant_id } => {
+                let keeper = db
+                    .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                        sea_orm::DbBackend::Postgres,
+                        "SELECT owner_user_id FROM rig_api_tenants WHERE id = $1",
+                        [tenant_id.clone().into()],
+                    ))
+                    .await?
+                    .map(|row| row.try_get::<i32>("", "owner_user_id"))
+                    .transpose()?;
+                Ok(keeper.map(|subject_id| LedgerSubject {
+                    subject_id,
+                    tenant_id: Some(tenant_id.clone()),
+                }))
+            }
+            #[cfg(test)]
+            Self::Isolated(_) => Ok(Some(LedgerSubject {
+                subject_id: 0,
+                tenant_id: None,
+            })),
+        }
     }
 
     /// Where what the owner's jobs make is kept.
@@ -140,6 +178,15 @@ impl Storage {
         }
     }
 
+    /// Where every tenant's storage is (`tenant`).
+    pub fn tenants_root() -> PathBuf {
+        #[cfg(not(test))]
+        let data = crate::services::data_paths::paths().root.clone();
+        #[cfg(test)]
+        let data = test_data_root();
+        data.join("rig-tenants")
+    }
+
     /// The site's storage under the data directory `data`.
     pub fn site_under(data: &Path) -> Self {
         Self {
@@ -181,7 +228,6 @@ mod tests {
         // A site job whose account is gone has no owner; nor has a scope this build does not know.
         assert_eq!(Owner::of_record("site", None), None);
         assert_eq!(Owner::of_record("elsewhere:1", Some(7)), None);
-        assert_eq!((site.ledger_subject(), isolated.ledger_subject()), (7, 0));
         // A tenant's jobs are recorded under the caller its quotas count by.
         let tenant = Owner::Tenant {
             tenant_id: "ten_0123abcd".into(),

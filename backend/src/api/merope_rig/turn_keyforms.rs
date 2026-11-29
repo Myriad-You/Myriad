@@ -82,6 +82,9 @@ mod launch;
 mod live;
 mod pickup;
 mod served;
+pub(crate) mod supplied;
+pub(crate) mod tenant;
+mod tenant_upload;
 mod together;
 mod upload;
 use archive::{ArchiveFiles, ArchiveMeta, FigureFiles, FigureMeta};
@@ -100,12 +103,14 @@ pub use figure_picture::get_full_body_figure_picture;
 use head_first::{HeadSplit, TileSteps, Way, head_first, in_tiles};
 #[cfg(test)]
 use claim::{claim_job, the_job};
-use claim::{Claim, Submission, claim, claim_for, idempotency_key};
+#[cfg(test)]
+use claim::claim_for;
+use claim::{Claim, Submission, claim, claim_as, idempotency_key, site_claim_error};
 use ending::{Holds, cancelled, end, finish};
-use input::{JobInput, Make, PictureRef, Providers, load_picture};
+use input::{JobInput, Make, PictureRef, Providers, SuppliedPicture, load_picture};
+use launch::{Lineage, StartError, start_claimed, start_supplied};
 #[cfg(test)]
 use launch::{recorded, run_recorded};
-use launch::{Lineage, start_claimed};
 use pickup::{Asked, Beside};
 use served::{missing_job, space_client};
 pub use served::{
@@ -287,11 +292,16 @@ fn update_quietly(id: &str, change: impl FnOnce(&mut Job)) {
 
 /// One line as a step of a job ends: the job, the step and how long it took.
 /// Nothing of what the step was given or made. The step is kept with its job.
-fn took(id: &str, step: &'static str, began: Instant) {
+fn took(
+    id: &str,
+    step: &'static str,
+    began: Instant,
+    calls_before: Option<rig_jobs::BackendCalls>,
+) {
     let ms = began.elapsed().as_millis() as u64;
     tracing::info!(job = %id, step, ms, "turn keyforms step ended");
     update(id, |job| {
-        let seq = job.step_began(step, began);
+        let seq = job.step_began(step, began, calls_before);
         job.step_ended(seq, true);
     });
 }
@@ -317,8 +327,11 @@ impl StepOutcome for image_generation::ImageReference {
 /// ended; the calls it tries again are counted on it (`live::note_retry`).
 async fn timed<T: StepOutcome>(id: &str, step: &'static str, work: impl Future<Output = T>) -> T {
     let began = Instant::now();
+    let calls_before = rig_jobs::backend_calls();
     let mut seq = None;
-    update(id, |job| seq = Some(job.step_began(step, began)));
+    update(id, |job| {
+        seq = Some(job.step_began(step, began, calls_before))
+    });
     let out = match seq {
         Some(seq) => live::as_step(id, seq, work).await,
         None => work.await,
@@ -479,7 +492,8 @@ async fn start_as(
     let picture = PictureRef::SiteMedia {
         url: master.asset_id,
     };
-    load_picture(&picture).await?;
+    let site = rig_jobs::Owner::Site { user_id };
+    load_picture(&site, &picture).await?;
     let (client, space_name) = space_client().await?;
     let providers = Providers {
         generation,
@@ -490,7 +504,9 @@ async fn start_as(
         outfit_id,
         fingerprint,
     };
-    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage).await?;
+    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage)
+        .await
+        .map_err(StartError::for_site)?;
     Ok(Json(json!({ "jobId": id })))
 }
 
@@ -567,9 +583,10 @@ async fn run(
     // Each turned drawing is decomposed as it comes, beside the front one; a turn drawn
     // past what the front drawing's keys can follow is drawn once more.
     let began = Instant::now();
+    let calls_before = rig_jobs::backend_calls();
     let front_psd = decomposition(client, cache, 0, &front.0, &front.1, options);
     let beside = turns_beside_front(id, cache, &turns, drawings, front_psd).await;
-    took(id, "head-decompositions", began);
+    took(id, "head-decompositions", began, calls_before);
     split.settle(beside.is_ok());
     let (front_psd, turned) = beside?;
     let (turned, turned_psds): (Vec<_>, Vec<_>) = turned.into_iter().unzip();

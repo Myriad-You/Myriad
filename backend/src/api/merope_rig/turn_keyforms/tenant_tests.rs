@@ -1,0 +1,1273 @@
+//! The rig API's jobs over HTTP, through the site's router with the key gate
+//! in front, against a database: a tenant supplies a picture, runs a job of
+//! it and fetches the result from its own archive; the same key gives the
+//! same job; quotas and full places refuse with their codes; a running job
+//! is cancelled; and no route reaches another tenant's or the site's jobs,
+//! pictures or storage. Nothing asks the Space or a paid provider: what the
+//! Space would make is cached in the tenant's storage, and the image
+//! provider is a local listener that never answers.
+
+use std::io::Cursor;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, header};
+use sea_orm::ConnectionTrait;
+use tower::ServiceExt;
+
+use super::super::{TurnCache, archive, together::JOB_TESTS};
+use super::*;
+use crate::db::IsolatedSchema;
+use crate::services::rig_api::{keys, tenants};
+
+async fn schema(prefix: &str) -> Option<IsolatedSchema> {
+    let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
+    let schema = IsolatedSchema::migrated(&url, prefix).await;
+    schema
+        .db
+        .execute_unprepared(
+            "INSERT INTO users (id, username, is_admin, is_owner) VALUES (7, 'owner', true, true); \
+             INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_at_once', '1')",
+        )
+        .await
+        .unwrap();
+    Some(schema)
+}
+
+/// A tenant of user 7's with `overrides` and a key of its: its id and the key.
+async fn tenant(db: &DatabaseConnection, overrides: tenants::Overrides) -> (String, String) {
+    let now = crate::clock::now();
+    let tenant = tenants::create(db, 7, "Studio", overrides, now)
+        .await
+        .unwrap();
+    let (_, secret) = keys::issue(db, &tenant.id, "ci", None, Some(7), now)
+        .await
+        .unwrap();
+    (tenant.id, secret)
+}
+
+/// The site's router, its settings `config`: a test's own, never the
+/// process's (`GLOBAL_DYNAMIC_CONFIG`), so tests running side by side do
+/// not see one another's.
+fn app_with(db: &DatabaseConnection, config: crate::config::DynamicConfig) -> Router {
+    crate::router::test_api_router(crate::state::AppState::new(
+        db.clone(),
+        crate::config::AppConfig::default(),
+        config,
+    ))
+}
+
+fn app(db: &DatabaseConnection) -> Router {
+    app_with(db, crate::config::DynamicConfig::default())
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Value,
+    bytes: Vec<u8>,
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    key: &str,
+    headers: &[(&str, &str)],
+    body: Body,
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {key}"));
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut request = request.body(body).unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [192, 0, 2, 7],
+            40000,
+        ))));
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 << 20)
+        .await
+        .unwrap()
+        .to_vec();
+    Answer {
+        status,
+        headers,
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        bytes,
+    }
+}
+
+async fn get(app: &Router, uri: &str, key: &str) -> Answer {
+    call(app, Method::GET, uri, key, &[], Body::empty()).await
+}
+
+async fn post_json(
+    app: &Router,
+    uri: &str,
+    key: &str,
+    idempotency: Option<&str>,
+    body: Value,
+) -> Answer {
+    let mut headers = vec![("content-type", "application/json")];
+    if let Some(key) = idempotency {
+        headers.push(("idempotency-key", key));
+    }
+    call(
+        app,
+        Method::POST,
+        uri,
+        key,
+        &headers,
+        Body::from(body.to_string()),
+    )
+    .await
+}
+
+/// Taken by every test's supply, and held whole by the one that holds every
+/// turn at reading pictures (they are the process's), so that no other
+/// test's supply is refused meanwhile.
+static UPLOAD_TURNS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+async fn supply(app: &Router, key: &str, picture: Vec<u8>) -> Answer {
+    let _turns = UPLOAD_TURNS.read().await;
+    supply_now(app, key, picture).await
+}
+
+async fn supply_now(app: &Router, key: &str, picture: Vec<u8>) -> Answer {
+    call(
+        app,
+        Method::POST,
+        "/rig-api/v1/pictures",
+        key,
+        &[("content-type", "image/png")],
+        Body::from(picture),
+    )
+    .await
+}
+
+/// A picture of a size the API takes, its content its own.
+fn portrait() -> Vec<u8> {
+    let seed = uuid::Uuid::new_v4().as_bytes()[0];
+    let mut picture = image::RgbaImage::new(512, 640);
+    for (x, y, pixel) in picture.enumerate_pixels_mut() {
+        *pixel = image::Rgba([(x % 251) as u8, (y % 241) as u8, seed, 255]);
+    }
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(picture)
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .unwrap();
+    bytes
+}
+
+/// The site's settings for jobs as a test has them: an image provider at
+/// `provider` (a local address), and a Space token of the right shape that
+/// is never sent, since what the Space would make is cached.
+fn configured(provider: &str) -> crate::config::DynamicConfig {
+    crate::config::DynamicConfig {
+        ai_image_source: "rig-api-test-images".into(),
+        ai_image_model: "test-image-model".into(),
+        ai_vendor_sources: vec![crate::config::AiVendorSource {
+            slug: "rig-api-test-images".into(),
+            kind: "openai".into(),
+            display_name: "Test images".into(),
+            enabled: true,
+            credential_mode: "own".into(),
+            api_key: Some("provider-test-key".into()),
+            base_url: provider.into(),
+            ..crate::config::AiVendorSource::default()
+        }],
+        see_through_hf_token: Some("hf_testtokentesttokentesttoken".into()),
+        ..crate::config::DynamicConfig::default()
+    }
+}
+
+/// The front decomposition of `picture` cached in `storage` as `config`'s
+/// providers key it, as a job of it before would have left it: a plain
+/// split, or a bust's front, asks the Space nothing.
+async fn front_cached(
+    config: &crate::config::DynamicConfig,
+    storage: &rig_jobs::Storage,
+    picture: &[u8],
+    psd: &[u8],
+) {
+    let generation = image_generation::config_from_dynamic(config).unwrap();
+    let space = see_through::configured_space(config).name().to_owned();
+    let cache = TurnCache::for_master(
+        storage,
+        picture,
+        &generation,
+        &space,
+        see_through::DecomposeOptions::default(),
+    );
+    cache.write("decomposition-0.psd", psd).await;
+    cache.write("decomposition-0.checked", b"checked").await;
+}
+
+async fn until_ended(app: &Router, id: &str, key: &str) -> Value {
+    for _ in 0..200 {
+        let job = get(app, &format!("/rig-api/v1/jobs/{id}"), key).await;
+        assert_eq!(job.status, StatusCode::OK, "{}", job.body);
+        let status = job.body["job"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if ["succeeded", "failed", "cancelled"].contains(&status.as_str()) {
+            return job.body["job"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the job did not end");
+}
+
+/// The jobs counted against every tenant's periods.
+async fn counted(db: &DatabaseConnection) -> i64 {
+    db.query_one_raw(sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        "SELECT COALESCE(SUM(jobs), 0)::BIGINT AS n FROM rig_api_job_usage",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<i64>("", "n")
+    .unwrap()
+}
+
+fn tenant_storage(id: &str) -> rig_jobs::Storage {
+    Owner::Tenant {
+        tenant_id: id.to_owned(),
+    }
+    .storage()
+}
+
+#[tokio::test]
+async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_archive() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_plain").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let supplied = supply(&app, &key, whole.clone()).await;
+    assert_eq!(supplied.status, StatusCode::CREATED, "{}", supplied.body);
+    let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(supplied.body["picture"]["mediaType"], json!("image/png"));
+    front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS tenant").await;
+
+    let asked = json!({ "picture": picture, "make": "plain" });
+    let created = post_json(&app, "/rig-api/v1/jobs", &key, Some("k-1"), asked.clone()).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created.body["job"]["make"], json!("plain"));
+    assert_eq!(created.body["job"]["picture"], json!(picture));
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    // Its last progress is its end, whatever step it showed last.
+    assert_eq!(ended["stage"], json!("done"));
+    assert_eq!(ended["progress"]["done"], ended["progress"]["total"]);
+    assert_eq!(ended["refunded"], json!(false));
+    // Everything it needed was in the cache: no step is a backend's work.
+    let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert!(
+        steps
+            .iter()
+            .all(|step| step.backend == "none" && step.backend_target.is_none()),
+        "{steps:?}"
+    );
+    assert_eq!(
+        ended["result"]["psd"],
+        json!(format!("/rig-api/v1/jobs/{id}/result/psd"))
+    );
+    // The result, from the tenant's own archive, after this process let it go.
+    live::JOBS.lock().unwrap().remove(&id);
+    let psd = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!(psd.status, StatusCode::OK);
+    assert_eq!(psd.bytes, b"8BPS tenant");
+    let disposition = psd.headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+    assert!(disposition.starts_with("attachment"), "{disposition}");
+    // Streamed from the archive's file: a range of it is answered as one.
+    let part = call(
+        &app,
+        Method::GET,
+        &format!("/rig-api/v1/jobs/{id}/result/psd"),
+        &key,
+        &[("range", "bytes=0-3")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        (part.status, part.bytes.as_slice()),
+        (StatusCode::PARTIAL_CONTENT, &b"8BPS"[..])
+    );
+    // A range past its end is refused with a code, and nothing asks it into a 304.
+    let past = call(
+        &app,
+        Method::GET,
+        &format!("/rig-api/v1/jobs/{id}/result/psd"),
+        &key,
+        &[("range", "bytes=100000-200000")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        (past.status, past.body["code"].clone()),
+        (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            json!("rig_api_result_range_invalid")
+        )
+    );
+    assert!(!past.headers.contains_key(header::CONTENT_DISPOSITION));
+    let again = call(
+        &app,
+        Method::GET,
+        &format!("/rig-api/v1/jobs/{id}/result/psd"),
+        &key,
+        &[("if-modified-since", "Sat, 01 Jan 2050 00:00:00 GMT")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK);
+    let keys = get(&app, &format!("/rig-api/v1/jobs/{id}/result/keys"), &key).await;
+    assert_eq!(keys.status, StatusCode::OK);
+    // A plain split has no keys to give: its keys are `null`, in the
+    // envelope that says their format and version.
+    assert_eq!(
+        keys.body,
+        json!({ "format": KEYS_FORMAT, "version": KEYS_VERSION, "keys": null })
+    );
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    let archive_id = archive::of_result_ref(row.result_ref.as_deref().unwrap())
+        .unwrap()
+        .to_owned();
+    assert!(
+        archive::archive_root(&tenant_storage(&tenant_id))
+            .join(&archive_id)
+            .is_dir()
+    );
+    assert!(!archive::site_root().join(&archive_id).exists());
+    // The same key and body give the same job; another body under it is refused.
+    assert_eq!(counted(&db).await, 1);
+    let again = post_json(&app, "/rig-api/v1/jobs", &key, Some("k-1"), asked).await;
+    assert_eq!(
+        (again.status, again.body["job"]["id"].clone()),
+        (StatusCode::OK, json!(id))
+    );
+    assert_eq!(counted(&db).await, 1, "a replay is not counted again");
+    let other = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        Some("k-1"),
+        json!({ "picture": picture, "make": "bust" }),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(other.body["code"], json!("rig_api_idempotency_key_reused"));
+    assert_eq!(counted(&db).await, 1, "a key refused is not counted");
+    let listed = get(&app, "/rig-api/v1/jobs", &key).await;
+    assert_eq!(listed.body["jobs"][0]["id"], json!(id));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn no_route_reaches_another_tenants_or_the_sites_jobs_pictures_or_media() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_apart").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (first, first_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (second, second_key) = tenant(&db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let picture = supply(&app, &first_key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &tenant_storage(&first), &whole, b"8BPS first").await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &first_key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    until_ended(&app, &id, &first_key).await;
+    // The other tenant reads, cancels and fetches none of it.
+    for uri in [
+        format!("/rig-api/v1/jobs/{id}"),
+        format!("/rig-api/v1/jobs/{id}/result/psd"),
+        format!("/rig-api/v1/jobs/{id}/result/keys"),
+    ] {
+        let answer = get(&app, &uri, &second_key).await;
+        assert_eq!(
+            (answer.status, answer.body["code"].clone()),
+            (StatusCode::NOT_FOUND, json!("rig_api_job_missing")),
+            "{uri}"
+        );
+    }
+    let cancel = call(
+        &app,
+        Method::POST,
+        &format!("/rig-api/v1/jobs/{id}/cancel"),
+        &second_key,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(cancel.body["code"], json!("rig_api_job_missing"));
+    assert_eq!(
+        get(&app, "/rig-api/v1/jobs", &second_key).await.body["jobs"],
+        json!([])
+    );
+    // Its picture is not the other tenant's to name; nor is the site's media,
+    // or any field a picture is not named by.
+    for (body, code) in [
+        (
+            json!({ "picture": picture, "make": "plain" }),
+            "rig_api_picture_missing",
+        ),
+        (
+            json!({ "picture": "/media/assets/m/portrait.png", "make": "plain" }),
+            "rig_api_picture_missing",
+        ),
+        (
+            json!({ "picture": picture, "make": "plain", "url": "/media/assets/m/portrait.png" }),
+            "rig_api_job_invalid",
+        ),
+        (
+            json!({ "picture": picture, "make": "figure" }),
+            "rig_api_job_invalid",
+        ),
+    ] {
+        let refused = post_json(&app, "/rig-api/v1/jobs", &second_key, None, body.clone()).await;
+        assert_eq!(refused.body["code"], json!(code), "{body}");
+    }
+    // A job of the site's is no tenant's.
+    db.execute_unprepared(
+        "INSERT INTO rig_jobs (id, kind, caller, owner_user_id, input, state, ledger_task_id) \
+         VALUES ('site-job', 'plain', 'user:7', 7, '{}', 'succeeded', 'rig-job:site-job')",
+    )
+    .await
+    .unwrap();
+    let site = get(&app, "/rig-api/v1/jobs/site-job", &first_key).await;
+    assert_eq!(site.body["code"], json!("rig_api_job_missing"));
+    // Nothing of the first tenant's is in the second's storage or the site's.
+    assert!(!tenant_storage(&second).root().join("turn-archive").exists());
+    assert!(!tenant_storage(&second).root().join("rig-inputs").exists());
+    for id in [&first, &second] {
+        let _ = std::fs::remove_dir_all(tenant_storage(id).root());
+    }
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_picture_is_taken_only_as_an_untrusted_upload_may_be() {
+    let Some(schema) = schema("rig_api_jobs_pictures").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let app = app(&db);
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let too_large = supply(&app, &key, vec![0; PICTURE_MAX_BYTES + 1]).await;
+    assert_eq!(
+        (too_large.status, too_large.body["code"].clone()),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!("rig_api_picture_too_large")
+        )
+    );
+    let garbage = supply(&app, &key, b"not a picture".to_vec()).await;
+    assert_eq!(garbage.body["code"], json!("rig_api_picture_invalid"));
+    let mut small = Vec::new();
+    image::DynamicImage::ImageLuma8(image::GrayImage::new(511, 900))
+        .write_to(&mut Cursor::new(&mut small), image::ImageFormat::Png)
+        .unwrap();
+    let small = supply(&app, &key, small).await;
+    assert_eq!(small.body["code"], json!("rig_api_picture_invalid"));
+    assert!(
+        small.body["message"].as_str().unwrap().contains("512"),
+        "{}",
+        small.body
+    );
+    assert!(
+        !tenant_storage(&tenant_id)
+            .root()
+            .join("rig-inputs")
+            .exists()
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_its_tenants_quota_or_the_tenants_places_do_not_allow_is_refused_429() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_quota").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let none_left = tenants::Overrides {
+        jobs_per_period: Some(0),
+        ..tenants::Overrides::default()
+    };
+    let (quota_tenant, quota_key) = tenant(&db, none_left).await;
+    let (pool_tenant, pool_key) = tenant(&db, tenants::Overrides::default()).await;
+    let picture = |key: String| {
+        let app = app.clone();
+        async move {
+            supply(&app, &key, portrait()).await.body["picture"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let asked = json!({ "picture": picture(quota_key.clone()).await, "make": "plain" });
+    let refused = post_json(&app, "/rig-api/v1/jobs", &quota_key, None, asked).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.body["code"], json!("rig_api_job_quota_exhausted"));
+    // A tenant at its own limit of jobs at once: told so by its quota's code.
+    let none_at_once = tenants::Overrides {
+        concurrent_jobs: Some(0),
+        ..tenants::Overrides::default()
+    };
+    let (limited_tenant, limited_key) = tenant(&db, none_at_once).await;
+    let asked = json!({ "picture": picture(limited_key.clone()).await, "make": "plain" });
+    let limited = post_json(&app, "/rig-api/v1/jobs", &limited_key, None, asked).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.body["code"], json!("rig_api_concurrency_limited"));
+    // No place for tenants at all: not offered, which no wait changes;
+    // refused before any count is made.
+    db.execute_unprepared(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_at_once', '0') \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .await
+    .unwrap();
+    let asked = json!({ "picture": picture(pool_key.clone()).await, "make": "plain" });
+    let off = post_json(&app, "/rig-api/v1/jobs", &pool_key, None, asked).await;
+    assert_eq!(off.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(off.body["code"], json!("rig_api_jobs_not_offered"));
+    assert!(!off.headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(counted(&db).await, 0, "a refused job is counted nowhere");
+    for id in [&quota_tenant, &pool_tenant, &limited_tenant] {
+        let _ = std::fs::remove_dir_all(tenant_storage(id).root());
+    }
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_running_job_is_cancelled_where_it_stands() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_cancel").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    // An image provider that takes the drawing's request and never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            open.push(socket);
+        }
+    });
+    let config = configured(&provider);
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS front").await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "bust" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(counted(&db).await, 1);
+    // Asked again the same way while it runs: joined, and counted nothing.
+    let bust = json!({ "picture": picture, "make": "bust" });
+    let joined = post_json(&app, "/rig-api/v1/jobs", &key, None, bust.clone()).await;
+    assert_eq!(
+        (joined.status, joined.body["job"]["id"].clone()),
+        (StatusCode::OK, json!(id))
+    );
+    // Asked another way: told the job running, and counted nothing.
+    let plain = json!({ "picture": picture, "make": "plain" });
+    let other = post_json(&app, "/rig-api/v1/jobs", &key, Some("k-plain"), plain).await;
+    assert_eq!(other.status, StatusCode::CONFLICT);
+    assert_eq!(other.body["code"], json!("rig_api_job_other_running"));
+    assert_eq!(other.body["details"]["jobId"], json!(id));
+    assert_eq!(
+        counted(&db).await,
+        1,
+        "a join and a refusal are not counted"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Its cancel asked (as another process would have it recorded, the job
+    // still running here): it is not handed back to a start.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET cancel_requested_at = NOW() WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    let stopping = post_json(&app, "/rig-api/v1/jobs", &key, None, bust).await;
+    assert_eq!(stopping.status, StatusCode::CONFLICT, "{}", stopping.body);
+    assert_eq!(stopping.body["code"], json!("rig_api_job_cancelling"));
+    assert_eq!(stopping.body["details"]["jobId"], json!(id));
+    assert_eq!(counted(&db).await, 1);
+    let cancel = call(
+        &app,
+        Method::POST,
+        &format!("/rig-api/v1/jobs/{id}/cancel"),
+        &key,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(cancel.status, StatusCode::OK, "{}", cancel.body);
+    assert_eq!(cancel.body["job"]["status"], json!("running"));
+    assert_eq!(cancel.body["job"]["cancelRequested"], json!(true));
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("cancelled"), "{ended}");
+    assert_eq!(ended["result"], Value::Null);
+    let result = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!(result.body["code"], json!("rig_api_job_not_done"));
+    held.abort();
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+/// The tenant's supplied picture files: their names.
+fn pictures_of(tenant_id: &str) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(tenant_storage(tenant_id).root().join("rig-inputs"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// `name` in the tenant's pictures, its time set to long ago.
+fn aged(tenant_id: &str, name: &str) {
+    let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(
+            tenant_storage(tenant_id)
+                .root()
+                .join("rig-inputs")
+                .join(name),
+        )
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_tenant_keeps_pictures_within_its_limits_and_old_unused_ones_go_without_any_job() {
+    let Some(schema) = schema("rig_api_jobs_picture_limits").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let app = app(&db);
+    let two = tenants::Overrides {
+        pictures_kept: Some(2),
+        ..tenants::Overrides::default()
+    };
+    let (tenant_id, key) = tenant(&db, two).await;
+    let first = portrait();
+    let id_of = |answer: &Answer| answer.body["picture"]["id"].as_str().unwrap().to_owned();
+    let a = id_of(&supply(&app, &key, first.clone()).await);
+    supply(&app, &key, portrait()).await;
+    // A third is past its count; the same picture again is no new one.
+    let full = supply(&app, &key, portrait()).await;
+    assert_eq!(
+        (full.status, full.body["code"].clone()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!("rig_api_pictures_full")
+        )
+    );
+    assert_eq!(full.body["details"]["picturesKept"], json!(2));
+    assert_eq!(
+        supply(&app, &key, first.clone()).await.status,
+        StatusCode::CREATED
+    );
+    // Supplied long ago and named by no job: gone at the next supply, which
+    // then fits; one supplied again just now keeps its place, and so does a
+    // half-written file not yet old, while an old one a crash left goes.
+    let names = pictures_of(&tenant_id);
+    let b = names
+        .iter()
+        .find(|name| !name.starts_with(&a))
+        .unwrap()
+        .clone();
+    aged(&tenant_id, &b);
+    aged(&tenant_id, &format!("{a}.png"));
+    assert_eq!(
+        supply(&app, &key, first.clone()).await.status,
+        StatusCode::CREATED
+    );
+    let inputs = tenant_storage(&tenant_id).root().join("rig-inputs");
+    std::fs::write(inputs.join(".crashed.partial"), b"half").unwrap();
+    aged(&tenant_id, ".crashed.partial");
+    std::fs::write(inputs.join(".writing.partial"), b"half").unwrap();
+    let third = supply(&app, &key, portrait()).await;
+    assert_eq!(third.status, StatusCode::CREATED, "{}", third.body);
+    let names = pictures_of(&tenant_id);
+    assert!(!names.contains(&b), "old and unnamed: gone");
+    assert!(
+        names.contains(&format!("{a}.png")),
+        "supplied again: its age is from then"
+    );
+    assert!(!names.contains(&".crashed.partial".to_owned()));
+    assert!(names.contains(&".writing.partial".to_owned()));
+    // The periodic prune does the same with no supply at all.
+    aged(&tenant_id, &format!("{}.png", id_of(&third)));
+    super::super::supplied::prune_supplied(
+        &db,
+        &Owner::Tenant {
+            tenant_id: tenant_id.clone(),
+        },
+    )
+    .await;
+    assert!(!pictures_of(&tenant_id).contains(&format!("{}.png", id_of(&third))));
+    // No room in bytes at all: nothing new is kept.
+    let none = tenants::Overrides {
+        picture_megabytes_kept: Some(0),
+        ..tenants::Overrides::default()
+    };
+    let (other, other_key) = tenant(&db, none).await;
+    let refused = supply(&app, &other_key, portrait()).await;
+    assert_eq!(refused.body["code"], json!("rig_api_pictures_full"));
+    assert!(pictures_of(&other).is_empty());
+    for id in [&tenant_id, &other] {
+        let _ = std::fs::remove_dir_all(tenant_storage(id).root());
+    }
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_prune_never_removes_a_picture_a_job_claimed_alongside_it_runs_from() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_prune_race").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let owner = Owner::Tenant {
+        tenant_id: tenant_id.clone(),
+    };
+    for round in 0..6 {
+        let whole = portrait();
+        let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS race").await;
+        // Old and named by no job yet: the prune takes it unless the claim comes first.
+        aged(&tenant_id, &format!("{picture}.png"));
+        let asked = json!({ "picture": picture, "make": "plain" });
+        let (created, ()) = tokio::join!(
+            post_json(&app, "/rig-api/v1/jobs", &key, None, asked),
+            async {
+                if round % 2 == 1 {
+                    tokio::task::yield_now().await;
+                }
+                super::super::supplied::prune_supplied(&db, &owner).await;
+            }
+        );
+        let kept = pictures_of(&tenant_id).contains(&format!("{picture}.png"));
+        match created.status {
+            StatusCode::ACCEPTED => {
+                assert!(kept, "a claimed job's picture is never pruned");
+                let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+                let ended = until_ended(&app, &id, &key).await;
+                assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+            }
+            StatusCode::NOT_FOUND => {
+                assert_eq!(created.body["code"], json!("rig_api_picture_missing"));
+                assert!(!kept);
+            }
+            other => panic!("{other}: {}", created.body),
+        }
+        // Named by its job now: a prune leaves it.
+        super::super::supplied::prune_supplied(&db, &owner).await;
+        assert_eq!(
+            pictures_of(&tenant_id).contains(&format!("{picture}.png")),
+            kept
+        );
+    }
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_failed_jobs_provider_and_operator_wording_never_reaches_its_tenant() {
+    let Some(schema) = schema("rig_api_jobs_failure_words").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let app = app(&db);
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let said = "You have exceeded your GPU quota on this Space. \
+                Configure a Hugging Face API token in Settings → AI.";
+    for (id, code, told) in [
+        (
+            "failed-quota",
+            "see_through_quota_unavailable",
+            "rig_api_job_failed",
+        ),
+        ("failed-site", "merope_rig_failed", "rig_api_job_failed"),
+        (
+            "failed-late",
+            "turn_keyforms_timed_out",
+            "rig_api_job_timed_out",
+        ),
+        (
+            "failed-input",
+            "see_through_invalid_input",
+            "rig_api_job_picture_unusable",
+        ),
+    ] {
+        db.execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, error_code, \
+             error_message, error_detail, ledger_task_id) \
+             VALUES ($1, 'plain', $2, $2, '{}', 'failed', $3, $4, $5, $6)",
+            [
+                id.into(),
+                format!("tenant:{tenant_id}").into(),
+                code.into(),
+                said.into(),
+                json!({ "error": said, "code": code, "hint": said }).into(),
+                format!("rig-job:{id}").into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+        assert_eq!(job.body["job"]["error"]["code"], json!(told));
+    }
+    let mut answers = vec![get(&app, "/rig-api/v1/jobs", &key).await];
+    for id in ["failed-quota", "failed-site", "failed-late", "failed-input"] {
+        answers.push(get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await);
+        answers.push(
+            call(
+                &app,
+                Method::POST,
+                &format!("/rig-api/v1/jobs/{id}/cancel"),
+                &key,
+                &[],
+                Body::empty(),
+            )
+            .await,
+        );
+        answers.push(get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await);
+    }
+    for answer in &answers {
+        let text = String::from_utf8_lossy(&answer.bytes);
+        for word in [
+            "GPU",
+            "Hugging",
+            "Configure",
+            "Settings",
+            "see_through",
+            "merope",
+            "turn_keyforms",
+        ] {
+            assert!(!text.contains(word), "{word} in {text}");
+        }
+    }
+    assert_eq!(answers[0].body["jobs"].as_array().unwrap().len(), 4);
+    schema.drop().await;
+}
+
+/// A request body that comes as slowly as its sender sends it, and ends when
+/// the sender is dropped.
+fn slow_body() -> (tokio::sync::mpsc::Sender<axum::body::Bytes>, Body) {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<axum::body::Bytes>(1);
+    let stream = futures::stream::unfold(receiver, |mut receiver| async move {
+        receiver
+            .recv()
+            .await
+            .map(|chunk| (Ok::<_, std::io::Error>(chunk), receiver))
+    });
+    (sender, Body::from_stream(stream))
+}
+
+#[tokio::test]
+async fn pictures_read_at_once_are_bounded_and_shared_out_between_tenants() {
+    let Some(schema) = schema("rig_api_jobs_uploads").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let app = app(&db);
+    let _turns = UPLOAD_TURNS.write().await;
+    let mut keys = Vec::new();
+    for _ in 0..3 {
+        keys.push(tenant(&db, tenants::Overrides::default()).await);
+    }
+    let slow = |key: String| {
+        let app = app.clone();
+        let (sender, body) = slow_body();
+        let answer = tokio::spawn(async move {
+            call(
+                &app,
+                Method::POST,
+                "/rig-api/v1/pictures",
+                &key,
+                &[("content-type", "image/png")],
+                body,
+            )
+            .await
+        });
+        (sender, answer)
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(300));
+    // One tenant holds its share, its bodies still coming: its next is refused unread.
+    let mut held = vec![slow(keys[0].1.clone()), slow(keys[0].1.clone())];
+    settle().await;
+    let refused = supply_now(&app, &keys[0].1, portrait()).await;
+    assert_eq!(
+        (refused.status, refused.body["code"].clone()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("rig_api_pictures_busy")
+        )
+    );
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    // Another tenant still has turns, until every turn is held.
+    held.push(slow(keys[1].1.clone()));
+    held.push(slow(keys[1].1.clone()));
+    settle().await;
+    let all_held = supply_now(&app, &keys[2].1, portrait()).await;
+    assert_eq!(all_held.body["code"], json!("rig_api_pictures_busy"));
+    // Their bodies end (empty, not a picture): the turns are free again.
+    let mut ended = Vec::new();
+    for (sender, answer) in held {
+        drop(sender);
+        ended.push(answer.await.unwrap());
+    }
+    assert!(
+        ended
+            .iter()
+            .all(|answer| answer.body["code"] == json!("rig_api_picture_invalid"))
+    );
+    let after = supply_now(&app, &keys[2].1, portrait()).await;
+    assert_eq!(after.status, StatusCode::CREATED, "{}", after.body);
+    for (id, _) in &keys {
+        let _ = std::fs::remove_dir_all(tenant_storage(id).root());
+    }
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn every_refusal_of_the_job_routes_carries_a_code() {
+    let Some(schema) = schema("rig_api_jobs_codes").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let app = app(&db);
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let bad_limit = get(&app, "/rig-api/v1/jobs?limit=many", &key).await;
+    assert_eq!(
+        (bad_limit.status, bad_limit.body["code"].clone()),
+        (StatusCode::BAD_REQUEST, json!("rig_api_query_invalid"))
+    );
+    let wrong = call(
+        &app,
+        Method::DELETE,
+        "/rig-api/v1/jobs",
+        &key,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        (wrong.status, wrong.body["code"].clone()),
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!("rig_api_method_not_allowed")
+        )
+    );
+    let wrong = call(
+        &app,
+        Method::GET,
+        "/rig-api/v1/pictures",
+        &key,
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(wrong.body["code"], json!("rig_api_method_not_allowed"));
+    // A job's JSON is small: a large body is refused, with its code.
+    let large = json!({ "picture": "a".repeat(8 * 1024), "make": "plain" });
+    let refused = post_json(&app, "/rig-api/v1/jobs", &key, None, large).await;
+    assert_eq!(refused.body["code"], json!("rig_api_job_invalid"));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenant_runs_more_jobs_on_distinct_pictures_than_it_may_keep_pictures() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_many_pictures").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    // The site's defaults: 20 pictures kept.
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    for round in 0..25 {
+        let whole = portrait();
+        let supplied = supply(&app, &key, whole.clone()).await;
+        assert_eq!(
+            supplied.status,
+            StatusCode::CREATED,
+            "round {round}: {}",
+            supplied.body
+        );
+        let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
+        front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS many").await;
+        let asked = json!({ "picture": picture, "make": "plain" });
+        let created = post_json(&app, "/rig-api/v1/jobs", &key, None, asked).await;
+        assert_eq!(
+            created.status,
+            StatusCode::ACCEPTED,
+            "round {round}: {}",
+            created.body
+        );
+        let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+        let ended = until_ended(&app, &id, &key).await;
+        assert_eq!(
+            ended["status"],
+            json!("succeeded"),
+            "round {round}: {ended}"
+        );
+    }
+    let kept = pictures_of(&tenant_id).len();
+    assert!(kept <= 20, "{kept} pictures kept");
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+/// A body that sends a byte every `every`, and never ends.
+fn trickling(every: Duration) -> Body {
+    let stream = futures::stream::unfold((), move |()| async move {
+        tokio::time::sleep(every).await;
+        Some((
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x")),
+            (),
+        ))
+    });
+    Body::from_stream(stream)
+}
+
+#[tokio::test]
+async fn a_picture_that_comes_too_slowly_is_answered_408_and_gives_its_turn_back() {
+    let Some(schema) = schema("rig_api_jobs_slow_upload").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let app = app(&db);
+    let _turns = UPLOAD_TURNS.write().await;
+    *super::TEST_READ_DEADLINES.lock().unwrap() =
+        Some((Duration::from_millis(1500), Duration::from_millis(400)));
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let post = |body: Body| {
+        call(
+            &app,
+            Method::POST,
+            "/rig-api/v1/pictures",
+            &key,
+            &[("content-type", "image/png")],
+            body,
+        )
+    };
+    // A trickle that never ends: stopped at the read's whole deadline.
+    let trickled = post(trickling(Duration::from_millis(100))).await;
+    // A body that goes quiet: stopped at the pause allowed.
+    let (_sender, stalled) = slow_body();
+    let quiet = post(stalled).await;
+    *super::TEST_READ_DEADLINES.lock().unwrap() = None;
+    for answer in [&trickled, &quiet] {
+        assert_eq!(
+            (answer.status, answer.body["code"].clone()),
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                json!("rig_api_picture_timed_out")
+            )
+        );
+    }
+    // Their turns are free again: the tenant's next picture is taken.
+    let next = supply_now(&app, &key, portrait()).await;
+    assert_eq!(next.status, StatusCode::CREATED, "{}", next.body);
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+/// An image provider at a local address that answers every request `status`
+/// with `message`, as a provider's error: its address.
+async fn refusing_provider(status: u16, message: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // The request's head, then as much body as it says it has.
+                let mut read = Vec::new();
+                let mut chunk = [0u8; 64 * 1024];
+                let body_at = loop {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    read.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&read[..body_at]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while read.len() < body_at + length {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    read.extend_from_slice(&chunk[..n]);
+                }
+                let body = json!({ "error": { "message": message } }).to_string();
+                let answer = format!(
+                    "HTTP/1.1 {status} Refused\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    address
+}
+
+/// A tenant's bust job whose drawings `provider` answers: the job, ended, and the tenant.
+async fn bust_drawn_by(db: &DatabaseConnection, provider: &str) -> (Value, String, String) {
+    let config = configured(provider);
+    let app = app_with(db, config.clone());
+    let (tenant_id, key) = tenant(db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS front").await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "bust" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    (until_ended(&app, &id, &key).await, id, tenant_id)
+}
+
+#[tokio::test]
+async fn a_tenants_paid_call_is_in_the_ledger_under_its_keeper_and_tenant_and_a_refused_one_stays_counted()
+ {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_ledger_row").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    // The ledger writes through the process's database.
+    crate::services::process_db::set_process_database(db.clone());
+    let provider = refusing_provider(400, "Your request was rejected by the safety system.").await;
+    let (ended, id, tenant_id) = bust_drawn_by(&db, &provider).await;
+    assert_eq!(ended["status"], json!("failed"), "{ended}");
+    assert_eq!(ended["error"]["code"], json!("rig_api_job_failed"));
+    // What the provider refused is the caller's own: its count stays.
+    assert_eq!(ended["refunded"], json!(false));
+    assert_eq!(counted(&db).await, 1);
+    let rows = db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT subject_id, tenant_id, status FROM ai_cost_ledger WHERE task_id = $1",
+            [rig_jobs::ledger_task_id(&id).into()],
+        ))
+        .await
+        .unwrap();
+    assert!(!rows.is_empty(), "its drawings' calls are in the ledger");
+    for row in rows {
+        assert_eq!(
+            row.try_get::<i32>("", "subject_id").unwrap(),
+            7,
+            "the account keeping the tenant"
+        );
+        assert_eq!(
+            row.try_get::<Option<String>>("", "tenant_id").unwrap(),
+            Some(tenant_id.clone())
+        );
+    }
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_failed_by_the_platforms_provider_is_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_refund_route").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let provider = refusing_provider(401, "Incorrect API key provided.").await;
+    let (ended, _, tenant_id) = bust_drawn_by(&db, &provider).await;
+    assert_eq!(ended["status"], json!("failed"), "{ended}");
+    assert_eq!(ended["refunded"], json!(true));
+    assert_eq!(counted(&db).await, 0);
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    schema.drop().await;
+}

@@ -10,9 +10,7 @@ pub(super) enum Holds {
     /// was made from (`ArchiveMeta`'s), as the import requires: the site's
     /// persona flow.
     PersonaMaster,
-    /// Nothing outside the job: its result is its owner's as made. For
-    /// tests of an owner other than the site.
-    #[cfg(test)]
+    /// Nothing outside the job: its result is its owner's as made.
     AsMade,
 }
 
@@ -24,8 +22,7 @@ pub(super) async fn finish(
     result: ApiResult<Made>,
     meta: ArchiveMeta,
 ) {
-    let Some((holds, storage)) = live::with_job(task_id, |job| (job.holds, job.owner.storage()))
-    else {
+    let Some((holds, owner)) = live::with_job(task_id, |job| (job.holds, job.owner.clone())) else {
         // Only a job this process runs is ended here: without its entry
         // nothing says what it must hold or whose storage it goes to.
         tracing::error!(job = %task_id, "turn keyforms job ended without this process running it");
@@ -50,9 +47,9 @@ pub(super) async fn finish(
         )
         .await
         .map(|_| ()),
-        #[cfg(test)]
         Holds::AsMade => Ok(()),
     };
+    let storage = owner.storage();
     match (result, still_current) {
         (Ok(made), Ok(_)) => {
             let meta = ArchiveMeta {
@@ -65,7 +62,10 @@ pub(super) async fn finish(
                     .then(|| body_turn::motions_of(&made.files.keyforms)),
                 ..meta
             };
-            let archive_id = match made.keep.then_some(()) {
+            // A tenant's job is kept whatever it made: its result is fetched
+            // from the archive, never from a page that held it.
+            let kept = made.keep || matches!(owner, rig_jobs::Owner::Tenant { .. });
+            let archive_id = match kept.then_some(()) {
                 Some(()) => match archive::save(&storage, meta, &made.files).await {
                     Ok(id) => Some(id),
                     Err(error) => {
@@ -140,6 +140,9 @@ pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::End
     let progress = live::with_job(id, Job::progress).unwrap_or_else(|| json!({}));
     let mut ending = ending;
     let mut progress = progress;
+    if matches!(ending, rig_jobs::Ending::Succeeded { .. }) {
+        done(&mut progress);
+    }
     let mut tries = 0usize;
     let mut refused: Option<(String, usize)> = None;
     loop {
@@ -201,5 +204,23 @@ fn unwritable() -> rig_jobs::Ending {
             "error": "The turn keys job ended, but how could not be recorded",
             "code": "turn_keyforms_end_unwritable"
         }),
+    }
+}
+
+/// A succeeded job's progress as it ended: all its work done, whatever stage
+/// it last showed (a step from the cache shows none of its own).
+fn done(progress: &mut Value) {
+    let Some(progress) = progress.as_object_mut() else {
+        return;
+    };
+    progress.insert("stage".into(), json!("done"));
+    if let Some(total) = progress.get("total").cloned() {
+        progress.insert("done".into(), total);
+    }
+    if let Some(body) = progress.get_mut("body").and_then(Value::as_object_mut) {
+        body.insert("stage".into(), json!("done"));
+        if let Some(total) = body.get("total").cloned() {
+            body.insert("done".into(), total);
+        }
     }
 }

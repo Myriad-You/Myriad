@@ -1,11 +1,14 @@
 //! 任务的输入：从哪张图做、做成什么（`JobInput`），连同任务归谁（`rig_jobs::Owner`）存在任务
 //! 记录上（`rig_jobs.pipeline_input`、`owner_scope`）。步骤只从这两样和站点配置的生图、拆层服务
-//! 跑，不读设定。图是站点媒体里的一张（`PictureRef::SiteMedia`），站点设定的页面把当前主立绘
-//! 写在这里。
+//! 跑，不读设定。图有两种：站点媒体里的一张（`PictureRef::SiteMedia`），只给站点自己的任务，
+//! 站点设定的页面把当前主立绘写在这里；调用方自己带来的一张，先照不可信的上传检查一遍，再按
+//! 内容存进主人的存储（`supply_picture`、`SuppliedPicture`）。
 
 use serde::Serialize;
 
+use super::super::portrait_upload::{MAX_PORTRAIT_BYTES, uploaded_portrait_reference};
 use super::*;
+use crate::services::{media, rig_jobs::Storage};
 
 /// What a job's steps run from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,9 @@ pub(super) enum PictureRef {
     /// A picture in the site's media, by the URL it is served at: the site
     /// persona's master.
     SiteMedia { url: String },
+    /// A picture a caller supplied, kept in the job owner's storage by its
+    /// content (`supply_picture`).
+    Supplied { sha256: String, media_type: String },
 }
 
 impl PictureRef {
@@ -85,16 +91,200 @@ impl PictureRef {
     pub(super) fn name(&self) -> String {
         match self {
             Self::SiteMedia { url } => url.clone(),
+            Self::Supplied { sha256, .. } => format!("supplied:{sha256}"),
         }
     }
 }
 
-/// The picture's bytes, as the job's steps take them.
+/// The shortest side a supplied picture may have: the decompositions and
+/// keys are made on a canvas this picture fills.
+pub(super) const MIN_SUPPLIED_EDGE: u32 = 512;
+
+/// A picture a caller supplied and `supply_picture` kept: the only way a
+/// job's input names one. It is never read from what a caller sends, and it
+/// cannot name the site's media.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SuppliedPicture {
+    sha256: String,
+    media_type: String,
+}
+
+impl SuppliedPicture {
+    /// What a caller names the picture by: its content's SHA-256, hex.
+    pub(super) fn id(&self) -> &str {
+        &self.sha256
+    }
+
+    pub(super) fn media_type(&self) -> &str {
+        &self.media_type
+    }
+
+    /// The picture `id` names in `storage`, when the owner supplied it and
+    /// its file is still what its name says; none otherwise. Another
+    /// owner's picture of the same content is in its own storage, not here.
+    /// The file it is kept in, in `storage`.
+    pub(super) fn path(&self, storage: &Storage) -> Option<std::path::PathBuf> {
+        supplied_path(storage, &self.sha256, &self.media_type)
+    }
+
+    pub(super) async fn kept(storage: &Storage, id: &str) -> Option<Self> {
+        for media_type in ["image/png", "image/jpeg", "image/webp"] {
+            let path = supplied_path(storage, id, media_type)?;
+            if let Ok(bytes) = tokio::fs::read(&path).await
+                && sha256_hex(&bytes) == id
+            {
+                return Some(Self {
+                    sha256: id.to_owned(),
+                    media_type: media_type.to_owned(),
+                });
+            }
+        }
+        None
+    }
+}
+
+impl From<SuppliedPicture> for PictureRef {
+    fn from(picture: SuppliedPicture) -> Self {
+        PictureRef::Supplied {
+            sha256: picture.sha256,
+            media_type: picture.media_type,
+        }
+    }
+}
+
+/// A picture's content, as its supplied name has it.
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Where an owner keeps the pictures supplied for its jobs.
+pub(super) fn supplied_root(storage: &Storage) -> std::path::PathBuf {
+    storage.root().join("rig-inputs")
+}
+
+/// The file a supplied picture is kept in; None for a name that is not a
+/// SHA-256 hex digest of a picture of a type taken.
+pub(super) fn supplied_path(
+    storage: &Storage,
+    sha256: &str,
+    media_type: &str,
+) -> Option<std::path::PathBuf> {
+    let ext = match media_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        _ => return None,
+    };
+    let digest = sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    digest.then(|| supplied_root(storage).join(format!("{sha256}.{ext}")))
+}
+
+/// A picture a caller supplies, checked as any uploaded portrait is
+/// (`supplied_picture`), and kept in the owner's storage by its content
+/// (`store_supplied`), with no cap on what the owner keeps: a tenant's go
+/// through `supplied::supply_within`.
+#[cfg(test)]
+pub(super) async fn supply_picture(
+    storage: &Storage,
+    bytes: axum::body::Bytes,
+) -> ApiResult<SuppliedPicture> {
+    let reference = supplied_picture(bytes).await?;
+    store_supplied(storage, &reference)
+        .await
+        .map(|(picture, _)| picture)
+        .map_err(internal_error)
+}
+
+/// `reference` (checked, `supplied_picture`) kept in `storage` by its
+/// content: a file already there by its name is the picture kept, and is
+/// touched, so that its age is from this supply. Whether it was written now.
+pub(super) async fn store_supplied(
+    storage: &Storage,
+    reference: &image_generation::ImageReference,
+) -> std::io::Result<(SuppliedPicture, bool)> {
+    let sha256 = sha256_hex(&reference.bytes);
+    let path = supplied_path(storage, &sha256, &reference.media_type)
+        .ok_or_else(|| std::io::Error::other("a checked picture has no place to be kept"))?;
+    let picture = SuppliedPicture {
+        sha256: sha256.clone(),
+        media_type: reference.media_type.clone(),
+    };
+    // Named by its content: a file of that name is this picture.
+    #[allow(clippy::disallowed_methods)]
+    let touched = std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    if touched.is_ok() {
+        return Ok((picture, false));
+    }
+    // Written under a name of its own, so that two supplying the same
+    // picture at once never write into one another's file.
+    let partial = supplied_root(storage).join(format!(
+        ".{sha256}.{}{PARTIAL}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let written = async {
+        tokio::fs::create_dir_all(supplied_root(storage)).await?;
+        tokio::fs::write(&partial, &reference.bytes).await?;
+        tokio::fs::rename(&partial, &path).await
+    }
+    .await;
+    if let Err(error) = written {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(error);
+    }
+    Ok((picture, true))
+}
+
+/// What a supplied picture being written is called until it is whole.
+pub(super) const PARTIAL: &str = ".partial";
+
+/// A supplied picture taken as an uploaded portrait is: at most
+/// `MAX_PORTRAIT_BYTES`, a PNG, JPEG or WebP by its content
+/// (`uploaded_portrait_reference`), within the media library's edge, pixel
+/// and decode limits (`media::validate_bytes`), decoded whole within them
+/// (`media::decode_image`), and no side shorter than `MIN_SUPPLIED_EDGE`.
+/// It is taken as it is: not trimmed, not looked at by a model.
+pub(super) async fn supplied_picture(
+    bytes: axum::body::Bytes,
+) -> ApiResult<image_generation::ImageReference> {
+    if bytes.len() > MAX_PORTRAIT_BYTES {
+        return Err(bad_request("Picture exceeds 10 MB"));
+    }
+    let reference = uploaded_portrait_reference(bytes)?;
+    media::validate_bytes(&reference.bytes, &reference.media_type, MAX_PORTRAIT_BYTES)
+        .map_err(|error| bad_request(&error.to_string()))?;
+    let whole = reference.bytes.clone();
+    let (width, height) = tokio::task::spawn_blocking(move || {
+        media::decode_image(&whole).map(|picture| (picture.width(), picture.height()))
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(|error| bad_request(&error.to_string()))?;
+    if width.min(height) < MIN_SUPPLIED_EDGE {
+        return Err(bad_request("Picture's shorter side is under 512 pixels"));
+    }
+    Ok(reference)
+}
+
+/// The picture's bytes, as the job's steps take them. The site's media is
+/// read only for the site's own jobs.
 pub(super) async fn load_picture(
+    owner: &rig_jobs::Owner,
     picture: &PictureRef,
 ) -> ApiResult<image_generation::ImageReference> {
     match picture {
         PictureRef::SiteMedia { url } => {
+            if !matches!(owner, rig_jobs::Owner::Site { .. }) {
+                return Err(bad_request(
+                    "Only the site's own jobs read the site's media",
+                ));
+            }
             // Tests hand the site's media in here rather than into the
             // site's own media or image cache.
             #[cfg(test)]
@@ -104,6 +294,15 @@ pub(super) async fn load_picture(
             image_generation::load_local_reference(url)
                 .await
                 .map_err(|_| bad_request("The current master portrait is not available"))
+        }
+        PictureRef::Supplied { sha256, media_type } => {
+            let missing = || bad_request("The supplied picture is not available");
+            let path = supplied_path(&owner.storage(), sha256, media_type).ok_or_else(missing)?;
+            let bytes = tokio::fs::read(path).await.map_err(|_| missing())?;
+            if sha256_hex(&bytes) != *sha256 {
+                return Err(missing());
+            }
+            image_generation::ImageReference::new(bytes, media_type.clone()).map_err(|_| missing())
         }
     }
 }

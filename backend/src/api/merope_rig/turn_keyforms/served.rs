@@ -184,13 +184,18 @@ async fn finished(
 
 /// The configured See-through Space, and its name.
 pub(super) async fn space_client() -> ApiResult<(see_through::SeeThroughClient, String)> {
-    let (token, space) = {
-        let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await;
-        (
-            see_through::configured_hf_token(&config),
-            see_through::configured_space(&config),
-        )
-    };
+    let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
+    space_client_of(&config).await
+}
+
+/// `space_client`, as `config` has the Space set.
+pub(super) async fn space_client_of(
+    config: &crate::config::DynamicConfig,
+) -> ApiResult<(see_through::SeeThroughClient, String)> {
+    let (token, space) = (
+        see_through::configured_hf_token(config),
+        see_through::configured_space(config),
+    );
     let token =
         token.ok_or_else(|| see_through_error(see_through::SeeThroughError::NotConfigured))?;
     let space_name = space.name().to_owned();

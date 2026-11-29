@@ -45,6 +45,15 @@ async fn reclaim() {
     if let Ok(db) = crate::services::process_db::database() {
         if tokio::time::timeout(
             Duration::from_secs(30),
+            crate::api::merope_rig::prune_supplied_pictures(&db),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("supplied picture pruning timed out");
+        }
+        if tokio::time::timeout(
+            Duration::from_secs(30),
             crate::api::merope_rig::cleanup_staged_parts(&db),
         )
         .await

@@ -15,12 +15,22 @@ CREATE TABLE IF NOT EXISTS rig_api_tenants (
     max_jobs_per_period INTEGER CHECK (max_jobs_per_period >= 0),
     job_period VARCHAR(8) CHECK (job_period IN ('day', 'month')),
     requests_per_minute INTEGER CHECK (requests_per_minute >= 0),
+    -- Supplied pictures kept at once, and the MiB they may take together.
+    max_pictures INTEGER CHECK (max_pictures >= 0),
+    max_picture_megabytes INTEGER CHECK (max_picture_megabytes >= 0),
+    -- Failed jobs given back to the count in one period, at most.
+    max_refunds_per_period INTEGER CHECK (max_refunds_per_period >= 0),
     -- A disabled tenant's keys are refused.
     disabled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_rig_api_tenants_owner ON rig_api_tenants (owner_user_id);
+ALTER TABLE rig_api_tenants ADD COLUMN IF NOT EXISTS max_pictures INTEGER CHECK (max_pictures >= 0);
+ALTER TABLE rig_api_tenants
+    ADD COLUMN IF NOT EXISTS max_picture_megabytes INTEGER CHECK (max_picture_megabytes >= 0);
+ALTER TABLE rig_api_tenants
+    ADD COLUMN IF NOT EXISTS max_refunds_per_period INTEGER CHECK (max_refunds_per_period >= 0);
 
 CREATE TABLE IF NOT EXISTS rig_api_keys (
     -- `rak_<uuid simple>`.
@@ -70,3 +80,9 @@ CREATE TABLE IF NOT EXISTS rig_api_request_windows (
 -- one of its jobs is admitted. On `rig_jobs`, kept here with what reads it.
 CREATE INDEX IF NOT EXISTS idx_rig_jobs_active_caller
     ON rig_jobs (caller) WHERE state IN ('queued', 'running');
+
+-- The rig API tenant a paid call was made for: its subject is the site
+-- account that keeps the tenant, never 0. A tenant's spend is read by it.
+ALTER TABLE ai_cost_ledger ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(40);
+CREATE INDEX IF NOT EXISTS idx_ai_cost_tenant_time
+    ON ai_cost_ledger (tenant_id, occurred_at) WHERE tenant_id IS NOT NULL;

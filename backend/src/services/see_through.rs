@@ -1168,6 +1168,7 @@ impl SeeThroughClient {
     }
 
     async fn start(&self, endpoint: &str, data: Value) -> Result<String, SeeThroughError> {
+        crate::services::rig_jobs::note_backend_call(crate::services::rig_jobs::Backend::Space);
         let response = self
             .authenticated(
                 self.client

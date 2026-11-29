@@ -694,6 +694,8 @@ CREATE TABLE IF NOT EXISTS agent_memory_embeddings (
             .get_connection()
             .execute_unprepared(
                 r#"
+DROP INDEX IF EXISTS idx_ai_cost_tenant_time;
+ALTER TABLE ai_cost_ledger DROP COLUMN IF EXISTS tenant_id;
 DROP TABLE IF EXISTS rig_api_request_windows;
 DROP TABLE IF EXISTS rig_api_job_usage;
 DROP TABLE IF EXISTS rig_api_keys;
