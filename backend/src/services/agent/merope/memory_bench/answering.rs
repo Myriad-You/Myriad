@@ -76,6 +76,7 @@ async fn recalled_and_resident(
         )
         .await;
         let nodes = super::super::memory_nodes::context::load(db, user_id, now).await;
+        let nodes = nodes.map(|nodes| super::ablation::current().read(nodes));
         match (ranked, nodes) {
             (Ok((recalled, _)), Ok(nodes)) => {
                 let found = Found::of(&recalled);
@@ -208,8 +209,11 @@ fn answered_before(id: &str, round: usize) -> Option<Earlier> {
 }
 
 fn answers_in(text: &str) -> HashMap<(String, usize), Earlier> {
+    // Answered under another ablation, she was shown other things.
+    let ablation = super::ablation::current().label();
     text.lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row.get("ablation") == ablation.as_ref())
         .filter(|row| !row["void"].as_bool().unwrap_or(false))
         .filter(|row| {
             !row["wide"]["response"]
@@ -426,6 +430,7 @@ pub(super) async fn answer_one(
 ) -> Answered {
     let mut recall = recalled_and_resident(db, question, user_id, present, cues, thorough).await;
     let standing = standing_of(&question.question_id)
+        .filter(|_| !super::ablation::current().no_standing)
         .unwrap_or_else(|| std::mem::take(&mut recall.resident));
     // The way production answers is held to the length another run
     // answered on, when asked (`MEROPE_MEMORY_BENCH_RECALL_CHARS_OF`).
@@ -642,4 +647,24 @@ fn an_answer_is_taken_only_where_she_was_asked_the_same() {
     assert!(asked_the_same(&earlier, &["x".to_string()], &prompt));
     assert!(!asked_the_same(&earlier, &["x".to_string()], &asked_as("other", "input")));
     assert!(!asked_the_same(&earlier, &["y".to_string()], &prompt));
+}
+
+/// An answer given with every layer in is not taken with one taken out
+/// (nor the other way round): where the lines recalled match, she was
+/// shown 「现在」 then and is not now.
+#[tokio::test]
+async fn an_answer_given_with_every_layer_in_is_not_taken_with_one_taken_out() {
+    let no_standing = super::ablation::Ablation {
+        no_standing: true,
+        ..Default::default()
+    };
+    let wide = json!({"recalled": ["x"], "correct": true, "response": "是的", "prompt": "p"});
+    let baseline = json!({"id": "a", "round": 0, "void": false, "wide": wide});
+    let ablated = json!({"id": "b", "round": 0, "void": false, "wide": wide,
+        "ablation": no_standing.label()});
+    let text = format!("{baseline}\n{ablated}\n");
+    let taken = super::ablation::with(no_standing, async { answers_in(&text) }).await;
+    assert_eq!(taken.keys().collect::<Vec<_>>(), [&("b".to_string(), 0)]);
+    let taken = super::ablation::with(Default::default(), async { answers_in(&text) }).await;
+    assert_eq!(taken.keys().collect::<Vec<_>>(), [&("a".to_string(), 0)]);
 }

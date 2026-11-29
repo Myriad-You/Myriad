@@ -22,6 +22,9 @@ pub(in super::super) struct KeptWritten {
     pub(in super::super) failed: Vec<String>,
     /// What the judge answered then when asked what to look for.
     pub(in super::super) asked: Option<String>,
+    /// The ablation it was written under, as its row says
+    /// (`ablation::Ablation::label`): none when every layer was in.
+    pub(in super::super) ablation: Option<Value>,
 }
 
 pub(in super::super) fn kept_written_row(
@@ -35,7 +38,8 @@ pub(in super::super) fn kept_written_row(
 
 /// `MEROPE_MEMORY_BENCH_FROM_WRITTEN=<.partial.jsonl>`: each long question
 /// asked from what a run with `MEROPE_MEMORY_BENCH_KEEP_WRITTEN=1` kept of
-/// its writing, by question and round; nothing is written again.
+/// its writing, by question and round; nothing is written again. Only
+/// under the ablation it was written under (`ablation::Ablation::takes_up`).
 pub(in super::super) fn from_written()
 -> Option<std::collections::HashMap<(String, usize), KeptWritten>> {
     let path = std::env::var("MEROPE_MEMORY_BENCH_FROM_WRITTEN").ok()?;
@@ -52,10 +56,15 @@ fn read_kept_written(text: &str) -> std::collections::HashMap<(String, usize), K
             .filter_map(|one| one.as_str().map(str::to_string))
             .collect()
     };
+    let ablation = super::super::ablation::current();
     text.lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|row| {
             let kept = &row["keptWritten"];
+            kept.get("schema")?;
+            let under = row.get("ablation").cloned();
+            let what = format!("what {} #{} kept", row["id"], row["round"]);
+            ablation.takes_up(under.as_ref(), &what);
             Some((
                 (
                     row["id"].as_str()?.to_string(),
@@ -69,6 +78,7 @@ fn read_kept_written(text: &str) -> std::collections::HashMap<(String, usize), K
                     },
                     failed: strings(&kept["failed"]),
                     asked: row["asked"].as_str().map(str::to_string),
+                    ablation: under,
                 },
             ))
         })
@@ -388,4 +398,37 @@ fn asked_with_topics_is_the_question_with_every_name_beside_it() {
         assert_eq!(input[key], plain[key], "{key}");
     }
     assert_eq!(input["topics"], json!(["全飞秒近视手术", "游泳"]));
+}
+
+/// Writing kept with every layer in is not asked from with one taken out:
+/// her nodes and their upkeep are in it already, and the run would be
+/// scored as the baseline and labelled the ablation.
+#[tokio::test]
+#[should_panic(expected = "written under the ablation")]
+async fn writing_kept_with_every_layer_in_is_not_asked_from_with_one_taken_out() {
+    let row = json!({"id": "a", "round": 0, "keptWritten": {"schema": "memory_long_a",
+        "answering": [], "kept": 1, "failed": []}});
+    let no_nodes = super::super::ablation::Ablation {
+        no_nodes: true,
+        ..Default::default()
+    };
+    super::super::ablation::with(no_nodes, async { read_kept_written(&format!("{row}\n")) })
+        .await;
+}
+
+/// Writing kept under an ablation is asked from under the same one, and
+/// says which it was; nothing kept is not checked.
+#[tokio::test]
+async fn writing_kept_under_an_ablation_is_asked_from_under_the_same() {
+    let no_nodes = super::super::ablation::Ablation {
+        no_nodes: true,
+        ..Default::default()
+    };
+    let row = json!({"id": "a", "round": 0, "ablation": no_nodes.label(),
+        "keptWritten": {"schema": "memory_long_a", "answering": [], "kept": 1, "failed": []}});
+    let nothing = json!({"id": "b", "round": 0});
+    let text = format!("{row}\n{nothing}\n");
+    let read = super::super::ablation::with(no_nodes, async { read_kept_written(&text) }).await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[&("a".to_string(), 0)].ablation, no_nodes.label());
 }
