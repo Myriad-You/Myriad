@@ -477,7 +477,7 @@ async fn write(db: &DatabaseConnection, id: &str, written: &mut Written) -> Keep
         let rows: Vec<_> = steps.iter().map(|(_, _, row)| row.clone()).collect();
         #[cfg(test)]
         tests::between_reading_and_writing(id, &rows).await;
-        match rig_jobs::save_steps(db, id, &rows).await {
+        match rig_jobs::save_steps(db, id, rig_jobs::this_process(), &rows).await {
             Ok(()) => super::update_quietly(id, |job| {
                 for (seq, at, _) in &steps {
                     if let Some(step) = job.steps.get_mut(*seq) {
@@ -563,7 +563,7 @@ pub(super) async fn write_steps(db: &DatabaseConnection, id: &str) -> Result<(),
         return Ok(());
     };
     let rows: Vec<_> = steps.into_iter().map(|(_, _, row)| row).collect();
-    rig_jobs::save_steps(db, id, &rows).await
+    rig_jobs::save_steps(db, id, rig_jobs::this_process(), &rows).await
 }
 
 /// Keeps a job's record up while it runs and ends, on its own task, until
