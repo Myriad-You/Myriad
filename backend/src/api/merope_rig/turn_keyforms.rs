@@ -84,6 +84,7 @@ mod pickup;
 mod served;
 pub(crate) mod supplied;
 pub(crate) mod tenant;
+mod tenant_upload;
 mod together;
 mod upload;
 use archive::{ArchiveFiles, ArchiveMeta, FigureFiles, FigureMeta};
