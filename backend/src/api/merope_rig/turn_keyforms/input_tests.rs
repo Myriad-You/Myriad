@@ -1156,3 +1156,76 @@ async fn supplied_pictures_no_job_names_go_once_they_are_old() {
     let _ = std::fs::remove_dir_all(storage.root());
     schema.drop().await;
 }
+
+/// EXIF that says to turn a picture a quarter clockwise (orientation 6), as
+/// a big-endian TIFF block the encoders put in their own containers.
+const TURN_A_QUARTER: &[u8] = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+
+/// A 40x24 picture in `format` with EXIF saying to turn it a quarter.
+fn turned(format: image::ImageFormat, picture: &image::RgbaImage) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    let (width, height) = picture.dimensions();
+    match format {
+        image::ImageFormat::Png => {
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            encoder.set_exif_metadata(TURN_A_QUARTER.to_vec()).unwrap();
+            encoder
+                .write_image(picture, width, height, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        _ => {
+            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut bytes);
+            encoder.set_exif_metadata(TURN_A_QUARTER.to_vec()).unwrap();
+            encoder
+                .write_image(picture, width, height, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+    }
+    bytes
+}
+
+fn noisy(alpha: impl Fn(u32, u32) -> u8) -> image::RgbaImage {
+    image::RgbaImage::from_fn(40, 24, |x, y| {
+        image::Rgba([
+            (x * 6) as u8,
+            (y * 10) as u8,
+            ((x * y) % 251) as u8,
+            alpha(x, y),
+        ])
+    })
+}
+
+#[test]
+fn a_turned_png_stays_lossless_and_a_turned_webp_is_a_jpeg_only_when_it_is_opaque() {
+    let upright = |bytes: Vec<u8>, media_type: &str| {
+        super::upright(image_generation::ImageReference::new(bytes, media_type).unwrap()).unwrap()
+    };
+    // An opaque PNG: turned, still a PNG, every pixel as the turned original's.
+    let picture = noisy(|_, _| 255);
+    let png = upright(turned(image::ImageFormat::Png, &picture), "image/png");
+    assert_eq!(png.media_type, "image/png");
+    let expected = image::imageops::rotate90(&picture);
+    assert_eq!(
+        image::load_from_memory(&png.bytes).unwrap().to_rgba8(),
+        expected
+    );
+    // An opaque WebP with an alpha channel: a JPEG of the turned pixels.
+    let webp = upright(turned(image::ImageFormat::WebP, &picture), "image/webp");
+    assert_eq!(webp.media_type, "image/jpeg");
+    assert_eq!(
+        image::load_from_memory(&webp.bytes)
+            .unwrap()
+            .into_rgb8()
+            .dimensions(),
+        (24, 40)
+    );
+    // One pixel see-through: a PNG, that pixel kept.
+    let clear = noisy(|x, y| if (x, y) == (3, 5) { 0 } else { 255 });
+    let webp = upright(turned(image::ImageFormat::WebP, &clear), "image/webp");
+    assert_eq!(webp.media_type, "image/png");
+    assert_eq!(
+        image::load_from_memory(&webp.bytes).unwrap().to_rgba8(),
+        image::imageops::rotate90(&clear)
+    );
+}
