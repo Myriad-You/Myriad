@@ -356,7 +356,7 @@ git submodule update --init
 .\scripts\dev.ps1 start            # Windows
 ```
 
-バックエンド `:1103`、フロントエンド `:1102`。本機データベースがなければ `./scripts/dev.sh db-setup`。
+バックエンド `:1103`、フロントエンド `:1102`。開発サーバーはこのパソコンからだけ開ける。LAN 内のほかの端末から開くなら `MYRIAD_DEV_LAN=1` を付けて起動する。本機データベースがなければ `./scripts/dev.sh db-setup`。
 
 フロントの dev server は `/api/*`、`/health`、`/ready`、連合の公開パスをバックエンドへプロキシする。
 

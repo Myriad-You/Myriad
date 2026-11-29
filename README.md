@@ -354,7 +354,7 @@ git submodule update --init
 .\scripts\dev.ps1 start            # Windows
 ```
 
-Backend `:1103`, frontend `:1102`. Without a local database: `./scripts/dev.sh db-setup`.
+Backend `:1103`, frontend `:1102`. The dev server listens on this machine only; set `MYRIAD_DEV_LAN=1` to open it from another device on the LAN. Without a local database: `./scripts/dev.sh db-setup`.
 
 The frontend dev server proxies `/api/*`, `/health`, `/ready`, and public federation paths to the backend.
 

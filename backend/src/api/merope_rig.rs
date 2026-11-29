@@ -41,9 +41,11 @@ mod style_source;
 #[cfg(test)]
 mod style_source_tests;
 mod turn_keyforms;
+pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
 /// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
 pub(crate) use turn_keyforms::tenant as rig_api_jobs;
-pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
+#[cfg(test)]
+pub(crate) use turn_keyforms::tenant_gone::remove_rows as remove_rig_api_tenant_rows;
 pub(crate) use turn_keyforms::tenant_gone::remove_tenant as remove_rig_api_tenant;
 mod turns;
 mod upright;
@@ -54,8 +56,7 @@ pub(crate) use staged_parts::sweep as cleanup_staged_parts;
 /// Tests that change the process-wide `GLOBAL_DYNAMIC_CONFIG` take turns
 /// here, so one never reads a switch another set for itself.
 #[cfg(test)]
-pub(crate) static DYNAMIC_CONFIG_TURN: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+pub(crate) static DYNAMIC_CONFIG_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The generation fingerprint the worn bust's rigs are checked against, as
 /// the rig endpoints read it; for the entry-level tests of what may write
@@ -173,6 +174,10 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             post(turn_keyforms::cancel_turn_keyforms),
         )
         .route(
+            "/see-through/turn-keyforms/{job_id}/dismiss",
+            post(turn_keyforms::dismiss_turn_keyforms),
+        )
+        .route(
             "/see-through/turn-keyforms/{job_id}/psd",
             get(turn_keyforms::get_turn_keyforms_psd),
         )
@@ -230,8 +235,7 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
         )
         .route(
             "/full-body/{outfit_id}/pose-corrections",
-            patch(pose::save_full_body_pose_corrections)
-                .layer(DefaultBodyLimit::max(64 * 1024)),
+            patch(pose::save_full_body_pose_corrections).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/pose-corrections",

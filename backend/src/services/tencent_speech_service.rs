@@ -317,7 +317,7 @@ impl TencentSpeechService {
 
         tracing::info!(
             "Initializing Tencent Speech Service: SecretId={}..., Region={}",
-            &secret_id[..8.min(secret_id.len())],
+            secret_id_preview(&secret_id),
             region
         );
 
@@ -452,10 +452,7 @@ impl TencentSpeechService {
         let authorization = self.sign_request(service, &host, action, payload, timestamp);
 
         tracing::debug!("Calling Tencent {} API: {}", service, action);
-        tracing::debug!(
-            "SecretId: {}...",
-            &self.secret_id[..8.min(self.secret_id.len())]
-        );
+        tracing::debug!("SecretId: {}...", secret_id_preview(&self.secret_id));
         tracing::debug!("Timestamp: {}", timestamp);
         tracing::debug!("Region: {}", self.region);
 
@@ -741,8 +738,29 @@ pub mod asr_engines {
     pub const ZH_PY_16K: &str = "16k_zh-PY";
 }
 
+/// The first 8 characters of a SecretId, for the log (never sliced through a
+/// character: a SecretId pasted with others in it would end the call).
+fn secret_id_preview(secret_id: &str) -> &str {
+    secret_id
+        .char_indices()
+        .nth(8)
+        .map_or(secret_id, |(end, _)| &secret_id[..end])
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_secret_id_is_cut_for_the_log_by_characters() {
+        assert_eq!(super::secret_id_preview("AKIDabcdefgh"), "AKIDabcd");
+        assert_eq!(super::secret_id_preview("AKID"), "AKID");
+        // Multi-byte characters where the eighth byte falls inside one.
+        assert_eq!(
+            super::secret_id_preview("密钥密钥密钥密钥密钥"),
+            "密钥密钥密钥密钥"
+        );
+        assert_eq!(super::secret_id_preview("ab密"), "ab密");
+    }
+
     use super::*;
 
     #[test]

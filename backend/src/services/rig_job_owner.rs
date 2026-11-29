@@ -270,7 +270,19 @@ fn plain_step(step: &str) -> bool {
     ) && !step.contains(['/', '\\', '\0'])
 }
 
+/// A removal refused (`remove_within`), as an error; written to the log the
+/// first time it is refused in this process, so that one planted symlink is
+/// told, and then not again at every prune.
 fn refused(why: String) -> std::io::Error {
+    static TOLD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if TOLD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(why.clone())
+    {
+        tracing::warn!(refused = %why, "a removal was refused: not where it is named, or through a symlink");
+    }
     std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
 }
 
@@ -473,6 +485,47 @@ mod tests {
         assert!(remove_within(&inside, &["own"]).await.unwrap());
         assert!(!inside.join("own").exists());
         assert!(outside.join("dir").join("keep.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_symlink_is_told_once_however_often_it_is_refused() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let base =
+            std::env::temp_dir().join(format!("rigshares-told-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(base.join("outside")).unwrap();
+        std::fs::create_dir_all(base.join("root")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("root").join("planted"))
+            .unwrap();
+        let log = Captured::default();
+        let writer = log.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        for _ in 0..3 {
+            assert!(
+                remove_within(&base.join("root"), &["planted"])
+                    .await
+                    .is_err()
+            );
+        }
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("a removal was refused").count(), 1, "{text}");
+        assert!(text.contains("planted"), "{text}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

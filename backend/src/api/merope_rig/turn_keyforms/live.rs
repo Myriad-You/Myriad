@@ -618,7 +618,8 @@ pub(super) async fn run_job_within(
 /// A job held by this process (`rig_jobs::hold`) while it runs and ends. Let
 /// go however its run ends; when it did not reach its end (a panic while it
 /// ended, the run dropped), it is written failed, so that its place is free
-/// rather than held by a record nobody keeps.
+/// rather than held by a record nobody keeps; unless it was let go as
+/// interrupted first (the process stopping), which is its end.
 pub(super) struct Holding {
     db: DatabaseConnection,
     id: String,
@@ -649,12 +650,20 @@ impl Drop for Holding {
         if self.ended {
             return;
         }
-        tracing::error!(job = %self.id, "turn keyforms job stopped before its end was written");
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let (db, id) = (self.db.clone(), self.id.clone());
         runtime.spawn(async move {
+            // Let go as interrupted already (this process stopping, its jobs let
+            // go at its exit; or a sweep): that is its end, nothing went wrong here.
+            if let Ok(Some(job)) = rig_jobs::get(&db, &id).await
+                && job.interrupted()
+            {
+                tracing::info!(job = %id, "turn keyforms job stopped after it was let go as interrupted");
+                return;
+            }
+            tracing::error!(job = %id, "turn keyforms job stopped before its end was written");
             let (_, json) = crashed();
             let ending = rig_jobs::Ending::Failed {
                 code: json["code"].as_str().map(str::to_owned),

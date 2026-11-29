@@ -467,8 +467,8 @@ async fn a_job_whose_process_went_away_reads_as_interrupted_and_holds_no_place()
     .unwrap();
     rig_jobs::fail_interrupted(&db).await.unwrap();
     // The page polling it reads it as interrupted, apart from a job that
-    // never was; a page opened now has nothing to pick up, and it is not
-    // cancelled or fetched.
+    // never was; a page opened now picks up that end, to show it until the
+    // user dismisses it; it is not cancelled or fetched.
     let polled = pickup::status_for_its_page(&db, &caller(), &id)
         .await
         .unwrap_err();
@@ -481,7 +481,14 @@ async fn a_job_whose_process_went_away_reads_as_interrupted_and_holds_no_place()
         (unknown.0, unknown.1["code"].clone()),
         (StatusCode::NOT_FOUND, json!("turn_keyforms_missing"))
     );
-    assert_eq!(pickup::to_pick_up(&db, &caller()).await.unwrap(), None);
+    let shown = pickup::to_pick_up(&db, &caller())
+        .await
+        .unwrap()
+        .expect("its end, to be shown");
+    assert_eq!(
+        (shown["jobId"].clone(), shown["stage"].clone()),
+        (json!(id), json!("failed"))
+    );
     let cancelled = served::cancel(&db, &caller(), &id).await.unwrap_err();
     assert_eq!(cancelled.1["code"], json!("turn_keyforms_interrupted"));
     let fetched = pickup::fetched(&db, &caller(), &id, pickup::Part::Psd)
@@ -1191,6 +1198,64 @@ async fn a_job_let_go_before_its_end_was_written_is_written_failed() {
         rig_jobs::get(&db, &other).await.unwrap().unwrap().state(),
         rig_jobs::State::Running
     );
+    schema.drop().await;
+}
+
+/// What `tracing` writes while it is in place, as text (`Captured::text`).
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_job_let_go_as_interrupted_as_the_process_stops_ends_so_with_no_error() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_stopped_quietly").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, false),
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let holding = Holding::new(db.clone(), id.clone());
+    // The process stops: its jobs are let go as interrupted, then its runs dropped.
+    rig_jobs::release_once(&db, &std::sync::atomic::AtomicBool::new(false)).await;
+    let log = Captured::default();
+    let writer = log.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    drop(holding);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert!(row.interrupted(), "its end stays interrupted, not crashed");
+    let text = log.text();
+    assert!(!text.contains("ERROR"), "nothing went wrong: {text}");
+    assert!(text.contains("let go as interrupted"), "{text}");
     schema.drop().await;
 }
 

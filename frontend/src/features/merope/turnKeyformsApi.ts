@@ -419,6 +419,14 @@ export type TurnKeyformsCancel =
   | { outcome: 'stopping' | 'cancelled' | 'finished' | 'failed'; status: TurnKeyformsStatus }
   | { outcome: 'lost' }
 
+/**
+ * Sets aside how a job ended without a result (failed, cancelled,
+ * interrupted): a page opened later no longer shows it.
+ */
+export async function dismissTurnKeyforms(jobId: string): Promise<void> {
+  await apiService.post(`${jobPath(jobId)}/dismiss`, {})
+}
+
 /** Asks the server to cancel a job. Throws when the request does not get through, a 404 the server did not say included. */
 export async function cancelTurnKeyforms(jobId: string): Promise<TurnKeyformsCancel> {
   let status: TurnKeyformsStatus
@@ -465,8 +473,12 @@ export async function resumeTurnKeyforms(
   return decomposeWithTurnKeyforms(input, { ...options, resume: running })
 }
 
-/** The kept turn-keys jobs, newest first. */
-export async function listTurnArchives(): Promise<{ archives: TurnArchive[]; keepPerMaster: number }> {
+/**
+ * The kept turn-keys jobs, newest first, and how many of one portrait's
+ * past which the owner is asked to delete some (`advisedPerMaster`): none
+ * is ever removed but by the owner.
+ */
+export async function listTurnArchives(): Promise<{ archives: TurnArchive[]; advisedPerMaster: number }> {
   return apiService.get(ARCHIVES)
 }
 

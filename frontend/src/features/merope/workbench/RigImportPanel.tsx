@@ -223,6 +223,14 @@ export function RigImportPanel({
             </span>
           </section>
         ) : null}
+        {/* How the last job ended without a result stays, a reload after it too, until set aside here or another starts. */}
+        {rig.endedJob.ended && !importing ? (
+          <span className="merope-turn-archives__actions">
+            <SettingsButton type="button" size="sm" onClick={() => void rig.endedJob.dismiss()}>
+              {labels.rigJobDismiss}
+            </SettingsButton>
+          </span>
+        ) : null}
       </div>
     </>
   )

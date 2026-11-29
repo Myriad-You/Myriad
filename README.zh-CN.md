@@ -356,7 +356,7 @@ git submodule update --init
 .\scripts\dev.ps1 start            # Windows
 ```
 
-后端 `:1103`，前端 `:1102`。无本机数据库时：`./scripts/dev.sh db-setup`。
+后端 `:1103`，前端 `:1102`。开发服务器只在本机监听；要在局域网其他设备上打开，启动时设 `MYRIAD_DEV_LAN=1`。无本机数据库时：`./scripts/dev.sh db-setup`。
 
 前端 dev server 将 `/api/*`、`/health`、`/ready` 与联邦公开路径代理到后端。
 

@@ -114,9 +114,9 @@ use launch::{Lineage, StartError, start_claimed, start_supplied};
 use launch::{recorded, run_recorded};
 use pickup::{Asked, Beside};
 pub use served::{
-    cancel_turn_keyforms, delete_turn_archive, download_turn_archive, get_turn_keyforms,
-    get_turn_keyforms_keys, get_turn_keyforms_psd, get_turn_keyforms_record, list_turn_archives,
-    load_turn_archive, refit_turn_archive, running_turn_keyforms,
+    cancel_turn_keyforms, delete_turn_archive, dismiss_turn_keyforms, download_turn_archive,
+    get_turn_keyforms, get_turn_keyforms_keys, get_turn_keyforms_psd, get_turn_keyforms_record,
+    list_turn_archives, load_turn_archive, refit_turn_archive, running_turn_keyforms,
 };
 use served::{missing_job, space_client};
 use together::{all_or_first_error, kept_or_made, turns_beside_front};
