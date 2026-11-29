@@ -99,6 +99,7 @@ jobs:
               - backend/**
               - crates/**
               - core
+              - scripts/extra/run-watched.sh
               # Path dependencies, and include_str! of its author docs.
               - tapp
               - shared/**
@@ -228,7 +229,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.backend == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Above the sum of the steps' own limits, so that a step that runs long
+    # fails on its own limit, with its log, rather than the job being cancelled.
+    timeout-minutes: 95
     defaults:
       run:
         working-directory: backend
@@ -250,10 +253,12 @@ jobs:
       # cwd=backend still resolves the root workspace; --workspace prevents
       # default-members from hiding a package from this gate.
       - name: Clippy
+        timeout-minutes: 25
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # See the schema-drift job: the backend's test build may be short of memory.
       - name: More swap for the backend's test build
         continue-on-error: true
+        timeout-minutes: 3
         run: |
           free -m; df -h / /mnt
           { sudo fallocate -l 10G /mnt/swap-tests &&
@@ -267,10 +272,17 @@ jobs:
       #
       # Opt-in database scenarios run in the schema-drift job below. Live-model
       # probes and manual asset reprocessing remain excluded from this suite.
-      # A hung test ends the step well before the job's own timeout, so that
-      # its log (where libtest names a test running for over 60 seconds) is kept.
+      # Built first, on a limit of its own: a cold cache's compile is slow
+      # but never hangs, and is not counted against the run's limit.
+      - name: Build workspace tests
+        timeout-minutes: 30
+        run: cargo test --workspace --all-targets --locked --no-run
+      # A hung test is ended by the watcher before the step's limit: it prints
+      # the process tree and ends the test run's whole session, and the log
+      # keeps libtest's lines naming each test running for over 60 seconds.
       - name: Workspace tests
-        run: timeout --signal=TERM --kill-after=60s 30m cargo test --workspace --all-targets --locked
+        timeout-minutes: 25
+        run: ../scripts/extra/run-watched.sh 20 cargo test --workspace --all-targets --locked
 
   proxy:
     name: Proxy tests and lints
