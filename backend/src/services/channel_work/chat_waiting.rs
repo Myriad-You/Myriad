@@ -33,6 +33,9 @@ struct Arriving {
     session_key: String,
     text: String,
     images: Vec<KeptImage>,
+    /// Where in `text` what it brought stands (`brought::Words::kept`).
+    #[serde(default)]
+    words: Option<serde_json::Value>,
 }
 
 /// Platforms where she can answer when she wakes; elsewhere a message wakes
@@ -59,6 +62,10 @@ struct Waiting {
     /// The arriving records already in `texts`.
     #[serde(default)]
     arrived: Vec<String>,
+    /// Of each of `texts`, where in it what it brought stands
+    /// (`brought::Words::kept`).
+    #[serde(default)]
+    words: Vec<Option<serde_json::Value>>,
 }
 
 /// Keep what she has not answered in this chat, so a restart before she
@@ -85,6 +92,7 @@ pub(super) async fn keep_waiting(
                 })
                 .collect(),
             arrived: seen.arrived.clone(),
+            words: seen.words.iter().map(super::brought::Words::kept).collect(),
         })
     }) else {
         return;
@@ -128,6 +136,7 @@ pub(super) async fn arriving(
         session_key: session_key.to_string(),
         text: text.to_string(),
         images: images.iter().map(kept_image).collect(),
+        words: super::brought::Words::now(text).kept(),
     };
     let put = shared_registry::put(
         db,
@@ -205,18 +214,22 @@ async fn take_back_arriving(
                     size: image.size,
                 })
                 .collect();
+            let words = super::brought::Words::from_kept(&kept.text, kept.words.as_ref());
             super::with_chat_lock(
                 &session_key,
                 ARRIVING.scope(
                     record.clone(),
-                    super::inbound::continue_text(
-                        &db,
-                        kept.user_id,
-                        "",
-                        &kept.text,
-                        &images,
-                        &session_key,
-                        sink,
+                    super::brought::WORDS.scope(
+                        words,
+                        super::inbound::continue_text(
+                            &db,
+                            kept.user_id,
+                            "",
+                            &kept.text,
+                            &images,
+                            &session_key,
+                            sink,
+                        ),
                     ),
                 ),
             )
@@ -269,12 +282,17 @@ pub(crate) async fn take_back_waiting(db: &DatabaseConnection) {
             }
         }
         later.retain(|(record, _)| !waiting.arrived.contains(record));
-        let texts = waiting.texts.join("\n");
+        // Read together as she would have, with where what each brought
+        // stands.
+        let words = super::brought::Words::join(waiting.texts.iter().enumerate().map(|(n, text)| {
+            super::brought::Words::from_kept(text, waiting.words.get(n).and_then(Option::as_ref))
+        }));
+        let texts = words.whole.clone();
         let (db, user_id, work_session_id) = (db.clone(), waiting.user_id, waiting.work_session_id);
         // She is not on the site: what was waiting is held for when she is
         // back, never started and refused (D3).
         if super::held::away() {
-            super::held::hold(&db, &sink, &session_key, user_id, &texts, &images).await;
+            super::held::hold(&db, &sink, &session_key, user_id, &words, &images).await;
             forget_waiting(&db, &session_key).await;
             if !later.is_empty() {
                 arriving.insert(session_key, later);
@@ -283,16 +301,20 @@ pub(crate) async fn take_back_waiting(db: &DatabaseConnection) {
         }
         tracing::info!("[Channel] what she had not answered, waited on again after a restart");
         tokio::spawn(async move {
-            start_chat_turn(
-                db.clone(),
-                user_id,
-                work_session_id,
-                &texts,
-                &images,
-                sink,
-                &session_key,
-            )
-            .await;
+            super::brought::WORDS
+                .scope(
+                    words,
+                    start_chat_turn(
+                        db.clone(),
+                        user_id,
+                        work_session_id,
+                        &texts,
+                        &images,
+                        sink,
+                        &session_key,
+                    ),
+                )
+                .await;
             take_back_arriving(db, session_key, later).await;
         });
     }
@@ -367,6 +389,7 @@ mod tests {
                 size: 3,
             }],
             arrived: vec!["tg:1:0001:a".into()],
+            words: Vec::new(),
         })
         .unwrap();
         let back: Waiting = serde_json::from_value(kept.clone()).unwrap();

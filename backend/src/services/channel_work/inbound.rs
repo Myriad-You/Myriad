@@ -217,7 +217,11 @@ pub(super) async fn continue_text(
         }
     };
 
-    if let Some(command) = parse_channel_command(input) {
+    // What this message brought rides beside it (`brought`).
+    let words = super::brought::Words::now(input);
+    // A command is what they typed themselves: never a message they
+    // forwarded from someone else.
+    if let Some(command) = words.command() {
         handle_command(
             db,
             user_id,
@@ -234,25 +238,21 @@ pub(super) async fn continue_text(
     // She is not on the site: held for when she is back, and nobody is
     // answered, not even with a refusal (D3).
     if super::held::away() {
-        super::held::hold(db, &sink, session_key, user_id, input, images).await;
+        super::held::hold(db, &sink, session_key, user_id, &words, images).await;
         return;
     }
-    // Back: what was held in this chat is read with what came now.
+    // Back: what was held in this chat is read with what came now, each
+    // with where what it brought stands.
     let taken = super::held::take(db, session_key).await;
-    let (input, images) = match &taken {
+    let (words, images) = match taken {
         Some(held) => {
-            let mut all = held.images.clone();
+            let mut all = held.images;
             all.extend_from_slice(images);
-            let text = [held.text.trim(), input.trim()]
-                .into_iter()
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            (text, all)
+            (super::brought::Words::join([held.words, words]), all)
         }
-        None => (input.to_string(), images.to_vec()),
+        None => (words, images.to_vec()),
     };
-    let (input, images) = (input.as_str(), images.as_slice());
+    let (input, images) = (words.whole.as_str(), images.as_slice());
 
     if runtime::recover_session(db, session_key, Some(sink.clone())).await {
         let _ = sink.send_text("正在恢复上一件事的回复，请稍后再试。").await;
@@ -276,7 +276,7 @@ pub(super) async fn continue_text(
     }
 
     // She answers as herself; Work is what she hands off.
-    chat::start_chat_turn(
+    let turn = chat::start_chat_turn(
         db.clone(),
         user_id,
         session_id,
@@ -284,6 +284,6 @@ pub(super) async fn continue_text(
         images,
         sink,
         session_key,
-    )
-    .await;
+    );
+    super::brought::WORDS.scope(words.clone(), turn).await;
 }

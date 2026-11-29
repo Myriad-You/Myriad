@@ -1,67 +1,284 @@
 //! What a private message brought that is not what they said themselves:
 //! words of someone else's they forwarded, and the text of files they sent.
 //!
-//! The message itself goes on as one text, files and all (`ChannelInput::
-//! whole`): waiting for her, held while she is away, kept across a restart
-//! and handed to Work just as before. What it brought rides beside it, for
-//! this message only ([`BROUGHT`]), and is read where she answers it: the
+//! A message goes on as one text, files and all (`ChannelInput::whole`),
+//! as before: waiting for her, held while she is away, lent to her mind on a
+//! PC, kept across a restart and handed to Work. Beside it rides where in
+//! that text each file and each forward stands ([`Words`]), recorded when it
+//! was composed and moved along as messages are read together; nothing is
+//! ever found again by looking for its words. Where she answers it, the
 //! files' text is taken out of what is kept as their message and given her
 //! to read for this turn only, as on the site (`chat_attachments`), and what
-//! they forwarded is kept as passed on (`sessions::PASSED`). Lost on the
-//! way (a restart while it waited), the message is what it always was.
+//! they forwarded is kept as passed on (`sessions::PASSED`).
 
-use myriad_agent_rules::channel::{ChannelAttached, ChannelInput, said_of};
+use myriad_agent_rules::channel::{ChannelAttached, ChannelInput};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::services::agent::sessions::PassedOn;
 
-/// What one or more messages read together brought.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Brought {
-    /// Words of someone else's they forwarded, as they stand in the message.
-    pub passed: Vec<PassedOn>,
-    /// The files they sent, read as text.
-    pub attached: Vec<ChannelAttached>,
+/// Files whose text she reads in one turn, at most: as many as she is shown
+/// (`chat_attachments::format_attached`). A file past them stays in their
+/// message as it came, so nothing of it is lost.
+pub(crate) const FILES_SHOWN: usize = crate::services::agent::chat_attachments::MAX_IMAGES;
+
+/// One or more messages as they are read together, and where in them what
+/// they brought stands (byte ranges of `whole`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Words {
+    /// All of it: what they said, each file with its text.
+    pub whole: String,
+    #[serde(default)]
+    files: Vec<File>,
+    #[serde(default)]
+    passed: Vec<Passed>,
+}
+
+/// A file read as text, where its block stands (`ChannelAttached::block`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct File {
+    start: usize,
+    end: usize,
+    name: String,
+    text: String,
+}
+
+/// Words of someone else's they forwarded, where they stand, and whom from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Passed {
+    start: usize,
+    end: usize,
+    from: String,
 }
 
 tokio::task_local! {
-    /// What the message being taken in brought (see the module).
-    pub(crate) static BROUGHT: Brought;
+    /// The message being taken in, with what it brought (see the module).
+    pub(crate) static WORDS: Words;
 }
 
-impl Brought {
-    /// What `input` brought, forwarded from `forwarded` (who wrote it) when
-    /// it was: then all they said in it is someone else's.
-    pub(crate) fn of(input: &ChannelInput, forwarded: Option<&str>) -> Self {
-        let said = input.said.trim();
+/// What is kept of their message, and what of it she reads apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Said {
+    /// Their message as kept: each file she reads named in its place.
+    pub text: String,
+    /// What of `text` they passed on, where it stands.
+    pub passed: Vec<PassedOn>,
+    /// The files she reads for this turn.
+    pub files: Vec<ChannelAttached>,
+}
+
+impl Words {
+    /// A text that brought nothing.
+    pub(crate) fn plain(text: &str) -> Self {
         Self {
-            passed: match forwarded {
-                Some(from) if !said.is_empty() => vec![PassedOn {
-                    text: said.to_string(),
-                    from: from.to_string(),
-                }],
-                _ => Vec::new(),
-            },
-            attached: input.attached.clone(),
+            whole: text.to_string(),
+            ..Self::default()
         }
     }
 
-    pub(crate) fn extend(&mut self, other: Self) {
-        self.passed.extend(other.passed);
-        self.attached.extend(other.attached);
+    /// A message composed in its parts (`compose_channel_parts`), forwarded
+    /// from `forwarded` (who wrote it) when it was: then all of it is someone
+    /// else's.
+    pub(crate) fn of(input: &ChannelInput, forwarded: Option<&str>) -> Self {
+        let whole = input.whole();
+        let files = (input.attached_at().into_iter())
+            .zip(&input.attached)
+            .map(|(at, file)| File {
+                start: at.start,
+                end: at.end,
+                name: file.name.clone(),
+                text: file.text.clone(),
+            })
+            .collect();
+        let passed = match forwarded {
+            Some(from) if !whole.trim().is_empty() => vec![Passed {
+                start: 0,
+                end: whole.len(),
+                from: from.to_string(),
+            }],
+            _ => Vec::new(),
+        };
+        Self {
+            whole,
+            files,
+            passed,
+        }
     }
 
-    /// What they said of `whole` (all read together): each file's text taken
-    /// out, the file named in its place.
-    pub(crate) fn said(&self, whole: &str) -> String {
-        said_of(whole, &self.attached)
+    /// What the message being taken in brought, when it is `text`: else
+    /// nothing (one taken back after a restart from before this was kept,
+    /// or an answer to a button).
+    pub(crate) fn now(text: &str) -> Self {
+        WORDS
+            .try_with(|words| words.clone())
+            .ok()
+            .filter(|words| words.whole == text)
+            .unwrap_or_else(|| Self::plain(text))
     }
 
-    /// `data` (the turn's `customData`) with each file's text among its
-    /// `attachments`, read for this turn only (`chat_attachments::format_attached`).
+    /// Whether any of it is someone else's words they passed on.
+    pub(crate) fn passes_on(&self) -> bool {
+        !self.passed.is_empty()
+    }
+
+    /// The channel command it is, when they typed one themselves: a message
+    /// forwarded from someone else that reads like one ('停止', 'new') is not.
+    pub(crate) fn command(&self) -> Option<myriad_agent_rules::channel::ChannelCommand> {
+        if self.passes_on() {
+            return None;
+        }
+        myriad_agent_rules::channel::parse_channel_command(&self.whole)
+    }
+
+    /// Only where it holds: a range on characters of `whole`, in order and
+    /// apart, and a file whose block stands there. Kept outside a turn (held,
+    /// waiting), what no longer holds is let go, never read wrong.
+    fn checked(mut self) -> Self {
+        let whole = &self.whole;
+        let on = |start: usize, end: usize| {
+            start < end
+                && end <= whole.len()
+                && whole.is_char_boundary(start)
+                && whole.is_char_boundary(end)
+        };
+        let mut at = 0;
+        self.files.retain(|file| {
+            let ok = file.start >= at
+                && on(file.start, file.end)
+                && whole[file.start..file.end] == block(file);
+            if ok {
+                at = file.end;
+            }
+            ok
+        });
+        let mut at = 0;
+        self.passed.retain(|one| {
+            let ok = one.start >= at && on(one.start, one.end);
+            if ok {
+                at = one.end;
+            }
+            ok
+        });
+        self
+    }
+
+    /// Messages read together, as every reading of a chat joins them: each
+    /// trimmed, those with nothing in them left out, one a line.
+    pub(crate) fn join(all: impl IntoIterator<Item = Words>) -> Self {
+        let mut out = Self::default();
+        for one in all {
+            let one = one.checked();
+            let trimmed = one.whole.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lead = one.whole.len() - one.whole.trim_start().len();
+            let tail = lead + trimmed.len();
+            if !out.whole.is_empty() {
+                out.whole.push('\n');
+            }
+            let base = out.whole.len();
+            out.whole.push_str(trimmed);
+            let moved = |at: usize| base + at - lead;
+            out.files.extend(
+                (one.files.into_iter())
+                    .filter(|file| file.start >= lead && file.end <= tail)
+                    .map(|file| File {
+                        start: moved(file.start),
+                        end: moved(file.end),
+                        ..file
+                    }),
+            );
+            out.passed.extend(one.passed.into_iter().filter_map(|one| {
+                let (start, end) = (one.start.max(lead), one.end.min(tail));
+                (start < end).then(|| Passed {
+                    start: moved(start),
+                    end: moved(end),
+                    ..one
+                })
+            }));
+        }
+        out
+    }
+
+    /// What is kept as their message: each file she reads (the first
+    /// [`FILES_SHOWN`] with text, and any with none) named in its place, the
+    /// rest as they came; and where what they passed on is in it.
+    pub(crate) fn said(&self) -> Said {
+        let words = self.clone().checked();
+        let mut said = Said::default();
+        // Where `whole` and `text` stand alike after each file taken out.
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        let mut at = 0;
+        for file in &words.files {
+            said.text.push_str(&words.whole[at..file.start]);
+            let shown = said.files.len() < FILES_SHOWN;
+            if file.text.is_empty() || shown {
+                let attached = ChannelAttached {
+                    name: file.name.clone(),
+                    text: file.text.clone(),
+                };
+                said.text.push_str(&attached.named());
+                if !file.text.is_empty() {
+                    said.files.push(attached);
+                }
+                moved.push((file.end, said.text.len()));
+            } else {
+                said.text.push_str(&words.whole[file.start..file.end]);
+            }
+            at = file.end;
+        }
+        said.text.push_str(&words.whole[at..]);
+        let place = |at: usize| {
+            let (whole, text) = (moved.iter())
+                .rev()
+                .find(|(whole, _)| *whole <= at)
+                .copied()
+                .unwrap_or((0, 0));
+            text + at - whole
+        };
+        said.passed = (words.passed.iter())
+            .map(|one| PassedOn {
+                from: one.from.clone(),
+                start: place(one.start),
+                end: place(one.end),
+            })
+            .collect();
+        said
+    }
+
+    /// As kept outside a turn (`agent_channel_held.images`, a lend, a
+    /// restart): nothing when it brought nothing.
+    pub(crate) fn kept(&self) -> Option<Value> {
+        (!self.files.is_empty() || !self.passed.is_empty())
+            .then(|| serde_json::to_value(self).ok())
+            .flatten()
+    }
+
+    /// Kept as [`Self::kept`], back for `text`: what no longer holds is let
+    /// go, and one kept for another text brings nothing.
+    pub(crate) fn from_kept(text: &str, kept: Option<&Value>) -> Self {
+        kept.cloned()
+            .and_then(|kept| serde_json::from_value::<Self>(kept).ok())
+            .filter(|words| words.whole == text)
+            .map(Self::checked)
+            .unwrap_or_else(|| Self::plain(text))
+    }
+}
+
+fn block(file: &File) -> String {
+    ChannelAttached {
+        name: file.name.clone(),
+        text: file.text.clone(),
+    }
+    .block()
+}
+
+impl Said {
+    /// `data` (the turn's `customData`) with each file she reads among its
+    /// `attachments`, for this turn only (`chat_attachments::format_attached`).
     pub(crate) fn with_files(&self, data: Option<Value>) -> Option<Value> {
-        let files: Vec<Value> = (self.attached.iter())
-            .filter(|file| !file.text.is_empty())
+        let files: Vec<Value> = (self.files.iter())
             .map(|file| json!({ "name": file.name, "text": file.text }))
             .collect();
         if files.is_empty() {
@@ -79,72 +296,6 @@ impl Brought {
     }
 }
 
-/// What the message being taken in brought: none outside one.
-pub(super) fn now() -> Brought {
-    BROUGHT.try_with(Brought::clone).unwrap_or_default()
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use myriad_agent_rules::channel::{ChannelFileRead, ChannelFileRef, compose_channel_parts};
-
-    fn file(name: &str) -> ChannelFileRef {
-        ChannelFileRef {
-            url: String::new(),
-            name: name.into(),
-            size: 10,
-        }
-    }
-
-    /// A file's text is read by her for this turn and kept nowhere as their
-    /// words: what is kept of their message names the file. What they typed
-    /// stays theirs.
-    #[test]
-    fn a_files_text_is_hers_to_read_not_their_words() {
-        let parts = compose_channel_parts(
-            "这是我的简历，帮我看看",
-            &[],
-            &[(file("简历.md"), ChannelFileRead::Text("2019 年毕业于浙江大学".into()))],
-        );
-        let brought = Brought::of(&parts, None);
-        assert!(brought.passed.is_empty());
-        let whole = format!("在吗\n{}", parts.whole());
-        assert_eq!(
-            brought.said(&whole),
-            "在吗\n这是我的简历，帮我看看\n\n（发来文件「简历.md」）"
-        );
-        let data = brought.with_files(Some(json!({"attachments": [{"url": "a.png"}]})));
-        assert_eq!(
-            data,
-            Some(json!({"attachments": [
-                {"url": "a.png"},
-                {"name": "简历.md", "text": "2019 年毕业于浙江大学"},
-            ]}))
-        );
-        let attached = crate::services::agent::chat_attachments::format_attached(data.as_ref(), 0);
-        assert!(attached.contains("Attached file \"简历.md\":\n2019 年毕业于浙江大学"));
-        assert_eq!(
-            Brought::default().with_files(Some(json!({"x": 1}))),
-            Some(json!({"x": 1}))
-        );
-        assert_eq!(brought.with_files(None).unwrap()["attachments"][0]["name"], "简历.md");
-    }
-
-    /// A message forwarded from someone else is all theirs who wrote it; one
-    /// they typed is theirs.
-    #[test]
-    fn a_forward_is_passed_on_whole() {
-        let parts = compose_channel_parts(" 下周三我去上海看你小姨 ", &[], &[]);
-        assert_eq!(
-            Brought::of(&parts, Some("妈妈")).passed,
-            [PassedOn {
-                text: "下周三我去上海看你小姨".into(),
-                from: "妈妈".into(),
-            }]
-        );
-        assert!(Brought::of(&parts, None).passed.is_empty());
-        let empty = compose_channel_parts("", &[], &[]);
-        assert!(Brought::of(&empty, Some("妈妈")).passed.is_empty());
-    }
-}
+#[path = "brought_tests.rs"]
+mod tests;

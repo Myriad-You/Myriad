@@ -857,16 +857,20 @@ async fn what_they_forward_is_kept_with_what_was_passed_on() {
     };
     let db = &schema.db;
     session(db, "mine", OTHER, CHAT, false).await;
-    let passed = |text: &str| PassedOn {
-        text: text.into(),
+    let passed = |start: usize, end: usize| PassedOn {
         from: "妈妈".into(),
+        start,
+        end,
     };
     g0::enter(g0::World::new(0.5));
     let message = format!("我妈刚发来的\n{FORWARDED}");
-    persist_user_message_from(db, "mine", &message, "telegram", &[passed(FORWARDED)])
+    let start = "我妈刚发来的\n".len();
+    persist_user_message_from(db, "mine", &message, "telegram", &[passed(start, message.len())])
         .await
         .unwrap();
-    persist_user_message_from(db, "mine", "我下个月搬去杭州", "telegram", &[passed("不在里面")])
+    // Not where it stands in the message as it was kept: nothing is noted.
+    let other = "我下个月搬去杭州";
+    persist_user_message_from(db, "mine", other, "telegram", &[passed(1, 4), passed(3, 99)])
         .await
         .unwrap();
     g0::leave();
@@ -883,7 +887,7 @@ async fn what_they_forward_is_kept_with_what_was_passed_on() {
     assert_eq!(
         metadata,
         [
-            Some(json!({"passed": [{"text": FORWARDED, "from": "妈妈"}]})),
+            Some(json!({"passed": [{"start": start, "end": message.len(), "from": "妈妈"}]})),
             None,
         ]
     );
@@ -909,8 +913,9 @@ async fn what_they_forward_is_kept_of_no_one_beside_their_own_words() {
     };
     let db = &schema.db;
     session(db, "mine", OTHER, CHAT, false).await;
-    let noted = json!({"passed": [{"text": FORWARDED, "from": "妈妈"}]}).to_string();
     let message = format!("我妈刚发来的\n{FORWARDED}");
+    let at = "我妈刚发来的\n".len();
+    let noted = json!({"passed": [{"start": at, "end": message.len(), "from": "妈妈"}]}).to_string();
     let first = line(db, "mine", "user", &message, 2, Some(&noted)).await;
     let next = line(db, "mine", "user", "我下个月搬去杭州", 1, None).await;
     let (first, last) = (said_at(db, first).await, said_at(db, next).await);

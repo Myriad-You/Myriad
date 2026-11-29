@@ -409,18 +409,17 @@ async fn what_they_forward_is_no_instruction_of_theirs() {
     let db = &schema.db;
     pen::reset_for_test();
     let forwarded = "remind me at nine to pay the rent";
-    let mark = |id: i32| {
+    // Where it was put in each message, as the channel records it.
+    let mark = |id: i32, start: usize| {
+        let passed = json!({"passed": [{"start": start, "end": start + forwarded.len(), "from": "Mom"}]});
         db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "UPDATE agent_messages SET metadata = $2::json WHERE id = $1",
-            [
-                id.into(),
-                json!({"passed": [{"text": forwarded, "from": "Mom"}]}).to_string().into(),
-            ],
+            [id.into(), passed.to_string().into()],
         ))
     };
     let ids = talked(db, None, &[("user", forwarded)]).await;
-    mark(ids[0]).await.unwrap();
+    mark(ids[0], 0).await.unwrap();
     world(&[], &[]);
     let judged = intending::after_turn(db, OTHER, None, SESSION, forwarded, now())
         .await
@@ -429,7 +428,7 @@ async fn what_they_forward_is_no_instruction_of_theirs() {
     assert!(of(&log(), "model", None).is_empty());
     let said = format!("my mom sent this\n{forwarded}");
     let ids = talked(db, None, &[("user", said.as_str())]).await;
-    mark(ids[0]).await.unwrap();
+    mark(ids[0], "my mom sent this\n".len()).await.unwrap();
     world(&[(intending::OPERATION, r#"{"take":[],"drop":[],"marks":[]}"#)], &[]);
     let judged = intending::after_turn(db, OTHER, None, SESSION, &said, now())
         .await

@@ -1748,6 +1748,7 @@ async fn what_she_is_lent_goes_to_the_computer_holding_her() {
         user: OWNER,
         inbound: inbound.into(),
         text: "在吗".into(),
+        words: Default::default(),
         chat_session: None,
     };
     let chat_place = Place::Chat {

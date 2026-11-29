@@ -28,7 +28,7 @@ use crate::services::agent::delegate::HandOff;
 use crate::services::agent::types::ChannelChat;
 use crate::services::agent::{AgentInteractionMode, AgentProgressEvent};
 
-use super::brought::Brought;
+use super::brought::Words;
 use super::chat_images::with_model_images;
 use super::chat_waiting::{can_answer_later, forget_waiting, keep_waiting};
 use super::{ChannelSink, cache_inbound_images, load_session, put_session};
@@ -50,8 +50,9 @@ pub(super) struct Unseen {
     pub(super) images: Vec<ChannelImageRef>,
     /// The arriving records these came by (see `chat_waiting::ARRIVING`).
     pub(super) arrived: Vec<String>,
-    /// What they brought that is not their own words (see `brought`).
-    pub(super) brought: Brought,
+    /// Each of `texts` with where in it what it brought stands (see
+    /// `brought`).
+    pub(super) words: Vec<Words>,
 }
 
 pub(super) static UNSEEN: LazyLock<Mutex<HashMap<String, Unseen>>> =
@@ -97,7 +98,7 @@ pub(super) fn take_in(session_key: &str, input: &str, images: &[ChannelImageRef]
     let arrived = super::chat_waiting::ARRIVING
         .try_with(|record| record.clone())
         .ok();
-    let brought = super::brought::now();
+    let words = Words::now(input);
     let Ok(mut unseen) = UNSEEN.lock() else {
         return false;
     };
@@ -105,7 +106,7 @@ pub(super) fn take_in(session_key: &str, input: &str, images: &[ChannelImageRef]
         waiting.texts.push(input.to_string());
         waiting.images.extend_from_slice(images);
         waiting.arrived.extend(arrived);
-        waiting.brought.extend(brought);
+        waiting.words.push(words);
         return false;
     }
     if unseen.len() >= CHATS_KEPT {
@@ -117,7 +118,7 @@ pub(super) fn take_in(session_key: &str, input: &str, images: &[ChannelImageRef]
             texts: vec![input.to_string()],
             images: images.to_vec(),
             arrived: arrived.into_iter().collect(),
-            brought,
+            words: vec![words],
         },
     );
     true
@@ -179,21 +180,16 @@ pub(super) async fn start_chat_turn(
         // chat and while she answers.
         let saw = saw_upto(&session_key);
         drop(seeing);
-        let input = seen
-            .texts
-            .iter()
-            .map(|text| text.trim())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Read together, each trimmed and one a line, and where in it what
+        // each brought stands.
+        let words = Words::join(seen.words);
         super::runtime::with_chat_lock(
             &session_key,
             answer(
                 db.clone(),
                 user_id,
-                &input,
+                &words,
                 &seen.images,
-                &seen.brought,
                 sink,
                 &session_key,
                 saw,
@@ -265,18 +261,18 @@ async fn wrote_lately(db: &DatabaseConnection, user_id: i32) -> bool {
 async fn answer(
     db: DatabaseConnection,
     user_id: i32,
-    input: &str,
+    words: &Words,
     images: &[ChannelImageRef],
-    brought: &Brought,
     sink: ChannelSink,
     session_key: &str,
     saw: u64,
 ) {
     let platform = sink.platform();
+    let input = words.whole.as_str();
     // She left the site while this waited for her (asleep, about to read
     // it): held for when she is back, not started and refused (D3).
     if super::held::away() {
-        super::held::hold(&db, &sink, session_key, user_id, input, images).await;
+        super::held::hold(&db, &sink, session_key, user_id, words, images).await;
         return;
     }
     sink.send_typing().await;
@@ -306,11 +302,11 @@ async fn answer(
     // What they said is what is kept of their message; the text of their
     // files she reads for this turn only, and what they forwarded is kept as
     // passed on (`brought`). Work they hand off is given all of it.
-    let said = brought.said(input);
-    let input_text = if said.trim().is_empty() && cached.is_some() {
-        "（发来了图片）".to_string()
+    let said = words.said();
+    let (input_text, passed) = if said.text.trim().is_empty() && cached.is_some() {
+        ("（发来了图片）".to_string(), Vec::new())
     } else {
-        said
+        (said.text.clone(), said.passed.clone())
     };
     let run = match crate::services::agent::run::start_for_user(
         db.clone(),
@@ -320,7 +316,7 @@ async fn answer(
             context: Some(ProcessContext {
                 mode: Some(AgentInteractionMode::Chat),
                 session_id: Some(chat_session_id),
-                custom_data: brought.with_files(with_model_images(cached.as_ref()).await),
+                custom_data: said.with_files(with_model_images(cached.as_ref()).await),
                 channel_chat: Some(ChannelChat {
                     works: pieces
                         .iter()
@@ -332,7 +328,7 @@ async fn answer(
                         .count(),
                     came_while_away: super::held::note_for(session_key),
                     platform: platform.slug().to_string(),
-                    passed: brought.passed.clone(),
+                    passed,
                 }),
                 ..Default::default()
             }),
@@ -345,7 +341,7 @@ async fn answer(
             let body = error.to_json();
             // A move began as she was about to answer: held, not refused.
             if super::held::is_away_refusal(&body) {
-                super::held::hold(&db, &sink, session_key, user_id, input, images).await;
+                super::held::hold(&db, &sink, session_key, user_id, words, images).await;
                 return;
             }
             let message = body
@@ -618,27 +614,24 @@ mod seeing_tests {
     }
 
     /// What a message brought that is not their own words (forwarded,
-    /// attached) is read with it, and with what came with it.
+    /// attached) is read with it, where it stands among what came with it;
+    /// one that is not the message being taken in brings nothing.
     #[test]
     fn what_messages_brought_is_read_with_them() {
-        use super::super::brought::{BROUGHT, Brought};
-        use crate::services::agent::sessions::PassedOn;
+        use super::super::brought::WORDS;
+        use myriad_agent_rules::channel::compose_channel_parts;
         let key = "test:brought:1";
-        let forwarded = Brought {
-            passed: vec![PassedOn {
-                text: "下周三我去上海".into(),
-                from: "妈妈".into(),
-            }],
-            ..Brought::default()
-        };
-        BROUGHT.sync_scope(forwarded.clone(), || take_in(key, "下周三我去上海", &[]));
-        take_in(key, "我妈发的", &[]);
+        let forward = Words::of(&compose_channel_parts("明天不来了", &[], &[]), Some("妈妈"));
+        let comment = "她说明天不来了，你怎么看";
+        take_in(key, comment, &[]);
+        WORDS.sync_scope(forward.clone(), || take_in(key, "明天不来了", &[]));
+        WORDS.sync_scope(forward, || take_in(key, "别的话", &[]));
         let seen = UNSEEN.lock().unwrap().remove(key).unwrap();
-        assert_eq!(seen.brought, forwarded);
-        // Brought nothing: nothing rides with it.
-        take_in(key, "在吗", &[]);
-        let seen = UNSEEN.lock().unwrap().remove(key).unwrap();
-        assert_eq!(seen.brought, Brought::default());
+        let said = Words::join(seen.words).said();
+        assert_eq!(said.text, "她说明天不来了，你怎么看\n明天不来了\n别的话");
+        assert_eq!(said.passed.len(), 1);
+        let one = &said.passed[0];
+        assert_eq!((one.start, one.end), (comment.len() + 1, comment.len() + 1 + "明天不来了".len()));
     }
 
     #[test]

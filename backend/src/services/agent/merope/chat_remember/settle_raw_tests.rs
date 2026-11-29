@@ -254,7 +254,7 @@ fn a_quote_runs_on_within_one_message_never_across_two_said_in_one_minute() {
 fn forward(id: i32, typed: &str, forwarded: &str) -> Spoken {
     let text = format!("{typed}\n{forwarded}");
     Spoken {
-        passed: raw::passed_in(&text, &[forwarded]),
+        passed: std::iter::once(text.len() - forwarded.len()..text.len()).collect(),
         text,
         ..line(id, true, i64::from(id))
     }
@@ -305,7 +305,7 @@ fn a_message_all_passed_on_is_no_line_of_theirs() {
     let all = {
         let text = "下周三我坐高铁去上海看你小姨".to_string();
         Spoken {
-            passed: raw::passed_in(&text, &[&text]),
+            passed: std::iter::once(0..text.len()).collect(),
             text,
             ..line(1, true, 1)
         }

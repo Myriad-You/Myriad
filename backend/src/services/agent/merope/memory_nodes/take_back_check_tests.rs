@@ -359,3 +359,47 @@ async fn a_long_line_is_asked_about_whole_and_in_time() {
     assert_eq!(state(db, "b").await, take_back_check::UNSURE);
     schema.drop().await;
 }
+
+/// The second look is shown their own words only: what they forwarded in
+/// that message (`sessions::PASSED`) is no taking back of theirs, and a
+/// message all of it forwarded takes nothing back.
+#[tokio::test]
+async fn the_second_look_is_shown_only_their_own_words() {
+    let Some(schema) = schema("memory_nodes_take_back_passed").await else {
+        return;
+    };
+    let db = &schema.db;
+    let theirs = audience::private_talk(OTHER, Some(OWNER));
+    memory(db, "k", OTHER, "爸爸膝盖疼").await;
+    memory(db, "m", OTHER, "爸爸膝盖疼了很久").await;
+    on_node(db, OTHER, &theirs, "k", "k").await;
+    on_node(db, OTHER, &theirs, "m", "m").await;
+    session(db, "s7", OTHER, Some(r#"{"mode":"chat"}"#), false).await;
+    let forward = "你爸膝盖好了，不疼了";
+    let passed = |start: usize, end: usize| {
+        json!({"passed": [{"start": start, "end": end, "from": "妈妈"}]}).to_string()
+    };
+    let mixed = format!("我妈说的\n{forward}");
+    let at = mixed.len() - forward.len();
+    let k_said = line(db, "s7", "user", &mixed, 3, Some(&passed(at, mixed.len()))).await;
+    let m_said = line(db, "s7", "user", forward, 3, Some(&passed(0, forward.len()))).await;
+    let_go(db, &["k", "m"]).await;
+    take_back_check::hold(db, OTHER, &["k".into()], Some(k_said))
+        .await
+        .unwrap();
+    take_back_check::hold(db, OTHER, &["m".into()], Some(m_said))
+        .await
+        .unwrap();
+    answering(&[("take_back_check", r#"{"says":"changed"}"#)]);
+    take_back_check::go_over(db, OTHER).await;
+    let world = g0::leave().expect("a world");
+    let shown: Vec<String> = (world.log.iter())
+        .filter(|line| line["kind"] == "model" && line["what"]["operation"] == "take_back_check")
+        .map(|line| line["what"]["input"].to_string())
+        .collect();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains("我妈说的"), "{}", shown[0]);
+    assert!(!shown[0].contains("膝盖好了"), "{}", shown[0]);
+    assert_eq!(state(db, "m").await, take_back_check::UNSURE);
+    schema.drop().await;
+}

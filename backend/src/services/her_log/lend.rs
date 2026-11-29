@@ -175,6 +175,9 @@ pub struct ChatLent {
     /// The platform message it is known by, so it is held once.
     pub inbound: String,
     pub text: String,
+    /// Where in `text` what it brought stands: files read as text, words
+    /// forwarded from someone else (`channel_work::brought`).
+    pub words: crate::services::channel_work::brought::Words,
     /// The chat's session here, when it has one.
     pub chat_session: Option<String>,
 }
@@ -707,6 +710,7 @@ mod tests {
             user,
             inbound: inbound.into(),
             text: "在吗".into(),
+            words: Default::default(),
             chat_session: None,
         }
     }

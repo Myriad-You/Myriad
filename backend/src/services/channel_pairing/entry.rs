@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use super::{PairingChannel, consume_code, lookup_openid};
 use crate::services::channel_platform::ChannelPlatform;
 use crate::services::channel_work::attachments::{self, VoiceAudio};
-use crate::services::channel_work::brought::{BROUGHT, Brought};
+use crate::services::channel_work::brought::{WORDS, Words};
 
 /// One inbound private text, and how its platform answers and hands it on.
 pub(crate) trait PrivateText: Send + Sync {
@@ -168,18 +168,20 @@ pub(crate) async fn handle_private_text<T: PrivateText>(text: T) {
         } => {
             // Voices and files are read only now, once the sender is paired:
             // pairing never fetches or transcribes for a stranger.
-            let (input, parts) = attachments::compose_input(&text, &input).await;
+            let parts = attachments::compose_input(&text, &input).await;
+            // What is not their own words rides beside it, where it stands
+            // (`brought`).
+            let words = Words::of(&parts, text.forwarded());
+            let input = words.whole.clone();
             if input.trim().is_empty() && text.inbound().images.is_empty() {
                 text.reply(&db, NOTHING_READABLE_REPLY).await;
                 return;
             }
-            // What is not their own words rides beside it (`brought`).
-            let brought = Brought::of(&parts, text.forwarded());
             // Held by this id while she is not on the site (D3).
             let held_as = if has_id { claimed } else { String::new() };
             let start = text.start_work(&db, user_id, &input, &session_key);
             crate::services::channel_work::held::INBOUND
-                .scope(held_as, BROUGHT.scope(brought, start))
+                .scope(held_as, WORDS.scope(words, start))
                 .await
         }
     }

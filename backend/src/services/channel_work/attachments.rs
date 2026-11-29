@@ -25,14 +25,14 @@ pub(crate) struct VoiceAudio {
     pub format: String,
 }
 
-/// The text Work starts with: what they typed, then what each voice said,
-/// then each file; and the same in its parts, what they said apart from
-/// what their files say (`compose_channel_parts`). Called only once the
+/// What they sent, in its parts (`compose_channel_parts`): what they typed,
+/// then what each voice said, then each file; its `whole` is the text Work
+/// starts with. Called only once the
 /// sender is paired; a stranger's voices and files are never fetched.
-pub(crate) async fn compose_input<T: PrivateText>(text: &T, typed: &str) -> (String, ChannelInput) {
+pub(crate) async fn compose_input<T: PrivateText>(text: &T, typed: &str) -> ChannelInput {
     let inbound: &InboundC2cText = text.inbound();
     if !inbound.has_attachments() {
-        return (typed.to_string(), compose_channel_parts(typed, &[], &[]));
+        return compose_channel_parts(typed, &[], &[]);
     }
     let mut voices = Vec::new();
     for voice in inbound.voices.iter().take(CHANNEL_VOICE_LIMIT) {
@@ -42,8 +42,7 @@ pub(crate) async fn compose_input<T: PrivateText>(text: &T, typed: &str) -> (Str
     for file in inbound.files.iter().take(CHANNEL_FILE_LIMIT) {
         files.push((file.clone(), read_file(text, file).await));
     }
-    let parts = compose_channel_parts(typed, &voices, &files);
-    (parts.whole(), parts)
+    compose_channel_parts(typed, &voices, &files)
 }
 
 async fn voice_said<T: PrivateText>(text: &T, voice: &ChannelVoiceRef) -> Option<String> {

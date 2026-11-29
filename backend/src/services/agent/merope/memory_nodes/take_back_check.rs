@@ -323,14 +323,24 @@ async fn ask(
         Some(said) => db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT m.content FROM agent_messages m \
+                "SELECT m.content, (m.metadata->'passed')::jsonb AS passed FROM agent_messages m \
                  JOIN agent_sessions s ON s.id = m.session_id \
                  WHERE (s.context->>'past') IS NULL AND m.id = $1 AND s.user_id = $2 AND m.role = 'user'",
                 [said.into(), user_id.into()],
             ))
             .await?
-            .map(|row| row.try_get::<String>("", "content"))
-            .transpose()?,
+            // Their own words only: what they passed on in it (a message
+            // forwarded from someone else) takes back nothing of theirs.
+            .map(|row| {
+                let content: String = row.try_get("", "content")?;
+                let passed: Option<serde_json::Value> = row.try_get("", "passed")?;
+                Ok::<_, sea_orm::DbErr>(crate::services::agent::sessions::own_words_of(
+                    &content,
+                    passed.as_ref(),
+                ))
+            })
+            .transpose()?
+            .filter(|own| !own.trim().is_empty()),
         None => None,
     };
     let kept = db
