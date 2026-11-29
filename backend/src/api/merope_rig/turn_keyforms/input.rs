@@ -303,9 +303,42 @@ pub(super) async fn load_picture(
             if sha256_hex(&bytes) != *sha256 {
                 return Err(missing());
             }
-            image_generation::ImageReference::new(bytes, media_type.clone()).map_err(|_| missing())
+            let reference = image_generation::ImageReference::new(bytes, media_type.clone())
+                .map_err(|_| missing())?;
+            tokio::task::spawn_blocking(move || upright(reference))
+                .await
+                .map_err(internal_error)?
         }
     }
+}
+
+/// A picture as its steps see it: one whose metadata says to turn or mirror
+/// it (a JPEG's or WebP's EXIF orientation) turned so and sent as a PNG of
+/// those pixels, with nothing left to read otherwise, so that the drawings,
+/// the Space and the job's recorded size all take the same pixels; any other
+/// as it is.
+pub(super) fn upright(
+    reference: image_generation::ImageReference,
+) -> ApiResult<image_generation::ImageReference> {
+    use image::{ImageDecoder, metadata::Orientation};
+    let mut decoder = image::ImageReader::new(Cursor::new(reference.bytes.as_ref()))
+        .with_guessed_format()
+        .map_err(internal_error)?
+        .into_decoder()
+        .map_err(|_| bad_request("The supplied picture is not available"))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    if orientation == Orientation::NoTransforms {
+        return Ok(reference);
+    }
+    let mut picture = image::DynamicImage::from_decoder(decoder)
+        .map_err(|_| bad_request("The supplied picture is not available"))?;
+    picture.apply_orientation(orientation);
+    let mut png = Vec::new();
+    picture
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(internal_error)?;
+    image_generation::ImageReference::new(png, "image/png")
+        .map_err(|error| internal_error(error.to_string()))
 }
 
 /// What a job's steps call out to, as the site's settings have them: the
