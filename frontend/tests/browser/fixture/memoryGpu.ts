@@ -1,4 +1,5 @@
 import type { MeropeRigManifest } from '@myriad/figure/rig'
+import { FigureError } from '@myriad/figure'
 import { Anime25DPlayer } from '@myriad/figure/anime25drig'
 import { prepareAnime25DRigPsd, syntheticSeeThroughPsd } from '@myriad/figure/testing'
 import { createElement } from 'react'
@@ -7,14 +8,31 @@ import { createRoot } from 'react-dom/client'
 import Anime25DCharacter from '../../../src/features/merope/character/Anime25DCharacter'
 import { createHyalite } from '../../../src/utils/liquidGlass/vendor/hyalite'
 
-const psd = syntheticSeeThroughPsd()
-psd.height = 300
-const assets = prepareAnime25DRigPsd(psd, { sourceMasterAssetId: '/unused.png' }).then(prepared => {
-  const manifest: MeropeRigManifest = {
-    ...prepared.source, schemaVersion: 1, quality: 'layered-2d', textures: [], parts: [],
-  }
-  return { manifest, playback: prepared.source.anime25dPlayback!, url: URL.createObjectURL(prepared.atlas) }
-})
+/** The rig these measurements play: the figure's synthetic PSD, imported by its rig tools. */
+function importedRig() {
+  const psd = syntheticSeeThroughPsd()
+  psd.height = 300
+  return prepareAnime25DRigPsd(psd, { sourceMasterAssetId: '/unused.png' }).then(prepared => {
+    const manifest: MeropeRigManifest = {
+      ...prepared.source, schemaVersion: 1, quality: 'layered-2d', textures: [], parts: [],
+    }
+    return { manifest, playback: prepared.source.anime25dPlayback!, url: URL.createObjectURL(prepared.atlas) }
+  })
+}
+
+// The public figure (the figure/ submodule as it is) has no rig tools: their stand-ins fail with rigToolsAbsent, and
+// the spec skips. The closed figure bundle (scripts/figure-closed.sh) has them.
+let rigToolsAbsent = false
+let rig: ReturnType<typeof importedRig> | null = null
+try {
+  rig = importedRig()
+}
+catch (error) {
+  if (!(error instanceof FigureError && error.code === 'rigToolsAbsent')) throw error
+  rigToolsAbsent = true
+}
+const assets = rig ?? Promise.reject(new Error('this figure has no rig tools'))
+assets.catch(() => {})
 
 function instrument(gl: WebGL2RenderingContext) {
   const kinds = ['Buffer', 'Texture', 'Program', 'Shader', 'VertexArray'] as const
@@ -251,6 +269,7 @@ function unmountCharacter() {
 }
 
 const api = {
+  rigToolsAbsent,
   gpuCycles, glassCycles, mountCharacter, unmountCharacter,
   ticks: () => ticks,
   characterResources: () => character ? currentCharacterResources() : lastCharacterResources,

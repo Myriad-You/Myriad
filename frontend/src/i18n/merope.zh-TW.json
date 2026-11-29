@@ -80,6 +80,7 @@
   "psdNeedAsset": "當前主立繪缺少資產標識",
   "psdTooLarge": "PSD 必須小於 32 MB",
   "psdPreviewFailed": "無法合成 PSD 預覽",
+  "rigToolsAbsent": "這個版本沒有 rig 工具，無法使用 {tool}",
   "psdSpecInvalid": "PSD 必須是 256–4096 畫素、8 位 RGB 文件",
   "psdLayerCountInvalid": "PSD 可見畫素層數量必須為 1–64",
   "canvasUnsupported": "瀏覽器不支援 2D Canvas",

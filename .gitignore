@@ -373,3 +373,6 @@ backend/data/.bootstrap-claimed
 # G0 goldens: recorded on each machine with MYRIAD_RECORD_G0=1, never committed.
 # (G1 trajectories are recorded inside the core/ submodule.)
 /backend/src/services/channel_group/g0/
+
+# The closed figure the deploy job checks out (scripts/figure-closed.sh).
+.figure-closed/

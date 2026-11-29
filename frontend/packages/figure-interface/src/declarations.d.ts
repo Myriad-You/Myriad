@@ -1,7 +1,7 @@
 // Every declaration the entries name, with what they refer to. Behaviour types keep only the
 // members the site uses; data types are whole. Rendering types come from @myriad-you/figure-player.
 import type { Anime25DDriver, Anime25DPlaybackDocument, Anime25DTouchRegion, Anime25DDebugSnapshot as StageDebugSnapshot, VisibleTouchHit } from '@myriad-you/figure-player'
-import type { AuthoredExpressionKind, BodyControl, BodyPose, CharacterAssetProfile, MeropeActivity, MeropePerformanceEventDetail, MeropeRigImportSource, MeropeRigManifest, PerformanceBaseline, PerformanceDirective, RigBehaviorFunction, RigBehaviorPhase, RigMotionStyle, RigPoint, RigSize, RigStateSummary, ScoreMove } from '@myriad-you/figure-player/contract'
+import type { AuthoredExpressionKind, BodyControl, BodyPose, CharacterAssetProfile, MeropeActivity, MeropePerformanceEventDetail, MeropeRigImportSource, MeropeRigManifest, PerformanceBaseline, PerformanceCue, PerformanceDirective, RigBehaviorFunction, RigBehaviorPhase, RigMotionStyle, RigPoint, RigSize, RigStateSummary, ScoreMove } from '@myriad-you/figure-player/contract'
 import type { Anime25DTurnKeyforms, ArmVariantGesture } from '@myriad-you/figure-player/internals'
 import type { PoseCorrection, PoseCorrectionStagePick, PoseCorrectionStageSource, PoseCorrectionSurface } from '@myriad-you/figure-player/workbench'
 
@@ -961,7 +961,7 @@ export interface Anime25DPsdDefectRegion {
 
 export type MotionChannel = 'expression' | 'mouth' | 'gaze' | 'headBody'
 
-export type FigureErrorCode = 'anime25dPlaybackFailed' | 'anime25dPlaybackInvalid' | 'anime25dPlaybackUnconvertible' | 'anime25dPlaybackVersion' | 'anime25dPoseVersion' | 'anime25dWebglFailed' | 'psdNeedAsset' | 'psdTooLarge' | 'anime25dMissingFace' | 'anime25dMissingLayer' | 'anime25dContractMissing' | 'anime25dPartCount' | 'anime25dBoneLimit' | 'anime25dLayerTooWide' | 'anime25dAtlasOverflow' | 'rigAtlasFailed' | 'canvasUnsupported' | 'psdPreviewFailed' | 'psdLayerCountInvalid' | 'psdSpecInvalid'
+export type FigureErrorCode = 'anime25dPlaybackFailed' | 'anime25dPlaybackInvalid' | 'anime25dPlaybackUnconvertible' | 'anime25dPlaybackVersion' | 'anime25dPoseVersion' | 'anime25dWebglFailed' | 'psdNeedAsset' | 'psdTooLarge' | 'anime25dMissingFace' | 'anime25dMissingLayer' | 'anime25dContractMissing' | 'anime25dPartCount' | 'anime25dBoneLimit' | 'anime25dLayerTooWide' | 'anime25dAtlasOverflow' | 'rigAtlasFailed' | 'canvasUnsupported' | 'psdPreviewFailed' | 'psdLayerCountInvalid' | 'psdSpecInvalid' | 'rigToolsAbsent'
 
 export type FigureErrorParams = Record<string, string | number>
 
@@ -1078,11 +1078,17 @@ export interface BehaviorTiming {
   end: string | null
 }
 
-export interface BehaviorForm {
-  family: string
-  id: string
-  parameters?: Readonly<Record<string, string | number | boolean>>
-}
+/**
+ * What a behavior is, as the realizer reads it: a directed cue, a co-speech presence, accent or gesture, a way of
+ * taking part in music, or a touch reaction.
+ */
+export type BehaviorForm =
+  | { family: 'performance-cue'; id: PerformanceCue['intent']; parameters?: Readonly<Record<string, string | number | boolean>> }
+  | { family: 'co-speech'; id: 'presence' | 'accent' | 'none' | SpeechGesture; parameters?: Readonly<Record<string, string | number | boolean>> }
+  | { family: 'music'; id: MusicMode; parameters?: Readonly<Record<string, string | number | boolean>> }
+  | { family: 'touch'; id: TouchReaction; parameters?: Readonly<Record<string, string | number | boolean>> }
+
+export type MusicMode = 'listen' | 'hum' | 'sing' | 'settle'
 
 export interface SpeechLifecycleScheduler {
   now: () => number

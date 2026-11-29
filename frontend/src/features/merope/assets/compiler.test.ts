@@ -3,7 +3,8 @@ import type { RigAssetCompileEvent } from './compiler'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isAnime25DPlayback, readAnime25DPlayback } from '@myriad/figure/anime25drig'
-import { analyzeAnime25DMouthProfile, buildAnime25DPlayback } from '@myriad/figure/testing'
+import { fixtureManifest } from '@myriad/figure/testing/node'
+import { needsClosedFigure } from '../closedFigure.test-support'
 import { persistRigAsset, preflightRigAsset, rigPreviewRetryOf } from './compiler'
 
 const file = new File([new Uint8Array([1])], 'character.psd')
@@ -63,7 +64,7 @@ const manifest = {
   parts: [],
 } as MeropeRigManifest
 
-test('rig compiler exposes the complete successful artifact DAG', async () => {
+test('rig compiler exposes the complete successful artifact DAG', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   const events: RigAssetCompileEvent[] = []
   const preflight = await preflightRigAsset(
     file,
@@ -108,7 +109,7 @@ test('rig compiler exposes the complete successful artifact DAG', async () => {
   )
 })
 
-test('rig compiler marks persistence failure as terminal', async () => {
+test('rig compiler marks persistence failure as terminal', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   const events: RigAssetCompileEvent[] = []
   const preflight = await preflightRigAsset(
     file,
@@ -141,7 +142,7 @@ test('rig compiler marks persistence failure as terminal', async () => {
   })
 })
 
-test('preflight fully compiles and diagnoses without calling persistence', async () => {
+test('preflight fully compiles and diagnoses without calling persistence', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   let persisted = false
   const prepared = {
     atlas: new Blob(),
@@ -163,7 +164,7 @@ test('preflight fully compiles and diagnoses without calling persistence', async
   assert.equal(persisted, true)
 })
 
-test('preflight keeps the search for moving parts the preview began', async () => {
+test('preflight keeps the search for moving parts the preview began', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   const prepared = {
     atlas: new Blob(),
     analysisReference: new Blob(),
@@ -183,7 +184,7 @@ test('preflight keeps the search for moving parts the preview began', async () =
   assert.equal(none.partSearch, null)
 })
 
-test('preflight sends the imported PSD composition to one-shot vision analysis, and the atlas only when persisting', async () => {
+test('preflight sends the imported PSD composition to one-shot vision analysis, and the atlas only when persisting', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   const atlas = new Blob([new Uint8Array([3])], { type: 'image/png' })
   const analysisReference = new Blob([new Uint8Array([7])], {
     type: 'image/png',
@@ -242,45 +243,12 @@ test('an atlas the server could not store is turned away before the preview is a
   assert.deepEqual([last?.stage, last?.status], ['compile-preview', 'failed'])
 })
 
-/** A version 7 package's source, as the import writes it. */
+/** A version 7 package's source: the hand-written bust the figure's own tests play. */
 function bustSource() {
-  const mouth = { x0: 40, y0: 48, x1: 60, y1: 60, cx: 50, cy: 54 }
-  return {
-    anime25dPlayback: buildAnime25DPlayback(
-      {
-        frameWidth: 100,
-        frameHeight: 120,
-        layers: [
-          {
-            id: 'face',
-            role: 'face',
-            side: null,
-            group: 'head',
-            bounds: { x: 0, y: 0, width: 1, height: 1 },
-            textureBounds: { x: 0, y: 0, width: 1, height: 1 },
-            strands: [],
-          },
-        ],
-        anchors: {
-          face: { x0: 25, y0: 10, x1: 75, y1: 65, cx: 50, cy: 37.5 },
-          neckPivot: { x: 50, y: 70 },
-          neckTop: 65,
-          neckBottom: 75,
-          bodyPivot: { x: 50, y: 120 },
-          mouth,
-          faceScale: 1,
-        },
-        mouthProfile: analyzeAnime25DMouthProfile(
-          [],
-          { x: 0, y: 0, width: 100, height: 120 },
-          mouth,
-        ),
-      },
-    ),
-  }
+  return { anime25dPlayback: fixtureManifest('bust').anime25dPlayback! }
 }
 
-test('preflight carries analyzed playback profiles into the persisted source', async () => {
+test('preflight carries analyzed playback profiles into the persisted source', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   const source = bustSource()
   const analyzed = structuredClone(manifest)
   analyzed.anime25dPlayback = {
@@ -347,7 +315,7 @@ test('preflight carries analyzed playback profiles into the persisted source', a
   })
 })
 
-test('a preview package of another version is copied into the source in the source\'s version', async () => {
+test('a preview package of another version is copied into the source in the source\'s version', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   const source = bustSource()
   const analyzed = structuredClone(manifest)
   const current = readAnime25DPlayback(structuredClone(source.anime25dPlayback))
@@ -419,7 +387,7 @@ test('failed preview never produces anything to persist', async () => {
   )
 })
 
-test('a failed preview is sent again without preparing the PSD a second time', async () => {
+test('a failed preview is sent again without preparing the PSD a second time', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
   const prepared = {
     atlas: new Blob([new Uint8Array([1, 2])]),
     analysisReference: new Blob([new Uint8Array([3])]),

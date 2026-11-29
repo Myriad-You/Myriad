@@ -9,6 +9,9 @@ test.describe.configure({ timeout: 90_000 })
 test.beforeEach(async ({ page }) => {
   await page.goto('/memoryGpu.html')
   await page.waitForFunction(() => Boolean(window.memoryGpu))
+  // Each measurement plays a rig the figure's rig tools import from its synthetic PSD. The public figure has none
+  // (only stand-ins that fail with rigToolsAbsent); these run where the closed figure bundle is in figure/.
+  test.skip(await page.evaluate(() => window.memoryGpu.rigToolsAbsent), 'needs the closed figure bundle (scripts/figure-closed.sh): it measures a rig imported by the rig tools')
 })
 
 for (const failure of ['', 'upload', 'constructor']) {

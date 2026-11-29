@@ -77,33 +77,79 @@ git submodule update --init
 
 See [SHARED_CORE.md](SHARED_CORE.md) for how a core change lands here.
 
-The 2.5D figure (the rig runtime under `anime25drig/`, motion, and the rig
-import tools) is the `figure/` git submodule,
-[myriad-figure](https://github.com/Myriad-You/myriad-figure). The rig runtime's
-rendering layer is not in the submodule: it is the package
+The 2.5D figure's mechanism (the rig runtime under `anime25drig/`, motion,
+speech and singing, and a plain default direction) is the `figure/` git
+submodule, [myriad-figure](https://github.com/Myriad-You/myriad-figure)
+(Apache-2.0). The rig runtime's rendering layer is not in the submodule: it is
+the package
 [`@myriad-you/figure-player`](https://github.com/Myriad-You/myriad-figure-player)
-(MIT), a pnpm git dependency of figure pinned by commit in figure's `package.json`
-(TypeScript source, no build step; the site reaches it only through figure).
+(MIT), an npm dependency of figure pinned to an exact version in figure's
+`package.json` (the site reaches it only through figure).
 figure is a member of `frontend/`'s pnpm workspace, imported only through the
 entries its `package.json` exports, split by use: `@myriad/figure` (the channel,
 errors and trace), the live entries (`@myriad/figure/anime25drig`, `motion`,
 `events` and so on), `@myriad/figure/workbench` for the rig workbench and
-`@myriad/figure/testing` for tests. `@myriad/figure/rig/node` builds a rig
-from a PSD in Node (it imports `node:` modules and decodes pictures with
-`fast-png` and `jpeg-js`); it is for a server, and nothing in `frontend/src`
-imports it, so none of it reaches the browser bundle. A name the site needs that no entry lists
-is added to the right entry in figure first. `pnpm install` in `frontend/`
-installs figure's dependencies, the player among them; it downloads the player
-from GitHub's archive host (`codeload.github.com`), so install needs network
-access to it. When figure moves the player pin, re-lock
+`@myriad/figure/testing` for tests. A name the site needs that no entry lists
+is added to the right entry in figure first.
+
+The submodule carries no rig tools (PSD import, rig diagnosis, the Node import
+behind `@myriad/figure/rig/node`) and no direction of Myriad's own. `rig` and
+`rig/node` still export the tools' names and call shapes, as stand-ins: each
+fails at once with the `FigureError` `rigToolsAbsent` (its `tool` param names
+the call; one that returns a promise rejects, the others throw), which the site
+words as `rigToolsAbsent` in `frontend/src/i18n/merope.*.json`. A build from the
+submodule as it is plays existing rigs with the default direction, and the rig
+workbench's import says the tools are absent. The deployed site uses the full
+figure: the deploy job replaces `figure/` with the closed figure bundle (the
+same public tree, the same `package.json` dependency fields, plus Myriad's
+direction and rig tools) before `pnpm install --frozen-lockfile`, so the
+lockfile is the same either way; `scripts/figure-closed.sh` does the swap, in
+the deploy job and on a developer machine with access to the bundle.
+
+The closed bundle is built from the private
+[merope-figure](https://github.com/Myriad-You/merope-figure) at the commit
+`figure.closed` names, by its `scripts/closed-bundle.mjs`, taking the mechanism
+from `figure/` itself; that commit must pin the same public commit `figure/` is
+at, or the script stops. On a developer machine with a clone of merope-figure:
+
+```bash
+FIGURE_CLOSED_DIR=~/GitHub/merope-figure scripts/figure-closed.sh
+# ... build or run the site with the full figure ...
+git -C figure clean -fd && git submodule update --force figure   # back to the public figure
+```
+
+In CI, `.github/actions/figure-closed` checks merope-figure out at
+`figure.closed` with the read-only deploy key in the Actions secret
+`FIGURE_CLOSED_DEPLOY_KEY` and runs the script, before the frontend install.
+The jobs that build the frontend for release (`frontend-assets` in
+`docker-publish.yml` and `release.yml`) require it: without the secret they
+fail, so no release ships the stand-ins. The frontend checks in `ci.yml` use it
+where the secret is (pushes, pull requests from this repository) and run
+everything against the closed figure; a pull request from a fork gets no
+secrets, so they keep the public `figure/`, say so in the job summary, and the
+tests that need the closed figure skip. Those tests find out from the figure
+itself (`frontend/src/features/merope/closedFigure.test-support.ts`: the public
+rig tools fail with `rigToolsAbsent`), not from the environment, so they never
+skip where the closed figure is installed:
+
+- `frontend/src/features/merope/assets/compiler.test.ts`: eight tests that run
+  the rig compiler, which diagnoses the imported rig with the rig tools;
+- `frontend/src/features/merope/motion/playbackDirection.test.ts` and
+  `frontend/src/features/merope/presence/performancePipeline.test.ts`: one test
+  each that plays Myriad's direction (the public figure plays its default one);
+- `frontend/tests/browser/memoryGpu.spec.ts`: every test, since each measures a
+  rig the rig tools import from the figure's synthetic PSD.
+- `frontend/tests/browser/speech.spec.ts` (`cancelled TTS cannot block the next
+  real WebAudio playback or its body behavior`): only its body-behavior
+  assertion, which needs Myriad's co-speech gestures; the rest of the test runs.
+
+Moving the closed figure is a change to `figure.closed` (and to `figure/` when
+the mechanism moves too). When the
+submodule or the bundle moves the player version, re-lock
 `frontend/pnpm-lock.yaml` in the same change that moves `figure/`, or
 `pnpm install --frozen-lockfile` fails. `pnpm test:unit` and `pnpm typecheck`
 in `frontend/` also run figure's tests and its own type check, not the
-player's (those belong to the player's repository); figure's browser tests run
-in figure itself (`pnpm test:browser` there). figure reads the core's contracts as
-`@myriad/core/...`, which here is this repository's `core/`; figure pins a core
-of its own for its standalone CI, and CI here fails if that pin is newer than
-`core/` (bump `core/` first). The figure keeps no page-wide state: the site
+player's (those belong to the player's repository). The figure keeps no page-wide state: the site
 owns the one live figure's channel and motion coordinator
 (`frontend/src/features/merope/figureChannel.ts`,
 `frontend/src/features/merope/motion/productionCoordinator.ts`), dispatches

@@ -1,0 +1,66 @@
+name: Closed figure
+description: >-
+  Puts the closed figure bundle (the public mechanism figure/ pins, with Myriad's direction and rig tools) in figure/,
+  from merope-figure at the commit figure.closed names, with the read-only deploy key. Without the key, a check
+  (required false) keeps the public figure/ and says so in the job summary; a release build (required true) fails.
+
+inputs:
+  deploy-key:
+    description: The private half of merope-figure's read-only deploy key (secrets.FIGURE_CLOSED_DEPLOY_KEY)
+    required: false
+    default: ''
+  required:
+    description: "'true' for builds that ship: fail without the key instead of building the public stand-ins"
+    required: false
+    default: 'false'
+
+outputs:
+  closed:
+    description: "'true' when figure/ is the closed bundle"
+    value: ${{ steps.key.outputs.closed }}
+
+runs:
+  using: composite
+  steps:
+    - id: key
+      name: Is the deploy key here?
+      shell: bash
+      env:
+        KEY: ${{ inputs.deploy-key }}
+        REQUIRED: ${{ inputs.required }}
+      run: |
+        if [ -n "$KEY" ]; then
+          echo "closed=true" >>"$GITHUB_OUTPUT"
+          echo "rev=$(tr -d ' \n' < figure.closed)" >>"$GITHUB_OUTPUT"
+        elif [ "$REQUIRED" = true ]; then
+          echo "::error::FIGURE_CLOSED_DEPLOY_KEY is not set: this build would ship the public figure's stand-ins (no direction of Myriad's, no rig tools). See docs/development/BUILD.md."
+          exit 1
+        else
+          echo "closed=false" >>"$GITHUB_OUTPUT"
+          echo "::notice::No FIGURE_CLOSED_DEPLOY_KEY here (a pull request from a fork): checked with the public figure; the tests that need the closed figure skip."
+          {
+            echo "### Checked with the public figure"
+            echo
+            echo "This run has no \`FIGURE_CLOSED_DEPLOY_KEY\` (pull requests from forks do not get secrets), so \`figure/\` stayed the public mechanism, whose rig tools are stand-ins."
+            echo "The tests that need the closed figure (the rig compiler's, the two that play Myriad's direction, the GPU memory spec, and the body-behavior assertion of one speech test) skipped. They run on pushes and on pull requests from this repository."
+          } >>"$GITHUB_STEP_SUMMARY"
+        fi
+
+    - if: steps.key.outputs.closed == 'true'
+      uses: actions/checkout@v5
+      with:
+        repository: Myriad-You/merope-figure
+        ref: ${{ steps.key.outputs.rev }}
+        ssh-key: ${{ inputs.deploy-key }}
+        path: .figure-closed
+        persist-credentials: false
+
+    - if: steps.key.outputs.closed == 'true'
+      uses: actions/setup-node@v5
+      with:
+        node-version: 24
+
+    - if: steps.key.outputs.closed == 'true'
+      name: Put the closed figure in figure/
+      shell: bash
+      run: scripts/figure-closed.sh

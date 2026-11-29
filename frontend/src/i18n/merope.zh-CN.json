@@ -80,6 +80,7 @@
   "psdNeedAsset": "当前主立绘缺少资产标识",
   "psdTooLarge": "PSD 必须小于 32 MB",
   "psdPreviewFailed": "无法合成 PSD 预览",
+  "rigToolsAbsent": "这个版本没有 rig 工具，用不了 {tool}",
   "psdSpecInvalid": "PSD 必须是 256–4096 像素、8 位 RGB 文档",
   "psdLayerCountInvalid": "PSD 可见像素层数量必须为 1–64",
   "canvasUnsupported": "浏览器不支持 2D Canvas",

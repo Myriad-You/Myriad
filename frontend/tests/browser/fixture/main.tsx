@@ -4,6 +4,7 @@ import { SpeechMotionSource } from '@myriad/figure/testing'
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { useVoiceRecording } from '../../../src/components/agent-panel/useVoiceRecording'
+import { closedFigure } from '../../../src/features/merope/closedFigure.test-support'
 import { figureChannel } from '../../../src/features/merope/figureChannel'
 import { bindRealtimeChat } from '../../../src/features/merope/speech/realtimeChat'
 import { getSpeechPipeline } from '../../../src/features/merope/speech/speechPipelineHost'
@@ -18,6 +19,8 @@ declare global {
     __closeVoiceRuns: () => void
     __fakeAgoraVoice: (active: boolean) => void
     __fakeAgoraTranscript: (event: unknown) => void
+    /** Whether figure/ is the closed figure (closedFigure.test-support), for the assertions only it can meet. */
+    __closedFigure: boolean
   }
 }
 
@@ -69,6 +72,7 @@ class FixtureEventSource {
 
 const fixtureSources: FixtureEventSource[] = []
 globalThis.EventSource = FixtureEventSource as unknown as typeof EventSource
+window.__closedFigure = closedFigure
 window.__emitVoiceRun = (notice) => fixtureSources.at(-1)?.emit(notice)
 window.__closeVoiceRuns = () => fixtureSources.at(-1)?.finish()
 

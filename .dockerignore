@@ -79,3 +79,6 @@ backend/cache/
 /state/
 /backups/
 /guard-policy/
+
+# The closed figure checkout; figure/ holds the bundle built from it.
+.figure-closed

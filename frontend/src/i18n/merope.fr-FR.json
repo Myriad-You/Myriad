@@ -80,6 +80,7 @@
   "psdNeedAsset": "Le portrait principal actuel n’a pas d’identifiant d’asset.",
   "psdTooLarge": "Le PSD doit faire moins de 32 Mo.",
   "psdPreviewFailed": "Impossible de composer un aperçu PSD.",
+  "rigToolsAbsent": "Cette version ne contient pas les outils de rig ; {tool} n’est pas disponible.",
   "psdSpecInvalid": "Le PSD doit être un document RVB 8 bits de 256–4096 px.",
   "psdLayerCountInvalid": "Le PSD doit avoir 1–64 calques pixels visibles.",
   "canvasUnsupported": "Ce navigateur ne prend pas en charge le canevas 2D.",
