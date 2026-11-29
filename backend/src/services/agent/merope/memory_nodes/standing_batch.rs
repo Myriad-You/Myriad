@@ -67,7 +67,7 @@ pub(super) async fn recall_candidates(
 /// the name the node goes by and its other names, by node id: a fact naming
 /// one of them another way (老妈 for 妈妈) still changes what stands of
 /// them. A node gone (absorbed, forgotten, taken back) names no one.
-pub(super) fn people_of(heads: &HashMap<String, read::Head>) -> Vec<PersonIn> {
+fn people_of(heads: &HashMap<String, read::Head>) -> Vec<PersonIn> {
     let mut people: Vec<(&str, PersonIn)> = heads
         .values()
         .filter(|head| head.kind.as_deref() == Some("person"))
@@ -82,6 +82,23 @@ pub(super) fn people_of(heads: &HashMap<String, read::Head>) -> Vec<PersonIn> {
         .collect();
     people.sort_by(|one, other| one.0.cmp(other.0));
     people.into_iter().map(|(_, person)| person).collect()
+}
+
+/// The people the core is told of for facts kept in `present`: in a
+/// private talk every live person node of its audience ([`people_of`]); in
+/// a group none, so a name is one person there only as written, but for
+/// case and width. A group's person nodes and their other names are the
+/// group's, learned from what any member says, and nothing ties one to the
+/// member whose fact it is: one member's 老妈 never reaches another's
+/// mother by a name someone gave her there.
+pub(super) fn people_for(
+    present: &Audience,
+    heads: &HashMap<String, read::Head>,
+) -> Vec<PersonIn> {
+    if present.is_group() {
+        return Vec::new();
+    }
+    people_of(heads)
 }
 
 pub(super) async fn collect_nodes<'a>(
@@ -247,7 +264,7 @@ async fn batch_of(
         facts: fact_inputs,
         known,
         nodes,
-        people: people_of(heads),
+        people: people_for(present, heads),
     })
 }
 
@@ -325,5 +342,58 @@ mod tests {
         assert_eq!(got.rows[0].body["ended"], serde_json::json!(true));
         // Told of no one, 老妈 is another person's.
         assert_eq!(read(Vec::new()).left.len(), 1);
+    }
+
+    /// In a group a person node's other names are not taken: member A's
+    /// fact about 老妈 leaves what stands on member B's mother's node, which
+    /// someone there called 老妈, as it is. In a private talk the same node
+    /// and fact are one person.
+    #[test]
+    fn in_a_group_one_members_name_for_someone_does_not_reach_anothers_by_an_alias() {
+        let lin = head("n-lin", "person", "林阿姨", &["老妈"], "active");
+        let heads: HashMap<String, read::Head> = [lin]
+            .into_iter()
+            .map(|head| (head.node_id.clone(), head))
+            .collect();
+        // 林阿姨's item: `p` and the hex of her name.
+        let item = "pe69e97e998bfe5a7a8-0123456789";
+        let read = |people: Vec<PersonIn>| {
+            stands::step_read(stands::StepReadInput {
+                output: r#"{"whose": "老妈", "set": [], "end": [1], "add": []}"#.into(),
+                sync: myriad_nodes::tags::Sync::Local("site".into()),
+                fact: stands::FactIn {
+                    memory: "m-a".into(),
+                    text: "老妈不去合唱团了".into(),
+                    happened: None,
+                    learned: Some("2026-11-20".into()),
+                    replaced: false,
+                    on: vec!["n-lin".into()],
+                },
+                known: Vec::new(),
+                nodes: vec![NodeIn {
+                    id: "n-lin".into(),
+                    name: Some("林阿姨".into()),
+                    kind: Some("person".into()),
+                    folded: serde_json::json!({"entries": [], "standing": {
+                        "pe69e97e998bfe5a7a8-0123456789": {
+                            "base": ["u-pe69e97e998bfe5a7a8-0123456789"],
+                            "value": {"text": "林阿姨在社区合唱团唱歌"}
+                        }
+                    }}),
+                }],
+                people,
+            })
+            .unwrap()
+        };
+        let group = Audience::group("qq:5", 7);
+        let got = read(people_for(&group, &heads));
+        assert!(got.rows.is_empty(), "{:?}", got.rows);
+        assert_eq!(got.left.len(), 1);
+        assert_eq!(got.left[0].item, item);
+        let private = Audience::private(7);
+        let got = read(people_for(&private, &heads));
+        assert!(got.left.is_empty(), "{:?}", got.left);
+        assert_eq!(got.rows[0].body["item"], serde_json::json!(item));
+        assert_eq!(got.rows[0].body["ended"], serde_json::json!(true));
     }
 }

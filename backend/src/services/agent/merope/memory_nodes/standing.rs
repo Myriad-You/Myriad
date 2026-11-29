@@ -660,7 +660,7 @@ async fn step_of(
         },
         known,
         nodes,
-        people: standing_batch::people_of(heads),
+        people: standing_batch::people_for(present, heads),
     })
 }
 
