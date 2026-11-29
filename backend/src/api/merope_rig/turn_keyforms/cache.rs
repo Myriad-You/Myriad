@@ -8,7 +8,20 @@ use super::turn_prompts;
 use crate::services::{image_generation, rig_jobs::Storage, see_through};
 
 /// Bump when what a cached picture or decomposition means changes.
-const CACHE_VERSION: &str = "turn-keyforms-cache-v1";
+pub(super) const CACHE_VERSION: &str = "turn-keyforms-cache-v1";
+
+/// The cache versions this build reads: a job started under another one
+/// cannot be taken up again by it (`launch::resume`).
+pub(super) const CACHE_VERSIONS_READ: &[&str] = &[CACHE_VERSION];
+
+/// The cache version a key is made under: in a run taken up again, the one
+/// its job started with (`live::pinned`); otherwise this build's.
+fn cache_version() -> String {
+    super::live::pinned().map_or_else(
+        || CACHE_VERSION.to_owned(),
+        |pinned| pinned.cache_version.clone(),
+    )
+}
 /// Masters whose pictures and decompositions are kept; older ones are removed.
 pub(super) const CACHE_KEEP: usize = 4;
 
@@ -38,9 +51,10 @@ impl TurnCache {
         space: &str,
         options: see_through::DecomposeOptions,
     ) -> Self {
+        let version = cache_version();
         let mut hasher = Sha256::new();
         for part in [
-            CACHE_VERSION,
+            version.as_str(),
             &generation.provider,
             &generation.model,
             space,
