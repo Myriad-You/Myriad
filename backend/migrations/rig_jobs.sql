@@ -57,6 +57,10 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
     -- The process whose run wrote the job's end (with `attempts`, that run);
     -- NULL for an end a sweep or a cancel of a job put back wrote.
     ended_by VARCHAR(64),
+    -- A job put back to be run again is not taken up before this (its back-off).
+    not_before TIMESTAMPTZ,
+    -- Times it was put back because its run's lease lapsed.
+    lapse_resumes INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     started_at TIMESTAMPTZ,
     ended_at TIMESTAMPTZ,
@@ -69,6 +73,8 @@ ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ;
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS run_spec JSONB;
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ;
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS ended_by VARCHAR(64);
+ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS not_before TIMESTAMPTZ;
+ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS lapse_resumes INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_rig_jobs_caller_created
     ON rig_jobs (caller, created_at);

@@ -1797,6 +1797,32 @@ async fn put_back(db: &DatabaseConnection, id: &str) {
     interrupt_lapsed(db).await.unwrap();
     let row = get(db, id).await.unwrap().unwrap();
     assert_eq!((row.state(), row.runner), (State::Queued, None), "put back");
+    backoff_waited(db, id).await;
+}
+
+/// Job `id`'s back-off before it is taken up again waited out.
+async fn backoff_waited(db: &DatabaseConnection, id: &str) {
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET not_before = NOW() - INTERVAL '1 second' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+}
+
+/// How long from now job `id` waits before it may be taken up again, in
+/// whole minutes.
+async fn waits_minutes(db: &DatabaseConnection, id: &str) -> i64 {
+    db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT ROUND(EXTRACT(EPOCH FROM (not_before - NOW())) / 60)::BIGINT AS m \
+         FROM rig_jobs WHERE id = $1",
+        [id.into()],
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "m")
+    .unwrap()
 }
 
 #[tokio::test]
@@ -2144,5 +2170,82 @@ async fn an_end_tried_again_after_its_commit_lost_its_answer_is_found_written_an
         finish(db, "a4", &run, failure(), &json!({})).await.unwrap(),
         Ended::Already
     );
+    schema.drop().await;
+}
+
+#[test]
+fn a_job_put_back_waits_one_four_then_sixteen_minutes() {
+    let minutes: Vec<_> = (1..=RESUMES + 1)
+        .map(|attempts| backoff(attempts).as_secs() / 60)
+        .collect();
+    assert_eq!(minutes, [1, 4, 16, 16]);
+}
+
+#[tokio::test]
+async fn a_job_put_back_waits_out_its_backoff_once_after_a_lapse_and_up_to_three_after_a_stop() {
+    let Some(schema) = schema("rig_jobs_backoff").await else {
+        return;
+    };
+    let db = &schema.db;
+    // Its lease lapsed: put back after a minute's wait, and only once.
+    claim(db, job("a", "m1", None), 4).await.unwrap();
+    db.execute_unprepared("UPDATE rig_jobs SET run_spec = '{}'::jsonb WHERE id = 'a'")
+        .await
+        .unwrap();
+    lapse(db, "a").await;
+    interrupt_lapsed(db).await.unwrap();
+    assert_eq!(get(db, "a").await.unwrap().unwrap().state(), State::Queued);
+    assert_eq!(waits_minutes(db, "a").await, 1);
+    assert!(pick_up(db, 4).await.unwrap().is_none(), "it waits");
+    backoff_waited(db, "a").await;
+    assert_eq!(pick_up(db, 4).await.unwrap().unwrap().attempts, 2);
+    lapse(db, "a").await;
+    interrupt_lapsed(db).await.unwrap();
+    assert!(
+        get(db, "a").await.unwrap().unwrap().interrupted(),
+        "a second lapse is not run again"
+    );
+    // Let go by a process stopping: put back after 1, 4 and 16 minutes,
+    // then, its runs used up, failed.
+    let mine = NewJob {
+        runner: this_process().to_owned(),
+        ..job("b", "m2", None)
+    };
+    claim(db, mine, 4).await.unwrap();
+    db.execute_unprepared("UPDATE rig_jobs SET run_spec = '{}'::jsonb WHERE id = 'b'")
+        .await
+        .unwrap();
+    for waits in [1, 4, 16] {
+        release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
+        assert_eq!(get(db, "b").await.unwrap().unwrap().state(), State::Queued);
+        assert_eq!(waits_minutes(db, "b").await, waits);
+        backoff_waited(db, "b").await;
+        assert!(pick_up(db, 4).await.unwrap().is_some());
+    }
+    release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
+    assert!(get(db, "b").await.unwrap().unwrap().interrupted());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn pick_up_tries_each_owners_longest_waiting_so_an_owner_without_room_holds_up_no_other() {
+    let Some(schema) = schema("rig_jobs_one_per_owner").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 1, 1).await;
+    // More of the site's waiting than were ever looked at, all older than
+    // the tenant's one.
+    for n in 0..25 {
+        let id = format!("s{n}");
+        claim(db, owned(&id, Owner::Site { user_id: 7 }), 30)
+            .await
+            .unwrap();
+        put_back(db, &id).await;
+    }
+    claim(db, owned("t1", tenant("ten_a")), 1).await.unwrap();
+    put_back(db, "t1").await;
+    // The site has no room for any of its own: the tenant's is taken.
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "t1");
     schema.drop().await;
 }
