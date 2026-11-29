@@ -159,9 +159,28 @@ pub fn mint_session_claims(
 /// an empty HMAC key would let anyone mint a valid session, so every signer
 /// and verifier reads the secret through here.
 pub fn session_secret() -> Option<String> {
+    #[cfg(test)]
+    if let Ok(secret) = TEST_SESSION_SECRET.try_with(Clone::clone) {
+        return Some(secret);
+    }
     env::var("JWT_SECRET")
         .ok()
         .filter(|secret| !secret.trim().is_empty())
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's own signing secret, in place of `JWT_SECRET` for what it runs
+    /// (`with_test_session_secret`).
+    static TEST_SESSION_SECRET: String;
+}
+
+/// `work` run with `secret` as the session signing secret, the process's
+/// environment untouched: a test that needs one never leaves `JWT_SECRET`
+/// changed for the tests after it (`AppConfig::from_env` refuses a weak one).
+#[cfg(test)]
+pub async fn with_test_session_secret<F: std::future::Future>(secret: &str, work: F) -> F::Output {
+    TEST_SESSION_SECRET.scope(secret.to_owned(), work).await
 }
 
 /// Encode claims with `JWT_SECRET`. Caller must set cookie / Authorization.
