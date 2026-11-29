@@ -352,4 +352,4 @@ pub(super) struct Providers {
 
 #[cfg(test)]
 #[path = "input_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -155,7 +155,12 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
     let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert_eq!(row.state(), rig_jobs::State::Succeeded);
     assert!(row.ended_at.is_some() && row.runner.is_none());
-    assert_eq!(row.result_ref, None, "a plain split is not kept");
+    // A plain split is not archived: its result is kept for serving apart.
+    assert_eq!(
+        row.result_ref,
+        Some(super::super::results::result_ref(&id)),
+        "a plain split is not archived"
+    );
     let steps = rig_jobs::steps(&db, &id).await.unwrap();
     let names: Vec<_> = steps.iter().map(|step| step.name.as_str()).collect();
     assert_eq!(names, ["whole", "head-drawings"]);

@@ -61,13 +61,18 @@ pub(super) fn site_media(url: &str) -> Option<image_generation::ImageReference> 
 /// A picture in the site's media, at a URL of its own, as a test has it:
 /// handed to `load_picture` directly, never written to the site's media or
 /// image cache.
-fn in_site_media(bytes: &[u8]) -> PictureRef {
+pub(in crate::api::merope_rig::turn_keyforms) fn in_site_media(bytes: &[u8]) -> PictureRef {
     let url = format!("/media/assets/{}/portrait.png", uuid::Uuid::new_v4());
     SITE_MEDIA
         .lock()
         .unwrap()
         .insert(url.clone(), bytes.to_vec());
     PictureRef::SiteMedia { url }
+}
+
+/// The picture a test handed in at `url` (`in_site_media`) let go.
+pub(in crate::api::merope_rig::turn_keyforms) fn out_of_site_media(url: &str) {
+    SITE_MEDIA.lock().unwrap().remove(url);
 }
 
 /// An owner of a test's own, with a root nobody else writes to.

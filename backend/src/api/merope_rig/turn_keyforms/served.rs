@@ -335,9 +335,14 @@ pub async fn load_turn_archive(
         kept.source_generation_fingerprint.as_deref(),
     )
     .await?;
-    let (baked, keyforms) = archive::read_result(&rig_jobs::Storage::site(), &kept)
-        .await
-        .map_err(internal_error)?;
+    // Its result is served from the archive: one missing a file is not loaded.
+    let (baked, keyforms) =
+        archive::result_paths(&rig_jobs::Storage::site(), &kept.id).ok_or_else(missing_archive)?;
+    for file in [baked, keyforms] {
+        if !tokio::fs::try_exists(file).await.unwrap_or(false) {
+            return Err(missing_archive());
+        }
+    }
     let (job_id, new) = claim(
         &db,
         &submission,
@@ -348,11 +353,10 @@ pub async fn load_turn_archive(
     )
     .await?;
     if new {
+        // Served from the archive its record names, as any kept job.
         update(&job_id, |job| {
             job.stage = Stage::Done;
             job.done = 1;
-            job.psd = Some(Arc::new(baked));
-            job.keyforms = Some(Arc::new(keyforms));
             job.archive_id = Some(kept.id.clone());
         });
         let result_ref = Some(archive::result_ref(&kept.id));
