@@ -28,6 +28,7 @@ use crate::services::agent::delegate::HandOff;
 use crate::services::agent::types::ChannelChat;
 use crate::services::agent::{AgentInteractionMode, AgentProgressEvent};
 
+use super::brought::Brought;
 use super::chat_images::with_model_images;
 use super::chat_waiting::{can_answer_later, forget_waiting, keep_waiting};
 use super::{ChannelSink, cache_inbound_images, load_session, put_session};
@@ -49,6 +50,8 @@ pub(super) struct Unseen {
     pub(super) images: Vec<ChannelImageRef>,
     /// The arriving records these came by (see `chat_waiting::ARRIVING`).
     pub(super) arrived: Vec<String>,
+    /// What they brought that is not their own words (see `brought`).
+    pub(super) brought: Brought,
 }
 
 pub(super) static UNSEEN: LazyLock<Mutex<HashMap<String, Unseen>>> =
@@ -94,6 +97,7 @@ pub(super) fn take_in(session_key: &str, input: &str, images: &[ChannelImageRef]
     let arrived = super::chat_waiting::ARRIVING
         .try_with(|record| record.clone())
         .ok();
+    let brought = super::brought::now();
     let Ok(mut unseen) = UNSEEN.lock() else {
         return false;
     };
@@ -101,6 +105,7 @@ pub(super) fn take_in(session_key: &str, input: &str, images: &[ChannelImageRef]
         waiting.texts.push(input.to_string());
         waiting.images.extend_from_slice(images);
         waiting.arrived.extend(arrived);
+        waiting.brought.extend(brought);
         return false;
     }
     if unseen.len() >= CHATS_KEPT {
@@ -112,6 +117,7 @@ pub(super) fn take_in(session_key: &str, input: &str, images: &[ChannelImageRef]
             texts: vec![input.to_string()],
             images: images.to_vec(),
             arrived: arrived.into_iter().collect(),
+            brought,
         },
     );
     true
@@ -187,6 +193,7 @@ pub(super) async fn start_chat_turn(
                 user_id,
                 &input,
                 &seen.images,
+                &seen.brought,
                 sink,
                 &session_key,
                 saw,
@@ -260,6 +267,7 @@ async fn answer(
     user_id: i32,
     input: &str,
     images: &[ChannelImageRef],
+    brought: &Brought,
     sink: ChannelSink,
     session_key: &str,
     saw: u64,
@@ -295,10 +303,14 @@ async fn answer(
         now,
     );
     let room = their_typing(&db, &chat_session_id).await;
-    let input_text = if input.trim().is_empty() && cached.is_some() {
+    // What they said is what is kept of their message; the text of their
+    // files she reads for this turn only, and what they forwarded is kept as
+    // passed on (`brought`). Work they hand off is given all of it.
+    let said = brought.said(input);
+    let input_text = if said.trim().is_empty() && cached.is_some() {
         "（发来了图片）".to_string()
     } else {
-        input.to_string()
+        said
     };
     let run = match crate::services::agent::run::start_for_user(
         db.clone(),
@@ -308,7 +320,7 @@ async fn answer(
             context: Some(ProcessContext {
                 mode: Some(AgentInteractionMode::Chat),
                 session_id: Some(chat_session_id),
-                custom_data: with_model_images(cached.as_ref()).await,
+                custom_data: brought.with_files(with_model_images(cached.as_ref()).await),
                 channel_chat: Some(ChannelChat {
                     works: pieces
                         .iter()
@@ -320,6 +332,7 @@ async fn answer(
                         .count(),
                     came_while_away: super::held::note_for(session_key),
                     platform: platform.slug().to_string(),
+                    passed: brought.passed.clone(),
                 }),
                 ..Default::default()
             }),
@@ -602,6 +615,30 @@ mod seeing_tests {
         let seen = UNSEEN.lock().unwrap().remove(key).unwrap();
         assert_eq!(seen.texts, ["？", "？", ""]);
         assert_eq!(seen.arrived, ["r1", "r2"]);
+    }
+
+    /// What a message brought that is not their own words (forwarded,
+    /// attached) is read with it, and with what came with it.
+    #[test]
+    fn what_messages_brought_is_read_with_them() {
+        use super::super::brought::{BROUGHT, Brought};
+        use crate::services::agent::sessions::PassedOn;
+        let key = "test:brought:1";
+        let forwarded = Brought {
+            passed: vec![PassedOn {
+                text: "下周三我去上海".into(),
+                from: "妈妈".into(),
+            }],
+            ..Brought::default()
+        };
+        BROUGHT.sync_scope(forwarded.clone(), || take_in(key, "下周三我去上海", &[]));
+        take_in(key, "我妈发的", &[]);
+        let seen = UNSEEN.lock().unwrap().remove(key).unwrap();
+        assert_eq!(seen.brought, forwarded);
+        // Brought nothing: nothing rides with it.
+        take_in(key, "在吗", &[]);
+        let seen = UNSEEN.lock().unwrap().remove(key).unwrap();
+        assert_eq!(seen.brought, Brought::default());
     }
 
     #[test]

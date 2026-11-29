@@ -14,6 +14,7 @@ fn line(id: i32, theirs: bool, minute: i64) -> Spoken {
         at: at(minute),
         gone: false,
         in_game: false,
+        passed: Vec::new(),
     }
 }
 
@@ -246,4 +247,100 @@ fn a_quote_runs_on_within_one_message_never_across_two_said_in_one_minute() {
     assert_eq!(kept_quoting(&two, "去医院复查膝盖", &[0, 1]), 0);
     // Each said in its own words is kept.
     assert_eq!(kept_quoting(&two, "我周六要去医院", &[0]), 1);
+}
+
+/// A message they forwarded, read with what they typed beside it, as one
+/// message (`sessions::PASSED`).
+fn forward(id: i32, typed: &str, forwarded: &str) -> Spoken {
+    let text = format!("{typed}\n{forwarded}");
+    Spoken {
+        passed: raw::passed_in(&text, &[forwarded]),
+        text,
+        ..line(id, true, i64::from(id))
+    }
+}
+
+/// What they forwarded is shown as passed on, their words beside it as
+/// theirs, both of the one message: nothing is kept from what they passed
+/// on, and what they said themselves is kept as ever.
+#[test]
+fn what_they_forward_is_shown_as_passed_on_beside_their_own_words() {
+    let lines = [
+        forward(1, "我妈刚发来的", "下周三我坐高铁去上海看你小姨"),
+        line(2, false, 2),
+    ];
+    let at: Vec<Option<String>> = lines.iter().map(|line| Some(said_at(line.at))).collect();
+    let ids = messages_of(&lines);
+    let (parts, of) = in_parts(&lines, &at, &ids);
+    let shown: Vec<(Who, &str)> = parts.iter().map(|part| (part.who, part.text)).collect();
+    assert_eq!(
+        shown,
+        [
+            (Who::Them, "我妈刚发来的\n"),
+            (Who::Passed, "下周三我坐高铁去上海看你小姨"),
+            (Who::You, "第2句，说了点什么"),
+        ]
+    );
+    assert_eq!(of, [0, 0, 1]);
+    assert_eq!(parts[0].message, parts[1].message);
+    assert_eq!(kept_quoting(&lines, "下周三我坐高铁去上海看你小姨", &[1]), 0);
+    assert_eq!(kept_quoting(&lines, "下周三我坐高铁去上海看你小姨", &[0]), 0);
+    assert_eq!(kept_quoting(&lines, "我妈刚发来的", &[0]), 1);
+    assert_eq!(lines[0].own_words(), "我妈刚发来的");
+    assert!(!lines[0].all_passed());
+    // A message with nothing passed on is shown as it always was.
+    let plain = [line(3, true, 3)];
+    let (at, ids) = ([None], messages_of(&plain));
+    let (parts, _) = in_parts(&plain, &at, &ids);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].who, Who::Them);
+    assert_eq!(parts[0].text, plain[0].text);
+}
+
+/// A message all of which they passed on is none of theirs to count in a
+/// pass, and is given nowhere as theirs to place; one with their words in
+/// it gives only those.
+#[test]
+fn a_message_all_passed_on_is_no_line_of_theirs() {
+    let all = {
+        let text = "下周三我坐高铁去上海看你小姨".to_string();
+        Spoken {
+            passed: raw::passed_in(&text, &[&text]),
+            text,
+            ..line(1, true, 1)
+        }
+    };
+    assert!(all.all_passed());
+    let at = vec![None; 1];
+    assert_eq!(shown(std::slice::from_ref(&all), &at)[0].who, Who::Passed);
+    let mixed = forward(2, "我妈刚发来的", "下周三我坐高铁去上海看你小姨");
+    let stretch = [all, mixed, line(3, false, 3)];
+    let given: Vec<(i32, String)> = messages(&stretch, &stretch, None)
+        .into_iter()
+        .map(|(line, text)| (line.id, text))
+        .collect();
+    assert_eq!(
+        given,
+        [(2, "我妈刚发来的".to_string()), (3, "第3句，说了点什么".to_string())]
+    );
+}
+
+/// A long message is gone over part by part, what they passed on in it
+/// still where it was in each part.
+#[test]
+fn what_they_passed_on_stays_where_it_was_in_each_part() {
+    let forwarded = "转".repeat(raw::PART_CHARS + 10);
+    let long = forward(1, "看看这个", &forwarded);
+    let parts = by_part(vec![long.clone()], None);
+    assert!(parts.len() > 1);
+    let passed: String = (parts.iter())
+        .flat_map(|part| raw::passed_parts(&part.text, &part.passed))
+        .filter(|(passed, _)| *passed)
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(passed, forwarded);
+    assert_eq!(
+        parts.iter().map(Spoken::own_words).collect::<Vec<_>>().concat(),
+        "看看这个"
+    );
 }

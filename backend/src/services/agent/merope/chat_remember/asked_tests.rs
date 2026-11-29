@@ -403,6 +403,7 @@ async fn a_private_talk_gone_over_gives_what_they_ask_in_it() {
         at: crate::clock::now().fixed_offset(),
         gone: false,
         in_game: false,
+        passed: Vec::new(),
     };
     let go_over = async |asking: &str| {
         let lines = [
@@ -523,6 +524,7 @@ async fn asked_for_again_in_private_it_is_held_to() {
         at: crate::clock::now().fixed_offset(),
         gone: false,
         in_game: false,
+        passed: Vec::new(),
     }];
     let again = |fact: &str, evidence: &str| serde_json::json!({ "fact": fact, "evidence": evidence, "said": 0, "replaces": [] });
     let answer = serde_json::json!({
@@ -656,6 +658,7 @@ fn raw_spoken(id: i32, offset_mins: i64, text: &str) -> settle_raw::Spoken {
         at: crate::clock::now().fixed_offset() + chrono::Duration::minutes(offset_mins),
         gone: false,
         in_game: false,
+        passed: Vec::new(),
     }
 }
 

@@ -398,6 +398,51 @@ async fn words_they_pass_on_and_talk_elsewhere_make_no_intent() {
     schema.drop().await;
 }
 
+/// What they forwarded from someone else (`sessions::PASSED`) is no
+/// instruction of theirs: a message all of it forwarded is not judged, and
+/// one with their words beside it is judged by their words alone.
+#[tokio::test]
+async fn what_they_forward_is_no_instruction_of_theirs() {
+    let Some(schema) = schema("memory_nodes_intents_passed").await else {
+        return;
+    };
+    let db = &schema.db;
+    pen::reset_for_test();
+    let forwarded = "remind me at nine to pay the rent";
+    let mark = |id: i32| {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE agent_messages SET metadata = $2::json WHERE id = $1",
+            [
+                id.into(),
+                json!({"passed": [{"text": forwarded, "from": "Mom"}]}).to_string().into(),
+            ],
+        ))
+    };
+    let ids = talked(db, None, &[("user", forwarded)]).await;
+    mark(ids[0]).await.unwrap();
+    world(&[], &[]);
+    let judged = intending::after_turn(db, OTHER, None, SESSION, forwarded, now())
+        .await
+        .unwrap();
+    assert_eq!(judged, intending::Judged::default());
+    assert!(of(&log(), "model", None).is_empty());
+    let said = format!("my mom sent this\n{forwarded}");
+    let ids = talked(db, None, &[("user", said.as_str())]).await;
+    mark(ids[0]).await.unwrap();
+    world(&[(intending::OPERATION, r#"{"take":[],"drop":[],"marks":[]}"#)], &[]);
+    let judged = intending::after_turn(db, OTHER, None, SESSION, &said, now())
+        .await
+        .unwrap();
+    assert_eq!(judged, intending::Judged::default());
+    let asked = of(&log(), "model", Some(intending::OPERATION));
+    assert_eq!(asked.len(), 1);
+    let input = asked[0]["input"].as_str().unwrap();
+    assert!(input.contains("my mom sent this"), "{input}");
+    assert!(!input.contains("pay the rent"), "{input}");
+    schema.drop().await;
+}
+
 #[tokio::test]
 async fn what_their_words_call_off_is_dropped() {
     let Some(schema) = schema("memory_nodes_intents_drop").await else {

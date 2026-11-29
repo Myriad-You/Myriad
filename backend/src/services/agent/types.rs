@@ -138,6 +138,9 @@ pub struct ChannelChat {
     /// The chat app it is in (`ChannelPlatform::slug`), where her log says
     /// the talk is.
     pub platform: String,
+    /// What of their message they passed on, not their own words (a message
+    /// forwarded from someone else), kept with it (`sessions::PASSED`).
+    pub passed: Vec<crate::services::agent::sessions::PassedOn>,
 }
 
 /// 对话消息

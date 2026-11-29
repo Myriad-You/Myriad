@@ -132,11 +132,13 @@ fn said_at(at: chrono::DateTime<chrono::FixedOffset>) -> String {
         .to_string()
 }
 
+/// `lines` a line each, for where a pass ends: one all of which they
+/// passed on is not theirs to count.
 fn shown<'a>(lines: &'a [Spoken], at: &'a [Option<String>]) -> Vec<raw::Line<'a>> {
     lines
         .iter()
         .zip(at)
-        .map(|(line, at)| as_shown(line, at.as_deref(), None, &line.text))
+        .map(|(line, at)| as_shown(line, at.as_deref(), None, &line.text, line.all_passed()))
         .collect()
 }
 
@@ -145,9 +147,14 @@ fn as_shown<'a>(
     at: Option<&'a str>,
     message: Option<&'a str>,
     text: &'a str,
+    passed: bool,
 ) -> raw::Line<'a> {
     raw::Line {
-        who: if line.theirs { Who::Them } else { Who::You },
+        who: match (line.theirs, passed) {
+            (false, _) => Who::You,
+            (true, false) => Who::Them,
+            (true, true) => Who::Passed,
+        },
         text,
         in_game: line.in_game,
         before: line.gone,
@@ -164,9 +171,10 @@ fn messages_of(lines: &[Spoken]) -> Vec<String> {
 }
 
 /// `lines` as a pass is shown them, a long one part by part
-/// ([`raw::line_parts`]): the parts, and of each its line's index. Each part
-/// is accounted for, and is of its line's message (`messages`,
-/// [`messages_of`]).
+/// ([`raw::line_parts`]), and what they passed on in one apart from their
+/// own words beside it ([`raw::passed_parts`], `Who::Passed`): the parts,
+/// and of each its line's index. Each part is accounted for, and is of its
+/// line's message (`messages`, [`messages_of`]).
 fn in_parts<'a>(
     lines: &'a [Spoken],
     at: &'a [Option<String>],
@@ -175,9 +183,14 @@ fn in_parts<'a>(
     let mut parts = Vec::new();
     let mut of = Vec::new();
     for (index, ((line, at), message)) in lines.iter().zip(at).zip(messages).enumerate() {
-        for part in raw::line_parts(&line.text) {
-            parts.push(as_shown(line, at.as_deref(), Some(message), part));
-            of.push(index);
+        for (passed, said) in raw::passed_parts(&line.text, &line.passed) {
+            if !line.passed.is_empty() && said.trim().is_empty() {
+                continue;
+            }
+            for part in raw::line_parts(said) {
+                parts.push(as_shown(line, at.as_deref(), Some(message), part, passed));
+                of.push(index);
+            }
         }
     }
     (parts, of)
@@ -194,9 +207,17 @@ pub(in crate::services::agent::merope) fn by_part(
     for line in lines {
         for (nth, text) in raw::line_parts(&line.text).into_iter().enumerate() {
             let gone = partway.is_some_and(|(id, done)| line.id == id && nth < done);
+            // Where it begins in the line, so what they passed on is where
+            // it was in it.
+            let from = text.as_ptr() as usize - line.text.as_ptr() as usize;
+            let passed = (line.passed.iter())
+                .filter(|range| range.start < from + text.len() && range.end > from)
+                .map(|range| range.start.max(from) - from..range.end.min(from + text.len()) - from)
+                .collect();
             parts.push(Spoken {
                 text: text.to_string(),
                 gone: line.gone || gone,
+                passed,
                 ..line.clone()
             });
         }
@@ -367,7 +388,8 @@ pub(in crate::services::agent::merope) async fn settle_raw(
 
 /// The messages this pass begins to go over, each with the whole of what it
 /// says in `stretch`: what is gone over now or was before in a pass that
-/// ended within it (`begun`) is not given again.
+/// ended within it (`begun`) is not given again. Of theirs, only their own
+/// words: one all of which they passed on is not given.
 fn messages<'a>(
     this: &'a [Spoken],
     stretch: &[Spoken],
@@ -378,11 +400,16 @@ fn messages<'a>(
         if Some(line.id) == begun || messages.iter().any(|(one, _)| one.id == line.id) {
             continue;
         }
-        let whole = stretch
-            .iter()
-            .filter(|part| part.id == line.id)
-            .map(|part| part.text.as_str())
-            .collect();
+        let of: Vec<&Spoken> = stretch.iter().filter(|part| part.id == line.id).collect();
+        let whole: String = if of.iter().all(|part| part.passed.is_empty()) {
+            of.iter().map(|part| part.text.as_str()).collect()
+        } else {
+            let own: Vec<String> = of.iter().map(|part| part.own_words()).collect();
+            own.into_iter().filter(|own| !own.is_empty()).collect::<Vec<_>>().join("\n")
+        };
+        if whole.is_empty() && of.iter().any(|part| !part.passed.is_empty()) {
+            continue;
+        }
         messages.push((line, whole));
     }
     messages
@@ -417,9 +444,10 @@ pub(in crate::services::agent::merope) async fn go_over(
     let at: Vec<Option<String>> = lines.iter().map(|line| Some(said_at(line.at))).collect();
     let ids = messages_of(lines);
     let (shown_lines, of) = in_parts(lines, &at, &ids);
+    // Their own words: what they passed on is no topic of theirs.
     let theirs = new()
         .filter(|line| line.theirs)
-        .map(|line| line.text.as_str())
+        .map(Spoken::own_words)
         .collect::<Vec<_>>()
         .join("\n");
     if theirs.trim().is_empty() {

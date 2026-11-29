@@ -24,6 +24,25 @@ pub(in crate::services::agent::merope) struct Spoken {
     pub gone: bool,
     /// A line of a game they were playing.
     pub in_game: bool,
+    /// Where in `text` the words they passed on are, not their own (a
+    /// message forwarded from someone else, `sessions::PASSED`): shown as
+    /// passed, context only.
+    pub passed: Vec<std::ops::Range<usize>>,
+}
+
+impl Spoken {
+    /// Whether all of it is words they passed on: none of it is theirs.
+    pub fn all_passed(&self) -> bool {
+        !self.passed.is_empty() && self.own_words().is_empty()
+    }
+
+    /// What of it is theirs, or hers: all of it, but for what they passed on.
+    pub fn own_words(&self) -> String {
+        if self.passed.is_empty() {
+            return self.text.clone();
+        }
+        raw::own_words(&self.text, &self.passed)
+    }
 }
 
 /// Their words as a stretch holds them: however long, when there is enough
@@ -183,6 +202,7 @@ pub(super) async fn lines(
             format!(
                 "SELECT m.id, m.role, m.content, m.created_at, \
                    COALESCE(m.metadata->>'inGame', '') = 'true' AS in_game, \
+                   (m.metadata->'passed')::jsonb AS passed, \
                    {ELSEWHERE} AS elsewhere \
                  FROM agent_messages m \
                  JOIN agent_sessions s ON s.id = m.session_id \
@@ -204,10 +224,18 @@ pub(super) async fn lines(
     let mut lines = Vec::new();
     for row in &rows {
         let read = || -> Result<Spoken, sea_orm::DbErr> {
+            let theirs = row.try_get::<String>("", "role")? == "user";
+            let text: String = row.try_get("", "content")?;
+            let passed = row.try_get::<Option<serde_json::Value>>("", "passed")?;
             Ok(Spoken {
                 id: row.try_get("", "id")?,
-                theirs: row.try_get::<String>("", "role")? == "user",
-                text: row.try_get("", "content")?,
+                theirs,
+                passed: if theirs {
+                    crate::services::agent::sessions::passed_in(&text, passed.as_ref())
+                } else {
+                    Vec::new()
+                },
+                text,
                 at: row.try_get("", "created_at")?,
                 gone: row.try_get("", "elsewhere")?,
                 in_game: row.try_get("", "in_game")?,

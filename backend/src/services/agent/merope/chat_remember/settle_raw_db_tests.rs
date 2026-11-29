@@ -592,6 +592,7 @@ async fn nothing_more_is_asked_without_the_time_for_it() {
         at: crate::clock::now().fixed_offset(),
         gone: false,
         in_game: false,
+        passed: Vec::new(),
     };
     let talk = [spoken(1, "我下周要搬家了"), spoken(2, "最近在学吉他")];
     let first = || answer(&[fact("下周要搬家", "下周要搬家", &[0])], &[], &[]);
@@ -679,6 +680,7 @@ async fn only_what_talks_here_kept_for_good_is_known_and_changed() {
         at: crate::clock::now().fixed_offset(),
         gone: false,
         in_game: false,
+        passed: Vec::new(),
     };
     let known = what_she_knows(db, OTHER, &alone, std::slice::from_ref(&spoken))
         .await
@@ -768,6 +770,7 @@ async fn the_first_ask_ends_within_the_time_there_is() {
         at: crate::clock::now().fixed_offset(),
         gone: false,
         in_game: false,
+        passed: Vec::new(),
     };
     let gone = go_over(
         &schema.db,
@@ -840,5 +843,112 @@ async fn what_is_heard_elsewhere_or_without_her_is_noted_as_that() {
     for (text, gone) in gone {
         assert_eq!(gone, text != "我下周要搬家了", "{text}");
     }
+    schema.drop().await;
+}
+
+/// A message they forwarded on Telegram, read with what they typed around
+/// it, is kept as one message with what they passed on noted
+/// (`sessions::PASSED`); words not in it as it was kept are not.
+#[tokio::test]
+async fn what_they_forward_is_kept_with_what_was_passed_on() {
+    use crate::services::agent::sessions::{PassedOn, persist_user_message_from};
+    let Some(schema) = schema("raw_passed_kept").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let passed = |text: &str| PassedOn {
+        text: text.into(),
+        from: "妈妈".into(),
+    };
+    g0::enter(g0::World::new(0.5));
+    let message = format!("我妈刚发来的\n{FORWARDED}");
+    persist_user_message_from(db, "mine", &message, "telegram", &[passed(FORWARDED)])
+        .await
+        .unwrap();
+    persist_user_message_from(db, "mine", "我下个月搬去杭州", "telegram", &[passed("不在里面")])
+        .await
+        .unwrap();
+    g0::leave();
+    let kept = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT metadata::jsonb AS metadata FROM agent_messages ORDER BY id",
+        ))
+        .await
+        .unwrap();
+    let metadata: Vec<Option<Value>> = (kept.iter())
+        .map(|row| row.try_get("", "metadata").unwrap())
+        .collect();
+    assert_eq!(
+        metadata,
+        [
+            Some(json!({"passed": [{"text": FORWARDED, "from": "妈妈"}]})),
+            None,
+        ]
+    );
+    let began = crate::clock::now().fixed_offset() - chrono::Duration::hours(1);
+    let spoken = lines(db, OTHER, &Audience::private(OTHER), began, Lines::From(10))
+        .await
+        .unwrap();
+    assert_eq!(spoken[0].own_words(), "我妈刚发来的");
+    assert_eq!(&spoken[0].text[spoken[0].passed[0].clone()], FORWARDED);
+    assert!(spoken[1].passed.is_empty());
+    schema.drop().await;
+}
+
+const FORWARDED: &str = "下周三我坐高铁去上海看你小姨，你爸膝盖又疼了";
+
+/// Going over a message with what they forwarded in it shows that part as
+/// passed on and keeps nothing of it as theirs, while their own words
+/// beside it and in the next message are kept as ever.
+#[tokio::test]
+async fn what_they_forward_is_kept_of_no_one_beside_their_own_words() {
+    let Some(schema) = schema("raw_passed_on").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let noted = json!({"passed": [{"text": FORWARDED, "from": "妈妈"}]}).to_string();
+    let message = format!("我妈刚发来的\n{FORWARDED}");
+    let first = line(db, "mine", "user", &message, 2, Some(&noted)).await;
+    let next = line(db, "mine", "user", "我下个月搬去杭州", 1, None).await;
+    let (first, last) = (said_at(db, first).await, said_at(db, next).await);
+    let going_over = json!({
+        "lasting": [
+            fact("下周三坐高铁去上海看小姨", "下周三我坐高铁去上海看你小姨", &[1]),
+            fact("爸爸膝盖又疼了", "你爸膝盖又疼了", &[0]),
+            fact("下个月搬去杭州", "我下个月搬去杭州", &[2]),
+        ],
+        "tookBack": [], "moment": [0], "known": [], "letGo": [],
+        "said": [], "own": [], "putOnto": [], "notToKeep": [],
+    })
+    .to_string();
+    answering(&[going_over]);
+    let effect = settle_raw(db, OTHER, &Audience::private(OTHER), first, last, None).await;
+    let log = g0::leave().unwrap().log;
+    let Ok(Effect::SettledFromLines { updates, .. }) = effect else {
+        panic!("gone over");
+    };
+    let facts: Vec<Option<&str>> = (updates.updates.iter())
+        .map(|update| update.fact.as_deref())
+        .collect();
+    assert_eq!(facts, [Some("下个月搬去杭州")]);
+    // She was shown it as passed on, beside their words.
+    let asked: Vec<&Value> = (log.iter())
+        .filter(|entry| entry["kind"] == "model" && entry["what"]["operation"] == "chat_settle")
+        .collect();
+    let input: Value = serde_json::from_str(asked[0]["what"]["input"].as_str().unwrap()).unwrap();
+    let who: Vec<(&str, &str)> = (input["conversation"].as_array().unwrap().iter())
+        .map(|line| (line["who"].as_str().unwrap(), line["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        who,
+        [
+            ("them", "我妈刚发来的\n"),
+            ("passed", FORWARDED),
+            ("them", "我下个月搬去杭州"),
+        ]
+    );
     schema.drop().await;
 }
