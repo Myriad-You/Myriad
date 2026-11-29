@@ -1601,10 +1601,13 @@ async fn a_drawing_whose_record_cannot_be_written_is_never_sent() {
         return;
     };
     let db = schema.db.clone();
-    // Its record refused: the table it is written to is not there.
-    db.execute_unprepared("DROP TABLE rig_job_calls")
-        .await
-        .unwrap();
+    // Its record refused: the table it is written to takes no new row (the
+    // sweep before a claim still reads it as usual).
+    db.execute_unprepared(
+        "ALTER TABLE rig_job_calls ADD CONSTRAINT rig_job_calls_refused CHECK (false) NOT VALID",
+    )
+    .await
+    .unwrap();
     let (provider, reached, _never) = held_provider().await;
     let (id, tenant_id, key, app) = bust_started(&db, &provider).await;
     let ended = until_ended(&app, &id, &key).await;
