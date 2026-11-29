@@ -19,8 +19,8 @@ pub(super) struct Holding {
     id: String,
     /// The run it holds the job for: what is written of it is fenced by it.
     run: rig_jobs::Run,
-    /// Told when the run was aborted as lost (`live::abort_lost_runs`).
-    lost: std::sync::Arc<super::live::Lost>,
+    /// Told when the run was aborted as lost (`lost::abort_lost_runs`).
+    lost: std::sync::Arc<super::lost::Lost>,
     ended: bool,
 }
 

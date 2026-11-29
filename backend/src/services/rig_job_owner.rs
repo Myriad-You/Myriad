@@ -245,6 +245,15 @@ impl Storage {
         self.tenant.as_ref()
     }
 
+    /// The scope of the owner whose storage it is, as its jobs' records keep
+    /// it (`Owner::scope`).
+    pub fn owner_scope(&self) -> String {
+        match &self.tenant {
+            Some(tenant_id) => format!("{TENANT}{tenant_id}"),
+            None => SITE.to_owned(),
+        }
+    }
+
     /// `parts` under this storage's root removed (a directory with all in
     /// it, or a file) through `remove_within`: from the tenants root for a
     /// tenant's (the tenant's own directory itself with no `parts`), from

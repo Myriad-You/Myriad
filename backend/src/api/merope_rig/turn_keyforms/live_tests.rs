@@ -2395,7 +2395,9 @@ async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_noth
         return;
     };
     let db = schema.db.clone();
-    let started = |submission: Submission| {
+    // A run started, its keeper held in its first write of a step when
+    // `hung` (as one whose database call never returns).
+    let started = |submission: Submission, hung: bool| {
         let db = db.clone();
         async move {
             let (id, _) = claim(
@@ -2408,12 +2410,22 @@ async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_noth
             )
             .await
             .unwrap();
+            if hung {
+                HELD_BETWEEN.lock().unwrap().insert(
+                    id.clone(),
+                    (Arc::new(Notify::new()), Arc::new(Notify::new())),
+                );
+            }
             let sent = Arc::new(AtomicBool::new(false));
             let work = {
-                let sent = sent.clone();
+                let (sent, id) = (sent.clone(), id.clone());
                 async move {
-                    // A run that never gets anywhere, as one whose database hangs.
-                    std::future::pending::<()>().await;
+                    // A run that never gets anywhere, at a step that never ends.
+                    let _ = timed(&id, "decomposition", async {
+                        std::future::pending::<()>().await;
+                        ApiResult::Ok(())
+                    })
+                    .await;
                     sent.store(true, Ordering::SeqCst);
                     ApiResult::<Made>::Ok(plain(b"psd".to_vec(), "image/png".into()))
                 }
@@ -2429,8 +2441,8 @@ async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_noth
         }
     };
     // A run still renewing a job that is its own is left be.
-    let (id, running, sent) = started(submission(None, true)).await;
-    assert_eq!(abort_lost_runs(&db).await, 0);
+    let (id, running, sent) = started(submission(None, true), false).await;
+    assert_eq!(super::super::lost::abort_lost_runs(&db).await, 0);
     assert!(rig_jobs::held_here(&id));
     // Another attempt runs the job now: the old run is aborted at once.
     db.execute_unprepared(&format!(
@@ -2439,7 +2451,7 @@ async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_noth
     .await
     .unwrap();
     let before = lease_and_progress(&db, &id).await;
-    assert_eq!(abort_lost_runs(&db).await, 1);
+    assert_eq!(super::super::lost::abort_lost_runs(&db).await, 1);
     tokio::time::timeout(Duration::from_secs(5), running)
         .await
         .expect("the run is aborted")
@@ -2459,15 +2471,43 @@ async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_noth
     ))
     .await
     .unwrap();
-    // Its own still, but its lease unrenewed far past a lease (its keeper
-    // hung): aborted too, and the job is left for the sweep, not failed.
-    let (id, running, _) = started(submission(Some("second"), true)).await;
-    db.execute_unprepared(&format!(
-        "UPDATE rig_jobs SET heartbeat_at = NOW() - INTERVAL '1 hour' WHERE id = '{id}'"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(abort_lost_runs(&db).await, 1);
+    // Its own still and its keeper coming back from its writes, but its lease
+    // unrenewed far past a lease (the database was out of reach, and its
+    // keeper has not reached it again yet): renewed here, not aborted.
+    let (id, running, _) = started(submission(Some("outage"), true), false).await;
+    let stale = |id: String| {
+        let db = db.clone();
+        async move {
+            db.execute_unprepared(&format!(
+                "UPDATE rig_jobs SET heartbeat_at = NOW() - INTERVAL '1 hour' WHERE id = '{id}'"
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    stale(id.clone()).await;
+    assert_eq!(super::super::lost::abort_lost_runs(&db).await, 0);
+    assert_eq!(
+        rig_jobs::run_lost(&db, &id, &rig_jobs::Run::here(1), Duration::from_secs(60))
+            .await
+            .unwrap(),
+        rig_jobs::RunLost::No,
+        "renewed"
+    );
+    tell_cancel(&id);
+    tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("it ends cancelled")
+        .unwrap();
+    // Its own still, its lease unrenewed far past a lease, and its keeper
+    // hung that long: aborted, and the job is left for the sweep, not failed.
+    let (id, running, _) = started(submission(Some("second"), true), true).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let this = super::super::lost::under_way(&id, 1).expect("under way");
+    this.lost.keeper_hung();
+    stale(id.clone()).await;
+    assert_eq!(super::super::lost::abort_lost_runs(&db).await, 1);
     tokio::time::timeout(Duration::from_secs(5), running)
         .await
         .expect("the run is aborted")
@@ -2488,5 +2528,108 @@ async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_noth
             .unwrap()
             .interrupted()
     );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_run_whose_task_is_dropped_is_under_way_no_more() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_under_way_dropped").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, true),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let running = tokio::spawn(run_job(
+        db.clone(),
+        id.clone(),
+        std::future::pending::<ApiResult<Made>>(),
+        meta(&db).await,
+    ));
+    let key = (id.clone(), 1);
+    for _ in 0..100 {
+        if super::super::lost::under_way(&key.0, key.1).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(super::super::lost::under_way(&key.0, key.1).is_some());
+    // Its task goes, as one that unwinds outside its work would.
+    running.abort();
+    let _ = running.await;
+    assert!(!super::super::lost::under_way(&key.0, key.1).is_some());
+    assert!(!rig_jobs::held_here(&id));
+    JOBS.lock().unwrap().remove(&id);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_paid_call_whose_run_is_dropped_as_it_is_recorded_is_sent_or_never_recorded() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_call_dropped").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, false),
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let sent: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    // Runs dropped at every point from before their call is recorded to
+    // after it is handed on.
+    for n in 0..8u64 {
+        let (db, id, sent) = (db.clone(), id.clone(), sent.clone());
+        let artefact = format!("turn-{n}");
+        let run = tokio::spawn(async move {
+            let call = {
+                let (sent, artefact) = (sent.clone(), artefact.clone());
+                async move {
+                    sent.lock().unwrap().push(artefact);
+                    Ok::<(), ()>(())
+                }
+            };
+            for_ledger(&db, &id, rig_jobs::Run::here(1), site_subject(7), async {
+                detached(
+                    drawing_attribution().unwrap(),
+                    &artefact,
+                    "openai/m",
+                    (1, 1),
+                    Result::is_ok,
+                    call,
+                )
+                .await
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(n * 3)).await;
+        run.abort();
+        let _ = run.await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Every call recorded was sent and answered; none waits as sent.
+    let sent = sent.lock().unwrap().clone();
+    for call in rig_jobs::calls(&db, &id).await.unwrap() {
+        assert!(
+            sent.contains(&call.artefact),
+            "{} recorded, never sent",
+            call.artefact
+        );
+        assert_eq!(call.state, "answered", "{}", call.artefact);
+    }
+    update(&id, |job| job.stage = Stage::Done);
     schema.drop().await;
 }

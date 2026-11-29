@@ -190,7 +190,9 @@ pub(super) async fn keep(
         tokio::select! {
             _ = done.changed() => return,
             _ = tick.tick() => {
-                if write(&db, &this, &mut written).await == Keep::Stop && !told {
+                let keep = write(&db, &this, &mut written).await;
+                this.lost.kept();
+                if keep == Keep::Stop && !told {
                     told = true;
                     cancel.notify_one();
                 }

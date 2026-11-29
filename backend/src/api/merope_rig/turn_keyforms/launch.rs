@@ -168,7 +168,7 @@ pub(crate) async fn resume(
 ) -> usize {
     // This process's runs that lost their jobs for good let them go first,
     // so that a run that never stops does not hold its job here forever.
-    live::abort_lost_runs(db).await;
+    lost::abort_lost_runs(db).await;
     if let Err(error) = rig_jobs::interrupt_lapsed(db).await {
         tracing::warn!(%error, "rig jobs whose process went away could not be swept");
     }

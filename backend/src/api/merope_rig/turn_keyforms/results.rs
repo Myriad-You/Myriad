@@ -75,9 +75,11 @@ pub(super) async fn save(
     let partial = root.join(&partial_name);
     let _ = storage.remove_within(&[DIR, &partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
+    let mut unfinished = super::archive::Unfinished(Some(partial.clone()));
     tokio::fs::write(partial.join(BAKED), baked).await?;
     tokio::fs::write(partial.join(KEYFORMS), keyforms).await?;
     tokio::fs::rename(&partial, root.join(name)).await?;
+    unfinished.0 = None;
     Ok(())
 }
 
