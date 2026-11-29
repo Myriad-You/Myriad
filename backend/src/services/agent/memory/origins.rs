@@ -14,9 +14,12 @@
 //!   with her answer to each, as do the same words in her chat diary and any
 //!   job still queued to go over them. The short notes a stretch was kept
 //!   from are earlier versions of what it kept, so they go too. What a line
-//!   of hers taken along taught her (what she said in her answer, kept as
-//!   `said`) is looked for before it goes ([`Gone::taught`]) and forgotten
-//!   after, as any memory is.
+//!   taken along taught her, theirs (what else she kept of what they said
+//!   in it) or hers (what she said in her answer, kept as `said`, and what
+//!   she said of herself, `self_said`), is looked for before it goes
+//!   ([`Gone::taught`]) and forgotten after, as any memory is: whichever way
+//!   a line goes, all that rests on it goes. So does the line of the day it
+//!   was said on, written again from what is left ([`traces`]).
 //! - a day with them (`day_with`): written from that whole day of private
 //!   talk, and written again for any day without one, so the day's lines and
 //!   chat diary go.
@@ -54,6 +57,7 @@ use super::unified::{ASKED_SOURCE, SHORT_NOTE_SOURCE};
 
 mod deleting;
 mod quoted;
+mod traces;
 pub(crate) use deleting::{ANSWER_DUE_KEPT, ANSWERED_WITHIN, delete_line, hold};
 use deleting::{delete_day, delete_diary, delete_lines};
 pub(crate) use quoted::{Quote, folded, quote, quotes};
@@ -73,8 +77,8 @@ pub struct Gone {
     pub role: String,
     /// The row of her log it is, when it is one (`agent_messages.log_row`).
     pub log_row: Option<String>,
-    /// A line of hers taken along (her answer to a line that went, a line a
-    /// memory of what she said came from, a day's): the memories known to
+    /// A line taken along, theirs or hers (one a memory forgotten came
+    /// from, her answer to a line that went, a day's): the memories known to
     /// come from it ([`quoting`], by the note on it), looked for before it
     /// went, for them to go in the same forgetting as any memory forgotten
     /// goes, with the lines they came from. One known to come from several
@@ -82,9 +86,13 @@ pub struct Gone {
     /// line still here does not.
     pub taught: Vec<String>,
     /// Those of its memories found by its words alone, nothing noted of the
-    /// line they came from: they go, but take no other line, which may have
-    /// answered something else.
+    /// line they came from, and the line of the day it was said on: they
+    /// go, but take no other line, which may have answered something else.
     pub alike: Vec<String>,
+    /// A line of hers: her log's records of what she said in it beside its
+    /// own row (`speech:<id>`, `state:proactive_line:<id>`), to forget there
+    /// too (`her_log::talk::forget_said_on`).
+    pub records: Vec<String>,
 }
 
 impl Gone {
@@ -96,6 +104,7 @@ impl Gone {
             log_row: line.log_row.clone(),
             taught: Vec::new(),
             alike: Vec::new(),
+            records: Vec::new(),
         }
     }
 
@@ -271,10 +280,12 @@ pub async fn forget_taken_in<C: ConnectionTrait>(
 
 /// The way back from one line: the person's (`user_id`'s) memories in
 /// `place` (`None` private, a group's id) that `line` taught, from what they
-/// said or what she told them (the sources [`forget`] follows to lines): the
-/// ones known to come from it ([`tell`]), and those not known to come from
-/// any line that quote it and were written within [`QUOTED_WITHIN`] after it
-/// (after the first line it quotes, for a talk gone over later than that).
+/// said or what she told them (the sources [`forget`] follows to lines), and
+/// of a line of hers what she said of herself in it (`self_said`: there, or
+/// hers to anyone, kept of a group): the ones known to come from it
+/// ([`tell`]), and those not known to come from any line that quote it and
+/// were written within [`QUOTED_WITHIN`] after it (after the first line it
+/// quotes, for a talk gone over later than that).
 /// For forgetting the line with what it taught her: each goes by
 /// [`super::manage::forget_any`].
 pub async fn quoting<C: ConnectionTrait>(
@@ -303,16 +314,19 @@ async fn quoting_how<C: ConnectionTrait>(
     let short = said.chars().count() < SHORTEST_QUOTE;
     let hers = line.role == "assistant";
     let sources = if hers {
-        vec![SAID_SOURCE.to_string()]
+        vec![SAID_SOURCE.to_string(), OWN_SAID.to_string()]
     } else {
         vec![SHORT_NOTE_SOURCE.to_string(), "chat".to_string()]
     };
     let venue = place.map_or_else(|| "private".to_string(), |group| format!("group:{group}"));
+    // What she said of herself in a group is hers, no one's (`own`).
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT id, evidence, created_at, valid_from FROM agent_memories \
-             WHERE user_id = $1 AND venue = $2 AND source = ANY($3) AND invalid_at IS NULL \
+            "SELECT id, source, evidence, created_at, valid_from FROM agent_memories \
+             WHERE ((user_id = $1 AND venue = $2) \
+                 OR ($7 AND user_id IS NULL AND venue = $8 AND source = $9)) \
+               AND source = ANY($3) AND invalid_at IS NULL \
                AND ((created_at >= $4 AND LEAST(valid_from, created_at) <= $5) \
                  OR id IN (SELECT jsonb_array_elements_text((m.metadata->'told')::jsonb) \
                            FROM agent_messages m WHERE m.id = $6)) \
@@ -324,6 +338,9 @@ async fn quoting_how<C: ConnectionTrait>(
                 line.at.into(),
                 (line.at + QUOTED_WITHIN).into(),
                 line.id.into(),
+                hers.into(),
+                super::unified::OWN_VENUE.into(),
+                OWN_SAID.into(),
             ],
         ))
         .await?;
@@ -336,8 +353,9 @@ async fn quoting_how<C: ConnectionTrait>(
         let mut taught = known;
         if !taught && !short && !told.known_before(written) {
             let evidence: Option<String> = row.try_get("", "evidence")?;
+            let source: String = row.try_get("", "source")?;
             let from = written.min(row.try_get("", "valid_from")?) - QUOTED_WITHIN;
-            for quote in quotes(evidence.as_deref()) {
+            for quote in quotes(said_in(&source, evidence.as_deref()).as_deref()) {
                 if !quote.is_in(&said) {
                     continue;
                 }
@@ -362,6 +380,19 @@ async fn quoting_how<C: ConnectionTrait>(
         }
     }
     Ok(out)
+}
+
+/// What she said of herself.
+const OWN_SAID: &str = myriad_merope::own_said::SOURCE;
+
+/// The words a memory from `source` quotes, of its `evidence`: what she said
+/// of herself keeps them as `{"said": "…"}`.
+fn said_in(source: &str, evidence: Option<&str>) -> Option<String> {
+    if source != OWN_SAID {
+        return evidence.map(str::to_string);
+    }
+    let value: serde_json::Value = serde_json::from_str(evidence?).ok()?;
+    value["said"].as_str().map(str::to_string)
 }
 
 /// One line of a talk, for what it taught ([`quoting`]).
@@ -554,6 +585,10 @@ async fn lines_holding<C: ConnectionTrait>(
 #[cfg(test)]
 #[path = "origins_db_tests.rs"]
 mod db_tests;
+
+#[cfg(test)]
+#[path = "origins_traces_tests.rs"]
+mod traces_tests;
 
 #[cfg(test)]
 mod tests {

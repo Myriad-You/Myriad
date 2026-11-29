@@ -268,10 +268,12 @@ async fn versions<C: ConnectionTrait>(
 /// Lets go of what `cascade` gathered, on `txn`: under the locks of where
 /// it, and `also` (memories gone another way in it), may be named; in her
 /// log (a forget, never a retire, so every end lets every version go; and
-/// every line), on her nodes (its entries, the spans of those lines, a topic
-/// left empty: `merope::memory_nodes::forget`), kept as forgotten so no copy
-/// elsewhere brings them back (under the person, or hers under the site
-/// owner), and its memories deleted.
+/// every line, with what else her log holds of what she said in it), on her
+/// nodes (its entries, the spans of those lines, a topic left empty:
+/// `merope::memory_nodes::forget`), kept as forgotten so no copy elsewhere
+/// brings them back (under the person, or hers under the site owner), and
+/// its memories deleted, as is how the talk just left her with each person
+/// whose they are (`merope::inner`).
 pub(crate) async fn finish(
     txn: &sea_orm::DatabaseTransaction,
     site_owner: Option<i32>,
@@ -298,11 +300,20 @@ pub(crate) async fn finish(
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
     }
+    let said: Vec<String> = (cascade.lines.iter())
+        .flat_map(|line| line.records.iter().cloned())
+        .collect();
+    crate::services::her_log::talk::forget_said_on(txn, site_owner, &said)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
     crate::services::her_log::talk::forget_lines_on(txn, site_owner, &cascade.lines).await;
     nodes::forget(txn, &named, &ids)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
     for row in &cascade.rows {
+        if let Some(user_id) = row.user_id.filter(|id| *id > 0) {
+            crate::services::agent::merope::inner::forget_of(user_id);
+        }
         if let Some(user_id) = row.user_id.filter(|id| *id > 0).or(site_owner) {
             super::forgotten::keep(txn, user_id, super::forgotten::MEMORY, &[row.id.clone()])
                 .await?;

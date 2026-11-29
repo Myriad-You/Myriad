@@ -67,6 +67,32 @@ pub(super) fn forget() {
 static AFTER: LazyLock<Mutex<HashMap<Key, (String, Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// When each person last had her forget something of theirs: a reflection
+/// begun before then keeps nothing. Locked after [`AFTER`], never before.
+static FORGOT: LazyLock<Mutex<HashMap<i32, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Something of `user_id`'s is forgotten (a line, a memory:
+/// `memory::origins`): how talk with them left her goes, wherever it was,
+/// for it may hold what went; and so does any reflection on it still being
+/// written.
+pub(crate) fn forget_of(user_id: i32) {
+    // In tests, only where a test asks for it: the state is one for every
+    // test at once, and their forgettings are many.
+    #[cfg(test)]
+    if !tests::FORGETTING.with(std::cell::Cell::get) {
+        return;
+    }
+    let Ok(mut after) = AFTER.lock() else {
+        return;
+    };
+    after.retain(|(whose, _), _| *whose != user_id);
+    if let Ok(mut forgot) = FORGOT.lock() {
+        forgot.retain(|_, at| at.elapsed() < MOMENT);
+        forgot.insert(user_id, Instant::now());
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inner {
@@ -182,6 +208,7 @@ async fn reflect(
     if !super::is_enabled().await {
         return;
     }
+    let began = Instant::now();
     let inner = match tokio::time::timeout(
         REFLECTION_TIMEOUT,
         compile(db, user_id, user_text, reply, history, present, turn, at),
@@ -194,10 +221,24 @@ async fn reflect(
             None
         }
     };
-    if let (Some(inner), Ok(mut after)) = (inner, AFTER.lock()) {
-        after.retain(|_, (_, at)| at.elapsed() < MOMENT);
-        after.insert(key(user_id, present), (inner, Instant::now()));
+    if let Some(inner) = inner {
+        keep(user_id, present, inner, began);
     }
+}
+
+/// Keeps `inner` as how the exchange with `user_id` in `present` that she
+/// began reflecting on at `began` left her: none of it when something of
+/// theirs was forgotten since ([`forget_of`]).
+fn keep(user_id: i32, present: &Audience, inner: String, began: Instant) {
+    let Ok(mut after) = AFTER.lock() else {
+        return;
+    };
+    let forgot = FORGOT.lock().ok().and_then(|forgot| forgot.get(&user_id).copied());
+    if forgot.is_some_and(|forgot| forgot >= began) {
+        return;
+    }
+    after.retain(|_, (_, at)| at.elapsed() < MOMENT);
+    after.insert(key(user_id, present), (inner, Instant::now()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,6 +527,13 @@ pub fn landed_since_reflection(user_id: i32, present: &Audience) -> bool {
 pub(super) mod tests {
     use super::*;
 
+    thread_local! {
+        /// Whether a forgetting on this thread lets go of how talk left her
+        /// ([`forget_of`]).
+        pub(super) static FORGETTING: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
     /// How she is with `user_id` in `present`, as a reflection just left
     /// her: for tests of what a turn then shows.
     pub(crate) fn hold(user_id: i32, present: &Audience, inner: &str) {
@@ -643,6 +691,54 @@ pub(super) mod tests {
         );
         let long = format!(r#"{{"inner":"{}"}}"#, "累".repeat(400));
         assert_eq!(parse(&long).unwrap().chars().count(), MAX_INNER_CHARS);
+    }
+
+    /// Something of theirs forgotten, how talk with them left her goes,
+    /// in private and in a group alike; someone else's stays.
+    #[tokio::test]
+    async fn how_talk_left_her_goes_with_a_line_of_theirs_forgotten() {
+        // The site owner's (1): no other test holds how talk with them left
+        // her.
+        use super::super::chat_lines::tests::{line, schema, session};
+        let Some(schema) = schema("inner_forgotten").await else {
+            return;
+        };
+        let db = &schema.db;
+        session(db, "mine", 1, Some(r#"{"mode":"chat"}"#), false).await;
+        let said = line(db, "mine", "user", "我上个月确诊了糖尿病", 2, None).await;
+        line(db, "mine", "assistant", "那要好好照顾自己", 1, None).await;
+        let private = Audience::private(1);
+        let group = Audience::group("telegram:-1", 1);
+        let someone = Audience::private(-95_003);
+        hold(1, &private, "听说他确诊了糖尿病，有点担心");
+        hold(1, &group, "他在群里提了糖尿病");
+        hold(-95_003, &someone, "今天聊得很开心");
+        FORGETTING.with(|on| on.set(true));
+        let gone = crate::services::agent::memory::manage::forget_line(db, 1, "mine", said).await;
+        FORGETTING.with(|on| on.set(false));
+        assert!(gone.unwrap().is_some());
+        assert!(current(1, &private).is_none());
+        assert!(current(1, &group).is_none());
+        assert_eq!(current(-95_003, &someone).as_deref(), Some("今天聊得很开心"));
+        let_go(-95_003, &someone);
+        schema.drop().await;
+    }
+
+    /// A reflection begun before something of theirs was forgotten keeps
+    /// nothing; one begun after keeps what it wrote.
+    #[test]
+    fn a_reflection_begun_before_a_forgetting_keeps_nothing() {
+        let user = -95_002;
+        let private = Audience::private(user);
+        let began = Instant::now();
+        FORGETTING.with(|on| on.set(true));
+        forget_of(user);
+        FORGETTING.with(|on| on.set(false));
+        keep(user, &private, "他说的那件事".into(), began);
+        assert!(current(user, &private).is_none());
+        keep(user, &private, "聊点别的".into(), Instant::now());
+        assert_eq!(current(user, &private).as_deref(), Some("聊点别的"));
+        let_go(user, &private);
     }
 
     #[test]

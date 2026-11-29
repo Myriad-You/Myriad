@@ -136,3 +136,85 @@ async fn a_later_memory_that_fails_to_go_keeps_nothing_an_earlier_one_took() {
     );
     schema.drop().await;
 }
+
+/// Two memories of one line of the owner's: forgetting one here, or taking
+/// in its forget from another end, takes the line and the other memory of
+/// it, and her log forgets that one too, so every end lets it go as the
+/// site does (and as a Mac does when it erases the line itself).
+#[tokio::test]
+async fn the_other_memory_of_its_line_goes_from_her_log_too() {
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    for by in ["here", "elsewhere"] {
+        let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_siblings").await;
+        let db = &schema.db;
+        db.execute_unprepared(&format!(
+            "INSERT INTO users (id, username, is_owner) VALUES ({OWNER}, 'owner', true);
+             INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+               created_at, last_active_at) \
+             VALUES ('ses_a', {OWNER}, 'a', '{{\"mode\":\"chat\"}}', 4, false, NOW(), NOW());
+             INSERT INTO agent_messages (id, session_id, role, content, metadata, created_at) \
+             VALUES
+               (901, 'ses_a', 'user', '我上个月确诊了糖尿病，医生让我每天吃二甲双胍', \
+                '{{\"told\":[\"diagnosis\",\"metformin\"]}}', NOW() - INTERVAL '60 minutes'),
+               (902, 'ses_a', 'assistant', '那要好好照顾自己', NULL, \
+                NOW() - INTERVAL '59 minutes'),
+               (903, 'ses_a', 'user', '今天天气不错', NULL, NOW() - INTERVAL '50 minutes');
+             INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
+               venue, audience, concepts, valid_from, created_at, updated_at) VALUES
+               ('diagnosis', {OWNER}, 'fact', '上个月确诊了糖尿病', '我上个月确诊了糖尿病', \
+                'user', 'chat', 'private', '[{OWNER}]', '[]', NOW() - INTERVAL '58 minutes', \
+                NOW() - INTERVAL '58 minutes', NOW()),
+               ('metformin', {OWNER}, 'fact', '每天吃二甲双胍', '医生让我每天吃二甲双胍', \
+                'user', 'chat', 'private', '[{OWNER}]', '[]', NOW() - INTERVAL '58 minutes', \
+                NOW() - INTERVAL '58 minutes', NOW()),
+               ('tea', {OWNER}, 'preference', '喜欢茶', '喜欢茶', 'user', 'chat', 'private', \
+                '[{OWNER}]', '[]', NOW(), NOW(), NOW());"
+        ))
+        .await
+        .unwrap();
+        store::start(db, OWNER).await.unwrap();
+        super::super::test_partner::give(db, OWNER, PARTNER).await;
+        let root = TestRoot([9; 32]);
+        let owner = super::super::owner(db, OWNER).await.unwrap();
+        state::sync(db, &root, OWNER).await.unwrap();
+        super::super::test_settings::set(super::super::Settings {
+            enabled: true,
+            ..super::super::Settings::default()
+        });
+        if by == "here" {
+            assert!(
+                crate::services::agent::memory::manage::forget_any(db, "diagnosis")
+                    .await
+                    .unwrap()
+            );
+        } else {
+            store::forget(db, &owner, &owner.personal(), "memory:diagnosis")
+                .await
+                .unwrap();
+            take_in(db, &root, &owner).await.unwrap();
+        }
+        assert_eq!(
+            texts(db, "SELECT id FROM agent_memories ORDER BY id").await,
+            ["tea"],
+            "{by}"
+        );
+        assert_eq!(
+            texts(db, "SELECT content FROM agent_messages ORDER BY created_at").await,
+            ["今天天气不错"],
+            "{by}"
+        );
+        let forgets = texts(
+            db,
+            &format!(
+                "SELECT DISTINCT object FROM agent_log_rows \
+                 WHERE user_id = {OWNER} AND kind = 'forget' AND object LIKE 'memory:%' \
+                 ORDER BY object"
+            ),
+        )
+        .await;
+        assert_eq!(forgets, ["memory:diagnosis", "memory:metformin"], "{by}");
+        schema.drop().await;
+    }
+}

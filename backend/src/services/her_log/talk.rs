@@ -429,6 +429,51 @@ pub async fn forget_lines_on(txn: &DatabaseTransaction, site_owner: Option<i32>,
     }
 }
 
+/// Her log's records of what she said in lines of the site owner's private
+/// talk forgotten here, beside each line's own row (`Gone::records`: a
+/// row of the ledger of what she said that is not the line's,
+/// `speech:<id>`; her transcript's copy of a line said unasked,
+/// `state:proactive_line:<id>`): each still held in that talk forgotten
+/// there too, an owner's `forget` of it, so every end lets its words go,
+/// and comparing no longer knows it. Only while her log is on and the site
+/// owner syncs it; in the forgetting's transaction, once the node locks are
+/// taken (`memory::manage::finish`): a node's lock goes before the log's.
+pub async fn forget_said_on<C: ConnectionTrait>(
+    txn: &C,
+    site_owner: Option<i32>,
+    records: &[String],
+) -> Result<(), Error> {
+    let Some(user) = site_owner.filter(|_| super::currently_enabled()) else {
+        return Ok(());
+    };
+    if records.is_empty()
+        || !store::account(txn, user)
+            .await?
+            .is_some_and(|account| account.on())
+    {
+        return Ok(());
+    }
+    let owner = super::owner(txn, user).await?;
+    let audience = owner.personal();
+    let held = txn
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT object FROM agent_log_rows \
+             WHERE user_id = $1 AND audience = $2 AND object = ANY($3) AND NOT forgotten \
+             ORDER BY object",
+            [user.into(), audience.clone().into(), records.to_vec().into()],
+        ))
+        .await?;
+    let mut objects = Vec::new();
+    for row in &held {
+        let object: String = row.try_get("", "object")?;
+        super::state::drop_known(txn, user, &object).await?;
+        objects.push(object);
+    }
+    store::forget_all_on(txn, &owner, &audience, &objects).await?;
+    Ok(())
+}
+
 /// [`forget_lines`] of one line, for the site owner `site_owner`: the
 /// forget written, or none when there is none to write.
 pub(crate) async fn forget_row_of(

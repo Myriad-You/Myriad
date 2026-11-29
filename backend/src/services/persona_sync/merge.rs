@@ -1096,7 +1096,22 @@ async fn land(
         ))
         .await?;
     }
+    // Her words in a line forgotten here stay forgotten: a device's copy of
+    // her transcript's line or of the ledger's row does not land again
+    // (`memory::forgotten::PROACTIVE`, `SPEECH`).
+    use crate::services::agent::memory::forgotten::{PROACTIVE, SPEECH, among};
+    let ids: Vec<String> = written(Kind::ProactiveLine)
+        .map(|write| write.id.clone())
+        .collect();
+    let forgotten_lines = among(txn, owner, PROACTIVE, &ids).await?;
+    let ids: Vec<String> = written(Kind::SpeechSaid)
+        .map(|write| write.id.strip_prefix("said_").unwrap_or(&write.id).to_string())
+        .collect();
+    let forgotten_said = among(txn, owner, SPEECH, &ids).await?;
     for write in written(Kind::ProactiveLine).filter(|write| !write.replaces) {
+        if forgotten_lines.contains(&write.id) {
+            continue;
+        }
         let line: ProactiveLineBody = entity_of(write)?.body_as().map_err(bad)?;
         let mut metadata = serde_json::Map::new();
         if let Some(cut) = &line.cut_off {
@@ -1124,6 +1139,9 @@ async fn land(
         .await?;
     }
     for write in written(Kind::SpeechSaid).filter(|write| !write.replaces) {
+        if forgotten_said.contains(write.id.strip_prefix("said_").unwrap_or(&write.id)) {
+            continue;
+        }
         let entity = entity_of(write)?;
         let said: SpeechSaidBody = entity.body_as().map_err(bad)?;
         insert_said(txn, owner, &entity.id, said).await?;
