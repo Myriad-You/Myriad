@@ -160,12 +160,13 @@ pub fn mint_session_claims(
 /// and verifier reads the secret through here.
 pub fn session_secret() -> Option<String> {
     #[cfg(test)]
-    if let Ok(secret) = TEST_SESSION_SECRET.try_with(Clone::clone) {
-        return Some(secret);
-    }
-    env::var("JWT_SECRET")
+    let secret = TEST_SESSION_SECRET
+        .try_with(Clone::clone)
         .ok()
-        .filter(|secret| !secret.trim().is_empty())
+        .or_else(|| env::var("JWT_SECRET").ok());
+    #[cfg(not(test))]
+    let secret = env::var("JWT_SECRET").ok();
+    secret.filter(|secret| !secret.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -1714,6 +1715,18 @@ mod tests {
             offenders.is_empty(),
             "decode session JWTs via middleware::auth: {offenders:?}"
         );
+    }
+
+    #[test]
+    fn a_blank_secret_is_none_and_signs_nothing() {
+        for blank in ["", "   ", "\t\n"] {
+            super::with_test_session_secret_blocking(blank, || {
+                assert_eq!(super::session_secret(), None, "{blank:?}");
+                let claims = mint_session_claims(1, "u", false, false, 0);
+                assert!(encode_session_token(&claims).is_err(), "{blank:?}");
+            });
+        }
+        assert!(signed(super::session_secret).is_some());
     }
 
     #[test]
