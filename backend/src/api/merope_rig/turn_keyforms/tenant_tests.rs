@@ -243,7 +243,7 @@ async fn counted(db: &DatabaseConnection) -> i64 {
 
 fn tenant_storage(id: &str) -> rig_jobs::Storage {
     Owner::Tenant {
-        tenant_id: id.to_owned(),
+        tenant_id: crate::services::rig_jobs::TenantId::parse(id).unwrap(),
     }
     .storage()
 }
@@ -760,7 +760,7 @@ async fn a_tenant_keeps_pictures_within_its_limits_and_old_unused_ones_go_withou
     super::super::supplied::prune_supplied(
         &db,
         &Owner::Tenant {
-            tenant_id: tenant_id.clone(),
+            tenant_id: crate::services::rig_jobs::TenantId::parse(&tenant_id).unwrap(),
         },
     )
     .await;
@@ -791,7 +791,7 @@ async fn a_prune_never_removes_a_picture_a_job_claimed_alongside_it_runs_from() 
     let app = app_with(&db, config.clone());
     let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
     let owner = Owner::Tenant {
-        tenant_id: tenant_id.clone(),
+        tenant_id: crate::services::rig_jobs::TenantId::parse(&tenant_id).unwrap(),
     };
     for round in 0..6 {
         let whole = portrait();
@@ -1320,7 +1320,7 @@ async fn what_a_tenant_gone_with_its_account_left_is_swept() {
         .unwrap();
     let owners = [&kept, &gone]
         .map(|id| Owner::Tenant {
-            tenant_id: id.clone(),
+            tenant_id: crate::services::rig_jobs::TenantId::parse(id).unwrap(),
         })
         .to_vec();
     super::super::tenant_gone::sweep_gone_among(&db, owners).await;

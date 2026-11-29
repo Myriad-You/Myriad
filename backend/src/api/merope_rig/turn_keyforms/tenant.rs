@@ -36,7 +36,9 @@ const LIST_DEFAULT: u32 = 20;
 
 pub(super) fn owner_of(caller: &ApiTenant) -> Owner {
     Owner::Tenant {
-        tenant_id: caller.tenant.id.clone(),
+        // A tenant row's id is made by `tenants::create` (`ten_` and hex).
+        tenant_id: crate::services::rig_jobs::TenantId::parse(&caller.tenant.id)
+            .expect("a tenant row's id is of a tenant id's shape"),
     }
 }
 

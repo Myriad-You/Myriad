@@ -160,8 +160,11 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Where an owner keeps the pictures supplied for its jobs.
 pub(super) fn supplied_root(storage: &Storage) -> std::path::PathBuf {
-    storage.root().join("rig-inputs")
+    storage.root().join(SUPPLIED_DIR)
 }
+
+/// The directory under an owner's root its supplied pictures are in.
+pub(super) const SUPPLIED_DIR: &str = "rig-inputs";
 
 /// The file a supplied picture is kept in; None for a name that is not a
 /// SHA-256 hex digest of a picture of a type taken.

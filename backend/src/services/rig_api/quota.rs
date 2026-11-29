@@ -68,10 +68,7 @@ impl Clock {
 /// The caller a tenant's jobs are recorded under in `rig_jobs`: its job
 /// owner's (`rig_jobs::Owner::Tenant`).
 pub fn tenant_caller(tenant_id: &str) -> String {
-    crate::services::rig_jobs::Owner::Tenant {
-        tenant_id: tenant_id.to_owned(),
-    }
-    .caller()
+    crate::services::rig_jobs::Owner::tenant_caller(tenant_id)
 }
 
 /// The limits a tenant is held to.

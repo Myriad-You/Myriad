@@ -30,6 +30,42 @@ fn valid_tenant_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+/// A tenant's id, of the shape `rig_api_tenants` gives them (ASCII letters,
+/// digits and `_`, at most 40): the only way to a tenant's owner and
+/// storage, so that no path is ever made of a string not checked so.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TenantId(String);
+
+impl TenantId {
+    /// `id`, when it is of a tenant id's shape.
+    pub fn parse(id: &str) -> Option<Self> {
+        valid_tenant_id(id).then(|| Self(id.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TenantId {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TenantId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<TenantId> for sea_orm::Value {
+    fn from(id: TenantId) -> Self {
+        id.0.into()
+    }
+}
+
 /// Whose a job is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -39,7 +75,7 @@ pub enum Owner {
     /// A tenant of the rig API (`rig_api_tenants.id`): its jobs are recorded
     /// under the caller its quotas count by, and keep what they make under a
     /// root of its own.
-    Tenant { tenant_id: String },
+    Tenant { tenant_id: TenantId },
     /// A scope of its own, for tests of what keeps one owner's jobs apart
     /// from another's: no site account, its own root.
     #[cfg(test)]
@@ -63,10 +99,16 @@ impl Owner {
     pub fn caller(&self) -> String {
         match self {
             Self::Site { user_id } => super::user_caller(*user_id),
-            Self::Tenant { tenant_id } => format!("{TENANT}{tenant_id}"),
+            Self::Tenant { tenant_id } => Self::tenant_caller(tenant_id),
             #[cfg(test)]
             Self::Isolated(name) => format!("test:{name}"),
         }
+    }
+
+    /// The caller a tenant's jobs are recorded under (`caller`), from its id
+    /// as a string: a name to look rows up by, never a path.
+    pub fn tenant_caller(tenant_id: &str) -> String {
+        format!("{TENANT}{tenant_id}")
     }
 
     /// The site account the job belongs to, when the owner is one (`owner_user_id`).
@@ -96,14 +138,14 @@ impl Owner {
                     .query_one_raw(sea_orm::Statement::from_sql_and_values(
                         sea_orm::DbBackend::Postgres,
                         "SELECT owner_user_id FROM rig_api_tenants WHERE id = $1",
-                        [tenant_id.clone().into()],
+                        [tenant_id.as_str().into()],
                     ))
                     .await?
                     .map(|row| row.try_get::<i32>("", "owner_user_id"))
                     .transpose()?;
                 Ok(keeper.map(|subject_id| LedgerSubject {
                     subject_id,
-                    tenant_id: Some(tenant_id.clone()),
+                    tenant_id: Some(tenant_id.to_string()),
                 }))
             }
             #[cfg(test)]
@@ -122,6 +164,7 @@ impl Owner {
             #[cfg(test)]
             Self::Isolated(name) => Storage {
                 root: std::env::temp_dir().join(format!("rig-owner-{name}")),
+                tenant: None,
             },
         }
     }
@@ -133,10 +176,8 @@ impl Owner {
             SITE => user_id.map(|user_id| Self::Site { user_id }),
             scope if scope.starts_with(TENANT) => scope
                 .strip_prefix(TENANT)
-                .filter(|id| valid_tenant_id(id))
-                .map(|id| Self::Tenant {
-                    tenant_id: id.to_owned(),
-                }),
+                .and_then(TenantId::parse)
+                .map(|tenant_id| Self::Tenant { tenant_id }),
             #[cfg(test)]
             scope => scope
                 .strip_prefix("test:")
@@ -152,6 +193,9 @@ impl Owner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Storage {
     root: PathBuf,
+    /// The tenant whose it is: its root is the one under `tenants_root` of
+    /// this name, and nothing in it is removed but through that directory.
+    tenant: Option<TenantId>,
 }
 
 impl Storage {
@@ -168,13 +212,10 @@ impl Storage {
 
     /// A tenant's: `rig-tenants/<id>/` under the data directory, apart from
     /// the site's and every other tenant's.
-    pub fn tenant(tenant_id: &str) -> Self {
-        #[cfg(not(test))]
-        let data = crate::services::data_paths::paths().root.clone();
-        #[cfg(test)]
-        let data = test_data_root();
+    pub fn tenant(tenant_id: &TenantId) -> Self {
         Self {
-            root: data.join("rig-tenants").join(tenant_id),
+            root: Self::tenants_root().join(tenant_id.as_str()),
+            tenant: Some(tenant_id.clone()),
         }
     }
 
@@ -191,12 +232,107 @@ impl Storage {
     pub fn site_under(data: &Path) -> Self {
         Self {
             root: data.join("merope"),
+            tenant: None,
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    /// The tenant whose storage it is; None for the site's.
+    pub fn tenant_id(&self) -> Option<&TenantId> {
+        self.tenant.as_ref()
+    }
+
+    /// `parts` under this storage's root removed (a directory with all in
+    /// it, or a file) through `remove_within`: from the tenants root for a
+    /// tenant's (the tenant's own directory itself with no `parts`), from
+    /// the root for another's. True when there was something to remove.
+    pub async fn remove_within(&self, parts: &[&str]) -> std::io::Result<bool> {
+        match &self.tenant {
+            Some(tenant_id) => {
+                let mut steps = vec![tenant_id.as_str()];
+                steps.extend_from_slice(parts);
+                remove_within(&Self::tenants_root(), &steps).await
+            }
+            None => remove_within(&self.root, parts).await,
+        }
+    }
+}
+
+/// One name a path is made of: no separator, not `.` or `..`, not empty.
+fn plain_step(step: &str) -> bool {
+    let mut components = Path::new(step).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == step
+    ) && !step.contains(['/', '\\', '\0'])
+}
+
+fn refused(why: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, why)
+}
+
+/// What `steps` name under `base` removed: a directory with all in it, or a
+/// file. Only when every step is one plain name and none is a symlink, so
+/// that the path, canonical, is `base` canonical with `steps` after it: its
+/// parent exactly the directory it is named in, its last component the last
+/// step. A symlink anywhere on the way (the target itself too) is refused,
+/// never followed. False when there is nothing there to remove.
+pub async fn remove_within(base: &Path, steps: &[&str]) -> std::io::Result<bool> {
+    let Some(last) = steps.last() else {
+        return Err(refused(format!(
+            "nothing under {} named to remove",
+            base.display()
+        )));
+    };
+    if let Some(step) = steps.iter().find(|step| !plain_step(step)) {
+        return Err(refused(format!("{step:?} is not one plain name")));
+    }
+    let base = match tokio::fs::canonicalize(base).await {
+        Ok(base) => base,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut at = base.clone();
+    let mut is_dir = false;
+    for step in steps {
+        at.push(step);
+        let meta = match tokio::fs::symlink_metadata(&at).await {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(refused(format!("{} is a symlink", at.display())));
+        }
+        is_dir = meta.is_dir();
+    }
+    let canonical = tokio::fs::canonicalize(&at).await?;
+    let parent = match at.parent() {
+        Some(parent) => tokio::fs::canonicalize(parent).await?,
+        None => return Err(refused(format!("{} has no parent", at.display()))),
+    };
+    let expected_parent = steps[..steps.len() - 1]
+        .iter()
+        .fold(base, |path, step| path.join(step));
+    if canonical != at
+        || canonical.parent() != Some(parent.as_path())
+        || parent != expected_parent
+        || canonical.file_name() != Some(std::ffi::OsStr::new(last))
+    {
+        return Err(refused(format!(
+            "{} is not where it is named",
+            at.display()
+        )));
+    }
+    if is_dir {
+        tokio::fs::remove_dir_all(&canonical).await?;
+    } else {
+        tokio::fs::remove_file(&canonical).await?;
+    }
+    Ok(true)
 }
 
 /// The data directory the site's storage is under in a test build: one per
@@ -230,7 +366,7 @@ mod tests {
         assert_eq!(Owner::of_record("elsewhere:1", Some(7)), None);
         // A tenant's jobs are recorded under the caller its quotas count by.
         let tenant = Owner::Tenant {
-            tenant_id: "ten_0123abcd".into(),
+            tenant_id: TenantId::parse("ten_0123abcd").unwrap(),
         };
         assert_eq!(
             tenant.caller(),
@@ -246,7 +382,7 @@ mod tests {
         assert_ne!(
             tenant.storage(),
             Owner::Tenant {
-                tenant_id: "ten_other".into()
+                tenant_id: TenantId::parse("ten_other").unwrap()
             }
             .storage()
         );
@@ -272,5 +408,71 @@ mod tests {
         let b = Owner::Isolated("b".into()).storage();
         assert_ne!(a, b);
         assert!(!a.root().starts_with(&root) && !b.root().starts_with(a.root()));
+    }
+
+    #[test]
+    fn a_tenant_id_is_only_of_its_shape() {
+        assert!(TenantId::parse("ten_0123abcd").is_some());
+        for id in [
+            "",
+            "..",
+            ".",
+            "a/b",
+            "/etc",
+            "ten_x/..",
+            "ten x",
+            "ten\0x",
+            "ten-x",
+            &"a".repeat(41),
+        ] {
+            assert!(TenantId::parse(id).is_none(), "{id:?}");
+            assert!(
+                Owner::of_record(&format!("tenant:{id}"), None).is_none(),
+                "{id:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_name_under_its_base_with_no_symlink_on_the_way_is_removed() {
+        let base = std::env::temp_dir().join(format!(
+            "rigshares-within-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let outside = base.join("outside");
+        let inside = base.join("root");
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::write(outside.join("dir").join("keep.txt"), b"keep").unwrap();
+        std::fs::create_dir_all(inside.join("own").join("deep")).unwrap();
+        std::fs::write(inside.join("own").join("deep").join("a.txt"), b"a").unwrap();
+        for steps in [
+            &[][..],
+            &[".."],
+            &["."],
+            &[""],
+            &["own/deep"],
+            &["..", "outside"],
+            &["/tmp"],
+        ] {
+            assert!(remove_within(&inside, steps).await.is_err(), "{steps:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+            assert!(remove_within(&inside, &["link"]).await.is_err());
+            assert!(remove_within(&inside, &["link", "dir"]).await.is_err());
+            assert!(inside.join("link").exists());
+        }
+        assert!(outside.join("dir").join("keep.txt").exists());
+        assert!(!remove_within(&inside, &["none"]).await.unwrap());
+        assert!(
+            remove_within(&inside, &["own", "deep", "a.txt"])
+                .await
+                .unwrap()
+        );
+        assert!(remove_within(&inside, &["own"]).await.unwrap());
+        assert!(!inside.join("own").exists());
+        assert!(outside.join("dir").join("keep.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

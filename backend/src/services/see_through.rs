@@ -220,6 +220,36 @@ impl SeeThroughError {
             _ => false,
         }
     }
+
+    /// Whether the Space, ending the job with an error, said it failed in
+    /// itself rather than over what it was handed: it ran out of memory (on
+    /// the GPU or off it), or could not load its model or write its files.
+    /// Told only by its message's words; a job ended with no message, or with
+    /// words not of these, cannot be told apart from a refusal of its input.
+    pub fn is_space_fault(&self) -> bool {
+        const SAID: &[&str] = &[
+            "out of memory",
+            "outofmemory",
+            "memoryerror",
+            "cuda error",
+            "cudnn",
+            "failed to load",
+            "could not load",
+            "unable to load",
+            "error loading",
+            "error while loading",
+            "checkpoint",
+            "safetensors",
+            "no space left on device",
+        ];
+        match self {
+            Self::Rejected(Some(message)) => {
+                let message = message.to_ascii_lowercase();
+                SAID.iter().any(|said| message.contains(said))
+            }
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for SeeThroughError {

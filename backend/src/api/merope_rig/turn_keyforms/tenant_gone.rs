@@ -1,40 +1,85 @@
-//! 形象 API 租户不在了之后它留下的东西：管理员删掉一个租户时（`remove_tenant`），在同一个事务里删它的
-//! 任务记录（步骤和幂等键跟着删）和租户行（密钥、计数跟着删），提交之后叫停这个进程里还在跑的它的任务，
-//! 再删它的存储 `rig-tenants/<id>/`（交来的图、缓存、存档）。租户随它的站点账号一起被删时没人调这个：
+//! 形象 API 租户不在了之后它留下的东西：管理员删掉一个租户时（`remove_tenant`），在同一个事务里先删它的
+//! 租户行（密钥、计数跟着删；行锁住，它的任务不再能进来或被领走），再删它的任务记录（步骤和幂等键跟着删），提交之后叫停这个进程里还在跑的它的任务，
+//! 真删了租户行才删它的存储 `rig-tenants/<id>/`（交来的图、缓存、存档；只经 `Storage::remove_within`）。租户随它的站点账号一起被删时没人调这个：
 //! 定期清理（`sweep_gone`）把已经没有租户行的任务记录和存储删掉。
+
+use std::path::Path;
 
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait};
 
 use super::*;
-use crate::services::rig_jobs::{Owner, Storage};
+use crate::services::rig_jobs::{Owner, Storage, TenantId};
 
-/// Tenant `id` removed with everything of its own: its job records and its
-/// row in one transaction, then its jobs running here told to stop, then its
-/// storage. False when there is no such tenant.
-pub(crate) async fn remove_tenant(db: &DatabaseConnection, id: &str) -> Result<bool, DbErr> {
+/// What removing a tenant removed: its job records, and the bytes its
+/// storage held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Removed {
+    pub jobs: usize,
+    pub bytes: u64,
+}
+
+/// Tenant `id` removed with everything of its own: its row first (so that
+/// no job of it is let in or claimed while its jobs go, the row locked by
+/// its deletion until the end), then its job records, in one transaction;
+/// then its jobs running here told to stop, then its storage. None, with
+/// nothing touched, when there is no such tenant.
+pub(crate) async fn remove_tenant(
+    db: &DatabaseConnection,
+    id: &TenantId,
+) -> Result<Option<Removed>, DbErr> {
     let owner = Owner::Tenant {
-        tenant_id: id.to_owned(),
+        tenant_id: id.clone(),
     };
     let txn = db.begin().await?;
-    let jobs = forget_jobs(&txn, &owner.scope()).await?;
-    let removed = txn
-        .execute_raw(Statement::from_sql_and_values(
+    let deleted = txn
+        .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "DELETE FROM rig_api_tenants WHERE id = $1",
-            [id.into()],
+            "DELETE FROM rig_api_tenants WHERE id = $1 RETURNING id",
+            [id.clone().into()],
         ))
         .await?
-        .rows_affected()
-        > 0;
+        .is_some();
+    if !deleted {
+        txn.rollback().await?;
+        return Ok(None);
+    }
+    let jobs = forget_jobs(&txn, &owner.scope()).await?;
     txn.commit().await?;
     for job in &jobs {
         live::tell_cancel(job);
     }
-    remove_storage(&owner.storage()).await;
-    if removed {
-        tracing::info!(tenant = %id, jobs = jobs.len(), "[rig-api] tenant removed with its jobs and storage");
+    let storage = owner.storage();
+    let bytes = bytes_under(storage.root()).await;
+    remove_storage(&storage).await;
+    Ok(Some(Removed {
+        jobs: jobs.len(),
+        bytes,
+    }))
+}
+
+/// What the files under `root` hold, symlinks counted as themselves and
+/// never followed.
+async fn bytes_under(root: &Path) -> u64 {
+    fn walk(path: &Path) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if !meta.is_dir() {
+            return meta.len();
+        }
+        std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| walk(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0)
     }
-    Ok(removed)
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || walk(&root))
+        .await
+        .unwrap_or(0)
 }
 
 /// The job records of `scope`, removed: their ids.
@@ -51,10 +96,15 @@ async fn forget_jobs(db: &impl ConnectionTrait, scope: &str) -> Result<Vec<Strin
         .collect()
 }
 
+/// A tenant's storage removed: its own directory right under the tenants
+/// root, through `Storage::remove_within` (never a symlink, never anywhere
+/// else).
 async fn remove_storage(storage: &Storage) {
-    match tokio::fs::remove_dir_all(storage.root()).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    if storage.tenant_id().is_none() {
+        return;
+    }
+    match storage.remove_within(&[]).await {
+        Ok(_) => {}
         Err(error) => {
             tracing::warn!(%error, root = %storage.root().display(), "a gone tenant's storage could not be removed")
         }
@@ -93,7 +143,7 @@ pub(super) async fn sweep_gone_among(db: &DatabaseConnection, owners: Vec<Owner>
                 .query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     "SELECT 1 AS there FROM rig_api_tenants WHERE id = $1",
-                    [tenant_id.clone().into()],
+                    [tenant_id.as_str().into()],
                 ))
                 .await?
                 .is_some();

@@ -738,7 +738,7 @@ fn owned(id: &str, owner: Owner) -> NewJob {
 
 fn tenant(id: &str) -> Owner {
     Owner::Tenant {
-        tenant_id: id.to_owned(),
+        tenant_id: crate::services::rig_jobs::TenantId::parse(id).unwrap(),
     }
 }
 
@@ -1220,13 +1220,13 @@ async fn a_job_given_back_as_interrupted_whose_process_ran_on_to_any_end_is_coun
 #[test]
 fn a_space_failure_is_the_platforms_only_when_it_is_not_about_what_it_was_handed() {
     let with = |cause: &str| json!({ "code": "see_through_upstream_failed", "cause": cause });
-    for cause in ["transport", "server", "output"] {
+    for cause in ["transport", "server", "endpoint", "output", "space"] {
         assert!(
             platform_failure(Some("see_through_upstream_failed"), Some(&with(cause))),
             "{cause}"
         );
     }
-    for cause in ["rejected", "client"] {
+    for cause in ["rejected", "client", "unknown"] {
         assert!(
             !platform_failure(Some("see_through_upstream_failed"), Some(&with(cause))),
             "{cause}"

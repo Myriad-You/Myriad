@@ -41,7 +41,9 @@ use serde_json::Value;
 
 #[path = "rig_job_owner.rs"]
 mod owner;
-pub use owner::{LedgerSubject, Owner, Storage};
+#[cfg(test)]
+pub use owner::test_data_root;
+pub use owner::{LedgerSubject, Owner, Storage, TenantId, remove_within};
 
 /// The calls a job made of its backends so far: the See-through Space, and
 /// the image provider. Counted where the calls are sent, for the job whose
@@ -1280,9 +1282,12 @@ const PLATFORM_FAILURES: &[&str] = &[
 /// Whether a failure is the platform's own (`PLATFORM_FAILURES`), its
 /// answer `detail` as the job's end recorded it. A Space failure is told
 /// apart by its `cause` (`decompose::see_through_error`): the Space refusing
-/// the job, or answering 4xx, is about what it was handed, and the caller's;
-/// a dropped connection, a 5xx or output it could not have made is the
-/// platform's. One with no cause (an older end) is taken as the caller's.
+/// the job (`rejected`), or answering 400 or 422 (`client`), is about what
+/// it was handed, and the caller's; a dropped connection, another 4xx (the
+/// site's calling of it: `endpoint`), a 5xx, output it could not have made,
+/// or the Space saying it failed in itself (out of memory, its model not
+/// loaded: `space`) is the platform's. One with no cause (an older end) is
+/// taken as the caller's.
 pub fn platform_failure(code: Option<&str>, detail: Option<&Value>) -> bool {
     let Some(code) = code else {
         return false;
@@ -1291,7 +1296,10 @@ pub fn platform_failure(code: Option<&str>, detail: Option<&Value>) -> bool {
         let cause = detail
             .and_then(|detail| detail.get("cause"))
             .and_then(Value::as_str);
-        return matches!(cause, Some("transport" | "server" | "output"));
+        return matches!(
+            cause,
+            Some("transport" | "server" | "endpoint" | "output" | "space")
+        );
     }
     PLATFORM_FAILURES.contains(&code)
 }
@@ -1325,14 +1333,7 @@ async fn give_back(
             DbBackend::Postgres,
             "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
              WHERE caller = $1 AND refunded_at IS NOT NULL AND refunded_at >= $2",
-            [
-                Owner::Tenant {
-                    tenant_id: tenant_id.to_owned(),
-                }
-                .caller()
-                .into(),
-                period.start.into(),
-            ],
+            [Owner::tenant_caller(tenant_id).into(), period.start.into()],
         ))
         .await?
         .map(|row| row.try_get::<i64>("", "n"))

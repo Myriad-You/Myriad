@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::services::rig_jobs::Storage;
+use crate::services::rig_jobs::{Storage, remove_within};
 
 /// Jobs kept for one master (one portrait in one slot); older ones are removed.
 pub(super) const KEEP_PER_MASTER: usize = 2;
@@ -95,8 +95,11 @@ pub(super) struct FigureFiles {
 
 /// Where an owner's kept jobs are.
 pub(super) fn archive_root(storage: &Storage) -> PathBuf {
-    storage.root().join("turn-archive")
+    storage.root().join(ARCHIVE_DIR)
 }
+
+/// The directory under an owner's root its kept jobs are in.
+const ARCHIVE_DIR: &str = "turn-archive";
 
 /// Where the site's kept jobs are: the ones its pages list, download,
 /// upload, delete and use again.
@@ -158,7 +161,7 @@ pub(super) const TENANT_ARCHIVES_KEPT: usize = 20;
 /// jobs' retention (`rig_jobs::RETENTION`); the site's are kept as they are.
 /// A result the tenant fetches after its archive went answers as gone.
 pub(super) async fn prune_tenant(storage: &Storage) {
-    if !storage.root().starts_with(Storage::tenants_root()) {
+    if storage.tenant_id().is_none() {
         return;
     }
     let root = archive_root(storage);
@@ -167,7 +170,7 @@ pub(super) async fn prune_tenant(storage: &Storage) {
     let oldest = crate::clock::now() - retained;
     for (index, meta) in list_in(&root).await.into_iter().enumerate() {
         if index >= TENANT_ARCHIVES_KEPT || meta.created_at < oldest {
-            if let Err(error) = tokio::fs::remove_dir_all(root.join(&meta.id)).await {
+            if let Err(error) = storage.remove_within(&[ARCHIVE_DIR, &meta.id]).await {
                 tracing::warn!(%error, archive = %meta.id, "a tenant's old turn keys archive could not be removed");
             }
         }
@@ -203,8 +206,9 @@ async fn save_in(
     meta.bytes = entries.iter().map(|(_, bytes)| bytes.len() as u64).sum();
 
     tokio::fs::create_dir_all(root).await?;
-    let partial = root.join(format!(".{}.partial", meta.id));
-    let _ = tokio::fs::remove_dir_all(&partial).await;
+    let partial_name = format!(".{}.partial", meta.id);
+    let partial = root.join(&partial_name);
+    let _ = remove_within(root, &[&partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
     for (name, bytes) in &entries {
         tokio::fs::write(partial.join(name), bytes).await?;
@@ -227,7 +231,7 @@ async fn prune_master(root: &Path, kept: &ArchiveMeta) {
         .collect();
     same.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     for old in same.into_iter().skip(KEEP_PER_MASTER) {
-        if let Err(error) = tokio::fs::remove_dir_all(root.join(&old.id)).await {
+        if let Err(error) = remove_within(root, &[&old.id]).await {
             tracing::warn!(%error, archive = %old.id, "old turn keys archive could not be removed");
         }
     }
@@ -356,11 +360,7 @@ pub(super) async fn delete(id: &str) -> std::io::Result<bool> {
     if !valid_id(id) {
         return Ok(false);
     }
-    match tokio::fs::remove_dir_all(site_root().join(id)).await {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
+    remove_within(&site_root(), &[id]).await
 }
 
 /// A kept job as one zip (stored: PNG and PSD do not compress further).
@@ -607,7 +607,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_tenant_keeps_its_newest_archives_only_and_none_past_retention() {
-        let tenant = Storage::tenant(&format!("ten_{}", uuid::Uuid::new_v4().simple()));
+        let tenant = Storage::tenant(
+            &crate::services::rig_jobs::TenantId::parse(&format!(
+                "ten_{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .unwrap(),
+        );
         let root = archive_root(&tenant);
         let now = crate::clock::now().timestamp();
         // Of distinct pictures each, so that keeping two per picture keeps them all.

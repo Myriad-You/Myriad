@@ -52,14 +52,20 @@ pub(super) fn see_through_error(error: see_through::SeeThroughError) -> ApiError
                 SeeThroughError::Rejected(message) => message.clone(),
                 _ => None,
             };
-            tracing::warn!(?message, "See-through rejected a job");
+            // The Space failing in itself (out of memory, its model not
+            // loaded), as far as its words tell; else it refused what it was handed.
+            let cause = if error.is_space_fault() {
+                "space"
+            } else {
+                "rejected"
+            };
+            tracing::warn!(?message, cause, "See-through rejected a job");
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "error": message.as_deref().unwrap_or("See-through rejected the job without a reason"),
                     "code": "see_through_upstream_failed",
-                    // The Space refused what it was handed.
-                    "cause": "rejected"
+                    "cause": cause
                 })),
             );
         }
@@ -81,12 +87,17 @@ pub(super) fn see_through_error(error: see_through::SeeThroughError) -> ApiError
         SeeThroughError::Transport(_)
         | SeeThroughError::Upstream { .. }
         | SeeThroughError::InvalidOutput(_) => {
-            // What failed: the connection, the Space answering 4xx (about what it
-            // was handed) or 5xx, or output it could not have made.
+            // What failed: the connection; the Space answering 400 or 422
+            // (about what it was handed), another 4xx (no such endpoint or
+            // Space, a method or size its API does not take: the site's
+            // calling of it) or 5xx; or output it could not have made.
             let cause = match &error {
                 SeeThroughError::Transport(_) => "transport",
                 SeeThroughError::Upstream { status, .. } if *status >= 500 => "server",
-                SeeThroughError::Upstream { .. } => "client",
+                SeeThroughError::Upstream {
+                    status: 400 | 422, ..
+                } => "client",
+                SeeThroughError::Upstream { .. } => "endpoint",
                 _ => "output",
             };
             tracing::warn!(%error, cause, "remote See-through request failed");
@@ -203,4 +214,55 @@ pub async fn update_see_through_space(
     let mut status = space_status(&space);
     status["tokenConfigured"] = json!(token_configured);
     Ok(Json(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use see_through::SeeThroughError;
+
+    fn cause(error: SeeThroughError) -> Value {
+        see_through_error(error).1.0["cause"].clone()
+    }
+
+    #[test]
+    fn a_space_failure_says_whose_it_is_as_far_as_it_can_be_told() {
+        for (status, said) in [
+            (400, "client"),
+            (422, "client"),
+            (404, "endpoint"),
+            (405, "endpoint"),
+            (410, "endpoint"),
+            (413, "endpoint"),
+            (500, "server"),
+            (503, "server"),
+        ] {
+            let error = SeeThroughError::Upstream {
+                stage: "decompose",
+                status,
+            };
+            assert_eq!(cause(error), said, "{status}");
+        }
+        let rejected =
+            |message: Option<&str>| SeeThroughError::Rejected(message.map(str::to_owned));
+        for message in [
+            "CUDA out of memory. Tried to allocate 2.00 GiB",
+            "torch.OutOfMemoryError: ...",
+            "Failed to load checkpoint layerdiff.safetensors",
+            "OSError: [Errno 28] No space left on device",
+        ] {
+            assert_eq!(cause(rejected(Some(message))), "space", "{message}");
+        }
+        for message in [
+            Some("No character found in the picture"),
+            Some("cannot identify image file"),
+            None,
+        ] {
+            assert_eq!(cause(rejected(message)), "rejected", "{message:?}");
+        }
+        assert_eq!(
+            cause(SeeThroughError::Transport("reset".into())),
+            "transport"
+        );
+    }
 }

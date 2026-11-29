@@ -968,7 +968,7 @@ async fn a_tenant_removed_by_the_admin_takes_its_jobs_and_storage_with_it() {
     .await
     .unwrap();
     let storage = crate::services::rig_jobs::Owner::Tenant {
-        tenant_id: tenant.clone(),
+        tenant_id: crate::services::rig_jobs::TenantId::parse(&tenant).unwrap(),
     }
     .storage();
     std::fs::create_dir_all(storage.root().join("rig-inputs")).unwrap();
@@ -1070,5 +1070,189 @@ async fn a_tenants_spend_outlives_the_account_that_kept_it() {
         row.try_get::<Option<String>>("", "tenant_id").unwrap(),
         Some(tenant)
     );
+    schema.drop().await;
+}
+
+/// A tenant's storage, as `Storage::tenant` has it.
+fn storage_of(tenant: &str) -> crate::services::rig_jobs::Storage {
+    crate::services::rig_jobs::Storage::tenant(
+        &crate::services::rig_jobs::TenantId::parse(tenant).unwrap(),
+    )
+}
+
+/// Files no tenant's removal may touch, planted: one in the data directory
+/// beside the tenants root, one in the site's storage, one in a tenant's
+/// own storage (of a tenant that stays). Each path, to check it is there.
+fn planted(other: &str) -> Vec<std::path::PathBuf> {
+    let data = crate::services::rig_jobs::test_data_root();
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let files = vec![
+        data.join(format!("rigshares-outside-{unique}"))
+            .join("keep.txt"),
+        crate::services::rig_jobs::Storage::site()
+            .root()
+            .join(format!("rigshares-site-{unique}.txt")),
+        storage_of(other).root().join("rig-inputs").join("a.png"),
+    ];
+    for file in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"keep").unwrap();
+    }
+    files
+}
+
+fn all_there(files: &[std::path::PathBuf], after: &str) {
+    for file in files {
+        assert!(file.exists(), "{} is gone after {after}", file.display());
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_id_that_walks_out_of_the_tenants_root_removes_nothing() {
+    let Some(schema) = schema("rig_api_remove_traversal").await else {
+        return;
+    };
+    let db = &schema.db;
+    let admin = admin_as(db, 1);
+    let (other, _, _) = tenant_with_key(&admin, json!({})).await;
+    let files = planted(&other);
+    let outside_dir = files[0].parent().unwrap().to_string_lossy().into_owned();
+    let absolute = format!(
+        "%2F{}",
+        outside_dir.trim_start_matches('/').replace('/', "%2F")
+    );
+    for id in [
+        "..",
+        "%2e%2e",
+        "%2E%2E",
+        "..%2Fmerope",
+        "..%2F..",
+        absolute.as_str(),
+        "ten_x%2F..%2F..",
+        "ten%00x",
+    ] {
+        let refused = call(
+            &admin,
+            Method::DELETE,
+            &format!("/api/admin/rig-api/tenants/{id}"),
+            None,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{id}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body["code"], "rig_api_tenant_id_invalid", "{id}");
+        all_there(&files, id);
+    }
+    // No id at all is no tenant's route.
+    let empty = call(
+        &admin,
+        Method::DELETE,
+        "/api/admin/rig-api/tenants/",
+        None,
+        Value::Null,
+    )
+    .await;
+    assert!(!empty.status.is_success(), "{}", empty.status);
+    all_there(&files, "an empty id");
+    // An id of a tenant id's shape with no row: nothing removed, its
+    // directory (were there one) kept.
+    let no_row = format!(
+        "ten_norow{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let stray = storage_of(&no_row).root().join("keep.txt");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"keep").unwrap();
+    let missing = call(
+        &admin,
+        Method::DELETE,
+        &format!("/api/admin/rig-api/tenants/{no_row}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    assert!(stray.exists(), "no row was removed, so no storage is");
+    all_there(&files, "an id with no row");
+    let tenants = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM rig_api_tenants",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tenants.try_get::<i64>("", "n").unwrap(), 1);
+    std::fs::remove_dir_all(storage_of(&no_row).root()).unwrap();
+    std::fs::remove_dir_all(files[0].parent().unwrap()).unwrap();
+    std::fs::remove_file(&files[1]).unwrap();
+    std::fs::remove_dir_all(storage_of(&other).root()).unwrap();
+    schema.drop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_in_the_tenants_root_is_never_followed_when_a_tenant_is_removed() {
+    let Some(schema) = schema("rig_api_remove_symlink").await else {
+        return;
+    };
+    let db = &schema.db;
+    let admin = admin_as(db, 1);
+    let (other, _, _) = tenant_with_key(&admin, json!({})).await;
+    let files = planted(&other);
+    let outside = files[0].parent().unwrap().to_path_buf();
+    // A tenant whose directory in the tenants root is a symlink to outside it.
+    let (linked, _, _) = tenant_with_key(&admin, json!({})).await;
+    let link = storage_of(&linked).root().to_path_buf();
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&link);
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let removed = call(
+        &admin,
+        Method::DELETE,
+        &format!("/api/admin/rig-api/tenants/{linked}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    all_there(&files, "a tenant whose directory is a symlink");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the symlink is refused, left as it is"
+    );
+    std::fs::remove_file(&link).unwrap();
+    // A tenant with a symlink inside its own directory: its directory goes,
+    // what the symlink points at stays.
+    let (inner, _, _) = tenant_with_key(&admin, json!({})).await;
+    let own = storage_of(&inner).root().to_path_buf();
+    std::fs::create_dir_all(own.join("rig-inputs")).unwrap();
+    std::os::unix::fs::symlink(&outside, own.join("rig-inputs").join("away")).unwrap();
+    std::os::unix::fs::symlink(&files[1], own.join("turn-archive")).unwrap();
+    let removed = call(
+        &admin,
+        Method::DELETE,
+        &format!("/api/admin/rig-api/tenants/{inner}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert!(
+        !own.exists() && std::fs::symlink_metadata(&own).is_err(),
+        "its own directory went"
+    );
+    all_there(&files, "a tenant with a symlink inside its directory");
+    std::fs::remove_dir_all(&outside).unwrap();
+    std::fs::remove_file(&files[1]).unwrap();
+    std::fs::remove_dir_all(storage_of(&other).root()).unwrap();
     schema.drop().await;
 }
