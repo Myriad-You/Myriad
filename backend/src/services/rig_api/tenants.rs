@@ -167,6 +167,18 @@ pub async fn create<C: ConnectionTrait>(
     Ok(Tenant::from_row(&row, "")?)
 }
 
+/// The tenant `id`, its row locked (`FOR NO KEY UPDATE`) until `db`'s
+/// transaction ends.
+pub async fn get_locked<C: ConnectionTrait>(db: &C, id: &str) -> Result<Option<Tenant>, DbErr> {
+    let row = db
+        .query_one_raw(statement(
+            &format!("SELECT {COLUMNS} FROM rig_api_tenants WHERE id = $1 FOR NO KEY UPDATE"),
+            vec![id.into()],
+        ))
+        .await?;
+    row.map(|row| Tenant::from_row(&row, "")).transpose()
+}
+
 pub async fn get<C: ConnectionTrait>(db: &C, id: &str) -> Result<Option<Tenant>, DbErr> {
     db.query_one_raw(statement(
         &format!("SELECT {COLUMNS} FROM rig_api_tenants WHERE id = $1"),

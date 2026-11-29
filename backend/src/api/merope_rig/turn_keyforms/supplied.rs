@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement};
 
 use super::input::{
-    PARTIAL, SuppliedPicture, store_supplied, supplied_path, supplied_picture, supplied_root,
+    PARTIAL, SUPPLIED_DIR, SuppliedPicture, store_supplied, supplied_path, supplied_picture,
+    supplied_root,
 };
 use super::*;
 use crate::services::rig_jobs::{Owner, Storage};
@@ -170,8 +171,21 @@ pub(super) async fn prune_in(
     let has = |names: &[String], sha256: &str| names.iter().any(|name| name == sha256);
     let mut kept = Kept::default();
     // Pictures only ended jobs name, that may go for room: when supplied, size, file.
-    let mut spare: Vec<(SystemTime, u64, std::path::PathBuf)> = Vec::new();
-    if let Ok(mut entries) = tokio::fs::read_dir(supplied_root(&owner.storage())).await {
+    let mut spare: Vec<(SystemTime, u64, String)> = Vec::new();
+    let storage = owner.storage();
+    // Each one removed only as a file named right in the owner's pictures
+    // directory (`Storage::remove_within`).
+    let remove = |name: &str| {
+        let name = name.to_owned();
+        let storage = &storage;
+        async move {
+            storage
+                .remove_within(&[SUPPLIED_DIR, &name])
+                .await
+                .is_ok_and(|removed| removed)
+        }
+    };
+    if let Ok(mut entries) = tokio::fs::read_dir(supplied_root(&storage)).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(meta) = entry.metadata().await else {
@@ -188,7 +202,7 @@ pub(super) async fn prune_in(
             };
             if name.ends_with(PARTIAL) {
                 if age > PARTIAL_KEPT {
-                    let _ = tokio::fs::remove_file(entry.path()).await;
+                    remove(&name).await;
                 }
                 continue;
             }
@@ -198,11 +212,11 @@ pub(super) async fn prune_in(
             let running = has(&named.running, sha256);
             let recent = has(&named.recent, sha256);
             if !running && !recent && age > UNNAMED_KEPT {
-                let _ = tokio::fs::remove_file(entry.path()).await;
+                remove(&name).await;
                 continue;
             }
             if recent || has(&named.done, sha256) {
-                spare.push((modified, meta.len(), entry.path()));
+                spare.push((modified, meta.len(), name.clone()));
             }
             kept.count += 1;
             kept.bytes += meta.len();
@@ -213,11 +227,11 @@ pub(super) async fn prune_in(
     };
     let fits = |kept: &Kept| kept.count < limits.count && kept.bytes + size <= limits.bytes;
     spare.sort_by_key(|(modified, ..)| *modified);
-    for (_, bytes, path) in spare {
+    for (_, bytes, name) in spare {
         if fits(&kept) {
             break;
         }
-        if tokio::fs::remove_file(&path).await.is_ok() {
+        if remove(&name).await {
             kept.count -= 1;
             kept.bytes -= bytes;
         }
@@ -254,11 +268,13 @@ pub(crate) async fn sweep(db: &DatabaseConnection) {
     }
     for owner in tenants_storing().await {
         prune_supplied(db, &owner).await;
+        super::archive::prune_tenant(&owner.storage()).await;
     }
+    super::tenant_gone::sweep_gone(db).await;
 }
 
 /// The tenants that have storage of their own.
-async fn tenants_storing() -> Vec<Owner> {
+pub(super) async fn tenants_storing() -> Vec<Owner> {
     let mut owners = Vec::new();
     let Ok(mut entries) = tokio::fs::read_dir(Storage::tenants_root()).await else {
         return owners;

@@ -46,7 +46,7 @@ Base URL:
 | 能力 | 路径 | 说明 |
 | --- | --- | --- |
 | 自己是谁、配额用了多少 | `GET /rig-api/v1/me` | 租户 id、生效的配额、当前用量（含这期退回的任务数 `jobsRefundedThisPeriod`；平台付给服务商多少不给租户看）；响应带 `X-RateLimit-*` |
-| 租户 | `GET`/`POST /api/admin/rig-api/tenants`，`GET`/`PATCH /api/admin/rig-api/tenants/{id}` | 站点管理员；详情里有密钥列表（只有前缀）和用量 |
+| 租户 | `GET`/`POST /api/admin/rig-api/tenants`，`GET`/`PATCH`/`DELETE /api/admin/rig-api/tenants/{id}` | 站点管理员；详情里有密钥列表（只有前缀）和用量。删除连同它的密钥、计数、任务记录（这个进程里还在跑的会停下）和它的存储（交来的图、缓存、存档）一起删；`{id}` 不是租户 id 的样子（字母、数字、`_`，最长 40）时答 400 `rig_api_tenant_id_invalid`，什么都不碰；没有这个租户答 404，也什么都不删；哪个管理员删了哪个租户、带走几个任务多少字节，记在服务端日志里；费用账本里它的行留着。租户随它的站点账号一起被删时，后台每十分钟把它留下的任务记录和存储清掉；账本里带租户 id 的行不删，改记在 0 名下、租户 id 不变 |
 | 密钥 | `POST /api/admin/rig-api/tenants/{id}/keys`，`DELETE …/keys/{key_id}` | 签发时响应里的 `secret` 只出现这一次（`Cache-Control: no-store`）；删除即吊销 |
 | 配额 | `PUT /api/admin/rig-api/tenants/{id}/limits`，`GET`/`PUT /api/admin/rig-api/defaults` | 租户自己的一项为 null 时用站点默认；`defaults` 还带 `tenantsJobsAtOnce`：所有租户的任务合起来同时最多几个（默认 0：站长设之前租户一个任务也不跑；站点自己的任务另算，不被租户占用） |
 
@@ -78,12 +78,12 @@ Base URL:
 - 图的请求体要在 60 秒内传完，中间停顿不超过 15 秒，否则答 408 `rig_api_picture_timed_out`，占的位子马上让出来。
 - 开任务时，配额（同时几个、每期几个）和租户合起来的位子（`tenantsJobsAtOnce`）在同一个数据库事务里查：先查键、并入和位子，最后才记数、插任务；任何一步被拒都不记数。`tenantsJobsAtOnce` 默认是 0，站长打开之前一个任务也开不了：答 503 `rig_api_jobs_not_offered`，不带 `Retry-After`（等也没用）。
 - `Idempotency-Key` 1–255 个字符，24 小时内有效。同一把键换了请求答 422。
-- 任务结束后保留 90 天，同一张图最多留最近 2 个结果。
+- 任务结束后保留 90 天，同一张图最多留最近 2 个结果；一个租户最多留最近 20 个结果、不超过 90 天，拆层和生图的缓存最多留最近 4 张图的。结果被清掉之后取结果答 `rig_api_result_missing`。
 - 开任务、取消的 JSON 请求体最多 4 KiB。
 
 生命周期：
 - 任务在 web 进程里跑。跑它的进程没了（重启、部署），任务就是 `failed`，`error.code` 为 `rig_api_job_interrupted`：**不会续跑**，要结果就再开一个（会重新记一次数）。
-- 退回计数只认明确是平台自己的失败：跑它的进程没了；生图服务商没额度、不认站点的密钥、没配好、限了站点的速、或者它那边出错；See-through Space 不在、在启动、没配额、不认站点的令牌、或者它那边出错；内部错误、结束写不进去。别的失败都算调用方自己的，计数不退：服务商拒了这张图（`image_provider_rejected`）、图拆不成或拟合不出来、超时（`turn_keyforms_timed_out`、`see_through_timeout`）、取消。每个租户每期最多退回 `refundsPerPeriod` 个（站点默认 5，和别的配额一样可以按租户设）。只退一次，任务上 `refunded` 为 true；被当作中断退回、其实它的进程还在跑完了（不管成败）的，会重新记上。已经发出去的服务商调用不管退不退都记在账上。
+- 退回计数只认明确是平台自己的失败：跑它的进程没了；生图服务商没额度、不认站点的密钥、没配好、限了站点的速、或者它那边出错；See-through Space 不在、在启动、没配额、不认站点的令牌、连不上、它那边 5xx、或者给的结果读不了；内部错误、结束写不进去。Space 答 400 或 422、或者拒了这个任务（说的是交给它的东西）算调用方的；Space 答别的 4xx（没有这个接口或 Space、方法或大小它不收：是站点调它的方式不对）算平台的；Space 拒任务时自己的话说明是它自己出了问题（显存或内存不够、模型或权重没加载上、磁盘满），也算平台的。Space 拒任务时没说原因、或者说的话分不出是哪种，算调用方的。别的失败都算调用方自己的，计数不退：服务商拒了这张图（`image_provider_rejected`）、图拆不成或拟合不出来、超时（`turn_keyforms_timed_out`、`see_through_timeout`）、取消。有几种失败调用方可能故意引出、却分不出是不是它引出的（服务商 200 却没给图、处理这张图时进程内部出错、服务商或 Space 忙/限速），仍算平台的，靠上限兜底：每个租户每期最多退回 `refundsPerPeriod` 个（站点默认 5，和别的配额一样可以按租户设；同时结束的几个任务也不会一起越过它）。只退一次，任务上 `refunded` 为 true；被当作中断退回、其实它的进程还在跑完了（不管成败）的，会重新记上。已经发出去的服务商调用不管退不退都记在账上。
 - 取消只是不再往下做；**已经调用过的生图 / 拆层不退**，算在这个任务里。
 - 同一张图同时只能有一个任务在跑。同样的请求会并到正在跑的那个（200，不记数）；换了 `make` 答 409 `rig_api_job_other_running`，`details.jobId` 是正在跑的那个；正在取消的那个不会被并上，也不当作在跑：答 409 `rig_api_job_cancelling`，等它停了再开。同一把 `Idempotency-Key` 重发拿回的是它自己的任务，不另记数。
 

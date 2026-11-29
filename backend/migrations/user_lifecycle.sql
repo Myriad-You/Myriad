@@ -86,6 +86,10 @@ BEGIN
     DELETE FROM tapp_widgets WHERE user_id = OLD.id;
     DELETE FROM tapps WHERE user_id = OLD.id;
     DELETE FROM runtime_registry WHERE subject_id = OLD.id OR owner_id = OLD.id;
+    -- A rig API tenant's spend outlives the account that kept the tenant: its
+    -- rows stay, under no account (0) and still under the tenant's id.
+    UPDATE ai_cost_ledger SET subject_id = 0, owner_id = 0
+    WHERE tenant_id IS NOT NULL AND (subject_id = OLD.id OR owner_id = OLD.id);
     DELETE FROM ai_cost_ledger WHERE subject_id = OLD.id OR owner_id = OLD.id;
     DELETE FROM phantasi_user_states WHERE user_id = OLD.id;
     -- Items (and their states/comments) cascade from their source.

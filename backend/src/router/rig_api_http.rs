@@ -53,6 +53,7 @@ pub(crate) fn build_rig_api_router(
             "/api/admin/rig-api/tenants/{id}",
             get(api::rig_api::admin::get_tenant)
                 .patch(api::rig_api::admin::update_tenant)
+                .delete(api::rig_api::admin::delete_tenant)
                 .route_layer(admin()),
         )
         .route(

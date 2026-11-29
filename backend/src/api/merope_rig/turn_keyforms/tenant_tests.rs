@@ -243,7 +243,7 @@ async fn counted(db: &DatabaseConnection) -> i64 {
 
 fn tenant_storage(id: &str) -> rig_jobs::Storage {
     Owner::Tenant {
-        tenant_id: id.to_owned(),
+        tenant_id: crate::services::rig_jobs::TenantId::parse(id).unwrap(),
     }
     .storage()
 }
@@ -378,6 +378,7 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     let listed = get(&app, "/rig-api/v1/jobs", &key).await;
     assert_eq!(listed.body["jobs"][0]["id"], json!(id));
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
     schema.drop().await;
 }
 
@@ -473,6 +474,7 @@ async fn no_route_reaches_another_tenants_or_the_sites_jobs_pictures_or_media() 
     for id in [&first, &second] {
         let _ = std::fs::remove_dir_all(tenant_storage(id).root());
     }
+    let_go_jobs();
     schema.drop().await;
 }
 
@@ -569,6 +571,7 @@ async fn a_job_its_tenants_quota_or_the_tenants_places_do_not_allow_is_refused_4
     for id in [&quota_tenant, &pool_tenant, &limited_tenant] {
         let _ = std::fs::remove_dir_all(tenant_storage(id).root());
     }
+    let_go_jobs();
     schema.drop().await;
 }
 
@@ -658,6 +661,7 @@ async fn a_tenants_running_job_is_cancelled_where_it_stands() {
     assert_eq!(result.body["code"], json!("rig_api_job_not_done"));
     held.abort();
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
     schema.drop().await;
 }
 
@@ -756,7 +760,7 @@ async fn a_tenant_keeps_pictures_within_its_limits_and_old_unused_ones_go_withou
     super::super::supplied::prune_supplied(
         &db,
         &Owner::Tenant {
-            tenant_id: tenant_id.clone(),
+            tenant_id: crate::services::rig_jobs::TenantId::parse(&tenant_id).unwrap(),
         },
     )
     .await;
@@ -787,7 +791,7 @@ async fn a_prune_never_removes_a_picture_a_job_claimed_alongside_it_runs_from() 
     let app = app_with(&db, config.clone());
     let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
     let owner = Owner::Tenant {
-        tenant_id: tenant_id.clone(),
+        tenant_id: crate::services::rig_jobs::TenantId::parse(&tenant_id).unwrap(),
     };
     for round in 0..6 {
         let whole = portrait();
@@ -830,6 +834,7 @@ async fn a_prune_never_removes_a_picture_a_job_claimed_alongside_it_runs_from() 
         );
     }
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
     schema.drop().await;
 }
 
@@ -1081,6 +1086,7 @@ async fn a_tenant_runs_more_jobs_on_distinct_pictures_than_it_may_keep_pictures(
     let kept = pictures_of(&tenant_id).len();
     assert!(kept <= 20, "{kept} pictures kept");
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
     schema.drop().await;
 }
 
@@ -1104,17 +1110,20 @@ async fn a_picture_that_comes_too_slowly_is_answered_408_and_gives_its_turn_back
     let db = schema.db.clone();
     let app = app(&db);
     let _turns = UPLOAD_TURNS.write().await;
-    *super::TEST_READ_DEADLINES.lock().unwrap() =
-        Some((Duration::from_millis(1500), Duration::from_millis(400)));
     let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    // Short deadlines, for these requests only.
+    let deadlines = (Duration::from_millis(1500), Duration::from_millis(400));
     let post = |body: Body| {
-        call(
-            &app,
-            Method::POST,
-            "/rig-api/v1/pictures",
-            &key,
-            &[("content-type", "image/png")],
-            body,
+        super::TEST_READ_DEADLINES.scope(
+            deadlines,
+            call(
+                &app,
+                Method::POST,
+                "/rig-api/v1/pictures",
+                &key,
+                &[("content-type", "image/png")],
+                body,
+            ),
         )
     };
     // A trickle that never ends: stopped at the read's whole deadline.
@@ -1122,7 +1131,6 @@ async fn a_picture_that_comes_too_slowly_is_answered_408_and_gives_its_turn_back
     // A body that goes quiet: stopped at the pause allowed.
     let (_sender, stalled) = slow_body();
     let quiet = post(stalled).await;
-    *super::TEST_READ_DEADLINES.lock().unwrap() = None;
     for answer in [&trickled, &quiet] {
         assert_eq!(
             (answer.status, answer.body["code"].clone()),
@@ -1224,7 +1232,7 @@ async fn a_tenants_paid_call_is_in_the_ledger_under_its_keeper_and_tenant_and_a_
     };
     let db = schema.db.clone();
     // The ledger writes through the process's database.
-    crate::services::process_db::set_process_database(db.clone());
+    let _pointed = crate::services::process_db::pointed_for_test(db.clone()).await;
     let provider = refusing_provider(400, "Your request was rejected by the safety system.").await;
     let (ended, id, tenant_id) = bust_drawn_by(&db, &provider).await;
     assert_eq!(ended["status"], json!("failed"), "{ended}");
@@ -1253,6 +1261,7 @@ async fn a_tenants_paid_call_is_in_the_ledger_under_its_keeper_and_tenant_and_a_
         );
     }
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
     schema.drop().await;
 }
 
@@ -1269,5 +1278,56 @@ async fn a_tenants_job_failed_by_the_platforms_provider_is_given_back() {
     assert_eq!(ended["refunded"], json!(true));
     assert_eq!(counted(&db).await, 0);
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// Every tenant job this process still runs told to stop, as a test ends:
+/// none runs on after it against a provider that never answers.
+fn let_go_jobs() {
+    let running: Vec<String> = live::JOBS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, job)| matches!(job.owner, Owner::Tenant { .. }))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in running {
+        live::tell_cancel(&id);
+    }
+}
+
+#[tokio::test]
+async fn what_a_tenant_gone_with_its_account_left_is_swept() {
+    let Some(schema) = schema("rig_api_jobs_gone_sweep").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (kept, _) = tenant(&db, tenants::Overrides::default()).await;
+    let (gone, _) = tenant(&db, tenants::Overrides::default()).await;
+    for (job, id) in [("job-kept", &kept), ("job-gone", &gone)] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id) \
+             VALUES ('{job}', 'plain', 'tenant:{id}', 'tenant:{id}', '{{}}', 'succeeded', 'rig-job:{job}')"
+        ))
+        .await
+        .unwrap();
+        std::fs::create_dir_all(tenant_storage(id).root().join("rig-inputs")).unwrap();
+    }
+    // Gone as its account's cascade takes it: nobody calls the removal.
+    db.execute_unprepared(&format!("DELETE FROM rig_api_tenants WHERE id = '{gone}'"))
+        .await
+        .unwrap();
+    let owners = [&kept, &gone]
+        .map(|id| Owner::Tenant {
+            tenant_id: crate::services::rig_jobs::TenantId::parse(id).unwrap(),
+        })
+        .to_vec();
+    super::super::tenant_gone::sweep_gone_among(&db, owners).await;
+    assert!(!tenant_storage(&gone).root().exists());
+    assert!(tenant_storage(&kept).root().exists());
+    assert!(rig_jobs::get(&db, "job-gone").await.unwrap().is_none());
+    assert!(rig_jobs::get(&db, "job-kept").await.unwrap().is_some());
+    let _ = std::fs::remove_dir_all(tenant_storage(&kept).root());
     schema.drop().await;
 }

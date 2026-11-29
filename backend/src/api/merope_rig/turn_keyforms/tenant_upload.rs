@@ -81,15 +81,15 @@ const READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 const READ_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(test)]
-pub(super) static TEST_READ_DEADLINES: Mutex<Option<(std::time::Duration, std::time::Duration)>> =
-    Mutex::new(None);
+tokio::task_local! {
+    /// The read's deadlines as the test whose request this is sets them, for
+    /// its request only (a router called in place runs in the test's task).
+    pub(super) static TEST_READ_DEADLINES: (std::time::Duration, std::time::Duration);
+}
 
 fn read_deadlines() -> (std::time::Duration, std::time::Duration) {
     #[cfg(test)]
-    if let Some(deadlines) = *TEST_READ_DEADLINES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-    {
+    if let Ok(deadlines) = TEST_READ_DEADLINES.try_with(|deadlines| *deadlines) {
         return deadlines;
     }
     (READ_WITHIN, READ_IDLE)

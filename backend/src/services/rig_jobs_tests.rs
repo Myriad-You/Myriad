@@ -738,7 +738,7 @@ fn owned(id: &str, owner: Owner) -> NewJob {
 
 fn tenant(id: &str) -> Owner {
     Owner::Tenant {
-        tenant_id: id.to_owned(),
+        tenant_id: crate::services::rig_jobs::TenantId::parse(id).unwrap(),
     }
 }
 
@@ -1214,5 +1214,101 @@ async fn a_job_given_back_as_interrupted_whose_process_ran_on_to_any_end_is_coun
         assert!(!count_of(db, "ten_a", id).await.1);
     }
     assert_eq!(count_of(db, "ten_a", "none").await.0, 4);
+    schema.drop().await;
+}
+
+#[test]
+fn a_space_failure_is_the_platforms_only_when_it_is_not_about_what_it_was_handed() {
+    let with = |cause: &str| json!({ "code": "see_through_upstream_failed", "cause": cause });
+    for cause in ["transport", "server", "endpoint", "output", "space"] {
+        assert!(
+            platform_failure(Some("see_through_upstream_failed"), Some(&with(cause))),
+            "{cause}"
+        );
+    }
+    for cause in ["rejected", "client", "unknown"] {
+        assert!(
+            !platform_failure(Some("see_through_upstream_failed"), Some(&with(cause))),
+            "{cause}"
+        );
+    }
+    assert!(
+        !platform_failure(Some("see_through_upstream_failed"), None),
+        "no cause told"
+    );
+    assert!(platform_failure(
+        Some("see_through_space_unavailable"),
+        None
+    ));
+}
+
+#[tokio::test]
+async fn ends_at_once_give_back_no_more_than_the_tenants_refunds() {
+    let Some(schema) = schema("rig_jobs_refund_race").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 10, 10).await;
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 1")
+        .await
+        .unwrap();
+    let ids: Vec<String> = (0..6).map(|n| format!("r{n}")).collect();
+    for id in &ids {
+        claim(db, owned(id, tenant("ten_a")), 1).await.unwrap();
+    }
+    let ends = ids.iter().map(|id| ended(db, id, outage()));
+    futures::future::join_all(ends).await;
+    let given = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs WHERE refunded_at IS NOT NULL",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap();
+    assert_eq!(
+        given, 1,
+        "one refund a period, however many ends come at once"
+    );
+    assert_eq!(count_of(db, "ten_a", "none").await.0, 5);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_claim_waiting_on_its_owners_pictures_holds_up_no_other_owners_claim() {
+    let Some(schema) = schema("rig_jobs_picture_lock_order").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 5).await;
+    let path =
+        std::env::temp_dir().join(format!("rig-lock-order-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, b"picture").unwrap();
+    // The tenant's pictures are being written: its claim waits for them.
+    let uploading = pictures_held(db, &tenant("ten_a")).await.unwrap();
+    let waiting = tokio::spawn({
+        let db = db.clone();
+        let job = NewJob {
+            requires: Some(path.clone()),
+            ..owned("a1", tenant("ten_a"))
+        };
+        async move { claim(&db, job, 2).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+    // Another owner's claim goes through meanwhile: the waiting one holds no claim lock.
+    let site = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        claim(db, owned("s1", Owner::Site { user_id: 7 }), 2),
+    )
+    .await
+    .expect("not held up")
+    .unwrap();
+    assert!(matches!(site, Claimed::New(_)));
+    drop(uploading);
+    assert!(matches!(waiting.await.unwrap().unwrap(), Claimed::New(_)));
+    let _ = std::fs::remove_file(path);
     schema.drop().await;
 }

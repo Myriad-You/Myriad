@@ -155,7 +155,10 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// （这笔调用是替哪个形象 API 租户做的；它的主体记成管这个租户的站点账号，不再是 0；带部分索引
 /// `idx_ai_cost_tenant_time`，不进 `get_expected_indexes`）（`rig_api.sql`，旧库走同一份文件里的
 /// ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动。
-pub const SCHEMA_VERSION: &str = "2026.11.29.2";
+/// 2026.11.29.3：删站点账号时，`ai_cost_ledger` 里带 `tenant_id` 的行不再跟着删，改记在 0 名下、租户 id 不变，
+/// 租户的花费在它的管理账号没了之后也查得到（`user_lifecycle.sql` 的 `delete_user_subject_rows`，每次启动
+/// 都会重写）。旧二进制不认识它也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.11.29.3";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);

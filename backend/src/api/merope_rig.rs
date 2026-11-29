@@ -44,6 +44,7 @@ mod turn_keyforms;
 /// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
 pub(crate) use turn_keyforms::tenant as rig_api_jobs;
 pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
+pub(crate) use turn_keyforms::tenant_gone::remove_tenant as remove_rig_api_tenant;
 mod turns;
 mod upright;
 

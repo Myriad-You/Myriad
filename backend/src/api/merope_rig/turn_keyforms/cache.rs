@@ -112,7 +112,7 @@ pub(super) fn cache_root(storage: &Storage) -> PathBuf {
 
 /// Keeps the masters touched last; a master in use is touched as it is read or written.
 pub(super) async fn prune_cache(root: PathBuf, keep: usize) {
-    let Ok(mut entries) = tokio::fs::read_dir(root).await else {
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
         return;
     };
     let mut dirs = Vec::new();
@@ -120,13 +120,14 @@ pub(super) async fn prune_cache(root: PathBuf, keep: usize) {
         if let Ok(meta) = entry.metadata().await
             && meta.is_dir()
         {
-            dirs.push((meta.modified().ok(), entry.path()));
+            dirs.push((meta.modified().ok(), entry.file_name()));
         }
     }
     dirs.sort_by(|a, b| b.0.cmp(&a.0));
     for (_, dir) in dirs.into_iter().skip(keep) {
-        if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
-            tracing::warn!(%error, dir = %dir.display(), "turn keyforms cache prune failed");
+        let dir = dir.to_string_lossy();
+        if let Err(error) = crate::services::rig_jobs::remove_within(&root, &[&dir]).await {
+            tracing::warn!(%error, dir = %dir, "turn keyforms cache prune failed");
         }
     }
 }

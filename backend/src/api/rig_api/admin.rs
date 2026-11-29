@@ -169,6 +169,38 @@ pub async fn update_tenant(
     Ok(Json(json!({ "tenant": tenant_json(&tenant, &limits) })))
 }
 
+/// `DELETE /api/admin/rig-api/tenants/{id}`: the tenant removed with its
+/// keys and quota counts, its jobs (those running here stop) and its
+/// storage: pictures, caches, kept results. Its spend stays in the cost
+/// ledger under its id. An id not of a tenant id's shape is refused before
+/// anything is looked at; which admin removed which tenant, and what went
+/// with it, is written to the log.
+pub async fn delete_tenant(
+    Db(db): Db,
+    Path(id): Path<String>,
+    AdminClaims(claims): AdminClaims,
+) -> ApiResult {
+    let Some(tenant_id) = crate::services::rig_jobs::TenantId::parse(&id) else {
+        return Err(HttpError(
+            AppError::bad_request("Invalid tenant id")
+                .with_message("A tenant id is letters, digits and `_`, at most 40."),
+        ));
+    };
+    let removed = crate::api::merope_rig::remove_rig_api_tenant(&db, &tenant_id)
+        .await
+        .map_err(database_error("could not remove a tenant"))?
+        .ok_or_else(tenant_not_found)?;
+    tracing::info!(
+        admin = ?claims.durable_user_id(),
+        admin_name = %claims.username,
+        tenant = %tenant_id,
+        jobs = removed.jobs,
+        bytes = removed.bytes,
+        "[rig-api] admin removed a tenant"
+    );
+    Ok(Json(json!({ "removed": tenant_id.as_str() })))
+}
+
 /// `PUT /api/admin/rig-api/tenants/{id}/limits`: the tenant's own limits,
 /// all of them; one left out or null is the site's default.
 pub async fn set_limits(
