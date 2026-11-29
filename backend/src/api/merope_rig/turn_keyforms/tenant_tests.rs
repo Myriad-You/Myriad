@@ -1670,15 +1670,25 @@ async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
             "{}::a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was",
             module_path!().split_once("::").unwrap().1
         );
-        let mut alone = std::process::Command::new(std::env::current_exe().unwrap())
+        let alone = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--test-threads=1"])
             .env(ALONE, "1")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let data = std::env::temp_dir().join(format!("myriad-test-data-{}", alone.id()));
-        let status = alone.wait().unwrap();
+        let data = std::env::temp_dir().join(format!(
+            "myriad-test-data-{}",
+            alone.id().expect("the child's id while it runs")
+        ));
+        let ran = tokio::time::timeout(Duration::from_secs(10 * 60), alone.wait_with_output()).await;
         let _ = std::fs::remove_dir_all(data);
-        assert!(status.success(), "run alone: {status}");
+        let output = ran.expect("the run alone ended within ten minutes").unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "run alone: {}\n{said}", output.status);
+        // It ran this test and only it: a name that no longer matches runs
+        // none, and passes.
+        assert!(said.contains("test result: ok. 1 passed"), "run alone: {said}");
         return;
     }
     let _slot = JOB_TESTS.lock().await;
