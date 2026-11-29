@@ -56,7 +56,9 @@ pub(in crate::api::merope_rig::turn_keyforms) fn caller() -> String {
 }
 
 /// The archive meta `start` makes for the bust's master as it stands.
-async fn meta(db: &DatabaseConnection) -> ArchiveMeta {
+pub(in crate::api::merope_rig::turn_keyforms) async fn meta(
+    db: &DatabaseConnection,
+) -> ArchiveMeta {
     let master = super::super::super::master::current_master(db, super::super::slot_of(None))
         .await
         .unwrap()
@@ -1800,6 +1802,8 @@ pub(in crate::api::merope_rig::turn_keyforms) fn this_run(id: &str) -> ThisRun {
         owner: rig_jobs::Owner::Site { user_id: 7 },
         holds: super::super::Holds::PersonaMaster,
         cancel: cancel_notifier(),
+        ending: Default::default(),
+        lost: Default::default(),
     })
 }
 
@@ -1808,7 +1812,7 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn as_run<T>(
     this: &ThisRun,
     work: impl Future<Output = T>,
 ) -> T {
-    RUN.scope(this.clone(), work).await
+    in_scope(this.clone(), work).await
 }
 
 /// Runs of a picture's job held as they start, by the picture's name: each
@@ -2297,5 +2301,176 @@ async fn a_run_taken_up_again_that_runs_out_of_time_fails_as_interrupted() {
     run_job_within(db.clone(), again, work, meta(&db).await, Duration::ZERO).await;
     interrupted(id.clone()).await;
     assert!(!started.load(Ordering::SeqCst));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_run_writing_its_end_keeps_its_lease_and_its_entry_whatever_is_claimed_here_since() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_ending_kept").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, true),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let this = this_run(&id);
+    // Its work is over (its entry ended) and its end is being written.
+    let holding = Holding::new(db.clone(), &this);
+    this.ending.store(true, Ordering::Release);
+    update(&id, |job| job.stage = Stage::Done);
+    // Another job claimed here meanwhile does not let its entry go.
+    track(super::super::Job::new(
+        "other-job".into(),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+        rig_jobs::Owner::Site { user_id: 7 },
+        super::super::Holds::AsMade,
+    ));
+    assert!(with_job(&id, |_| ()).is_some());
+    // Nor, with its entry gone all the same, does its keeper stop renewing.
+    JOBS.lock().unwrap().remove(&id);
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET heartbeat_at = NOW() - INTERVAL '1 hour' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    let (done, watching) = tokio::sync::watch::channel(false);
+    let keeper = tokio::spawn(super::super::keeper::keep(
+        db.clone(),
+        this.clone(),
+        watching,
+    ));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let renewed = lease_and_progress(&db, &id).await.0;
+    let stale = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!(
+                "SELECT heartbeat_at < NOW() - INTERVAL '1 minute' AS stale FROM rig_jobs WHERE id = '{id}'"
+            ),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<bool>("", "stale")
+        .unwrap();
+    assert!(!stale, "renewed: {renewed}");
+    let _ = done.send(true);
+    keeper.await.unwrap();
+    holding.end_reached();
+    JOBS.lock().unwrap().remove("other-job");
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_nothing() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_lost_for_good").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let started = |submission: Submission| {
+        let db = db.clone();
+        async move {
+            let (id, _) = claim(
+                &db,
+                &submission,
+                Phase::Plain,
+                Stage::Decomposing,
+                1,
+                targets(),
+            )
+            .await
+            .unwrap();
+            let sent = Arc::new(AtomicBool::new(false));
+            let work = {
+                let sent = sent.clone();
+                async move {
+                    // A run that never gets anywhere, as one whose database hangs.
+                    std::future::pending::<()>().await;
+                    sent.store(true, Ordering::SeqCst);
+                    ApiResult::<Made>::Ok(plain(b"psd".to_vec(), "image/png".into()))
+                }
+            };
+            let running = tokio::spawn(run_job(db.clone(), id.clone(), work, meta(&db).await));
+            for _ in 0..100 {
+                if rig_jobs::held_here(&id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            (id, running, sent)
+        }
+    };
+    // A run still renewing a job that is its own is left be.
+    let (id, running, sent) = started(submission(None, true)).await;
+    assert_eq!(abort_lost_runs(&db).await, 0);
+    assert!(rig_jobs::held_here(&id));
+    // Another attempt runs the job now: the old run is aborted at once.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET attempts = 2, runner = 'proc-b' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    let before = lease_and_progress(&db, &id).await;
+    assert_eq!(abort_lost_runs(&db).await, 1);
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the run is aborted")
+        .unwrap();
+    assert!(!rig_jobs::held_here(&id), "its hold is let go");
+    assert!(!sent.load(Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(
+        (row.state(), row.attempts, row.runner.as_deref()),
+        (rig_jobs::State::Running, 2, Some("proc-b")),
+        "it wrote nothing"
+    );
+    assert_eq!(lease_and_progress(&db, &id).await, before);
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET state = 'cancelled', ended_at = NOW() WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    // Its own still, but its lease unrenewed far past a lease (its keeper
+    // hung): aborted too, and the job is left for the sweep, not failed.
+    let (id, running, _) = started(submission(Some("second"), true)).await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET heartbeat_at = NOW() - INTERVAL '1 hour' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(abort_lost_runs(&db).await, 1);
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the run is aborted")
+        .unwrap();
+    assert!(!rig_jobs::held_here(&id));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        rig_jobs::get(&db, &id).await.unwrap().unwrap().state(),
+        rig_jobs::State::Running,
+        "not failed by its holding"
+    );
+    // Let go, this process's own sweep takes it as interrupted.
+    rig_jobs::interrupt_lapsed(&db).await.unwrap();
+    assert!(
+        rig_jobs::get(&db, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .interrupted()
+    );
     schema.drop().await;
 }

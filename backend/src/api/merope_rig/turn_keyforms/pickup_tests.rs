@@ -708,3 +708,68 @@ async fn a_sites_job_whose_process_went_away_mid_step_is_run_again_and_finishes(
     settings.put_back().await;
     schema.drop().await;
 }
+
+#[tokio::test]
+async fn a_result_whose_end_was_committed_but_its_answer_lost_stays_and_is_served() {
+    use axum::{
+        Extension,
+        extract::{Path, State},
+        http::StatusCode,
+    };
+    let _slot = JOB_TESTS.lock().await;
+    let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+    let Some(schema) = schema("rig_pickup_answer_lost").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let settings = SiteSettings::set(site_config()).await;
+    let id = claimed(&db, None, Asked::default()).await;
+    let name = super::super::results::name_of(&id, 1);
+    let (baked, _) =
+        super::super::results::paths(&crate::services::rig_jobs::Storage::site(), &name).unwrap();
+    let _gone = ResultDirGone(baked.parent().unwrap().to_owned());
+    // Its end is committed and the answer to it lost: the end is tried again.
+    crate::services::rig_jobs::lose_next_answer(&id);
+    let work = async {
+        super::super::ApiResult::Ok(super::super::figure::plain(
+            b"8BPS answered".to_vec(),
+            "image/png".into(),
+        ))
+    };
+    live::run_job(db.clone(), id.clone(), work, live::tests::meta(&db).await).await;
+    let row = crate::services::rig_jobs::get(&db, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state(), crate::services::rig_jobs::State::Succeeded);
+    assert_eq!(
+        row.result_ref,
+        Some(super::super::results::result_ref(&name))
+    );
+    assert_eq!(std::fs::read(&baked).unwrap(), b"8BPS answered");
+    // Served from what its record names, this process holding nothing of it.
+    live::JOBS.lock().unwrap().clear();
+    let psd = super::super::get_turn_keyforms_psd(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Path(id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(psd.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(psd.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), b"8BPS answered");
+    settings.put_back().await;
+    schema.drop().await;
+}
+
+/// A job's result directory, removed when the test ends, however it ends.
+struct ResultDirGone(std::path::PathBuf);
+
+impl Drop for ResultDirGone {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

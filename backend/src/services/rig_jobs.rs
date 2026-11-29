@@ -167,6 +167,45 @@ pub fn let_go(id: &str, run: &Run) {
         .remove(&(id.to_owned(), run.epoch));
 }
 
+/// Whether `run` has lost job `id` for good, as its record says: it is gone,
+/// another attempt runs it, it stopped being `run`'s (put back, or ended)
+/// longer than `after` ago, or `run`'s lease went unrenewed that long.
+pub async fn run_lost(
+    db: &impl ConnectionTrait,
+    id: &str,
+    run: &Run,
+    after: Duration,
+) -> Result<bool, DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT attempts <> $3 \
+               OR ((state <> 'running' OR runner IS DISTINCT FROM $2) \
+                   AND updated_at < NOW() - $4::interval) \
+               OR (state = 'running' AND runner = $2 \
+                   AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - $4::interval)) AS lost \
+             FROM rig_jobs WHERE id = $1",
+            [
+                id.into(),
+                run.runner.clone().into(),
+                run.epoch.into(),
+                format!("{} seconds", after.as_secs()).into(),
+            ],
+        ))
+        .await?;
+    match row {
+        Some(row) => row.try_get("", "lost"),
+        None => Ok(true),
+    }
+}
+
+/// Whether this process holds run `epoch` of job `id` (`hold`).
+pub fn holds_run(id: &str, epoch: i32) -> bool {
+    HELD.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&(id.to_owned(), epoch))
+}
+
 /// Whether this process holds a run of job `id` (`hold`).
 #[cfg(test)]
 pub fn held_here(id: &str) -> bool {
@@ -736,7 +775,7 @@ async fn retake_unless(
             DbBackend::Postgres,
             "UPDATE rig_jobs SET state = 'running', error_code = NULL, error_message = NULL, \
              ended_at = NULL, runner = $2, heartbeat_at = NOW(), updated_at = NOW(), \
-             refunded_at = NULL \
+             refunded_at = NULL, ended_by = NULL \
              WHERE id = $1 AND attempts = $4 AND ((state = 'failed' AND error_code = $3) \
              OR (state = 'queued' AND runner IS NULL))",
             [
@@ -948,6 +987,10 @@ async fn interrupt(
         })
         .collect::<Result<_, _>>()?;
     let requeued = requeued.into_iter().collect::<Result<Vec<_>, _>>()?;
+    // Given back tenant by tenant in the order of their ids, as every
+    // transaction that locks more than one tenant's row takes them.
+    let mut rows = rows;
+    rows.sort_by_cached_key(|row| row.try_get::<String>("", "owner_scope").unwrap_or_default());
     let mut ids = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: String = row.try_get("", "id")?;
@@ -987,69 +1030,92 @@ async fn interrupt(
 /// A job put back to be run again (`interrupt`), taken by this process as
 /// the job's next attempt (`attempts` one more: the run before it, should it
 /// still be about, is fenced out): the longest waiting whose owner has room
-/// for it (`room`, the job itself aside), under the claim lock, and never one
-/// this process still holds a run of (`hold`): that run is the job's until
-/// it stops. The jobs waiting are locked as they are read, before any
-/// tenant's row (the order every end takes them in), skipping any another
-/// transaction holds. The row is taken and read in one statement: None when
-/// none waits, none has room, or another took the one found first. Jobs
+/// for it (`room`, the job itself aside), and never one this process still
+/// holds a run of (`hold`): that run is the job's until it stops. Jobs
 /// waiting whose cancel was asked end cancelled first, never run again
-/// (`end_waiting_cancelled`); one whose tenant is gone or disabled is failed
-/// as interrupted where it waits (`fail_waiting`), so that it holds no place
-/// it will never run in. The same job, not counted again.
+/// (`end_waiting_cancelled`). Each job found is tried in a transaction of
+/// its own (`pick_up_one`), so that no transaction here locks more than one
+/// tenant's row. The same job, not counted again; None when none waits or
+/// none has room.
 pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Option<JobRow>, DbErr> {
     if stopping() {
         return Ok(None);
     }
-    let txn = db.begin().await?;
-    lock_claims(&txn).await?;
-    end_waiting_cancelled(&txn).await?;
-    let waiting = txn
+    end_waiting_cancelled(db).await?;
+    let waiting = db
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT id, owner_scope, owner_user_id FROM rig_jobs \
+            "SELECT id FROM rig_jobs \
              WHERE state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
-             AND NOT (id = ANY($1)) ORDER BY created_at LIMIT 20 FOR UPDATE SKIP LOCKED",
+             AND NOT (id = ANY($1)) ORDER BY created_at LIMIT 20",
             [held().into()],
         ))
         .await?;
-    let mut taken = None;
     for row in waiting {
         let id: String = row.try_get("", "id")?;
-        let Some(owner) = Owner::of_record(
-            &row.try_get::<String>("", "owner_scope")?,
-            row.try_get("", "owner_user_id")?,
-        ) else {
-            continue;
-        };
-        if let Owner::Tenant { tenant_id } = &owner
-            && crate::services::rig_api::quota::concurrent_jobs_locked(&txn, tenant_id)
-                .await?
-                .is_none()
-        {
-            fail_waiting(&txn, &id, tenant_id).await?;
-            continue;
-        }
-        if room(&txn, &owner, Some(&id), site_at_once).await? != Room::Free {
-            continue;
-        }
-        taken = JobRow::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            format!(
-                "UPDATE rig_jobs SET state = 'running', runner = $2, attempts = attempts + 1, \
-                 heartbeat_at = NOW(), updated_at = NOW() \
-                 WHERE id = $1 AND state = 'queued' AND runner IS NULL \
-                 AND cancel_requested_at IS NULL AND deadline_at > NOW() \
-                 RETURNING {JOB_COLUMNS}"
-            ),
-            [id.into(), this_process().into()],
-        ))
-        .one(&txn)
-        .await?;
-        if taken.is_some() {
-            break;
+        if let Some(taken) = pick_up_one(db, &id, site_at_once).await? {
+            return Ok(Some(taken));
         }
     }
+    Ok(None)
+}
+
+/// Job `id` taken up as `pick_up` takes one, in one transaction under the
+/// claim lock: its row locked first (skipped when another transaction holds
+/// it), then at most its tenant's (the order every end takes them in), then
+/// taken and read in one statement. One whose tenant is gone or disabled is
+/// failed as interrupted where it waits (`fail_waiting`), so that it holds
+/// no place it will never run in. None when it is not to be taken.
+async fn pick_up_one(
+    db: &DatabaseConnection,
+    id: &str,
+    site_at_once: u32,
+) -> Result<Option<JobRow>, DbErr> {
+    let txn = db.begin().await?;
+    lock_claims(&txn).await?;
+    let Some(row) = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT owner_scope, owner_user_id FROM rig_jobs \
+             WHERE id = $1 AND state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
+             AND cancel_requested_at IS NULL AND NOT (id = ANY($2)) FOR UPDATE SKIP LOCKED",
+            [id.into(), held().into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(owner) = Owner::of_record(
+        &row.try_get::<String>("", "owner_scope")?,
+        row.try_get("", "owner_user_id")?,
+    ) else {
+        return Ok(None);
+    };
+    if let Owner::Tenant { tenant_id } = &owner
+        && crate::services::rig_api::quota::concurrent_jobs_locked(&txn, tenant_id)
+            .await?
+            .is_none()
+    {
+        fail_waiting(&txn, id, tenant_id).await?;
+        txn.commit().await?;
+        return Ok(None);
+    }
+    if room(&txn, &owner, Some(id), site_at_once).await? != Room::Free {
+        return Ok(None);
+    }
+    let taken = JobRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "UPDATE rig_jobs SET state = 'running', runner = $2, attempts = attempts + 1, \
+             heartbeat_at = NOW(), updated_at = NOW() \
+             WHERE id = $1 AND state = 'queued' AND runner IS NULL \
+             AND cancel_requested_at IS NULL AND deadline_at > NOW() \
+             RETURNING {JOB_COLUMNS}"
+        ),
+        [id.into(), this_process().into()],
+    ))
+    .one(&txn)
+    .await?;
     txn.commit().await?;
     Ok(taken)
 }
@@ -1647,16 +1713,23 @@ pub enum Ended {
     Written,
     /// A success written over the job failed as interrupted while it ran on.
     Reconciled,
-    /// Not written: the job had ended already, or is gone.
+    /// Not written again: this very run's end, as given, is the job's record
+    /// already (its first write was committed, and its answer lost).
+    WrittenBefore,
+    /// Not written: the job had ended otherwise already, or is gone.
     Already,
     /// Not written: the run ending it is not the job's run any more (the job
     /// was put back to be run again, or run again by a later attempt).
     Superseded,
 }
 
-/// The job's end written, with its progress as it ended; steps still running
-/// end with it. A success is written over a job failed as interrupted too:
-/// the process went on and the result was kept.
+/// The job's end written, with its progress as it ended, as `run`'s
+/// (`ended_by`); steps still running end with it. A success is written over
+/// a job failed as interrupted too: the process went on and the result was
+/// kept. An end the record already has as this run's, as given (its state,
+/// code and result, by this runner at this attempt), is told apart
+/// (`Ended::WrittenBefore`): an end tried again after its commit's answer
+/// was lost changes, counts and gives back nothing more.
 pub async fn finish(
     db: &DatabaseConnection,
     id: &str,
@@ -1682,11 +1755,30 @@ pub async fn finish(
             DbBackend::Postgres,
             "SELECT state, error_code, owner_scope, refunded_at IS NOT NULL AS refunded, \
              (created_at AT TIME ZONE 'UTC')::date AS counted_on, \
-             runner IS NOT DISTINCT FROM $2 AND attempts = $3 AS this_run, attempts = $3 AS this_attempt \
+             runner IS NOT DISTINCT FROM $2 AND attempts = $3 AS this_run, attempts = $3 AS this_attempt, \
+             (attempts = $3 AND ended_by = $2 AND state = $4 AND error_code IS NOT DISTINCT FROM $5 \
+              AND result_ref IS NOT DISTINCT FROM $6) AS written_before \
              FROM rig_jobs WHERE id = $1 FOR UPDATE",
-            [id.into(), run.runner.clone().into(), run.epoch.into()],
+            [
+                id.into(),
+                run.runner.clone().into(),
+                run.epoch.into(),
+                state.as_str().into(),
+                code.clone().into(),
+                result_ref.clone().into(),
+            ],
         ))
         .await?;
+    if row
+        .as_ref()
+        .map(|row| row.try_get::<Option<bool>>("", "written_before"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(false)
+    {
+        txn.commit().await?;
+        return Ok(Ended::WrittenBefore);
+    }
     let this_run = row
         .as_ref()
         .map(|row| row.try_get::<bool>("", "this_run"))
@@ -1726,7 +1818,7 @@ pub async fn finish(
             DbBackend::Postgres,
             "UPDATE rig_jobs SET state = $2, error_code = $3, error_message = $4, \
              error_detail = $5, result_ref = $6, progress = $7, ended_at = NOW(), \
-             updated_at = NOW(), runner = NULL WHERE id = $1",
+             updated_at = NOW(), runner = NULL, ended_by = $8 WHERE id = $1",
             [
                 id.into(),
                 state.as_str().into(),
@@ -1735,6 +1827,7 @@ pub async fn finish(
                 detail.clone().into(),
                 result_ref.into(),
                 progress.clone().into(),
+                run.runner.clone().into(),
             ],
         ))
         .await?;
@@ -1780,8 +1873,89 @@ pub async fn finish(
         [id.into(), step_state.as_str().into()],
     ))
     .await?;
+    #[cfg(test)]
+    held_before_commit(id).await;
     txn.commit().await?;
+    #[cfg(test)]
+    if answer_lost(id) {
+        return Err(DbErr::Custom(
+            "the answer to a committed end was lost".into(),
+        ));
+    }
     Ok(ended)
+}
+
+/// Ends held with all written and not yet committed, by job: each told it is
+/// held, then let go (`hold_next_end_before_commit`).
+#[cfg(test)]
+static HELD_ENDS: LazyLock<
+    Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                std::sync::Arc<tokio::sync::Notify>,
+                std::sync::Arc<tokio::sync::Notify>,
+            ),
+        >,
+    >,
+> = LazyLock::new(Default::default);
+
+/// Job `id`'s next end held before its commit: told on the first returned
+/// once it is, committed once the second is told.
+#[cfg(test)]
+pub fn hold_next_end_before_commit(
+    id: &str,
+) -> (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    let held = (Default::default(), Default::default());
+    HELD_ENDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            id.to_owned(),
+            (
+                std::sync::Arc::clone(&held.0),
+                std::sync::Arc::clone(&held.1),
+            ),
+        );
+    held
+}
+
+#[cfg(test)]
+async fn held_before_commit(id: &str) {
+    let held = HELD_ENDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(id);
+    if let Some((held, go)) = held {
+        held.notify_one();
+        go.notified().await;
+    }
+}
+
+/// Jobs whose next committed end answers its writer with an error, as a
+/// connection lost between the commit and its answer would (`lose_next_answer`).
+#[cfg(test)]
+static ANSWERS_LOST: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Default::default);
+
+/// The answer to job `id`'s next committed end lost: its writer is told it failed.
+#[cfg(test)]
+pub fn lose_next_answer(id: &str) {
+    ANSWERS_LOST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id.to_owned());
+}
+
+#[cfg(test)]
+fn answer_lost(id: &str) -> bool {
+    ANSWERS_LOST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(id)
 }
 
 /// The failures that are the platform's own, the only ones a tenant's job

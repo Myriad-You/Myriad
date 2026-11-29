@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
     run_spec JSONB,
     -- When the job is past its time, over all its runs.
     deadline_at TIMESTAMPTZ,
+    -- The process whose run wrote the job's end (with `attempts`, that run);
+    -- NULL for an end a sweep or a cancel of a job put back wrote.
+    ended_by VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     started_at TIMESTAMPTZ,
     ended_at TIMESTAMPTZ,
@@ -65,6 +68,7 @@ ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS pipeline_input JSONB;
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ;
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS run_spec JSONB;
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ;
+ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS ended_by VARCHAR(64);
 
 CREATE INDEX IF NOT EXISTS idx_rig_jobs_caller_created
     ON rig_jobs (caller, created_at);

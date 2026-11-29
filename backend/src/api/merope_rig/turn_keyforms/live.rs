@@ -114,6 +114,77 @@ pub(super) struct ThisRun {
     pub owner: rig_jobs::Owner,
     pub holds: Holds,
     pub cancel: Arc<Notify>,
+    /// Set once its work is over and its end is being written.
+    pub ending: Arc<std::sync::atomic::AtomicBool>,
+    /// Told when the run has lost its job for good (`abort_lost_runs`).
+    pub lost: Arc<Lost>,
+}
+
+/// A run told it has lost its job for good: it is aborted where it stands.
+#[derive(Default)]
+pub(super) struct Lost {
+    told: Notify,
+    aborted: std::sync::atomic::AtomicBool,
+}
+
+impl Lost {
+    /// Whether the run was aborted as lost: its holding then writes nothing.
+    pub(super) fn aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// The runs this process has under way, by job and attempt, so that one
+/// that lost its job for good is aborted (`abort_lost_runs`).
+static UNDER_WAY: LazyLock<Mutex<HashMap<(String, i32), ThisRun>>> =
+    LazyLock::new(Default::default);
+
+/// How long a run of this process's may go on after its job stopped being
+/// its (put back, or ended) or its lease was last renewed, before it is
+/// taken as lost for good: well past a lease and a database that is out of
+/// reach for a while.
+const LOST_AFTER: Duration = Duration::from_secs(4 * rig_jobs::LEASE.as_secs());
+
+/// This process's runs under way that have lost their jobs for good, as
+/// their records say (`rig_jobs::run_lost`): another attempt runs the job,
+/// or the job stopped being theirs, or their lease went unrenewed, longer
+/// than `LOST_AFTER` ago. Each is aborted where it stands: its work, its
+/// end and its keeper are dropped, so it sends nothing more, and its hold
+/// is let go, so that the job can be taken up again. How many.
+pub(super) async fn abort_lost_runs(db: &DatabaseConnection) -> usize {
+    let runs: Vec<ThisRun> = UNDER_WAY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let mut aborted = 0;
+    for this in runs {
+        match rig_jobs::run_lost(db, &this.id, &this.run, LOST_AFTER).await {
+            Ok(true) => {
+                tracing::warn!(job = %this.id, attempt = this.run.epoch, "turn keyforms run lost its job for good; aborted");
+                this.lost
+                    .aborted
+                    .store(true, std::sync::atomic::Ordering::Release);
+                this.lost.told.notify_one();
+                aborted += 1;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, job = %this.id, "whether a turn keyforms run lost its job could not be read")
+            }
+        }
+    }
+    aborted
+}
+
+/// A task aborted when this is dropped: a run's keeper, gone with its run.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl ThisRun {
@@ -125,6 +196,8 @@ impl ThisRun {
             owner: job.owner.clone(),
             holds: job.holds,
             cancel: job.cancel.clone(),
+            ending: Default::default(),
+            lost: Default::default(),
         })
     }
 }
@@ -278,10 +351,11 @@ pub(super) fn with_job<T>(id: &str, read: impl FnOnce(&Job) -> T) -> Option<T> {
 }
 
 /// A job this process has just claimed, tracked from now; the jobs that
-/// ended before it are let go.
+/// ended before it are let go, but for those whose run still holds them
+/// (writing its end).
 pub(super) fn track(job: Job) {
     let mut jobs = JOBS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    jobs.retain(|_, job| !job.ended());
+    jobs.retain(|_, job| !job.ended() || rig_jobs::holds_run(&job.id, job.epoch));
     jobs.insert(job.id.clone(), job);
 }
 
@@ -307,6 +381,11 @@ pub(in crate::api::merope_rig) fn note_retry() {
 /// `work` run as the job's step `seq`.
 pub(super) async fn as_step<T>(id: &str, seq: usize, work: impl Future<Output = T>) -> T {
     STEP.scope((id.to_owned(), seq), work).await
+}
+
+/// `work` run in `this` run's scope (`RUN`), as all of a run is.
+pub(super) fn in_scope<F: Future>(this: ThisRun, work: F) -> impl Future<Output = F::Output> {
+    RUN.scope(this, work)
 }
 
 /// The ledger attribution of a turned drawing: under the job's ledger id and
@@ -546,8 +625,22 @@ pub(super) async fn run_job_within(
     meta: ArchiveMeta,
     deadline: Duration,
 ) {
-    RUN.scope(this.clone(), run_within(db, this, work, meta, deadline))
-        .await
+    let key = (this.id.clone(), this.run.epoch);
+    UNDER_WAY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key.clone(), this.clone());
+    let lost = this.lost.clone();
+    // Aborted as lost, the run is dropped where it stands: its holding lets
+    // the job go, writing nothing.
+    tokio::select! {
+        () = in_scope(this.clone(), run_within(db, this, work, meta, deadline)) => {}
+        () = lost.told.notified() => {}
+    }
+    UNDER_WAY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&key);
 }
 
 async fn run_within(
@@ -560,10 +653,10 @@ async fn run_within(
     let id = this.id.clone();
     let holding = Holding::new(db.clone(), &this);
     let (done, watching) = tokio::sync::watch::channel(false);
-    let keeper = tokio::spawn(RUN.scope(
+    let mut keeper = AbortOnDrop(tokio::spawn(RUN.scope(
         this.clone(),
         super::keeper::keep(db.clone(), this.clone(), watching),
-    ));
+    )));
     // Its paid calls are written under someone: a tenant that is gone has
     // nothing run for it.
     let subject = match this.owner.ledger_subject(&db).await {
@@ -593,6 +686,8 @@ async fn run_within(
             () = tokio::time::sleep(deadline) => Ran::TimedOut,
         }
     };
+    this.ending
+        .store(true, std::sync::atomic::Ordering::Release);
     super::update_quietly(&id, |job| job.ending = true);
     match ran {
         Ran::Made(result) => finish(&db, &this, *result, meta).await,
@@ -608,7 +703,7 @@ async fn run_within(
     }
     holding.end_reached();
     let _ = done.send(true);
-    let _ = keeper.await;
+    let _ = (&mut keeper.0).await;
 }
 
 /// The failure of a job that stopped on an internal error.

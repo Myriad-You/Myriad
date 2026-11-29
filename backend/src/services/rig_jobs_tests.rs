@@ -376,8 +376,18 @@ async fn a_job_that_finishes_after_it_was_taken_for_interrupted_is_recorded_as_s
     assert_eq!(row.state(), State::Succeeded);
     assert_eq!(row.result_ref.as_deref(), Some("turn-archive:a1"));
     assert_eq!(row.error_code, None);
-    // A success is written once.
-    assert_eq!(ended(db, "a", succeeded()).await, Ended::Already);
+    // A success is written once: the same run's again is found written, another's refused.
+    assert_eq!(ended(db, "a", succeeded()).await, Ended::WrittenBefore);
+    let other = Run {
+        runner: "proc-b".into(),
+        epoch: 1,
+    };
+    assert_eq!(
+        finish(db, "a", &other, succeeded(), &json!({}))
+            .await
+            .unwrap(),
+        Ended::Already
+    );
     schema.drop().await;
 }
 
@@ -429,13 +439,13 @@ async fn a_process_never_takes_the_jobs_it_still_runs_for_interrupted() {
         ..job(&id, "m1", None)
     };
     claim(db, mine, 1).await.unwrap();
-    hold(&id, &Run::here(1));
+    let held = Held::new(&id, Run::here(1));
     // Its database was out of reach long enough for the lease to lapse.
     lapse(db, &id).await;
     assert_eq!(interrupt_lapsed(db).await.unwrap(), 0);
     assert_eq!(get(db, &id).await.unwrap().unwrap().state(), State::Running);
     // Once it no longer runs it, a lapsed lease is an interrupted job.
-    let_go(&id, &Run::here(1));
+    drop(held);
     assert_eq!(interrupt_lapsed(db).await.unwrap(), 1);
     schema.drop().await;
 }
@@ -688,7 +698,6 @@ async fn a_reading_from_before_a_sweep_never_sets_its_steps_running_but_a_retake
 
 #[tokio::test]
 async fn a_step_write_waits_for_an_end_under_way_and_then_lands_nowhere() {
-    use sea_orm::TransactionTrait;
     let Some(schema) = schema("rig_jobs_steps_end_under_way").await else {
         return;
     };
@@ -698,33 +707,36 @@ async fn a_step_write_waits_for_an_end_under_way_and_then_lands_nowhere() {
     save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
-    // An end under way, as `finish` writes it: the job's row, then its
-    // running steps, not yet committed.
-    let ending = db.begin().await.unwrap();
-    ending
-        .execute_unprepared(
-            "SELECT 1 FROM rig_jobs WHERE id = 'a' FOR UPDATE; \
-             UPDATE rig_jobs SET state = 'succeeded', runner = NULL, ended_at = NOW() WHERE id = 'a'; \
-             UPDATE rig_job_steps SET state = 'cancelled', ended_at = NOW() \
-             WHERE job_id = 'a' AND state = 'running'",
-        )
+    // The job's end under way (`finish` itself): its row and its running
+    // steps written, held before it commits.
+    let (held, go) = hold_next_end_before_commit("a");
+    let ending = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            finish(&db, "a", &proc_a(), succeeded(), &json!({}))
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
         .await
-        .unwrap();
-    // The keeper's write of the reading it had, meanwhile.
+        .expect("the end is written and held before its commit");
+    // The keeper's write of the running step it read before, meanwhile.
     let writing = {
         let (db, step) = (db.clone(), step.clone());
         tokio::spawn(
             async move { save_steps(&db, "a", &proc_a(), std::slice::from_ref(&step)).await },
         )
     };
-    // It waits on the end, as the database shows.
+    // It waits on the end, as the database shows, and has not landed.
     let mut waited = false;
     for _ in 0..200 {
         let waiting = db
             .query_one_raw(sea_orm::Statement::from_string(
                 sea_orm::DbBackend::Postgres,
                 "SELECT COUNT(*) AS n FROM pg_stat_activity \
-                 WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO rig_job_steps%'",
+                 WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() \
+                 AND query LIKE 'INSERT INTO rig_job_steps%'",
             ))
             .await
             .unwrap()
@@ -738,7 +750,10 @@ async fn a_step_write_waits_for_an_end_under_way_and_then_lands_nowhere() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert!(waited, "the write waits on the end under way");
-    ending.commit().await.unwrap();
+    assert!(!writing.is_finished());
+    // The end commits; the write then reads the job's row again and lands nowhere.
+    go.notify_one();
+    assert_eq!(ending.await.unwrap(), Ended::Written);
     writing.await.unwrap().unwrap();
     let written = steps(db, "a").await.unwrap();
     assert_eq!(written[0].state, State::Cancelled, "{written:?}");
@@ -1753,6 +1768,23 @@ async fn calls_still_out_are_unsettled_at_exit_and_at_the_sweep_whatever_became_
     schema.drop().await;
 }
 
+/// A run of a job held by this process (`hold`) until this is dropped, as a
+/// test ends however it ends: no hold is left behind in the process.
+struct Held(String, Run);
+
+impl Held {
+    fn new(id: &str, run: Run) -> Self {
+        hold(id, &run);
+        Self(id.to_owned(), run)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let_go(&self.0, &self.1);
+    }
+}
+
 /// A job that can be run again (`run_spec`), its process gone: put back by
 /// the sweep, waiting to be taken up.
 async fn put_back(db: &DatabaseConnection, id: &str) {
@@ -1812,14 +1844,26 @@ async fn a_lapsed_job_is_put_back_only_with_a_record_time_and_runs_left_to_run_i
 
 #[tokio::test]
 async fn two_pickers_at_once_take_a_job_put_back_once() {
+    use sea_orm::TransactionTrait;
     let Some(schema) = schema("rig_jobs_two_pickers").await else {
         return;
     };
     let db = &schema.db;
     claim(db, job("a", "m1", None), 1).await.unwrap();
     put_back(db, "a").await;
-    let (first, second) = tokio::join!(pick_up(db, 1), pick_up(db, 1));
-    let taken: Vec<_> = [first.unwrap(), second.unwrap()]
+    // Both start while the claim lock is held elsewhere, so that both are
+    // under way at once, each on a connection of its own.
+    let blocking = db.begin().await.unwrap();
+    lock_claims(&blocking).await.unwrap();
+    let picker = || {
+        let db = db.clone();
+        tokio::spawn(async move { pick_up(&db, 1).await.unwrap() })
+    };
+    let (first, second) = (picker(), picker());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!first.is_finished() && !second.is_finished(), "both wait");
+    blocking.commit().await.unwrap();
+    let taken: Vec<_> = [first.await.unwrap(), second.await.unwrap()]
         .into_iter()
         .flatten()
         .collect();
@@ -1904,11 +1948,10 @@ async fn a_process_never_takes_up_again_a_job_it_still_holds_a_run_of() {
     let db = &schema.db;
     claim(db, job("a", "m1", None), 1).await.unwrap();
     put_back(db, "a").await;
-    let held = Run::here(1);
-    hold("a", &held);
+    let held = Held::new("a", Run::here(1));
     assert!(pick_up(db, 1).await.unwrap().is_none());
     assert_eq!(get(db, "a").await.unwrap().unwrap().state(), State::Queued);
-    let_go("a", &held);
+    drop(held);
     assert_eq!(pick_up(db, 1).await.unwrap().unwrap().attempts, 2);
     schema.drop().await;
 }
@@ -2040,6 +2083,66 @@ async fn every_write_of_a_run_is_fenced_by_its_runner_and_by_its_attempt_each() 
             .await
             .unwrap(),
         Ended::Written
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn an_end_tried_again_after_its_commit_lost_its_answer_is_found_written_and_settles_once() {
+    let Some(schema) = schema("rig_jobs_answer_lost").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 5).await;
+    // A failure of the platform's, and one as interrupted (a resumed run out
+    // of time): given back once, never counted again by the second try.
+    for (id, ending) in [
+        ("a1", outage()),
+        ("a2", failed_with(INTERRUPTED)),
+        ("a3", Ending::Cancelled),
+    ] {
+        claim(db, owned(id, tenant("ten_a")), 1).await.unwrap();
+        let run = run_now(db, id).await;
+        let before = count_of(db, "ten_a", id).await.0;
+        lose_next_answer(id);
+        assert!(
+            finish(db, id, &run, ending.clone(), &json!({}))
+                .await
+                .is_err()
+        );
+        let after_first = count_of(db, "ten_a", id).await;
+        assert_eq!(
+            finish(db, id, &run, ending.clone(), &json!({}))
+                .await
+                .unwrap(),
+            Ended::WrittenBefore,
+            "{id}"
+        );
+        assert_eq!(count_of(db, "ten_a", id).await, after_first, "{id}");
+        let refunded = !matches!(ending, Ending::Cancelled);
+        assert_eq!(
+            after_first,
+            (before - i64::from(refunded), refunded),
+            "{id}"
+        );
+    }
+    // Another run's end of the same attempt, or another end, is not taken for it.
+    claim(db, owned("a4", tenant("ten_a")), 1).await.unwrap();
+    let run = run_now(db, "a4").await;
+    finish(db, "a4", &run, outage(), &json!({})).await.unwrap();
+    let other = Run {
+        runner: "proc-b".into(),
+        epoch: run.epoch,
+    };
+    assert_eq!(
+        finish(db, "a4", &other, outage(), &json!({}))
+            .await
+            .unwrap(),
+        Ended::Already
+    );
+    assert_eq!(
+        finish(db, "a4", &run, failure(), &json!({})).await.unwrap(),
+        Ended::Already
     );
     schema.drop().await;
 }

@@ -113,7 +113,13 @@ pub(super) async fn finish(
             });
             let ended = end(db, this, rig_jobs::Ending::Succeeded { result_ref }).await;
             match (ended, archive_id) {
-                (Ended::AsGiven, Some(_)) => archive::pruned_after(&storage, &meta).await,
+                (Ended::AsGiven, Some(id)) => {
+                    // Named by its record now: listed, and pruned as any other.
+                    if let Err(error) = archive::recorded(&storage, &id).await {
+                        tracing::warn!(%error, job = %task_id, "turn keys archive could not be marked recorded; settled later");
+                    }
+                    archive::pruned_after(&storage, &meta).await
+                }
                 (Ended::AsGiven, None) => results::prune(&storage).await,
                 (Ended::NotThisRuns | Ended::Otherwise, archive_id) => {
                     let removed = match archive_id {
@@ -181,12 +187,16 @@ const END_PAUSE_AFTER: Duration = Duration::from_secs(10);
 
 /// `this` run's end written to its record, with its steps as far as they can
 /// be; fenced by the run, so that a run whose job was taken from it writes
-/// nothing (`Ended::NotThisRuns`). While the database fails it, it is tried again for as long as the
-/// process lives, the lease kept meanwhile (`live::run_job`): a finished,
-/// paid result is never left without its record. A process stopping gives
-/// up; its job is let go as interrupted (`rig_jobs::release_at_exit`). A
-/// success over a job failed as interrupted while it ran on is recorded all
-/// the same: its result was paid for and kept.
+/// nothing (`Ended::NotThisRuns`). While the database fails it, it is tried
+/// again for as long as the process lives, its keeper renewing the lease
+/// meanwhile (`keeper::keep`): a finished, paid result is never left without
+/// its record. A try whose write was committed but whose answer was lost is
+/// found written by the next (`rig_jobs::Ended::WrittenBefore`), and is this
+/// run's end as written. A process stopping gives up (`Ended::Unknown`); its
+/// job is let go at its exit (`rig_jobs::release_at_exit`: put back to be run
+/// again, or failed as interrupted). A success over a job failed as
+/// interrupted while it ran on is recorded all the same: its result was paid
+/// for and kept.
 ///
 /// An end the database refuses for what it says (`rig_jobs::refused_for_good`)
 /// the same way `REFUSED_TRIES` times in a row would be refused forever: the
@@ -225,6 +235,10 @@ pub(super) async fn end(
         }
         match rig_jobs::finish(db, id, &this.run, ending.clone(), &progress).await {
             Ok(rig_jobs::Ended::Written) => return written(as_given),
+            Ok(rig_jobs::Ended::WrittenBefore) => {
+                tracing::info!(job = %id, "turn keyforms end was written by an earlier try whose answer was lost");
+                return written(as_given);
+            }
             Ok(rig_jobs::Ended::Reconciled) => {
                 tracing::warn!(job = %id, "turn keyforms job ended after it was taken for interrupted; its success is recorded");
                 return written(as_given);

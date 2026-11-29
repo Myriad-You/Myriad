@@ -19,6 +19,8 @@ pub(super) struct Holding {
     id: String,
     /// The run it holds the job for: what is written of it is fenced by it.
     run: rig_jobs::Run,
+    /// Told when the run was aborted as lost (`live::abort_lost_runs`).
+    lost: std::sync::Arc<super::live::Lost>,
     ended: bool,
 }
 
@@ -29,6 +31,7 @@ impl Holding {
             db,
             id: this.id.clone(),
             run: this.run.clone(),
+            lost: this.lost.clone(),
             ended: false,
         }
     }
@@ -42,7 +45,8 @@ impl Holding {
 impl Drop for Holding {
     fn drop(&mut self) {
         rig_jobs::let_go(&self.id, &self.run);
-        if self.ended {
+        // A run aborted as lost has nothing of the job's to write.
+        if self.ended || self.lost.aborted() {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {

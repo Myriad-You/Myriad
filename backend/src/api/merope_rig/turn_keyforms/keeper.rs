@@ -37,6 +37,18 @@ async fn write(db: &DatabaseConnection, this: &ThisRun, written: &mut Written) -
     let Some((version, progress, ending)) =
         with_job(id, |job| (job.version, job.progress(), job.ending))
     else {
+        // A run still writing its end keeps its lease whatever this process
+        // tracks: its result is not to be given up and made again.
+        if this.ending.load(std::sync::atomic::Ordering::Acquire) {
+            let due = written
+                .renewed
+                .is_none_or(|renewed| renewed.elapsed() >= RENEW_EVERY);
+            return if due {
+                renew(db, this, written, written.version, None, true).await
+            } else {
+                Keep::Go
+            };
+        }
         return Keep::Stop;
     };
     let changed = version != written.version;

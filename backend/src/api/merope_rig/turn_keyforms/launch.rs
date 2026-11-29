@@ -166,6 +166,9 @@ pub(crate) async fn resume(
     db: &DatabaseConnection,
     config: &crate::config::DynamicConfig,
 ) -> usize {
+    // This process's runs that lost their jobs for good let them go first,
+    // so that a run that never stops does not hold its job here forever.
+    live::abort_lost_runs(db).await;
     if let Err(error) = rig_jobs::interrupt_lapsed(db).await {
         tracing::warn!(%error, "rig jobs whose process went away could not be swept");
     }
@@ -240,6 +243,8 @@ async fn resume_one(
         owner,
         holds: spec.holds,
         cancel: job.cancel.clone(),
+        ending: Default::default(),
+        lost: Default::default(),
     };
     live::track(job);
     let deadline = row
