@@ -1520,6 +1520,83 @@ async fn a_start_under_a_key_let_go_is_not_refused_for_another_request() {
     schema.drop().await;
 }
 
+/// Keepers held between reading a job's steps while one runs and writing
+/// them, by job: each told it is held, then let go (`between_reading_and_writing`).
+static HELD_BETWEEN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (Arc<Notify>, Arc<Notify>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A keeper's write of job `id`'s steps `rows`, held here once when a test
+/// asked so and a step in them is running.
+pub(super) async fn between_reading_and_writing(id: &str, rows: &[rig_jobs::StepRow]) {
+    if !rows.iter().any(|row| row.state == rig_jobs::State::Running) {
+        return;
+    }
+    let held = HELD_BETWEEN.lock().unwrap().remove(id);
+    if let Some((held, go)) = held {
+        held.notify_one();
+        go.notified().await;
+    }
+}
+
+#[tokio::test]
+async fn a_keepers_older_reading_of_a_step_never_lands_after_the_end_wrote_it() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_step_order").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, true),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let (held, go, step_done) = (
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+    );
+    HELD_BETWEEN
+        .lock()
+        .unwrap()
+        .insert(id.clone(), (held.clone(), go.clone()));
+    let work = {
+        let (id, step_done) = (id.clone(), step_done.clone());
+        async move {
+            // A step from the cache: it asks nothing, and ends when told.
+            timed(&id, "decomposition", async {
+                step_done.notified().await;
+                ApiResult::Ok(())
+            })
+            .await?;
+            ApiResult::<Made>::Ok(plain(b"psd".to_vec(), "image/png".into()))
+        }
+    };
+    let running = tokio::spawn(run_job(db.clone(), id.clone(), work, meta(&db).await));
+    // The keeper has read the step running, and is held before it writes it.
+    tokio::time::timeout(Duration::from_secs(10), held.notified())
+        .await
+        .expect("the keeper read the running step");
+    // Meanwhile the step ends and the job ends, its end writing its steps.
+    step_done.notify_one();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The keeper's older reading goes out last.
+    go.notify_one();
+    running.await.unwrap();
+    let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert_eq!(
+        (steps[0].state, steps[0].backend.as_str()),
+        (rig_jobs::State::Succeeded, "none"),
+        "{steps:?}"
+    );
+    schema.drop().await;
+}
+
 #[tokio::test]
 async fn a_step_written_while_it_ran_is_recorded_as_asking_none_when_it_asked_nothing() {
     let _slot = JOB_TESTS.lock().await;
