@@ -420,9 +420,21 @@ pub(crate) async fn land_records(
     urls: &BTreeMap<String, String>,
     rigs: &BTreeSet<String>,
 ) -> Result<Option<Option<String>>, ImportError> {
-    if writes.iter().chain(&removes).any(|write| {
-        write.kind == Kind::Persona || write.kind == Kind::Outfit || write.kind == Kind::Wearing
-    }) {
+    // What the site was made to forget is kept so under the lock on queued
+    // memory work, which a forgetting takes first (`memory::manage`): a copy
+    // of what it may be forgetting lands only once that is kept, and its
+    // mark is read then (`land`).
+    let guarded = [
+        Kind::Persona,
+        Kind::Outfit,
+        Kind::Wearing,
+        Kind::Memory,
+        Kind::Diary,
+        Kind::Conversation,
+        Kind::ProactiveLine,
+        Kind::SpeechSaid,
+    ];
+    if writes.iter().chain(&removes).any(|write| guarded.contains(&write.kind)) {
         crate::services::agent::merope::api::store::lock_persona_on(txn)
             .await
             .map_err(|error| ImportError::Failed(error.to_string()))?;

@@ -281,11 +281,13 @@ pub async fn forget_taken_in<C: ConnectionTrait>(
 /// The way back from one line: the person's (`user_id`'s) memories in
 /// `place` (`None` private, a group's id) that `line` taught, from what they
 /// said or what she told them (the sources [`forget`] follows to lines), and
-/// of a line of hers what she said of herself in it (`self_said`: there, or
-/// hers to anyone, kept of a group): the ones known to come from it
-/// ([`tell`]), and those not known to come from any line that quote it and
-/// were written within [`QUOTED_WITHIN`] after it (after the first line it
-/// quotes, for a talk gone over later than that).
+/// of a line of hers what she said of herself in it (`self_said`): the ones
+/// known to come from it ([`tell`]), and those not known to come from any
+/// line that quote it and were written within [`QUOTED_WITHIN`] after it
+/// (after the first line it quotes, for a talk gone over later than that).
+/// What she said of herself that is hers, heard by anyone (`own`, kept of a
+/// group), goes only by the note on the line: the same words said to them
+/// may be what she said again elsewhere, and that is not theirs to take.
 /// For forgetting the line with what it taught her: each goes by
 /// [`super::manage::forget_any`].
 pub async fn quoting<C: ConnectionTrait>(
@@ -319,17 +321,21 @@ async fn quoting_how<C: ConnectionTrait>(
         vec![SHORT_NOTE_SOURCE.to_string(), "chat".to_string()]
     };
     let venue = place.map_or_else(|| "private".to_string(), |group| format!("group:{group}"));
-    // What she said of herself in a group is hers, no one's (`own`).
+    // What she said of herself in a group is hers, no one's (`own`): by the
+    // note on the line alone.
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT id, source, evidence, created_at, valid_from FROM agent_memories \
-             WHERE ((user_id = $1 AND venue = $2) \
-                 OR ($7 AND user_id IS NULL AND venue = $8 AND source = $9)) \
-               AND source = ANY($3) AND invalid_at IS NULL \
-               AND ((created_at >= $4 AND LEAST(valid_from, created_at) <= $5) \
-                 OR id IN (SELECT jsonb_array_elements_text((m.metadata->'told')::jsonb) \
-                           FROM agent_messages m WHERE m.id = $6)) \
+            "WITH told AS (SELECT jsonb_array_elements_text((m.metadata->'told')::jsonb) AS id \
+               FROM agent_messages m WHERE m.id = $6) \
+             SELECT id, source, evidence, created_at, valid_from, user_id IS NULL AS own \
+             FROM agent_memories \
+             WHERE invalid_at IS NULL AND ( \
+               (user_id = $1 AND venue = $2 AND source = ANY($3) \
+                 AND ((created_at >= $4 AND LEAST(valid_from, created_at) <= $5) \
+                   OR id IN (SELECT id FROM told))) \
+               OR ($7 AND user_id IS NULL AND venue = $8 AND source = $9 \
+                 AND id IN (SELECT id FROM told))) \
              ORDER BY created_at, id",
             vec![
                 user_id.into(),
@@ -351,7 +357,8 @@ async fn quoting_how<C: ConnectionTrait>(
         let written: DateTime<FixedOffset> = row.try_get("", "created_at")?;
         let known = told.ids.contains(&line.id);
         let mut taught = known;
-        if !taught && !short && !told.known_before(written) {
+        let own: bool = row.try_get("", "own")?;
+        if !taught && !own && !short && !told.known_before(written) {
             let evidence: Option<String> = row.try_get("", "evidence")?;
             let source: String = row.try_get("", "source")?;
             let from = written.min(row.try_get("", "valid_from")?) - QUOTED_WITHIN;

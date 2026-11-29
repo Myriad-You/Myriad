@@ -218,3 +218,78 @@ async fn the_other_memory_of_its_line_goes_from_her_log_too() {
         schema.drop().await;
     }
 }
+
+/// Her log failing to forget what she said beside a line (her transcript's
+/// copy of a line she said unasked) does not undo the forgetting here: the
+/// line and the copy go, and her log forgets it when tried again once the
+/// rest is kept.
+#[tokio::test]
+async fn her_log_failing_on_what_she_said_leaves_the_forgetting_kept() {
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_said_fails").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({OWNER}, 'owner', true);
+         INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+           created_at, last_active_at) \
+         VALUES ('ses_a', {OWNER}, 'a', '{{\"mode\":\"chat\"}}', 1, false, NOW(), NOW());
+         INSERT INTO agent_messages (id, session_id, role, content, metadata, created_at) VALUES
+           (901, 'ses_a', 'assistant', '想起来问问你，药吃了吗', '{{\"unprompted\":true}}', \
+            NOW() - INTERVAL '30 minutes');
+         INSERT INTO agent_proactive_messages (user_id, role, content, event_key, notified, \
+           created_at) VALUES ({OWNER}, 'assistant', '想起来问问你，药吃了吗', 'reach', true, \
+           NOW() - INTERVAL '30 minutes' + INTERVAL '2 seconds');"
+    ))
+    .await
+    .unwrap();
+    store::start(db, OWNER).await.unwrap();
+    super::super::test_partner::give(db, OWNER, PARTNER).await;
+    let root = TestRoot([9; 32]);
+    state::sync(db, &root, OWNER).await.unwrap();
+    let copy = texts(
+        db,
+        "SELECT 'state:proactive_line:pro_' || id FROM agent_proactive_messages",
+    )
+    .await
+    .remove(0);
+    let in_log = format!(
+        "SELECT kind FROM agent_log_rows WHERE user_id = {OWNER} AND object = '{copy}' \
+         ORDER BY kind"
+    );
+    assert!(!texts(db, &in_log).await.is_empty(), "her log has the copy");
+    // Her log refuses the first forget of it.
+    db.execute_unprepared(&format!(
+        "CREATE SEQUENCE refuse_once; \
+         CREATE FUNCTION refuse_once() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN IF nextval('refuse_once') = 1 THEN RAISE EXCEPTION 'not now'; END IF; \
+              RETURN NEW; END $$; \
+         CREATE TRIGGER refuse_once BEFORE INSERT ON agent_log_rows FOR EACH ROW \
+           WHEN (NEW.kind = 'forget' AND NEW.object = '{copy}') \
+           EXECUTE FUNCTION refuse_once();"
+    ))
+    .await
+    .unwrap();
+    super::super::test_settings::set(super::super::Settings {
+        enabled: true,
+        ..super::super::Settings::default()
+    });
+    let gone = crate::services::agent::memory::manage::forget_line(db, OWNER, "ses_a", 901)
+        .await
+        .expect("the forgetting is kept")
+        .unwrap();
+    assert_eq!(gone.iter().map(|line| line.id).collect::<Vec<_>>(), [901]);
+    assert!(texts(db, "SELECT content FROM agent_messages").await.is_empty());
+    assert!(
+        texts(db, "SELECT content FROM agent_proactive_messages")
+            .await
+            .is_empty()
+    );
+    // Tried again once the rest was kept.
+    assert!(
+        texts(db, &in_log).await.contains(&"forget".to_string()),
+        "her log forgot it after"
+    );
+    schema.drop().await;
+}

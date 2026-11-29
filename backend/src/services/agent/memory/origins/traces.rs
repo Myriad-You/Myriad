@@ -6,7 +6,7 @@
 //! said unasked, and the title its conversation was given of its first
 //! lines. How the talk just left her goes too (`merope::inner`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement};
@@ -17,6 +17,9 @@ use crate::services::agent::merope::{chat_days, clock};
 /// are written at most when the row does not name the line: sent first, a
 /// piece at a time, and kept after.
 const SAID_WITHIN: Duration = Duration::minutes(5);
+/// How long after the pieces went out her line in a group is kept at most
+/// (once all of them went: `group_turn::kept`), and slack for the clocks.
+const KEPT_AFTER: Duration = Duration::minutes(1);
 
 /// How many of a conversation's first lines its title is made of: those a
 /// title is asked of (`api::agent::sessions::generate_session_title`), or
@@ -24,9 +27,11 @@ const SAID_WITHIN: Duration = Duration::minutes(5);
 const TITLED_FROM: i64 = 4;
 
 /// The lines of the person's private days (`day_with`) that the lines
-/// `ids` were said on, by line. Each goes as one found only by its words
-/// does, taking no other line ([`super::Gone::alike`]): the night writes
-/// the day again from what is left of it (`chat_days::go_over`).
+/// `ids` were said on, by line: of their private chat, as a day's line is
+/// written from (`chat_lines::private_lines`). Each goes as one found only
+/// by its words does, taking no other line ([`super::Gone::alike`]), and its
+/// day is owed its line again, written from what is left of it however old
+/// (`chat_days::owe`).
 pub(super) async fn days_of<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
@@ -37,7 +42,9 @@ pub(super) async fn days_of<C: ConnectionTrait>(
             DatabaseBackend::Postgres,
             "SELECT m.id, m.created_at FROM agent_messages m \
              JOIN agent_sessions s ON s.id = m.session_id \
-             WHERE m.id = ANY($1) AND s.user_id = $2 AND (s.context->>'venue') IS NULL",
+             WHERE (s.context->>'past') IS NULL AND m.id = ANY($1) AND s.user_id = $2 \
+               AND (s.context->>'venue') IS NULL \
+               AND COALESCE(s.context->>'mode', 'chat') = 'chat'",
             [ids.to_vec().into(), user_id.into()],
         ))
         .await?;
@@ -60,12 +67,16 @@ pub(super) async fn days_of<C: ConnectionTrait>(
         }
     }
     let mut out = BTreeMap::new();
+    let mut owed = BTreeSet::new();
     for line in &said {
         let at: DateTime<FixedOffset> = line.try_get("", "created_at")?;
-        if let Some(lines) = of_day.get(&clock::date_of(&at)) {
+        let day = clock::date_of(&at);
+        if let Some(lines) = of_day.get(&day) {
             out.insert(line.try_get("", "id")?, lines.clone());
+            owed.insert(day);
         }
     }
+    chat_days::owe(db, user_id, &owed).await?;
     Ok(out)
 }
 
@@ -75,25 +86,60 @@ fn day_of(evidence: &str) -> Option<NaiveDate> {
     value["day"].as_str()?.parse().ok()
 }
 
-/// Of the conversations the lines `ids` are in, those whose title may be
-/// made of one of them: one of its first lines ([`TITLED_FROM`]).
+/// Of the conversations the lines `ids` are in, those whose title may say
+/// one of them: one of its first lines ([`TITLED_FROM`]), whose words the
+/// title has some of ([`says_some_of`]). Nothing tells a title she was
+/// given from one they typed, so one they typed goes only when it says
+/// some of what goes too.
 pub(super) async fn titled_by<C: ConnectionTrait>(
     db: &C,
     ids: &[i32],
 ) -> Result<Vec<String>, DbErr> {
-    db.query_all_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "SELECT DISTINCT f.session_id FROM \
-           (SELECT DISTINCT session_id FROM agent_messages WHERE id = ANY($1)) d \
-         JOIN LATERAL (SELECT a.id, a.session_id FROM agent_messages a \
-           WHERE a.session_id = d.session_id ORDER BY a.created_at, a.id LIMIT $2) f ON true \
-         WHERE f.id = ANY($1) ORDER BY f.session_id",
-        [ids.to_vec().into(), TITLED_FROM.into()],
-    ))
-    .await?
-    .iter()
-    .map(|row| row.try_get("", "session_id"))
-    .collect()
+    let first = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT f.session_id, f.content, s.title FROM \
+               (SELECT DISTINCT session_id FROM agent_messages WHERE id = ANY($1)) d \
+             JOIN LATERAL (SELECT a.id, a.session_id, a.content FROM agent_messages a \
+               WHERE a.session_id = d.session_id ORDER BY a.created_at, a.id LIMIT $2) f ON true \
+             JOIN agent_sessions s ON s.id = f.session_id \
+             WHERE f.id = ANY($1) AND s.title IS NOT NULL ORDER BY f.session_id",
+            [ids.to_vec().into(), TITLED_FROM.into()],
+        ))
+        .await?;
+    let mut sessions = Vec::new();
+    for row in &first {
+        let session: String = row.try_get("", "session_id")?;
+        let said: String = row.try_get("", "content")?;
+        let title: String = row.try_get("", "title")?;
+        if says_some_of(&title, &said) && !sessions.contains(&session) {
+            sessions.push(session);
+        }
+    }
+    Ok(sessions)
+}
+
+/// Whether `title` says some of what `said` says: two characters running
+/// of Chinese, Japanese or Korean, or a word of three letters or more, in
+/// both, case aside. A title made of a line (or the line's first words, its
+/// fallback) says some of it; one typed about something else does not.
+pub(super) fn says_some_of(title: &str, said: &str) -> bool {
+    let wide = |ch: char| {
+        matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}')
+    };
+    let (title, said) = (title.to_lowercase(), said.to_lowercase());
+    let letters: String = said.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    let chars: Vec<char> = title.chars().collect();
+    let two = chars.windows(2).any(|pair| {
+        pair.iter().all(|ch| wide(*ch)) && letters.contains(&pair.iter().collect::<String>())
+    });
+    let words = |text: &str| -> BTreeSet<String> {
+        text.split(|ch: char| !ch.is_alphanumeric() || wide(ch))
+            .filter(|word| word.chars().count() >= 3)
+            .map(str::to_string)
+            .collect()
+    };
+    two || !words(&title).is_disjoint(&words(&said))
 }
 
 /// No title for the person's conversations `sessions` ([`titled_by`]), so
@@ -132,11 +178,12 @@ pub(super) struct Said {
 /// Her words in the lines of hers among `ids` (the person's), deleted
 /// where they are kept beside them: in the ledger of what she said
 /// (`agent_speech_said`: the row naming the line, or one naming no line
-/// of here that holds its words, to the same audience, about when it was
-/// said) and, in private, in her transcript of what she said unasked
-/// (`agent_proactive_messages`: the say a ledger's row of it names, or its
-/// words then). Each kept as forgotten, so a device's copy does not land
-/// again (`persona_sync::merge`). By line, what her log holds of it.
+/// of here that is one of the pieces it went out as, to the same audience,
+/// about when it was said: [`a_piece_of`]) and, in private, in her
+/// transcript of what she said unasked (`agent_proactive_messages`: the say
+/// a ledger's row of it names, or the line as it went out then). Each kept
+/// as forgotten, so a device's copy does not land again
+/// (`persona_sync::merge`). By line, what her log holds of it.
 pub(super) async fn let_said_go<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
@@ -158,42 +205,51 @@ pub(super) async fn let_said_go<C: ConnectionTrait>(
         let content: String = line.try_get("", "content")?;
         let at: DateTime<FixedOffset> = line.try_get("", "created_at")?;
         let venue: Option<String> = line.try_get("", "venue")?;
-        let words: String = content.split_whitespace().collect();
         let named_as = id.to_string();
         let audience = venue
             .as_deref()
             .map_or_else(|| format!("personal:{user_id}"), |venue| format!("group:{venue}"));
-        let gone = db
+        // In a group, her line is kept once all its pieces went out.
+        let private = venue.is_none();
+        let after = if private { SAID_WITHIN } else { KEPT_AFTER };
+        let near = db
             .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "DELETE FROM agent_speech_said d \
+                "SELECT d.id, d.payload->>'line' AS line, \
+                   COALESCE(d.payload->>'text', '') AS text FROM agent_speech_said d \
                  WHERE (d.user_id = $1 AND d.payload->>'line' = $2) \
                     OR (d.audience = $3 AND COALESCE(d.payload->>'line', '') !~ '^[0-9]+$' \
-                      AND d.at BETWEEN $4 AND $5 \
-                      AND regexp_replace(COALESCE(d.payload->>'text', ''), '\\s+', '', 'g') <> '' \
-                      AND position(regexp_replace(d.payload->>'text', '\\s+', '', 'g') in $6) > 0) \
-                 RETURNING d.id, d.payload->>'line' AS line",
+                      AND d.at BETWEEN $4 AND $5) \
+                 ORDER BY d.id",
                 [
                     user_id.into(),
                     named_as.clone().into(),
                     audience.into(),
                     (at - SAID_WITHIN).into(),
-                    (at + SAID_WITHIN).into(),
-                    words.clone().into(),
+                    (at + after).into(),
                 ],
             ))
             .await?;
         let mut ledger: Vec<String> = Vec::new();
         let mut named: Option<String> = None;
         let mut says: Vec<String> = Vec::new();
-        for row in &gone {
+        for row in &near {
             let said: String = row.try_get("", "id")?;
+            let text: String = row.try_get("", "text")?;
             match row.try_get::<Option<String>>("", "line")? {
                 Some(line) if line == named_as => named = Some(said.clone()),
-                Some(say) => says.push(say),
-                None => {}
+                line if a_piece_of(&text, &content, private) => says.extend(line),
+                _ => continue,
             }
             ledger.push(said);
+        }
+        if !ledger.is_empty() {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM agent_speech_said WHERE id = ANY($1)",
+                [ledger.clone().into()],
+            ))
+            .await?;
         }
         keep(db, user_id, SPEECH, &ledger).await?;
         // In a group she keeps no transcript, and her log's rows of it stay
@@ -201,30 +257,42 @@ pub(super) async fn let_said_go<C: ConnectionTrait>(
         if venue.is_some() {
             continue;
         }
-        let transcript = db
+        let near = db
             .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "DELETE FROM agent_proactive_messages p \
+                "SELECT p.id, p.say_id, p.content FROM agent_proactive_messages p \
                  WHERE p.user_id = $1 AND p.role = 'assistant' \
                    AND ((p.say_id IS NOT NULL AND p.say_id = ANY($2)) \
-                     OR (p.created_at BETWEEN $3 AND $4 \
-                       AND regexp_replace(p.content, '\\s+', '', 'g') <> '' \
-                       AND position(regexp_replace(p.content, '\\s+', '', 'g') in $5) > 0)) \
-                 RETURNING p.id, p.say_id",
+                     OR p.created_at BETWEEN $3 AND $4) \
+                 ORDER BY p.id",
                 [
                     user_id.into(),
-                    says.into(),
+                    says.clone().into(),
                     (at - SAID_WITHIN).into(),
                     (at + SAID_WITHIN).into(),
-                    words.into(),
                 ],
             ))
             .await?;
+        let mut numbers: Vec<i64> = Vec::new();
         let mut lines: Vec<String> = Vec::new();
-        for row in &transcript {
+        for row in &near {
             let say: Option<String> = row.try_get("", "say_id")?;
             let number: i64 = row.try_get("", "id")?;
+            let text: String = row.try_get("", "content")?;
+            let named = say.as_ref().is_some_and(|say| says.contains(say));
+            if !named && !a_piece_of(&text, &content, true) {
+                continue;
+            }
+            numbers.push(number);
             lines.push(say.map_or_else(|| format!("pro_{number}"), |say| format!("say_{say}")));
+        }
+        if !numbers.is_empty() {
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM agent_proactive_messages WHERE id = ANY($1)",
+                [numbers.into()],
+            ))
+            .await?;
         }
         lines.retain(|line| line.len() <= 128);
         keep(db, user_id, PROACTIVE, &lines).await?;
@@ -265,4 +333,34 @@ pub(super) async fn let_said_go<C: ConnectionTrait>(
         out.insert(id, said);
     }
     Ok(out)
+}
+
+/// Whether `piece` (a row of the ledger, or of her transcript) is one of
+/// the pieces her line `said` went out as: all of it, or a whole run of
+/// its parts as they went out one by one (a group's chunks, kept joined by
+/// new lines: `group_turn::kept`), space aside. Never a few words inside
+/// one, nor a piece too short to tell whose it is ([`super::quoted::few`]):
+/// in a group the same short words to someone else a moment later are
+/// theirs. In private (`alone`), her whole line however short, as no one
+/// else hears it.
+fn a_piece_of(piece: &str, said: &str, alone: bool) -> bool {
+    let bare = |text: &str| -> String { text.split_whitespace().collect() };
+    let piece = bare(piece);
+    if piece.is_empty() {
+        return false;
+    }
+    if alone && piece == bare(said) {
+        return true;
+    }
+    if super::quoted::few(&piece) {
+        return false;
+    }
+    let parts: Vec<String> = said.split('\n').map(bare).collect();
+    (0..parts.len()).any(|from| {
+        let mut run = String::new();
+        parts[from..].iter().any(|part| {
+            run.push_str(part);
+            run == piece
+        })
+    })
 }

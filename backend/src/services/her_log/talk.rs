@@ -380,6 +380,27 @@ pub async fn forget_lines(db: &DatabaseConnection, lines: &[Gone]) {
             tracing::warn!(%error, line = line.id, "[her-log] a line forgotten here is not forgotten on her log");
         }
     }
+    // What she said in them beside their rows, as [`forget_said_on`] would
+    // have: once the rest is kept, should that not have been taken.
+    let records: Vec<String> = (lines.iter())
+        .flat_map(|line| line.records.iter().cloned())
+        .collect();
+    if records.is_empty() {
+        return;
+    }
+    let forgotten: Result<(), Error> = async {
+        let txn = db.begin().await?;
+        forget_said(&txn, site_owner, &records).await?;
+        txn.commit().await.map_err(Error::from)
+    }
+    .await;
+    if let Err(error) = forgotten {
+        tracing::warn!(
+            %error,
+            records = records.len(),
+            "[her-log] what she said in lines forgotten here is not forgotten on her log"
+        );
+    }
 }
 
 /// [`forget_lines`], of the site owner `site_owner`, in the transaction that
@@ -438,14 +459,47 @@ pub async fn forget_lines_on(txn: &DatabaseTransaction, site_owner: Option<i32>,
 /// and comparing no longer knows it. Only while her log is on and the site
 /// owner syncs it; in the forgetting's transaction, once the node locks are
 /// taken (`memory::manage::finish`): a node's lock goes before the log's.
-pub async fn forget_said_on<C: ConnectionTrait>(
-    txn: &C,
+/// As [`forget_lines_on`], it never fails the forgetting here: not taken by
+/// the log, it is undone alone and tried again once the rest is kept
+/// ([`forget_lines`]).
+pub async fn forget_said_on(
+    txn: &DatabaseTransaction,
     site_owner: Option<i32>,
     records: &[String],
-) -> Result<(), Error> {
+) {
     let Some(user) = site_owner.filter(|_| super::currently_enabled()) else {
-        return Ok(());
+        return;
     };
+    if records.is_empty() {
+        return;
+    }
+    let forgotten: Result<(), Error> = async {
+        let alone = txn.begin().await?;
+        match forget_said(&alone, user, records).await {
+            Ok(()) => alone.commit().await.map_err(Error::from),
+            Err(error) => {
+                alone.rollback().await?;
+                Err(error)
+            }
+        }
+    }
+    .await;
+    if let Err(error) = forgotten {
+        tracing::warn!(
+            %error,
+            records = records.len(),
+            "[her-log] what she said in lines forgotten here is left to be forgotten on her log after"
+        );
+    }
+}
+
+/// [`forget_said_on`] in `user`'s log, on `db`: the records still held in
+/// the owner's talk and not forgotten yet (a second time, none).
+async fn forget_said<C: ConnectionTrait>(
+    txn: &C,
+    user: i32,
+    records: &[String],
+) -> Result<(), Error> {
     if records.is_empty()
         || !store::account(txn, user)
             .await?

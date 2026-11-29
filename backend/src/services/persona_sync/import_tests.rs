@@ -798,6 +798,76 @@ async fn her_words_forgotten_here_do_not_come_back_with_a_merge() {
     target.close().await;
 }
 
+/// Her record another end wrote lands only once a forgetting still open
+/// here is kept, and its mark is read then: her transcript's copy of a line
+/// being forgotten does not land again after the forgetting.
+#[tokio::test]
+async fn a_record_landing_waits_for_a_forgetting_still_open() {
+    use sea_orm::TransactionTrait;
+    let Some(target) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &target.db;
+    seed(db).await;
+    // A forgetting under way: the lock on queued memory work held, as every
+    // forgetting takes it first, and the copy kept as forgotten, not yet
+    // committed.
+    let forgetting = db.begin().await.unwrap();
+    crate::services::agent::merope::api::store::lock_persona_on(&forgetting)
+        .await
+        .unwrap();
+    use crate::services::agent::memory::forgotten::{PROACTIVE, keep};
+    keep(&forgetting, 41, PROACTIVE, &["say_say_mac".to_string()])
+        .await
+        .unwrap();
+    let entity: EntityVersion = serde_json::from_value(json!({
+        "kind": "proactive_line", "id": "say_say_mac", "origin": "dev_mac1",
+        "state": "live", "digest": "", "rev": "001760000600000-000000-dev_mac1",
+        "body": {
+            "role": "assistant", "content": "想起来问问你，药吃了吗",
+            "at": 1_760_000_600_000_000i64, "sayId": "say_mac", "eventKey": "reach",
+            "notified": true,
+        },
+    }))
+    .unwrap();
+    let write = myriad_persona_sync::merge::Write {
+        kind: Kind::ProactiveLine,
+        id: "say_say_mac".into(),
+        replaces: false,
+        from: Some(myriad_persona_sync::merge::Side::Other),
+    };
+    let landing = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let txn = db.begin().await.unwrap();
+            let landed = super::super::merge::land_records(
+                &txn,
+                41,
+                vec![entity],
+                vec![write],
+                Vec::new(),
+                &std::collections::BTreeMap::new(),
+                &std::collections::BTreeSet::new(),
+            )
+            .await;
+            txn.commit().await.unwrap();
+            landed.is_ok()
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    assert!(!landing.is_finished(), "it waits for the forgetting");
+    forgetting.commit().await.unwrap();
+    assert!(landing.await.unwrap());
+    let landed: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_proactive_messages WHERE say_id = 'say_mac'",
+        "n",
+    )
+    .await;
+    assert_eq!(landed, 0, "the copy forgotten meanwhile stays forgotten");
+    target.close().await;
+}
+
 /// A bundle carrying a generation contract of its own (a self-consistent
 /// one naming a recipe, under every name a persona bundle has room for: a
 /// persona field `portraitGeneration` or `portrait_generation`, and a visual

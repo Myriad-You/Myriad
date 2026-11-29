@@ -168,7 +168,21 @@ async fn forget_memories(
     }
     finish(&txn, site_owner, &cascade, &[]).await?;
     txn.commit().await?;
+    after_kept(&cascade, None);
     Ok(Some(cascade.lines))
+}
+
+/// Once a forgetting is kept: how talk with each person it took something
+/// of left her goes again (`merope::inner`), as it went in the forgetting,
+/// for a reflection begun before it was kept could still read what went.
+pub(crate) fn after_kept(cascade: &Cascade, user_id: Option<i32>) {
+    let mut people: std::collections::BTreeSet<i32> = (cascade.rows.iter())
+        .filter_map(|row| row.user_id.filter(|id| *id > 0))
+        .collect();
+    people.extend(user_id);
+    for person in people {
+        crate::services::agent::merope::inner::forget_of(person);
+    }
 }
 
 /// What one forgetting takes, gathered on its transaction ([`gather`]) and
@@ -303,9 +317,7 @@ pub(crate) async fn finish(
     let said: Vec<String> = (cascade.lines.iter())
         .flat_map(|line| line.records.iter().cloned())
         .collect();
-    crate::services::her_log::talk::forget_said_on(txn, site_owner, &said)
-        .await
-        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    crate::services::her_log::talk::forget_said_on(txn, site_owner, &said).await;
     crate::services::her_log::talk::forget_lines_on(txn, site_owner, &cascade.lines).await;
     nodes::forget(txn, &named, &ids)
         .await
@@ -401,6 +413,7 @@ pub async fn forget_line(
     };
     let took = let_line_go(&txn, site_owner, user_id, &line, gone[0].clone()).await?;
     txn.commit().await?;
+    crate::services::agent::merope::inner::forget_of(user_id);
     gone[0] = took[0].clone();
     gone.extend(took.into_iter().skip(1));
     let mut seen = std::collections::BTreeSet::new();
@@ -526,6 +539,7 @@ pub(crate) async fn answer_came_late(
     let first = super::origins::Gone::of(&line);
     let gone = let_line_go(&txn, site_owner, user_id, &line, first).await?;
     txn.commit().await?;
+    crate::services::agent::merope::inner::forget_of(user_id);
     crate::services::her_log::talk::forget_lines(db, &gone).await;
     Ok(true)
 }

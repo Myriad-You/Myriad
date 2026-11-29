@@ -400,6 +400,96 @@ async fn days_of_nothing(
     .collect()
 }
 
+/// Days of a person owed their line again: a line said on one was
+/// forgotten and took the day's line with it (`memory::origins`), for it
+/// may hold that line's words. Written again from what is left however
+/// long ago the day was ([`go_over`]); kept until it is.
+const OWED_NAMESPACE: &str = "merope_days_owed";
+/// How long a day owed is waited on at most.
+const OWED_FOR_DAYS: i64 = 3650;
+/// Days owed written again per night, at most.
+const OWED_PER_NIGHT: usize = 20;
+
+/// The person's `days` are owed their line again ([`OWED_NAMESPACE`]), on
+/// the forgetting's transaction.
+pub(crate) async fn owe<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    days: &std::collections::BTreeSet<NaiveDate>,
+) -> Result<(), sea_orm::DbErr> {
+    let until = (crate::clock::now() + chrono::Duration::days(OWED_FOR_DAYS)).timestamp();
+    for day in days {
+        let identity = crate::services::runtime_registry::RegistryIdentity {
+            subject_id: None,
+            owner_id: None,
+            tapp_id: None,
+            runtime_id: None,
+        };
+        let id = format!("{user_id}:{day}");
+        crate::services::runtime_registry::put(db, OWED_NAMESPACE, &id, identity, &true, until)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The days owed their line, oldest mark first: whose, and which.
+async fn owed(db: &DatabaseConnection) -> Vec<(i32, NaiveDate)> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT record_id FROM runtime_registry WHERE namespace = $1 AND expires_at > $2 \
+         ORDER BY updated_at, record_id LIMIT $3",
+        [
+            OWED_NAMESPACE.into(),
+            crate::clock::now().timestamp().into(),
+            (OWED_PER_NIGHT as i64).into(),
+        ],
+    ))
+    .await
+    .unwrap_or_default()
+    .iter()
+    .filter_map(|row| {
+        let id: String = row.try_get("", "record_id").ok()?;
+        let (user, day) = id.split_once(':')?;
+        Some((user.parse().ok()?, day.parse().ok()?))
+    })
+    .collect()
+}
+
+/// A day owed its line, written again from what is left of it: none when
+/// too little is left to have one, or it has one again. Still owed when
+/// writing it did not come to anything this night.
+async fn pay(db: &DatabaseConnection, owner: i32, user_id: i32, date: NaiveDate) {
+    let (Some(from), Some(to)) = (
+        super::clock::day_start(date),
+        date.succ_opt().and_then(super::clock::day_start),
+    ) else {
+        return;
+    };
+    let said: Vec<Said> = super::chat_lines::private_lines_on(db, user_id, from, to)
+        .await
+        .into_iter()
+        .map(|line| (line.at, line.hers, line.content))
+        .collect();
+    if said.len() >= FEW && !written(db, user_id).await.contains_key(&date) {
+        write_day(db, owner, user_id, date, &said).await;
+        let done = written(db, user_id).await.contains_key(&date)
+            || days_of_nothing(db, user_id).await.contains(&date.to_string());
+        if !done {
+            return;
+        }
+    }
+    let gone = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM runtime_registry WHERE namespace = $1 AND record_id = $2",
+            [OWED_NAMESPACE.into(), format!("{user_id}:{date}").into()],
+        ))
+        .await;
+    if let Err(error) = gone {
+        tracing::warn!(%error, user_id, "[Merope] a day written again is still owed");
+    }
+}
+
 /// People she talked with in private lately.
 async fn people(db: &DatabaseConnection) -> Vec<i32> {
     db.query_all_raw(Statement::from_sql_and_values(
@@ -422,8 +512,12 @@ async fn people(db: &DatabaseConnection) -> Vec<i32> {
 }
 
 /// At night: yesterday's line with each person, and a few older days that
-/// have none yet, newest first. Today is not over, so never today.
+/// have none yet, newest first. Today is not over, so never today. First,
+/// the days owed their line again, however old ([`owe`]).
 pub async fn go_over(db: &DatabaseConnection, owner: i32) {
+    for (user_id, date) in owed(db).await {
+        pay(db, owner, user_id, date).await;
+    }
     let today = super::clock::today();
     let oldest = today - chrono::Duration::days(FILL_BACK_DAYS);
     for user_id in people(db).await {
@@ -713,6 +807,59 @@ mod tests {
         let nothing = days_of_nothing(db, OWNER).await;
         assert!(nothing.contains("2026-11-16"));
         assert!(!nothing.contains("2026-11-18"));
+        schema.drop().await;
+    }
+
+    /// A line forgotten on a day long gone takes that day's line, and the
+    /// day is owed its line again: the next night writes it from what is
+    /// left, however old the day, and owes it no more.
+    #[tokio::test]
+    async fn a_day_long_ago_is_written_again_after_a_line_of_it_goes() {
+        use super::super::chat_lines::tests::{OWNER, line, schema, session};
+        use crate::services::channel_group::g0;
+        let Some(schema) = schema("chat_days_owed").await else {
+            return;
+        };
+        let db = &schema.db;
+        let date = super::super::clock::today() - chrono::Duration::days(150);
+        let noon = super::super::clock::day_start(date).unwrap() + chrono::Duration::hours(12);
+        let ago = (crate::clock::now().fixed_offset() - noon).num_minutes() as i32;
+        session(db, "mine", OWNER, Some(r#"{"mode":"chat"}"#), false).await;
+        let said = line(db, "mine", "user", "我上个月确诊了糖尿病", ago, None).await;
+        for (role, text, minutes) in [
+            ("assistant", "那要好好照顾自己", ago - 1),
+            ("user", "周末去爬香山", ago - 2),
+            ("assistant", "记得带水", ago - 3),
+            ("user", "买了新鞋", ago - 4),
+            ("assistant", "什么颜色的", ago - 5),
+        ] {
+            line(db, "mine", role, text, minutes, None).await;
+        }
+        keep(db, OWNER, date, "他说上个月确诊了糖尿病".into()).await;
+        assert!(written(db, OWNER).await.contains_key(&date));
+        crate::services::agent::memory::manage::forget_line(db, OWNER, "mine", said)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!written(db, OWNER).await.contains_key(&date));
+        let mut world = g0::World::new(0.5);
+        let again = json!({ "day": "那天聊了爬山和新鞋" }).to_string();
+        world.models.entry(DAY_SCHEMA_NAME.into()).or_default().push_back(Some(again));
+        let none = Some(r#"{"drop":[]}"#.to_string());
+        world.models.entry("not_to_keep".into()).or_default().push_back(none);
+        g0::enter(world);
+        go_over(db, OWNER).await;
+        g0::leave();
+        let kept = written(db, OWNER).await.remove(&date).map(|row| row.content);
+        assert_eq!(kept.as_deref(), Some("那天聊了爬山和新鞋"));
+        let owed = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT record_id FROM runtime_registry WHERE namespace = 'merope_days_owed'",
+            ))
+            .await
+            .unwrap();
+        assert!(owed.is_empty(), "owed no more");
         schema.drop().await;
     }
 }

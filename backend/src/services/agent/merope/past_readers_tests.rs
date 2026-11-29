@@ -46,7 +46,7 @@ const READ_ALL: &[(&str, &[&str], &str)] = &[
     ),
     (
         "services/agent/memory/origins/traces.rs",
-        &["days_of", "titled_by", "let_said_go"],
+        &["titled_by", "let_said_go"],
         "forgetting",
     ),
     ("services/agent/merope/memory_nodes/page_edit.rs", &["forget_memories"], "forgetting"),

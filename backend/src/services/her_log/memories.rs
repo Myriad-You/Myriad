@@ -659,6 +659,7 @@ pub async fn take_in(
                 )
                 .await?;
                 txn.commit().await?;
+                manage::after_kept(&cascade, Some(owner.user));
                 // In her log too: every line that went.
                 crate::services::her_log::talk::forget_lines(db, &cascade.lines).await;
                 taken += 1;

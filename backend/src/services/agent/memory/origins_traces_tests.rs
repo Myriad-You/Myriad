@@ -227,12 +227,15 @@ async fn her_words_go_from_the_ledger_with_her_line() {
     said_row(db, "sd_unasked", private, None, "想起来问问你， 药吃了吗", 30 * 60 - 3).await;
     said_row(db, "sd_kept", private, Some(kept.to_string()), "好的呀", 19 * 60).await;
     said_row(db, "sd_long_ago", private, None, asking, 5 * 3600).await;
+    // A few of its words, not a piece it went out as: another line's.
+    said_row(db, "sd_some_words", private, None, "药吃了吗", 30 * 60 - 5).await;
     said_row(db, "sd_group", (None, "group:qq:42"), None, asking, 30 * 60).await;
     db.execute_unprepared(&format!(
         "INSERT INTO agent_proactive_messages (user_id, role, content, event_key, notified, \
            created_at) VALUES \
          ({OTHER}, 'assistant', '{asking}', 'reach', true, NOW() - INTERVAL '1798 seconds'), \
-         ({OTHER}, 'assistant', '{asking}', 'reach', true, NOW() - INTERVAL '5 hours')"
+         ({OTHER}, 'assistant', '{asking}', 'reach', true, NOW() - INTERVAL '5 hours'), \
+         ({OTHER}, 'assistant', '药吃了吗', 'reach', true, NOW() - INTERVAL '1797 seconds')"
     ))
     .await
     .unwrap();
@@ -241,16 +244,17 @@ async fn her_words_go_from_the_ledger_with_her_line() {
     assert!(forget_line(db, OTHER, "mine", unasked).await.unwrap().is_some());
     assert_eq!(
         texts(db, "SELECT id FROM agent_speech_said ORDER BY id").await,
-        ["sd_group", "sd_kept", "sd_long_ago"]
+        ["sd_group", "sd_kept", "sd_long_ago", "sd_some_words"]
     );
     assert_eq!(
         texts(
             db,
-            "SELECT (created_at < NOW() - INTERVAL '1 hour')::text FROM agent_proactive_messages"
+            "SELECT content || ' ' || (created_at < NOW() - INTERVAL '1 hour')::text \
+             FROM agent_proactive_messages ORDER BY created_at"
         )
         .await,
-        ["true"],
-        "the one said then went, the one long before stays"
+        [format!("{asking} true"), "药吃了吗 false".to_string()],
+        "the one said then went; the one long before, and a few of its words, stay"
     );
     let marks = texts(
         db,
@@ -269,8 +273,10 @@ async fn her_words_go_from_the_ledger_with_her_line() {
     schema.drop().await;
 }
 
-/// A conversation's title is made of its first lines: one of them gone, the
-/// title goes too, so it never says it; a line gone after them leaves it.
+/// A conversation's title is made of its first lines: one of them gone, a
+/// title saying some of it goes too (one she was given, or its first words
+/// as they are), so it never says it. One they typed about something else
+/// stays, as does any title when a line gone came after them.
 #[tokio::test]
 async fn a_title_made_of_a_line_gone_goes_with_it() {
     let Some(schema) = schema("origins_title").await else {
@@ -278,7 +284,13 @@ async fn a_title_made_of_a_line_gone_goes_with_it() {
     };
     let db = &schema.db;
     let mut talks = Vec::new();
-    for (session_id, title) in [("first", "确诊了糖尿病"), ("later", "周末去哪")] {
+    let sessions = [
+        ("first", "确诊了糖尿病"),
+        ("fallback", "我上个月确诊了糖尿病"),
+        ("typed", "随便聊聊"),
+        ("later", "周末去哪"),
+    ];
+    for (session_id, title) in sessions {
         session(db, session_id, OTHER, CHAT, false).await;
         db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -300,13 +312,87 @@ async fn a_title_made_of_a_line_gone_goes_with_it() {
         }
         talks.push(ids);
     }
-    assert!(forget_line(db, OTHER, "first", talks[0][0]).await.unwrap().is_some());
-    assert!(forget_line(db, OTHER, "later", talks[1][4]).await.unwrap().is_some());
+    for (at, session) in ["first", "fallback", "typed"].into_iter().enumerate() {
+        assert!(forget_line(db, OTHER, session, talks[at][0]).await.unwrap().is_some());
+    }
+    assert!(forget_line(db, OTHER, "later", talks[3][4]).await.unwrap().is_some());
     let titles = texts(
         db,
         "SELECT id || ':' || COALESCE(title, '') FROM agent_sessions ORDER BY id",
     )
     .await;
-    assert_eq!(titles, ["first:", "later:周末去哪"]);
+    assert_eq!(titles, ["fallback:", "first:", "later:周末去哪", "typed:随便聊聊"]);
+    schema.drop().await;
+}
+
+/// A title says some of a line by two wide characters running, or a word
+/// of three letters or more, case aside.
+#[test]
+fn a_title_says_some_of_a_line_by_its_words() {
+    use super::traces::says_some_of;
+    assert!(says_some_of("确诊了糖尿病", "我上个月确诊了糖尿病"));
+    assert!(!says_some_of("随便聊聊", "我上个月确诊了糖尿病"));
+    assert!(says_some_of("Diabetes talk", "I was diagnosed with diabetes"));
+    assert!(!says_some_of("Weekend", "I was diagnosed with diabetes"));
+}
+
+/// In a group, her pieces in the ledger are no one's, and go only as whole
+/// pieces of her line: she answers one with 「哈哈，好的，我看看」, and a
+/// moment later says 「好的」 to someone else there; forgetting the first's
+/// line takes her answer's piece, not the other's, nor a piece of other
+/// words.
+#[tokio::test]
+async fn a_short_piece_to_someone_else_in_the_group_stays() {
+    let Some(schema) = schema("origins_group_pieces").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "there", OTHER, GROUP, false).await;
+    let asked = line(db, "there", "user", "你周末有空吗", 10, None).await;
+    line(db, "there", "assistant", "哈哈，好的，我看看", 9, None).await;
+    let group = (None, "group:qq:42");
+    said_row(db, "sd_hers", group, None, "哈哈，好的，我看看", 9 * 60 + 5).await;
+    // Right after, within the time her pieces to the first are looked for.
+    said_row(db, "sd_to_b", group, None, "好的", 9 * 60 - 30).await;
+    said_row(db, "sd_other_words", group, None, "我看看周末的安排吧", 9 * 60 - 20).await;
+    assert!(forget_line(db, OTHER, "there", asked).await.unwrap().is_some());
+    assert_eq!(
+        texts(db, "SELECT id FROM agent_speech_said ORDER BY id").await,
+        ["sd_other_words", "sd_to_b"]
+    );
+    schema.drop().await;
+}
+
+/// What she said of herself that is hers (`own`, kept of a group) goes with
+/// a line of theirs only by the note on her line: the same words said to
+/// them in private earlier are not where it came from.
+#[tokio::test]
+async fn what_she_said_of_herself_in_a_group_stays_when_the_same_words_to_them_go() {
+    let Some(schema) = schema("origins_own_said").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    let asked = line(db, "mine", "user", "你喜欢哪个季节", 300, None).await;
+    line(db, "mine", "assistant", "我最喜欢秋天", 299, None).await;
+    session(db, "there", 1, GROUP, false).await;
+    line(db, "there", "user", "大家喜欢什么季节", 1, None).await;
+    let there = line(db, "there", "assistant", "我最喜欢秋天", 0, None).await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
+           venue, audience, concepts, importance, access_count, valid_from, created_at, \
+           updated_at) \
+         VALUES ('autumn', NULL, 'knowledge', '最喜欢秋天', '{{\"said\":\"我最喜欢秋天\"}}', \
+           'agent', '{}', 'own', '[]', '[]', 0.4, 0, NOW(), NOW(), NOW())",
+        myriad_merope::own_said::SOURCE
+    ))
+    .await
+    .unwrap();
+    tell(db, &[there], "autumn").await.unwrap();
+    assert!(forget_line(db, OTHER, "mine", asked).await.unwrap().is_some());
+    assert_eq!(texts(db, "SELECT id FROM agent_memories").await, ["autumn"]);
+    // Its own line taken, it goes.
+    assert!(forget_line(db, 1, "there", there).await.unwrap().is_some());
+    assert!(texts(db, "SELECT id FROM agent_memories").await.is_empty());
     schema.drop().await;
 }
