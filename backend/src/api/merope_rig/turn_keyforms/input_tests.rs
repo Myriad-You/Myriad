@@ -351,6 +351,8 @@ fn meta_of(picture: &PictureRef) -> ArchiveMeta {
         bytes: 0,
         figure: None,
         body_motions: None,
+        picture_size: None,
+        canvas: None,
     }
 }
 

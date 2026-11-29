@@ -78,6 +78,8 @@ async fn meta(db: &DatabaseConnection) -> ArchiveMeta {
         bytes: 0,
         figure: None,
         body_motions: None,
+        picture_size: None,
+        canvas: None,
     }
 }
 
@@ -557,6 +559,49 @@ async fn a_finished_job_survives_its_process_only_with_its_result_kept() {
         rig_jobs::get(&db, &id).await.unwrap().unwrap().state(),
         rig_jobs::State::Succeeded
     );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_result_that_could_not_be_kept_is_handed_out_and_said_not_kept() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_not_kept").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, false),
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let meta = meta(&db).await;
+    // Where this job's archive would go is taken, as a full disk would refuse it.
+    let taken = super::super::archive::site_root().join(&meta.id);
+    std::fs::create_dir_all(taken.join("taken")).unwrap();
+    let work = async {
+        let mut made = plain(b"8BPS kept".to_vec(), "image/png".into());
+        made.keep = true;
+        ApiResult::<Made>::Ok(made)
+    };
+    run_job(db.clone(), id.clone(), work, meta).await;
+    let status = pickup::status_for_its_page(&db, &caller(), &id)
+        .await
+        .unwrap();
+    assert_eq!(
+        (&status["stage"], &status["notKept"], &status["archiveId"]),
+        (&json!("done"), &json!(true), &serde_json::Value::Null),
+        "{status}"
+    );
+    let psd = pickup::fetched(&db, &caller(), &id, pickup::Part::Psd)
+        .await
+        .unwrap();
+    assert_eq!(psd.as_slice(), b"8BPS kept");
+    std::fs::remove_dir_all(taken).unwrap();
     schema.drop().await;
 }
 

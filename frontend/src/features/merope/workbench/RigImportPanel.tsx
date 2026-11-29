@@ -231,6 +231,13 @@ export function RigImportPanel({
             </SettingsButton>
           </span>
         ) : null}
+        {rig.endedJob.ended && rig.endedJob.dismissFailed ? (
+          <p className="merope-motion-rig__hint" role="alert">{labels.rigJobDismissFailed}</p>
+        ) : null}
+        {/* Said once the result is back, until another job starts: it is not among the assets below. */}
+        {rig.endedJob.notKept ? (
+          <p className="merope-motion-rig__hint" role="alert">{labels.rigJobNotKept}</p>
+        ) : null}
       </div>
     </>
   )

@@ -45,6 +45,12 @@ export interface TurnKeyformsStatus {
   /** The archive the finished job was kept as. */
   archiveId?: string | null
   /**
+   * Done with a result that was to be kept but could not be saved on the
+   * server (for example a full disk): handed out, not among the archives.
+   * Absent from a server that does not report it.
+   */
+  notKept?: boolean
+  /**
    * Which part of the work the stage belongs to: the worn bust's, a standing
    * figure's own or its head's, waiting on its body, a refit, a loaded archive.
    * Absent from a server before it was reported.

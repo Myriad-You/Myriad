@@ -213,6 +213,10 @@ struct Job {
     keyforms: Option<Arc<Vec<u8>>>,
     /// The archive the finished job was kept as.
     archive_id: Option<String>,
+    /// A result to keep that could not be saved: handed out, not kept.
+    not_kept: bool,
+    /// The size of the picture the job was made from, once read.
+    picture_size: Option<(u32, u32)>,
     started: Instant,
     /// The steps begun, in order (`timed`, `took`).
     steps: Vec<live::Step>,
@@ -255,6 +259,8 @@ impl Job {
             psd: None,
             keyforms: None,
             archive_id: None,
+            not_kept: false,
+            picture_size: None,
             started: Instant::now(),
             steps: Vec::new(),
             targets,
@@ -521,15 +527,15 @@ async fn run_plain(
 ) -> ApiResult<Made> {
     cache.touch().await;
     let options = see_through::DecomposeOptions::default();
-    let psd = decomposition(
+    let splitting = decomposition(
         client,
         cache,
         0,
         &reference.bytes,
         &reference.media_type,
         options,
-    )
-    .await?;
+    );
+    let psd = timed(id, "decomposition", splitting).await?;
     update(id, |job| job.done = 1);
     Ok(plain(psd, reference.media_type))
 }

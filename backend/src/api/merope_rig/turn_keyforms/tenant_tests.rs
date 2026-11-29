@@ -154,9 +154,9 @@ async fn supply_now(app: &Router, key: &str, picture: Vec<u8>) -> Answer {
     .await
 }
 
-/// A picture of a size the API takes, its content its own: no two alike (a
-/// whole random id in its first row, not one byte of it, which two pictures
-/// of a test shared once in 256 runs).
+/// A 512x640 picture of a size the API takes, unlike any other this helper
+/// makes: its first row holds all sixteen bytes of a fresh random id, so two
+/// pictures share a content id only if two ids do.
 fn portrait() -> Vec<u8> {
     let id = *uuid::Uuid::new_v4().as_bytes();
     let mut picture = image::RgbaImage::new(512, 640);
@@ -168,6 +168,16 @@ fn portrait() -> Vec<u8> {
     image::DynamicImage::ImageRgba8(picture)
         .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
         .unwrap();
+    bytes
+}
+
+/// A PSD's header as the Space writes it, of a canvas `width` by `height`,
+/// and a few bytes past it.
+fn psd(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03".to_vec();
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(b"\x00\x08\x00\x03 tenant");
     bytes
 }
 
@@ -266,7 +276,8 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     assert_eq!(supplied.status, StatusCode::CREATED, "{}", supplied.body);
     let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
     assert_eq!(supplied.body["picture"]["mediaType"], json!("image/png"));
-    front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS tenant").await;
+    let split = psd(1088, 1664);
+    front_cached(&config, &tenant_storage(&tenant_id), &whole, &split).await;
 
     let asked = json!({ "picture": picture, "make": "plain" });
     let created = post_json(&app, "/rig-api/v1/jobs", &key, Some("k-1"), asked.clone()).await;
@@ -280,13 +291,26 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     assert_eq!(ended["stage"], json!("done"));
     assert_eq!(ended["progress"]["done"], ended["progress"]["total"]);
     assert_eq!(ended["refunded"], json!(false));
-    // Everything it needed was in the cache: no step is a backend's work.
+    // Everything it needed was in the cache: its step is recorded as asking
+    // no backend, and the job as served from the tenant's earlier work.
     let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert!(!steps.is_empty(), "its steps are recorded");
     assert!(
         steps
             .iter()
             .all(|step| step.backend == "none" && step.backend_target.is_none()),
         "{steps:?}"
+    );
+    assert_eq!(ended["servedFromCache"], json!(true));
+    // The result's canvas, and the submitted 512x640 picture on it: scaled
+    // by 1088/512 to 1088x1360, centred top to bottom.
+    assert_eq!(
+        (&ended["result"]["canvas"], &ended["result"]["placement"]),
+        (
+            &json!({ "width": 1088, "height": 1664 }),
+            &json!({ "x": 0, "y": 152, "width": 1088, "height": 1360 })
+        ),
+        "{ended}"
     );
     assert_eq!(
         ended["result"]["psd"],
@@ -296,7 +320,7 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     live::JOBS.lock().unwrap().remove(&id);
     let psd = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
     assert_eq!(psd.status, StatusCode::OK);
-    assert_eq!(psd.bytes, b"8BPS tenant");
+    assert_eq!(psd.bytes, split);
     let disposition = psd.headers[header::CONTENT_DISPOSITION].to_str().unwrap();
     assert!(disposition.starts_with("attachment"), "{disposition}");
     // Streamed from the archive's file: a range of it is answered as one.
@@ -380,6 +404,51 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     assert_eq!(counted(&db).await, 1, "a key refused is not counted");
     let listed = get(&app, "/rig-api/v1/jobs", &key).await;
     assert_eq!(listed.body["jobs"][0]["id"], json!(id));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_square_results_canvas_places_the_picture_padded_to_a_square() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_square").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let supplied = supply(&app, &key, whole.clone()).await;
+    let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
+    // A Space without its own canvas pads the picture to a square first.
+    front_cached(
+        &config,
+        &tenant_storage(&tenant_id),
+        &whole,
+        &psd(1280, 1280),
+    )
+    .await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    // 512x640 padded to 640x640 (64 a side), scaled by 2.
+    assert_eq!(
+        (&ended["result"]["canvas"], &ended["result"]["placement"]),
+        (
+            &json!({ "width": 1280, "height": 1280 }),
+            &json!({ "x": 128, "y": 0, "width": 1024, "height": 1280 })
+        ),
+        "{ended}"
+    );
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
     let_go_jobs();
     schema.drop().await;
