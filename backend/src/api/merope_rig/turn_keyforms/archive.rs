@@ -146,7 +146,32 @@ pub(super) async fn save(
     mut meta: ArchiveMeta,
     files: &ArchiveFiles,
 ) -> std::io::Result<String> {
-    save_in(&archive_root(storage), &mut meta, files).await
+    let id = save_in(&archive_root(storage), &mut meta, files).await?;
+    prune_tenant(storage).await;
+    Ok(id)
+}
+
+/// The kept jobs of a tenant's at most: its newest, whatever their pictures.
+pub(super) const TENANT_ARCHIVES_KEPT: usize = 20;
+
+/// A tenant's kept jobs within `TENANT_ARCHIVES_KEPT`, and none kept past its
+/// jobs' retention (`rig_jobs::RETENTION`); the site's are kept as they are.
+/// A result the tenant fetches after its archive went answers as gone.
+pub(super) async fn prune_tenant(storage: &Storage) {
+    if !storage.root().starts_with(Storage::tenants_root()) {
+        return;
+    }
+    let root = archive_root(storage);
+    let retained =
+        chrono::Duration::from_std(crate::services::rig_jobs::RETENTION).unwrap_or_default();
+    let oldest = crate::clock::now() - retained;
+    for (index, meta) in list_in(&root).await.into_iter().enumerate() {
+        if index >= TENANT_ARCHIVES_KEPT || meta.created_at < oldest {
+            if let Err(error) = tokio::fs::remove_dir_all(root.join(&meta.id)).await {
+                tracing::warn!(%error, archive = %meta.id, "a tenant's old turn keys archive could not be removed");
+            }
+        }
+    }
 }
 
 async fn save_in(
@@ -578,6 +603,36 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn a_tenant_keeps_its_newest_archives_only_and_none_past_retention() {
+        let tenant = Storage::tenant(&format!("ten_{}", uuid::Uuid::new_v4().simple()));
+        let root = archive_root(&tenant);
+        let now = crate::clock::now().timestamp();
+        // Of distinct pictures each, so that keeping two per picture keeps them all.
+        for n in 0..(TENANT_ARCHIVES_KEPT as i64 + 3) {
+            let mut kept = meta(&format!("supplied:{n}"), n);
+            kept.id = format!("20261008-0000{n:02}-abcdef{n:02}");
+            kept.created_at = chrono::DateTime::from_timestamp(now - 1000 + n, 0).unwrap();
+            save_in(&root, &mut kept, &files(n as u8)).await.unwrap();
+        }
+        let mut old = meta("supplied:old", 99);
+        old.created_at = chrono::DateTime::from_timestamp(now - 100 * 24 * 3600, 0).unwrap();
+        save_in(&root, &mut old, &files(9)).await.unwrap();
+        prune_tenant(&tenant).await;
+        let left = list_in(&root).await;
+        assert_eq!(left.len(), TENANT_ARCHIVES_KEPT);
+        assert!(left.iter().all(|meta| meta.id != old.id), "past retention");
+        assert!(
+            left.iter().any(|meta| meta.source_master_asset_id
+                == format!("supplied:{}", TENANT_ARCHIVES_KEPT + 2)),
+            "the newest stay"
+        );
+        // The site's archives are kept as they are.
+        let site = Storage::site();
+        prune_tenant(&site).await;
+        std::fs::remove_dir_all(tenant.root()).unwrap();
     }
 
     #[tokio::test]

@@ -84,6 +84,7 @@ mod pickup;
 mod served;
 pub(crate) mod supplied;
 pub(crate) mod tenant;
+pub(crate) mod tenant_gone;
 mod tenant_upload;
 mod together;
 mod upload;

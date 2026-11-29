@@ -254,11 +254,13 @@ pub(crate) async fn sweep(db: &DatabaseConnection) {
     }
     for owner in tenants_storing().await {
         prune_supplied(db, &owner).await;
+        super::archive::prune_tenant(&owner.storage()).await;
     }
+    super::tenant_gone::sweep_gone(db).await;
 }
 
 /// The tenants that have storage of their own.
-async fn tenants_storing() -> Vec<Owner> {
+pub(super) async fn tenants_storing() -> Vec<Owner> {
     let mut owners = Vec::new();
     let Ok(mut entries) = tokio::fs::read_dir(Storage::tenants_root()).await else {
         return owners;

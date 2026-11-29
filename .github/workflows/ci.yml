@@ -267,8 +267,10 @@ jobs:
       #
       # Opt-in database scenarios run in the schema-drift job below. Live-model
       # probes and manual asset reprocessing remain excluded from this suite.
+      # A hung test ends the step well before the job's own timeout, so that
+      # its log (where libtest names a test running for over 60 seconds) is kept.
       - name: Workspace tests
-        run: cargo test --workspace --all-targets --locked
+        run: timeout --signal=TERM --kill-after=60s 30m cargo test --workspace --all-targets --locked
 
   proxy:
     name: Proxy tests and lints
@@ -451,14 +453,14 @@ jobs:
         env:
           MYRIAD_TEST_DB: required
           MYRIAD_MEDIA_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
-        run: cargo test --workspace --locked -- services::rig_jobs api::merope_rig::turn_keyforms api::merope_rig::lineage_tests api::merope_rig::style_source_tests
+        run: timeout --signal=TERM --kill-after=60s 25m cargo test --workspace --locked -- services::rig_jobs api::merope_rig::turn_keyforms api::merope_rig::lineage_tests api::merope_rig::style_source_tests
       # The rig API's tenants, keys and quotas, the quotas raced from two
       # pools at once, and its routes through the site's router.
       - name: Rig API tenants, keys and quotas against a database
         env:
           MYRIAD_TEST_DB: required
           MYRIAD_MEDIA_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
-        run: cargo test --workspace --locked -- services::rig_api api::rig_api
+        run: timeout --signal=TERM --kill-after=60s 25m cargo test --workspace --locked -- services::rig_api api::rig_api
       - name: Federation outbox and delivery lease database contracts
         env:
           MYRIAD_SCHEMA_DRIFT_DB: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_drift

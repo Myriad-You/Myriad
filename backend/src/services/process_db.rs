@@ -47,6 +47,39 @@ pub fn database() -> Result<DatabaseConnection, DbErr> {
         .ok_or_else(|| DbErr::Custom("database is not connected".to_string()))
 }
 
+/// The process's database pointed at `db` for one test: tests that point
+/// it take turns here, and what it pointed at before is put back when the
+/// returned guard is dropped.
+#[cfg(test)]
+pub async fn pointed_for_test(db: DatabaseConnection) -> PointedForTest {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let turn = TURN.lock().await;
+    let slot = shared_database_slot();
+    let before = slot
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .replace(db);
+    PointedForTest {
+        before,
+        _turn: turn,
+    }
+}
+
+#[cfg(test)]
+pub struct PointedForTest {
+    before: Option<DatabaseConnection>,
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for PointedForTest {
+    fn drop(&mut self) {
+        *shared_database_slot()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.before.take();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

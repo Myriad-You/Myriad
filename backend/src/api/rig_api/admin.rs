@@ -169,6 +169,20 @@ pub async fn update_tenant(
     Ok(Json(json!({ "tenant": tenant_json(&tenant, &limits) })))
 }
 
+/// `DELETE /api/admin/rig-api/tenants/{id}`: the tenant removed with its
+/// keys and quota counts, its jobs (those running here stop) and its
+/// storage: pictures, caches, kept results. Its spend stays in the cost
+/// ledger under its id.
+pub async fn delete_tenant(Db(db): Db, Path(id): Path<String>, _admin: AdminClaims) -> ApiResult {
+    let removed = crate::api::merope_rig::remove_rig_api_tenant(&db, &id)
+        .await
+        .map_err(database_error("could not remove a tenant"))?;
+    if !removed {
+        return Err(tenant_not_found());
+    }
+    Ok(Json(json!({ "removed": id })))
+}
+
 /// `PUT /api/admin/rig-api/tenants/{id}/limits`: the tenant's own limits,
 /// all of them; one left out or null is the site's default.
 pub async fn set_limits(

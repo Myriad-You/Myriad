@@ -57,7 +57,9 @@ pub(super) fn see_through_error(error: see_through::SeeThroughError) -> ApiError
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "error": message.as_deref().unwrap_or("See-through rejected the job without a reason"),
-                    "code": "see_through_upstream_failed"
+                    "code": "see_through_upstream_failed",
+                    // The Space refused what it was handed.
+                    "cause": "rejected"
                 })),
             );
         }
@@ -78,11 +80,25 @@ pub(super) fn see_through_error(error: see_through::SeeThroughError) -> ApiError
         ),
         SeeThroughError::Transport(_)
         | SeeThroughError::Upstream { .. }
-        | SeeThroughError::InvalidOutput(_) => (
-            StatusCode::BAD_GATEWAY,
-            "see_through_upstream_failed",
-            "See-through returned an invalid or unavailable result",
-        ),
+        | SeeThroughError::InvalidOutput(_) => {
+            // What failed: the connection, the Space answering 4xx (about what it
+            // was handed) or 5xx, or output it could not have made.
+            let cause = match &error {
+                SeeThroughError::Transport(_) => "transport",
+                SeeThroughError::Upstream { status, .. } if *status >= 500 => "server",
+                SeeThroughError::Upstream { .. } => "client",
+                _ => "output",
+            };
+            tracing::warn!(%error, cause, "remote See-through request failed");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": "See-through returned an invalid or unavailable result",
+                    "code": "see_through_upstream_failed",
+                    "cause": cause,
+                })),
+            );
+        }
     };
     tracing::warn!(%error, code, "remote See-through request failed");
     (status, Json(json!({ "error": message, "code": code })))

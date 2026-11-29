@@ -392,16 +392,17 @@ async fn claim_once(
     site_at_once: u32,
 ) -> Result<Claimed, ClaimError> {
     let txn = db.begin().await?;
-    lock_claims(&txn).await?;
-    // Under the owner's pictures lock (after the claim lock, before any
-    // tenant row: no prune takes the claim lock), held to the commit: a
-    // prune deciding meanwhile waits, and then finds the job naming it.
+    // The owner's pictures lock first, held to the commit: a prune deciding
+    // meanwhile waits, then finds the job naming its picture. Taken before
+    // the claim lock, so that a claim waiting on its owner's upload holds up
+    // no other owner's claim.
     if let Some(path) = &job.requires {
         lock_pictures(&txn, &job.owner).await?;
         if !tokio::fs::try_exists(path).await.unwrap_or(false) {
             return Err(ClaimError::InputGone);
         }
     }
+    lock_claims(&txn).await?;
     fail_interrupted(&txn).await?;
     tidy(&txn).await?;
     let caller = job.owner.caller();
@@ -502,9 +503,10 @@ async fn claim_once(
 /// A transaction holding `owner`'s pictures lock: what removes or counts
 /// the files its jobs run from runs in it, and a claim of a job that runs
 /// from one checks the file under the same lock (`NewJob::requires`). Lock
-/// order: a claim takes the claim lock, then this one, then a tenant's row;
-/// what takes this one takes neither of the others. Let go when the
-/// transaction commits or is dropped.
+/// order: a claim takes its own owner's pictures lock (only that owner's,
+/// so claims of different owners never wait on one another here), then the
+/// claim lock, then a tenant's row; what else takes a pictures lock takes
+/// neither of the others. Let go when the transaction commits or is dropped.
 pub async fn pictures_held(
     db: &DatabaseConnection,
     owner: &Owner,
@@ -515,21 +517,27 @@ pub async fn pictures_held(
 }
 
 async fn lock_pictures(db: &impl ConnectionTrait, owner: &Owner) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        [format!("rig_jobs:pictures:{}", owner.scope()).into()],
-    ))
-    .await?;
-    Ok(())
+    advisory_lock(db, &format!("rig_jobs:pictures:{}", owner.scope())).await
 }
 
 /// Claims wait on one another: one lock for every claim and retake.
 async fn lock_claims(db: &impl ConnectionTrait) -> Result<(), DbErr> {
+    advisory_lock(db, CLAIM_LOCK).await
+}
+
+/// The transaction's advisory lock named `name`. Advisory locks are the
+/// database's, not a schema's: a test build names them by the schema too,
+/// so that tests in schemas of their own never wait on one another's.
+async fn advisory_lock(db: &impl ConnectionTrait, name: &str) -> Result<(), DbErr> {
+    #[cfg(not(test))]
+    const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+    #[cfg(test)]
+    const LOCK: &str =
+        "SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || current_schema(), 0))";
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        [CLAIM_LOCK.into()],
+        LOCK,
+        [name.into()],
     ))
     .await?;
     Ok(())
@@ -851,7 +859,7 @@ async fn interrupt(
             Owner::of_record(&row.try_get::<String>("", "owner_scope")?, None)
         {
             let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
-            give_back(&txn, &id, &tenant_id, day, Some(INTERRUPTED)).await?;
+            give_back(&txn, &id, &tenant_id, day, Some(INTERRUPTED), None).await?;
         }
         ids.push(id);
     }
@@ -1185,14 +1193,23 @@ pub async fn finish(
                 state.as_str().into(),
                 code.clone().into(),
                 message.into(),
-                detail.into(),
+                detail.clone().into(),
                 result_ref.into(),
                 progress.clone().into(),
             ],
         ))
         .await?;
         if let Some(row) = &row {
-            settle_count(&txn, id, row, ended, state, code.as_deref()).await?;
+            settle_count(
+                &txn,
+                id,
+                row,
+                ended,
+                state,
+                code.as_deref(),
+                detail.as_ref(),
+            )
+            .await?;
         }
     } else if let (Some(row), Some((State::Failed, Some(was_code)))) = (&row, &was)
         && was_code == INTERRUPTED
@@ -1200,7 +1217,16 @@ pub async fn finish(
         // Taken for interrupted while its process ran on to a failure or a
         // cancel: it stays as it was told, but it spent, so a count given
         // back for it is taken again.
-        settle_count(&txn, id, row, Ended::Reconciled, state, code.as_deref()).await?;
+        settle_count(
+            &txn,
+            id,
+            row,
+            Ended::Reconciled,
+            state,
+            code.as_deref(),
+            None,
+        )
+        .await?;
     }
     // A step still running when the job succeeded is one it went on without.
     let step_state = if state == State::Succeeded {
@@ -1251,9 +1277,23 @@ const PLATFORM_FAILURES: &[&str] = &[
     "turn_keyforms_end_unwritable",
 ];
 
-/// Whether a failure is the platform's own (`PLATFORM_FAILURES`).
-pub fn platform_failure(code: Option<&str>) -> bool {
-    code.is_some_and(|code| PLATFORM_FAILURES.contains(&code))
+/// Whether a failure is the platform's own (`PLATFORM_FAILURES`), its
+/// answer `detail` as the job's end recorded it. A Space failure is told
+/// apart by its `cause` (`decompose::see_through_error`): the Space refusing
+/// the job, or answering 4xx, is about what it was handed, and the caller's;
+/// a dropped connection, a 5xx or output it could not have made is the
+/// platform's. One with no cause (an older end) is taken as the caller's.
+pub fn platform_failure(code: Option<&str>, detail: Option<&Value>) -> bool {
+    let Some(code) = code else {
+        return false;
+    };
+    if code == "see_through_upstream_failed" {
+        let cause = detail
+            .and_then(|detail| detail.get("cause"))
+            .and_then(Value::as_str);
+        return matches!(cause, Some("transport" | "server" | "output"));
+    }
+    PLATFORM_FAILURES.contains(&code)
 }
 
 /// Job `id` of `tenant_id`'s, counted on `day`, that failed with `code`,
@@ -1266,12 +1306,15 @@ async fn give_back(
     tenant_id: &str,
     day: chrono::NaiveDate,
     code: Option<&str>,
+    detail: Option<&Value>,
 ) -> Result<bool, DbErr> {
     use crate::services::rig_api::{admission, quota, tenants};
-    if !platform_failure(code) {
+    if !platform_failure(code, detail) {
         return Ok(false);
     }
-    let Some(tenant) = tenants::get(db, tenant_id).await? else {
+    // Under the tenant's row lock (after the job's row, as every end takes
+    // them), so that two ends at once cannot both count under the cap.
+    let Some(tenant) = tenants::get_locked(db, tenant_id).await? else {
         return Ok(false);
     };
     let limits = quota::limits_for(db, tenant.overrides).await?;
@@ -1321,6 +1364,7 @@ async fn settle_count(
     ended: Ended,
     state: State,
     code: Option<&str>,
+    detail: Option<&Value>,
 ) -> Result<(), DbErr> {
     use crate::services::rig_api::quota;
     let scope: String = row.try_get("", "owner_scope")?;
@@ -1331,7 +1375,7 @@ async fn settle_count(
     let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
     match ended {
         Ended::Written if state == State::Failed && !refunded => {
-            give_back(txn, id, &tenant_id, day, code).await?;
+            give_back(txn, id, &tenant_id, day, code, detail).await?;
         }
         Ended::Reconciled if refunded => {
             quota::count_job(txn, &tenant_id, day).await?;

@@ -60,7 +60,12 @@ const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// The longest a job runs before it is failed as timed out: well past the
 /// tens of minutes a figure with its body takes, short of holding the place
 /// for good.
+#[cfg(not(test))]
 const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60 * 60);
+/// In a test build, a job a test left running against a provider that never
+/// answers ends within minutes, not hours.
+#[cfg(test)]
+const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60);
 
 /// Where a job's steps run.
 #[derive(Clone, Debug, Default)]

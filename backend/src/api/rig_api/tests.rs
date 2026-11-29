@@ -58,7 +58,9 @@ fn admin_as(db: &sea_orm::DatabaseConnection, user_id: i32) -> Router {
         )
         .route(
             "/api/admin/rig-api/tenants/{id}",
-            get(admin::get_tenant).patch(admin::update_tenant),
+            get(admin::get_tenant)
+                .patch(admin::update_tenant)
+                .delete(admin::delete_tenant),
         )
         .route(
             "/api/admin/rig-api/tenants/{id}/limits",
@@ -948,5 +950,125 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
     .await;
     assert_eq!(detail.body["usage"]["spendThisPeriod"], spend);
     assert_eq!(detail.body["usage"]["jobsRefundedThisPeriod"], json!(1));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenant_removed_by_the_admin_takes_its_jobs_and_storage_with_it() {
+    let Some(schema) = schema("rig_api_http_remove_tenant").await else {
+        return;
+    };
+    let db = &schema.db;
+    let admin = admin_as(db, 1);
+    let (tenant, _, secret) = tenant_with_key(&admin, json!({})).await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id) \
+         VALUES ('gone-job', 'plain', 'tenant:{tenant}', 'tenant:{tenant}', '{{}}', 'succeeded', 'rig-job:gone-job')"
+    ))
+    .await
+    .unwrap();
+    let storage = crate::services::rig_jobs::Owner::Tenant {
+        tenant_id: tenant.clone(),
+    }
+    .storage();
+    std::fs::create_dir_all(storage.root().join("rig-inputs")).unwrap();
+    std::fs::write(storage.root().join("rig-inputs").join("a.png"), b"x").unwrap();
+    let removed = call(
+        &admin,
+        Method::DELETE,
+        &format!("/api/admin/rig-api/tenants/{tenant}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert!(!storage.root().exists(), "its storage went with it");
+    let left = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT (SELECT COUNT(*) FROM rig_jobs)::BIGINT AS jobs, \
+                    (SELECT COUNT(*) FROM rig_api_tenants)::BIGINT AS tenants, \
+                    (SELECT COUNT(*) FROM rig_api_keys)::BIGINT AS keys",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    for column in ["jobs", "tenants", "keys"] {
+        assert_eq!(left.try_get::<i64>("", column).unwrap(), 0, "{column}");
+    }
+    assert_eq!(
+        get_me(&site(db), Some(&secret)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let again = call(
+        &admin,
+        Method::DELETE,
+        &format!("/api/admin/rig-api/tenants/{tenant}"),
+        None,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_spend_outlives_the_account_that_kept_it() {
+    let Some(schema) = schema("rig_api_spend_outlives").await else {
+        return;
+    };
+    let db = &schema.db;
+    let tenant = crate::services::rig_api::tenants::create(
+        db,
+        7,
+        "Studio",
+        crate::services::rig_api::tenants::Overrides::default(),
+        crate::clock::now(),
+    )
+    .await
+    .unwrap()
+    .id;
+    for (task, tenant_id) in [("of-tenant", Some(tenant.as_str())), ("of-account", None)] {
+        crate::services::ai_cost_ledger::record_ai_cost_for(
+            db,
+            tenant_id,
+            crate::services::ai_cost_ledger::AiCostLedgerEntry {
+                subject_id: 7,
+                owner_id: 7,
+                tapp_id: None,
+                task_id: task,
+                source: "merope",
+                operation: "turn-reference",
+                provider: "openai",
+                model: "m",
+                input_tokens: 1,
+                output_tokens: 1,
+                tokens_estimated: false,
+                cost_micro_usd: Some(10),
+                status: "completed",
+                error_code: None,
+            },
+        )
+        .await;
+    }
+    db.execute_unprepared("DELETE FROM users WHERE id = 7")
+        .await
+        .unwrap();
+    let rows = db
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT task_id, subject_id, owner_id, tenant_id FROM ai_cost_ledger ORDER BY task_id",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "the account's own rows go with it");
+    let row = &rows[0];
+    assert_eq!(row.try_get::<String>("", "task_id").unwrap(), "of-tenant");
+    assert_eq!(row.try_get::<i32>("", "subject_id").unwrap(), 0);
+    assert_eq!(row.try_get::<i32>("", "owner_id").unwrap(), 0);
+    assert_eq!(
+        row.try_get::<Option<String>>("", "tenant_id").unwrap(),
+        Some(tenant)
+    );
     schema.drop().await;
 }
