@@ -336,14 +336,25 @@ async fn job_json(job: &JobRow) -> Value {
         // was asked of a provider; counted all the same.
         "servedFromCache": job.progress["fromCache"].as_bool().unwrap_or(false),
         // Succeeded with a result its archive could not keep: it is not
-        // kept as the tenant's other results are.
+        // kept as the tenant's other results are, only until `resultKeptUntil`
+        // (`results::KEPT` from its end), or, kept nowhere, for as long as
+        // the process that ran it holds it (null).
         "notKept": job.progress["notKept"].as_bool().unwrap_or(false),
+        "resultKeptUntil": kept_apart_until(job),
         "createdAt": job.created_at,
         "startedAt": job.started_at,
         "endedAt": job.ended_at,
         "error": error,
         "result": result,
     })
+}
+
+/// Until when a result its archive could not keep is kept apart
+/// (`results`): about `results::KEPT` from the job's end. None for any other.
+fn kept_apart_until(job: &JobRow) -> Option<chrono::DateTime<chrono::Utc>> {
+    job.result_ref.as_deref().and_then(results::of_result_ref)?;
+    let kept = chrono::Duration::from_std(results::KEPT).ok()?;
+    job.ended_at.map(|ended| ended + kept)
 }
 
 /// A succeeded job's canvas (the PSD's and the keys', `{width, height}`)

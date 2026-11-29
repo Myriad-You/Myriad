@@ -102,10 +102,17 @@ pub(super) async fn finish(
                     }
                 },
             };
+            // Served from where its record names it; held in this process
+            // only when it could be kept nowhere.
+            let held = result_ref
+                .is_none()
+                .then(|| (Arc::new(baked), Arc::new(keyforms)));
             update(task_id, |job| {
                 job.stage = Stage::Done;
-                job.psd = Some(Arc::new(baked));
-                job.keyforms = Some(Arc::new(keyforms));
+                if let Some((baked, keyforms)) = held {
+                    job.psd = Some(baked);
+                    job.keyforms = Some(keyforms);
+                }
                 job.archive_id = archive_id;
                 tracing::info!(job = %job.id, seconds = job.started.elapsed().as_secs(), archive = ?job.archive_id, "turn keyforms done");
             });

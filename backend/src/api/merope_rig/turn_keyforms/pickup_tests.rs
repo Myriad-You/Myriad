@@ -510,6 +510,21 @@ async fn a_sites_finished_split_is_served_from_its_record_after_a_restart() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(ended["stage"], json!("done"), "{ended}");
+    // The page's fetch as soon as it is done is served from storage: this
+    // process holds no copy of a result it kept.
+    assert_eq!(live::with_job(&id, |job| job.psd.is_none()), Some(true));
+    let first = super::super::get_turn_keyforms_psd(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Path(id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(first.as_ref(), split.as_slice());
 
     // The process restarts: nothing of the job is left in memory.
     live::JOBS.lock().unwrap().clear();

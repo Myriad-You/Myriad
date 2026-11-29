@@ -303,6 +303,7 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     );
     assert_eq!(ended["servedFromCache"], json!(true));
     assert_eq!(ended["notKept"], json!(false));
+    assert_eq!(ended["resultKeptUntil"], Value::Null);
     // The result's canvas, and the submitted 512x640 picture on it: scaled
     // by 1088/512 to 1088x1360, centred top to bottom.
     assert_eq!(
@@ -518,6 +519,12 @@ async fn a_tenants_result_its_archive_could_not_keep_is_said_not_kept() {
     );
     let listed = get(&app, "/rig-api/v1/jobs", &key).await;
     assert_eq!(listed.body["jobs"][0]["notKept"], json!(true));
+    // Kept apart for a day from its end, and said so.
+    let ended_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(ended["endedAt"].clone()).unwrap();
+    let until: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(ended["resultKeptUntil"].clone()).unwrap();
+    assert_eq!(until - ended_at, chrono::Duration::hours(24));
     let _ = std::fs::remove_dir_all(storage.root());
     let_go_jobs();
     schema.drop().await;
@@ -570,6 +577,42 @@ async fn a_tenants_result_its_archive_could_not_keep_is_still_served_after_a_res
     let _ = std::fs::remove_dir_all(storage.root());
     let_go_jobs();
     schema.drop().await;
+}
+
+/// What a tenant's sweep of its results reaches: a link planted where its
+/// results go is never followed, and what it points at stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_planted_at_a_tenants_results_never_has_what_it_points_at_removed() {
+    let tenant_id = format!("ten_{}", uuid::Uuid::new_v4().simple());
+    let storage = tenant_storage(&tenant_id);
+    // An old archive of the tenant's, and the results' place a link to it.
+    let archives = archive::archive_root(&storage);
+    let old = archives.join("20200101-000000-abcdef00");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("baked.psd"), b"8BPS old").unwrap();
+    let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    std::os::unix::fs::symlink(&archives, storage.root().join("turn-results")).unwrap();
+    super::super::results::prune(&storage).await;
+    assert!(
+        old.join("baked.psd").is_file(),
+        "what the link points at stays"
+    );
+    // Nor is a result written through it.
+    let written = super::super::results::save(
+        &storage,
+        &uuid::Uuid::new_v4().simple().to_string(),
+        b"8BPS",
+        b"null",
+    )
+    .await;
+    assert!(written.is_err());
+    assert_eq!(std::fs::read_dir(&archives).unwrap().count(), 1);
+    std::fs::remove_dir_all(storage.root()).unwrap();
 }
 
 #[tokio::test]

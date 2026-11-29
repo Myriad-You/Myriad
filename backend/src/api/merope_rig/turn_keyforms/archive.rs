@@ -361,18 +361,6 @@ pub(super) fn result_paths(storage: &Storage, id: &str) -> Option<(PathBuf, Path
     })
 }
 
-/// What a kept job hands the importer: its decomposition and its keys.
-pub(super) async fn read_result(
-    storage: &Storage,
-    meta: &ArchiveMeta,
-) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
-    let dir = archive_root(storage).join(&meta.id);
-    Ok((
-        tokio::fs::read(dir.join(BAKED)).await?,
-        tokio::fs::read(dir.join(KEYFORMS)).await?,
-    ))
-}
-
 pub(super) async fn delete(id: &str) -> std::io::Result<bool> {
     if !valid_id(id) {
         return Ok(false);
