@@ -313,10 +313,13 @@ pub(super) async fn load_picture(
 }
 
 /// A picture as its steps see it: one whose metadata says to turn or mirror
-/// it (a JPEG's or WebP's EXIF orientation) turned so and sent as a PNG of
-/// those pixels, with nothing left to read otherwise, so that the drawings,
-/// the Space and the job's recorded size all take the same pixels; any other
-/// as it is.
+/// it (a JPEG's or WebP's EXIF orientation) turned so, with nothing left to
+/// read otherwise, so that the drawings, the Space and the job's recorded
+/// size all take the same pixels; any other as it is. Turned, an opaque
+/// picture is a JPEG (`UPRIGHT_QUALITIES`, the first that fits under what the
+/// Space takes, `see_through::MAX_IMAGE_BYTES`); one with transparency (a
+/// WebP's) a PNG, refused when it does not fit. Done once per job, when its
+/// run reads its picture (`launch::run_recorded`).
 pub(super) fn upright(
     reference: image_generation::ImageReference,
 ) -> ApiResult<image_generation::ImageReference> {
@@ -334,13 +337,37 @@ pub(super) fn upright(
     }
     let mut picture = image::load_from_memory(&reference.bytes).map_err(|_| unreadable())?;
     picture.apply_orientation(orientation);
-    let mut png = Vec::new();
-    picture
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(internal_error)?;
-    image_generation::ImageReference::new(png, "image/png")
+    let too_large = || bad_request("The supplied picture is too large once turned upright");
+    let (bytes, media_type) = if picture.color().has_alpha() {
+        let mut png = Vec::new();
+        picture
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(internal_error)?;
+        if png.len() > crate::services::see_through::MAX_IMAGE_BYTES {
+            return Err(too_large());
+        }
+        (png, "image/png")
+    } else {
+        let rgb = image::DynamicImage::ImageRgb8(picture.into_rgb8());
+        let mut fitting = None;
+        for quality in UPRIGHT_QUALITIES {
+            let mut jpeg = Vec::new();
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
+            rgb.write_with_encoder(encoder).map_err(internal_error)?;
+            if jpeg.len() <= crate::services::see_through::MAX_IMAGE_BYTES {
+                fitting = Some(jpeg);
+                break;
+            }
+        }
+        (fitting.ok_or_else(too_large)?, "image/jpeg")
+    };
+    image_generation::ImageReference::new(bytes, media_type)
         .map_err(|error| internal_error(error.to_string()))
 }
+
+/// The JPEG qualities an opaque picture turned upright is written at, in
+/// turn, until one fits: near the original's own first.
+const UPRIGHT_QUALITIES: [u8; 3] = [92, 85, 75];
 
 /// What a job's steps call out to, as the site's settings have them: the
 /// image provider, and the See-through Space with its name.
