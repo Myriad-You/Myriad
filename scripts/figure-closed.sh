@@ -20,6 +20,8 @@ fail() {
 }
 
 rev=$(tr -d ' \n' < "$root/figure.closed")
+# One full commit: a branch or tag name would build from wherever it has moved to.
+printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$' || fail "figure.closed must hold one full merope-figure commit (40 hex characters), not '$rev'"
 src=${FIGURE_CLOSED_DIR:-$root/.figure-closed}
 [ -e "$src/.git" ] || fail "no merope-figure checkout at $src: set FIGURE_CLOSED_DIR to a clone (developer), or give the deploy job FIGURE_CLOSED_DEPLOY_KEY"
 
@@ -41,7 +43,9 @@ else
   closed=$work/merope
 fi
 
+[ "$(git -C "$closed" rev-parse HEAD)" = "$rev" ] || fail "the merope-figure checkout is not at $rev"
 node "$closed/scripts/closed-bundle.mjs" "$work/bundle" --mechanism "$root/figure"
+grep -qx "closed $rev" "$work/bundle/CLOSED_BUNDLE" || fail "the bundle was not built from $rev"
 
 find "$root/figure" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 cp -R "$work/bundle/." "$root/figure/"

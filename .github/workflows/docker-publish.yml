@@ -279,8 +279,10 @@ jobs:
             PNPM_VERSION=11.25.0
             MYRIAD_VERSION=dev-${{ github.sha }}
             MYRIAD_COMMIT_SHA=${{ github.sha }}
-          cache-from: type=gha,scope=frontend-assets
-          cache-to: type=gha,scope=frontend-assets,mode=max
+          # No build cache: this build has the closed figure's source in its builder layers (COPY figure/src), and a
+          # GitHub Actions cache of this branch can be read by pull requests against it, forks' included. Only /dist
+          # leaves the job (the export below), never a layer.
+          no-cache: true
           provenance: false
 
       - name: Upload frontend export

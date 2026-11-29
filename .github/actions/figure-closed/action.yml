@@ -29,9 +29,14 @@ runs:
         KEY: ${{ inputs.deploy-key }}
         REQUIRED: ${{ inputs.required }}
       run: |
+        rev=$(tr -d ' \n' < figure.closed)
+        if ! printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$'; then
+          echo "::error::figure.closed must hold one full merope-figure commit (40 hex characters), not '$rev'"
+          exit 1
+        fi
         if [ -n "$KEY" ]; then
           echo "closed=true" >>"$GITHUB_OUTPUT"
-          echo "rev=$(tr -d ' \n' < figure.closed)" >>"$GITHUB_OUTPUT"
+          echo "rev=$rev" >>"$GITHUB_OUTPUT"
         elif [ "$REQUIRED" = true ]; then
           echo "::error::FIGURE_CLOSED_DEPLOY_KEY is not set: this build would ship the public figure's stand-ins (no direction of Myriad's, no rig tools). See docs/development/BUILD.md."
           exit 1
@@ -63,4 +68,24 @@ runs:
     - if: steps.key.outputs.closed == 'true'
       name: Put the closed figure in figure/
       shell: bash
-      run: scripts/figure-closed.sh
+      env:
+        REV: ${{ steps.key.outputs.rev }}
+      run: |
+        # The checkout is the pinned commit itself, not whatever a ref might move to.
+        test "$(git -C .figure-closed rev-parse HEAD)" = "$REV"
+        scripts/figure-closed.sh
+
+    # What ships is the closed figure: the bundle's stamp names the pinned commit, and its rig entry is the rig tools,
+    # not the public stand-ins.
+    - if: steps.key.outputs.closed == 'true'
+      name: figure/ is the closed figure
+      shell: bash
+      env:
+        REV: ${{ steps.key.outputs.rev }}
+      run: |
+        grep -qx "closed $REV" figure/CLOSED_BUNDLE
+        node -e '
+          const pkg = require("./figure/package.json")
+          if (pkg.exports["./rig"] !== "./src/rig/index.ts") throw new Error(`figure/ rig entry is ${pkg.exports["./rig"]}, not the rig tools`)
+          for (const dir of ["direction", "rig", "closed"]) require("node:fs").accessSync(`figure/src/${dir}`)
+        '

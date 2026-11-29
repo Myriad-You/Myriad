@@ -144,7 +144,32 @@ skip where the closed figure is installed:
   assertion, which needs Myriad's co-speech gestures; the rest of the test runs.
 
 Moving the closed figure is a change to `figure.closed` (and to `figure/` when
-the mechanism moves too). When the
+the mechanism moves too).
+
+`figure.closed` holds one full commit (40 hex characters); the action and the
+script refuse anything else (a branch or tag would build from wherever it
+moved to), check that the checkout is that commit, and the CI jobs then check
+that `figure/` is the closed bundle built from it (its `CLOSED_BUNDLE` stamp,
+its rig entry being the rig tools). The jobs that build images with the closed
+figure keep no build cache (`no-cache: true` in `frontend-assets`): its
+builder layers hold the closed figure's source, and a GitHub Actions cache of
+a branch can be read by pull requests against it. Only the built `dist/`
+leaves those jobs (no source maps: the Vite build writes none).
+
+**Who can read the deploy key.** A pull request from a branch of this
+repository runs this repository's workflows as the branch has them, with its
+secrets, so anyone who can push a branch here can change a workflow on it and
+read `FIGURE_CLOSED_DEPLOY_KEY` (and the closed figure's source with it). To
+put a person between a branch and the key, keep the key as a secret of a
+protected environment instead of a repository secret: create an environment,
+say `figure-closed`, under Settings → Environments, add required reviewers,
+store `FIGURE_CLOSED_DEPLOY_KEY` there, and add `environment: figure-closed`
+to each job that uses `.github/actions/figure-closed` (`frontend-contracts`,
+`frontend-build`, `frontend-browser` and `business-smoke` in `ci.yml`,
+`frontend-assets` in `docker-publish.yml` and `release.yml`). Each run of
+those jobs then waits for a reviewer to approve it before the key is handed
+to it; the workflow files read `secrets.FIGURE_CLOSED_DEPLOY_KEY` as they do
+now. When the
 submodule or the bundle moves the player version, re-lock
 `frontend/pnpm-lock.yaml` in the same change that moves `figure/`, or
 `pnpm install --frozen-lockfile` fails. `pnpm test:unit` and `pnpm typecheck`
@@ -358,11 +383,18 @@ cargo run -p migration
 
 ### Build Images
 
-Local verification of a Dockerfile:
+Local verification of a Dockerfile. The frontend image is built from whatever
+is in `figure/`, and refuses the public figure unless told otherwise: put the
+closed figure in first, or pass `--build-arg FIGURE=public` to build the public
+one on purpose (its rig tools are stand-ins and it plays the default
+direction). `scripts/build-and-pack.ps1` builds the same Dockerfile and needs
+the same.
 
 ```bash
+FIGURE_CLOSED_DIR=~/GitHub/merope-figure scripts/figure-closed.sh   # the closed figure in figure/
 docker build -f docker/Dockerfile.backend -t myriad-backend .
 docker build -f docker/Dockerfile.frontend -t myriad-frontend .
+# or the public figure, on purpose: docker build -f docker/Dockerfile.frontend --build-arg FIGURE=public -t myriad-frontend .
 docker build -f proxy/Dockerfile -t myriad-proxy ./proxy
 docker build -f updater/Dockerfile -t myriad-updater ./updater
 ```

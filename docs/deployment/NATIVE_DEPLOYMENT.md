@@ -95,6 +95,21 @@ The shared core is the `core/` git submodule, her 2.5D figure the `figure/`
 git submodule and the Tapp contract and runtime the `tapp/` git submodule; the
 backend and frontend do not build without them.
 
+The `figure/` submodule is the public figure: her rig runtime with a plain
+default direction, and the rig tools only as stand-ins that fail with
+`rigToolsAbsent`. Myriad's own deployment builds the frontend from the closed
+figure instead (her direction and rig tools); with read access to
+`Myriad-You/merope-figure`, put it in before building the frontend:
+
+```bash
+git clone https://github.com/Myriad-You/merope-figure.git /opt/src/merope-figure
+cd /opt/src/Myriad
+FIGURE_CLOSED_DIR=/opt/src/merope-figure scripts/figure-closed.sh
+```
+
+Without it the frontend builds and runs with the public figure; nothing warns.
+See `docs/development/BUILD.md` for what the closed figure is.
+
 ---
 
 ## 4. Build the backend
@@ -519,8 +534,11 @@ of which is touched by a rebuild. Migrations run automatically on the next start
 
 ```bash
 cd /opt/src/Myriad
+git -C figure clean -fd   # the closed figure's files, if it was put in
 git pull
-git submodule update --init
+git submodule update --init --force
+# The closed figure again, if this deployment builds from it (section 3)
+FIGURE_CLOSED_DIR=/opt/src/merope-figure scripts/figure-closed.sh
 
 # Rebuild artifacts
 (cd backend  && cargo build --release)
