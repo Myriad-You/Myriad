@@ -965,3 +965,36 @@ async fn a_late_answer_that_fails_to_go_is_still_due() {
     assert_eq!(answers_due(db).await, 1);
     schema.drop().await;
 }
+
+/// Her answer where no answer is due does not wait on the memory work: one
+/// holding its lock (a forgetting, a job going over a talk) holds up no
+/// reply of hers.
+#[tokio::test]
+async fn an_answer_with_none_due_does_not_wait_on_memory_work() {
+    use sea_orm::TransactionTrait;
+    let Some(schema) = schema("origins_answer_unheld").await else {
+        return;
+    };
+    let db = &schema.db;
+    session(db, "mine", OTHER, CHAT, false).await;
+    line(db, "mine", "user", "今天天气不错", 1, None).await;
+    let busy = db.begin().await.unwrap();
+    crate::services::agent::merope::store::memory_jobs::lock(&busy)
+        .await
+        .unwrap();
+    let written = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        crate::services::agent::sessions::persist_assistant_message(
+            db,
+            "mine",
+            None,
+            "适合出去走走",
+            None,
+        ),
+    )
+    .await;
+    busy.rollback().await.unwrap();
+    assert!(written.is_ok(), "her reply waited on the memory work");
+    assert_eq!(lines_of(db, "mine").await.len(), 2);
+    schema.drop().await;
+}
