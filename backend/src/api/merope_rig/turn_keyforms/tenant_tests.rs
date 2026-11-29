@@ -154,11 +154,14 @@ async fn supply_now(app: &Router, key: &str, picture: Vec<u8>) -> Answer {
     .await
 }
 
-/// A picture of a size the API takes, its content its own.
+/// A picture of a size the API takes, its content its own: no two alike (a
+/// whole random id in its first row, not one byte of it, which two pictures
+/// of a test shared once in 256 runs).
 fn portrait() -> Vec<u8> {
-    let seed = uuid::Uuid::new_v4().as_bytes()[0];
+    let id = *uuid::Uuid::new_v4().as_bytes();
     let mut picture = image::RgbaImage::new(512, 640);
     for (x, y, pixel) in picture.enumerate_pixels_mut() {
+        let seed = if y == 0 { id[x as usize % 16] } else { id[0] };
         *pixel = image::Rgba([(x % 251) as u8, (y % 241) as u8, seed, 255]);
     }
     let mut bytes = Vec::new();
