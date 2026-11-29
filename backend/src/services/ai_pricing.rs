@@ -203,29 +203,66 @@ pub struct Answered {
 /// past it is kept as this much (`reported_cost`).
 pub const MAX_CALL_COST_USD: f64 = 50.0;
 
-/// A cost a provider reported for one call, as the ledger keeps it: one
-/// below zero as zero, one past `MAX_CALL_COST_USD` as that much. Each kind
-/// of figure out of range is logged the first time it is seen.
-fn reported_cost(cost: f64) -> f64 {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static BELOW_ZERO: AtomicBool = AtomicBool::new(false);
-    static TOO_LARGE: AtomicBool = AtomicBool::new(false);
-    let once = |seen: &AtomicBool, what: &str| {
-        if !seen.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                cost,
-                "a provider reported a call's cost {what}; kept within bounds"
-            );
-        }
-    };
-    if cost < 0.0 {
-        once(&BELOW_ZERO, "below zero");
-        0.0
+/// How often a model's out-of-range costs are each written to the log at
+/// most; the next line says how many went unwritten meanwhile.
+const OUT_OF_RANGE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A cost a provider reported for one call of `model`, as the ledger keeps
+/// it: one below zero as zero, one past `MAX_CALL_COST_USD` as that much.
+/// Each one out of range is written to the log with the call it was for
+/// (its task, its paid call's id when it has one) and the figure reported,
+/// at most one line per model and kind every `OUT_OF_RANGE_EVERY`.
+fn reported_cost(cost: f64, model: &str) -> f64 {
+    let (kept, what) = if cost < 0.0 {
+        (0.0, "below zero")
     } else if cost > MAX_CALL_COST_USD {
-        once(&TOO_LARGE, "past the most one call is taken to cost");
-        MAX_CALL_COST_USD
+        (MAX_CALL_COST_USD, "past the most one call is taken to cost")
     } else {
-        cost
+        return cost;
+    };
+    if let Some(unwritten) = out_of_range_due(model, what) {
+        let call = crate::services::ai_cost_ledger::current_ai_attribution();
+        tracing::warn!(
+            cost,
+            kept,
+            model,
+            task = call.as_ref().map(|call| call.task_id.as_str()),
+            call = call.as_ref().and_then(|call| call.call_id.as_deref()),
+            unwritten,
+            "a provider reported a call's cost {what}; kept within bounds"
+        );
+    }
+    kept
+}
+
+/// Whether an out-of-range cost of `model` of the kind `what` is written to
+/// the log now, and how many went unwritten since the last that was.
+fn out_of_range_due(model: &str, what: &'static str) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::time::Instant;
+    static LAST: std::sync::Mutex<Option<HashMap<(String, &'static str), (Instant, u64)>>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen = last.get_or_insert_with(HashMap::new);
+    // A bounded list: past it, every model starts afresh.
+    if seen.len() >= 256 {
+        seen.clear();
+    }
+    match seen.get_mut(&(model.to_owned(), what)) {
+        Some((at, unwritten)) if at.elapsed() < OUT_OF_RANGE_EVERY => {
+            *unwritten += 1;
+            None
+        }
+        Some((at, unwritten)) => {
+            *at = Instant::now();
+            Some(std::mem::take(unwritten))
+        }
+        None => {
+            seen.insert((model.to_owned(), what), (Instant::now(), 0));
+            Some(0)
+        }
     }
 }
 
@@ -245,7 +282,7 @@ pub fn answered(answer: &Value, asked: Option<&str>) -> Answered {
         .get("usage")
         .and_then(|usage| usage.get("cost"))
         .and_then(Value::as_f64)
-        .map(reported_cost);
+        .map(|cost| reported_cost(cost, &model));
     let cost_usd = said.or_else(|| usage.as_ref().and_then(|usage| cost_usd(&model, usage)));
     Answered {
         usage,
@@ -403,6 +440,78 @@ mod tests {
             ..Usage::default()
         });
         assert_eq!((usage.prompt(), usage.output), (3000, 900));
+    }
+
+    /// What `tracing` writes while it is in place, as text.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn each_out_of_range_cost_is_logged_with_its_call_at_most_once_a_minute_a_model() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        // A model of this test's own: no other test's lines count against it.
+        let model = format!("misreporting-{}", uuid::Uuid::new_v4().simple());
+        let answer =
+            |cost: f64| json!({"model": model, "usage": {"input_tokens": 1, "cost": cost}});
+        let attribution = crate::services::ai_cost_ledger::AiLedgerAttribution {
+            call_id: Some("call_misreported".into()),
+            ..crate::services::ai_cost_ledger::AiLedgerAttribution::site(7, "test", "out-of-range")
+        };
+        let kept =
+            crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, async {
+                [
+                    answered(&answer(-3.0), None),
+                    answered(&answer(-4.0), None),
+                    answered(&answer(1.0e9), None),
+                ]
+            })
+            .await;
+        assert_eq!(
+            kept.map(|got| got.cost_usd),
+            [Some(0.0), Some(0.0), Some(MAX_CALL_COST_USD)]
+        );
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let below: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("below zero"))
+            .collect();
+        assert_eq!(
+            below.len(),
+            1,
+            "the second within the minute is counted, not written: {text}"
+        );
+        assert!(
+            below[0].contains("call_misreported") && below[0].contains("out-of-range"),
+            "{text}"
+        );
+        assert!(
+            below[0].contains(&model) && below[0].contains("cost=-3"),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("past the most"))
+                .count(),
+            1,
+            "another kind has its own: {text}"
+        );
     }
 
     #[test]
