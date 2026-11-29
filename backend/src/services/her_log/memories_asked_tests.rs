@@ -414,3 +414,68 @@ async fn what_is_no_ones_word_to_her_stays_so_when_taken_in() {
     state::sync(db, &root, OWNER).await.unwrap();
     schema.drop().await;
 }
+
+/// What another end kept of words passed on, or brought in, and her log kept
+/// as that, goes when her persona is cleared: it is hers. What the site
+/// itself carried over from before (`import`, its own) stays, as ever.
+#[tokio::test]
+async fn what_another_end_brought_in_or_was_passed_goes_when_she_is_cleared() {
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_third_party_cleared").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({OWNER}, 'owner', true)"
+    ))
+    .await
+    .unwrap();
+    store::start(db, OWNER).await.unwrap();
+    super::super::test_partner::give(db, OWNER, PARTNER).await;
+    let root = TestRoot([9; 32]);
+    let owner = super::super::owner(db, OWNER).await.unwrap();
+    let personal = owner.personal();
+    let txn = db.begin().await.unwrap();
+    for source in ["import", "passed", "lookup", "screen"] {
+        store::write_row_on(
+            &txn,
+            &root,
+            &owner,
+            &personal,
+            None,
+            &format!("memory:{source}_from_mac"),
+            "memory.write",
+            &json!({"at": 1, "kind": "fact", "text": "下周三去上海", "source": source,
+                    "speaker": "partner"}),
+            (Author::Owner, None),
+        )
+        .await
+        .unwrap();
+    }
+    txn.commit().await.unwrap();
+    db.execute_unprepared(
+        "UPDATE agent_log_rows SET origin = 'dev_mac', \
+         envelope = jsonb_set(envelope, '{origin}', '\"dev_mac\"') WHERE object LIKE 'memory:%'",
+    )
+    .await
+    .unwrap();
+    take_in(db, &root, &owner).await.unwrap();
+    assert_eq!(sources(db).await.len(), 4);
+    db.execute_unprepared(&format!(
+        "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
+         concepts, valid_from, created_at, updated_at) VALUES ('carried', {OWNER}, 'fact', \
+         '旧的笔记', 'import', 'private', '[{OWNER}]'::jsonb, '[]'::jsonb, now(), now(), now())"
+    ))
+    .await
+    .unwrap();
+    let txn = db.begin().await.unwrap();
+    crate::services::agent::merope::clear_persona_on(&txn)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(
+        sources(db).await,
+        [("carried".to_string(), "import".to_string())]
+    );
+    schema.drop().await;
+}

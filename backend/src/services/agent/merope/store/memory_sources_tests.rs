@@ -30,14 +30,21 @@ const STAYS: [&str; 4] = [
 ];
 
 /// Written in SQL of their own, the words coming from another end: her log
-/// takes a word only once the site has written under it itself, and keeps
-/// the rest under `unified::SYNC_SOURCE` (`site_source`); a her imported or
-/// merged brings the words her device gave.
+/// takes a word only once the site has written under it itself, or when it
+/// is one of the core's third-party words (`passed` among the persona's,
+/// `import` from another end cleared with her: `memories_asked_tests`), and
+/// keeps the rest under `unified::SYNC_SOURCE` (`site_source`); a her
+/// imported or merged brings the words her device gave.
 const IN_SQL: [&str; 3] = [
     "services/her_log/memories.rs",
     "services/persona_sync/import.rs",
     "services/persona_sync/merge.rs",
 ];
+
+/// Words of the persona's the site never writes itself: they only come
+/// from another end of hers, in SQL (`IN_SQL`): one it keeps under a word of
+/// its own, and words they passed on (`passed`, kept as that by her log).
+const FROM_ELSEWHERE: [&str; 2] = [unified::SYNC_SOURCE, "passed"];
 
 /// Functions that say the source at a place: every word in them counts.
 const SAY: [(&str, &str, &str); 3] = [
@@ -402,7 +409,7 @@ fn every_source_written_goes_with_her_or_stays() {
     let written: BTreeSet<&str> = found.iter().map(|(_, word)| word.as_str()).collect();
     let unseen: Vec<&str> = PERSONA_MEMORY_SOURCES
         .into_iter()
-        .filter(|source| *source != unified::SYNC_SOURCE && !written.contains(source))
+        .filter(|source| !FROM_ELSEWHERE.contains(source) && !written.contains(source))
         .collect();
     assert!(unseen.is_empty(), "nothing seen to write {unseen:?}");
 }
