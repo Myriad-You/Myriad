@@ -435,19 +435,20 @@ async fn back_beside_passed(
     let back = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE agent_memories m SET invalid_at = NULL, invalid_reason = NULL, updated_at = now() \
-             WHERE m.id = $1 AND m.user_id = $2 AND m.invalid_reason = 'superseded' \
-               AND m.superseded_by IS NULL AND m.source <> $4 \
+            "UPDATE agent_memories kept SET invalid_at = NULL, invalid_reason = NULL, updated_at = now() \
+             WHERE kept.id = $1 AND kept.user_id = $2 AND kept.invalid_reason = 'superseded' \
+               AND kept.superseded_by IS NULL AND kept.source <> $4 \
                AND EXISTS (SELECT 1 FROM agent_takeback_check c WHERE c.user_id = $2 \
                  AND c.memory_id = $1 AND c.state IN ($5, $6)) \
-               AND EXISTS (SELECT 1 FROM agent_messages line \
-                 JOIN agent_messages other ON other.session_id = line.session_id \
-                 WHERE line.id = $3 AND other.role = 'user' \
+               AND EXISTS (SELECT 1 FROM agent_messages m \
+                 JOIN agent_sessions s ON s.id = m.session_id \
+                 JOIN agent_messages other ON other.session_id = m.session_id \
+                 WHERE (s.context->>'past') IS NULL AND m.id = $3 AND other.role = 'user' \
                    AND (other.metadata->'passed') IS NOT NULL \
-                   AND other.created_at >= GREATEST(m.created_at, \
-                     line.created_at - $7 * interval '1 minute') \
-                   AND other.created_at <= line.created_at) \
-             RETURNING m.id",
+                   AND other.created_at >= GREATEST(kept.created_at, \
+                     m.created_at - $7 * interval '1 minute') \
+                   AND other.created_at <= m.created_at) \
+             RETURNING kept.id",
             [
                 claimed.memory.as_str().into(),
                 user_id.into(),
