@@ -227,10 +227,8 @@ pub(super) async fn store_supplied(
     }
     // Written under a name of its own, so that two supplying the same
     // picture at once never write into one another's file.
-    let partial = supplied_root(storage).join(format!(
-        ".{sha256}.{}{PARTIAL}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let partial_name = format!(".{sha256}.{}{PARTIAL}", uuid::Uuid::new_v4().simple());
+    let partial = supplied_root(storage).join(&partial_name);
     let written = async {
         tokio::fs::create_dir_all(supplied_root(storage)).await?;
         tokio::fs::write(&partial, &reference.bytes).await?;
@@ -238,7 +236,7 @@ pub(super) async fn store_supplied(
     }
     .await;
     if let Err(error) = written {
-        let _ = tokio::fs::remove_file(&partial).await;
+        let _ = storage.remove_within(&[SUPPLIED_DIR, &partial_name]).await;
         return Err(error);
     }
     Ok((picture, true))

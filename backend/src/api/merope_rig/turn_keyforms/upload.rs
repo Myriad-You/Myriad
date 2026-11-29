@@ -34,7 +34,7 @@ pub async fn put_turn_archive_piece(
         tokio::fs::create_dir_all(archive::site_root())
             .await
             .map_err(internal_error)?;
-        let _ = tokio::fs::remove_file(&path).await;
+        archive::remove_upload(&upload).await;
     }
     let received = match tokio::fs::metadata(&path).await {
         Ok(meta) => meta.len(),
@@ -51,7 +51,7 @@ pub async fn put_turn_archive_piece(
         ));
     }
     if received + body.len() as u64 > archive::UPLOAD_MAX {
-        let _ = tokio::fs::remove_file(&path).await;
+        archive::remove_upload(&upload).await;
         return Err(bad_request("The upload is too large"));
     }
     let mut file = tokio::fs::OpenOptions::new()
@@ -98,7 +98,7 @@ async fn finish_upload(
     let unpacked = tokio::task::spawn_blocking(move || archive::unpack_blocking(&read))
         .await
         .map_err(internal_error)?;
-    let _ = tokio::fs::remove_file(&path).await;
+    archive::remove_upload(&upload).await;
     let (kept, files) =
         unpacked.map_err(|message| refused(&message, "turn_archive_upload_invalid"))?;
     if kept.outfit_id.is_some() != outfit_id.is_some() {

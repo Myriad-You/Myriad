@@ -396,7 +396,18 @@ fn zip_in(root: &Path, id: &str) -> std::io::Result<Vec<u8>> {
 /// again), arriving in pieces: kept beside the archives, under a name the
 /// listing passes over, until it is read back.
 pub(super) fn upload_path(upload: &str) -> Option<PathBuf> {
-    valid_id(upload).then(|| site_root().join(format!(".upload-{upload}.zip")))
+    valid_id(upload).then(|| site_root().join(upload_name(upload)))
+}
+
+fn upload_name(upload: &str) -> String {
+    format!(".upload-{upload}.zip")
+}
+
+/// Upload `upload` (`upload_path`) removed, through `remove_within`.
+pub(super) async fn remove_upload(upload: &str) {
+    if valid_id(upload) {
+        let _ = remove_within(&site_root(), &[&upload_name(upload)]).await;
+    }
 }
 
 /// Largest upload taken (and all its files read out), and largest file in it.
@@ -420,7 +431,7 @@ pub(super) async fn prune_uploads() {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > UPLOAD_STALE);
         if name.starts_with(".upload-") && stale {
-            let _ = tokio::fs::remove_file(entry.path()).await;
+            let _ = remove_within(&site_root(), &[&name]).await;
         }
     }
 }
