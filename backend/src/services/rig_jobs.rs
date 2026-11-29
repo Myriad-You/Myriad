@@ -1036,6 +1036,26 @@ pub async fn call_settled(
     Ok(())
 }
 
+/// Paid call `id` whose sender panicked: whether an answer came is not known
+/// to it. Settled as the ledger has it when its answer is there already (it
+/// came before the panic); otherwise `unsettled`, its estimate written to the
+/// ledger under its id (`unsettle_calls`), for an answer that comes after
+/// all to write over.
+pub async fn call_lost(db: &impl ConnectionTrait, id: &str) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE rig_job_calls c SET \
+             state = CASE WHEN l.status = 'completed' THEN 'answered' ELSE 'failed' END, \
+             settled_at = NOW() \
+         FROM ai_cost_ledger l \
+         WHERE c.id = $1 AND l.call_id = c.id AND l.status <> 'unsettled' AND c.state = 'sent'",
+        [id.into()],
+    ))
+    .await?;
+    unsettle_calls(db, "c.id = $3", vec![id.into()]).await?;
+    Ok(())
+}
+
 /// A job's paid calls, oldest first, as its record shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallRow {
