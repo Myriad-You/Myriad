@@ -211,7 +211,8 @@ const OUT_OF_RANGE_EVERY: std::time::Duration = std::time::Duration::from_secs(6
 /// it: one below zero as zero, one past `MAX_CALL_COST_USD` as that much.
 /// Each one out of range is written to the log with the call it was for
 /// (its task, its paid call's id when it has one) and the figure reported,
-/// at most one line per model and kind every `OUT_OF_RANGE_EVERY`.
+/// at most one line per model and kind every `OUT_OF_RANGE_EVERY`, and
+/// `OUT_OF_RANGE_LINES` over all models.
 fn reported_cost(cost: f64, model: &str) -> f64 {
     let (kept, what) = if cost < 0.0 {
         (0.0, "below zero")
@@ -220,7 +221,7 @@ fn reported_cost(cost: f64, model: &str) -> f64 {
     } else {
         return cost;
     };
-    if let Some(unwritten) = out_of_range_due(model, what) {
+    if let Some((unwritten, held_back)) = out_of_range_due(model, what) {
         let call = crate::services::ai_cost_ledger::current_ai_attribution();
         tracing::warn!(
             cost,
@@ -229,40 +230,74 @@ fn reported_cost(cost: f64, model: &str) -> f64 {
             task = call.as_ref().map(|call| call.task_id.as_str()),
             call = call.as_ref().and_then(|call| call.call_id.as_deref()),
             unwritten,
+            held_back,
             "a provider reported a call's cost {what}; kept within bounds"
         );
     }
     kept
 }
 
+/// Out-of-range cost lines written at most every `OUT_OF_RANGE_EVERY`, over
+/// every model: answers naming a new model each time are still bounded.
+const OUT_OF_RANGE_LINES: u32 = 20;
+
+/// What has been written to the log of out-of-range costs.
+#[derive(Default)]
+struct OutOfRange {
+    /// By model and kind: when one was last written, and how many since not.
+    by_model: std::collections::HashMap<(String, &'static str), (std::time::Instant, u64)>,
+    /// Over every model: when the current window began, and lines written in it.
+    window: Option<(std::time::Instant, u32)>,
+    /// Lines held back by `OUT_OF_RANGE_LINES` since the last written.
+    held_back: u64,
+}
+
 /// Whether an out-of-range cost of `model` of the kind `what` is written to
-/// the log now, and how many went unwritten since the last that was.
-fn out_of_range_due(model: &str, what: &'static str) -> Option<u64> {
-    use std::collections::HashMap;
-    use std::time::Instant;
-    static LAST: std::sync::Mutex<Option<HashMap<(String, &'static str), (Instant, u64)>>> =
-        std::sync::Mutex::new(None);
-    let mut last = LAST
+/// the log now: with how many of its model and kind went unwritten since its
+/// last line, and how many of any were held back by `OUT_OF_RANGE_LINES`.
+fn out_of_range_due(model: &str, what: &'static str) -> Option<(u64, u64)> {
+    static WRITTEN: std::sync::Mutex<Option<OutOfRange>> = std::sync::Mutex::new(None);
+    WRITTEN
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let seen = last.get_or_insert_with(HashMap::new);
-    // A bounded list: past it, every model starts afresh.
-    if seen.len() >= 256 {
-        seen.clear();
-    }
-    match seen.get_mut(&(model.to_owned(), what)) {
-        Some((at, unwritten)) if at.elapsed() < OUT_OF_RANGE_EVERY => {
-            *unwritten += 1;
-            None
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(OutOfRange::default)
+        .due(model, what)
+}
+
+impl OutOfRange {
+    /// `out_of_range_due`, of what this has written.
+    fn due(&mut self, model: &str, what: &'static str) -> Option<(u64, u64)> {
+        use std::time::Instant;
+        let written = self;
+        // A bounded list: past it, every model starts afresh.
+        if written.by_model.len() >= 256 {
+            written.by_model.clear();
         }
-        Some((at, unwritten)) => {
-            *at = Instant::now();
-            Some(std::mem::take(unwritten))
+        let key = (model.to_owned(), what);
+        let (unwritten, due) = match written.by_model.get(&key) {
+            Some((at, unwritten)) => (*unwritten, at.elapsed() >= OUT_OF_RANGE_EVERY),
+            None => (0, true),
+        };
+        let window = match written.window {
+            Some((began, lines)) if began.elapsed() < OUT_OF_RANGE_EVERY => (began, lines),
+            _ => (Instant::now(), 0),
+        };
+        let full = window.1 >= OUT_OF_RANGE_LINES;
+        if !due || full {
+            if due {
+                written.held_back += 1;
+            }
+            written
+                .by_model
+                .entry(key)
+                .and_modify(|(_, unwritten)| *unwritten += 1)
+                .or_insert((Instant::now(), 1));
+            written.window = Some(window);
+            return None;
         }
-        None => {
-            seen.insert((model.to_owned(), what), (Instant::now(), 0));
-            Some(0)
-        }
+        written.window = Some((window.0, window.1 + 1));
+        written.by_model.insert(key, (Instant::now(), 0));
+        Some((unwritten, std::mem::take(&mut written.held_back)))
     }
 }
 
@@ -512,6 +547,30 @@ mod tests {
             1,
             "another kind has its own: {text}"
         );
+    }
+
+    #[test]
+    fn answers_naming_a_new_model_each_time_are_still_held_to_a_ceiling() {
+        let mut written = OutOfRange::default();
+        let lines: Vec<_> = (0..OUT_OF_RANGE_LINES + 10)
+            .map(|n| written.due(&format!("model-{n}"), "below zero"))
+            .collect();
+        assert!(
+            lines[..OUT_OF_RANGE_LINES as usize]
+                .iter()
+                .all(Option::is_some)
+        );
+        assert!(
+            lines[OUT_OF_RANGE_LINES as usize..]
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(written.held_back, 10, "said on the next line written");
+        // Past the limit of models remembered, the ceiling still holds.
+        let more = (0..300)
+            .filter_map(|n| written.due(&format!("other-{n}"), "below zero"))
+            .count();
+        assert_eq!(more, 0);
     }
 
     #[test]
