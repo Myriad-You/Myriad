@@ -506,7 +506,7 @@ mod tests {
                 .unwrap_or(true)
             {
                 // SAFETY: tests single-process; set once before concurrent use.
-                unsafe { env::set_var("JWT_SECRET", "csrf-unit-test-jwt-secret-key-32b") };
+                unsafe { env::set_var("JWT_SECRET", "csrf-unit-test-jwt-signing-key-of-32b") };
             }
         });
     }

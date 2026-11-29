@@ -347,44 +347,48 @@ async fn keys_and_site_sessions_do_not_cross() {
     let Some(schema) = schema("rig_api_http_cross").await else {
         return;
     };
-    if crate::middleware::auth::session_secret().is_none() {
-        // SAFETY: tests that need a signing secret set the same kind of value.
-        unsafe { std::env::set_var("JWT_SECRET", "rig-api-test-jwt-secret-at-least-32b") };
-    }
-    let admin = admin_as(&schema.db, 1);
-    let site = site(&schema.db);
-    let (_, _, secret) = tenant_with_key(&admin, json!({})).await;
+    // Its own signing key, for its requests only: the process's `JWT_SECRET`
+    // is left as it was.
+    crate::middleware::auth::with_test_session_secret(
+        "rig-api-cross-test-signing-key-0123456789",
+        async move {
+            let admin = admin_as(&schema.db, 1);
+            let site = site(&schema.db);
+            let (_, _, secret) = tenant_with_key(&admin, json!({})).await;
 
-    // A key is no session: the site's admin routes refuse it.
-    let as_session = call(
-        &site,
-        Method::GET,
-        "/api/admin/rig-api/tenants",
-        Some(&secret),
-        Value::Null,
+            // A key is no session: the site's admin routes refuse it.
+            let as_session = call(
+                &site,
+                Method::GET,
+                "/api/admin/rig-api/tenants",
+                Some(&secret),
+                Value::Null,
+            )
+            .await;
+            assert_eq!(as_session.status, StatusCode::UNAUTHORIZED);
+            // Without credentials the admin routes are closed too.
+            let anonymous = call(
+                &site,
+                Method::GET,
+                "/api/admin/rig-api/tenants",
+                None,
+                Value::Null,
+            )
+            .await;
+            assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+            // A session is no key: the rig API refuses an admin's session token.
+            let session = crate::middleware::auth::encode_session_token(&mint_session_claims(
+                1, "admin", true, false, 0,
+            ))
+            .unwrap();
+            let refused = get_me(&site, Some(&session)).await;
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(refused.body["code"], "rig_api_key_malformed");
+            schema.drop().await;
+        },
     )
     .await;
-    assert_eq!(as_session.status, StatusCode::UNAUTHORIZED);
-    // Without credentials the admin routes are closed too.
-    let anonymous = call(
-        &site,
-        Method::GET,
-        "/api/admin/rig-api/tenants",
-        None,
-        Value::Null,
-    )
-    .await;
-    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
-
-    // A session is no key: the rig API refuses an admin's session token.
-    let session = crate::middleware::auth::encode_session_token(&mint_session_claims(
-        1, "admin", true, false, 0,
-    ))
-    .unwrap();
-    let refused = get_me(&site, Some(&session)).await;
-    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(refused.body["code"], "rig_api_key_malformed");
-    schema.drop().await;
 }
 
 #[tokio::test]

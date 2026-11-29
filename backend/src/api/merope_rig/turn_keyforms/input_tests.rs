@@ -489,10 +489,35 @@ fn claims() -> Claims {
     }
 }
 
+/// The process's settings as they were before a test changed them, put back
+/// when it is dropped: however the test ends, a panic too.
+struct ConfigPutBack(Option<crate::config::DynamicConfig>);
+
+impl ConfigPutBack {
+    /// Put back now.
+    async fn now(mut self) {
+        if let Some(saved) = self.0.take() {
+            *crate::GLOBAL_DYNAMIC_CONFIG.write().await = saved;
+        }
+    }
+}
+
+impl Drop for ConfigPutBack {
+    fn drop(&mut self) {
+        // Only where the test did not put it back itself (it panicked); the
+        // test holds `DYNAMIC_CONFIG_TURN`, so nothing else holds the lock.
+        if let Some(saved) = self.0.take()
+            && let Ok(mut config) = crate::GLOBAL_DYNAMIC_CONFIG.try_write()
+        {
+            *config = saved;
+        }
+    }
+}
+
 /// The site's settings as a test has them: her switch on, an image source
 /// that answers nowhere, and a Space token of the right shape. What they
-/// were, to put back.
-async fn site_configured() -> crate::config::DynamicConfig {
+/// were, put back when what is returned goes.
+async fn site_configured() -> ConfigPutBack {
     let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
     let saved = config.clone();
     config.merope_enabled = true;
@@ -510,7 +535,7 @@ async fn site_configured() -> crate::config::DynamicConfig {
         ..crate::config::AiVendorSource::default()
     }];
     config.see_through_hf_token = Some("hf_testtokentesttokentesttoken".into());
-    saved
+    ConfigPutBack(Some(saved))
 }
 
 #[tokio::test]
@@ -553,7 +578,7 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
         Json(payload),
     )
     .await;
-    *crate::GLOBAL_DYNAMIC_CONFIG.write().await = saved;
+    saved.now().await;
     let id = started.unwrap().0["jobId"].as_str().unwrap().to_owned();
     let row = ended(&db, &id).await;
     assert_eq!(
