@@ -321,17 +321,18 @@ pub(super) fn upright(
     reference: image_generation::ImageReference,
 ) -> ApiResult<image_generation::ImageReference> {
     use image::{ImageDecoder, metadata::Orientation};
-    let mut decoder = image::ImageReader::new(Cursor::new(reference.bytes.as_ref()))
+    let unreadable = || bad_request("The supplied picture is not available");
+    let orientation = image::ImageReader::new(Cursor::new(reference.bytes.as_ref()))
         .with_guessed_format()
         .map_err(internal_error)?
         .into_decoder()
-        .map_err(|_| bad_request("The supplied picture is not available"))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        .map_err(|_| unreadable())?
+        .orientation()
+        .unwrap_or(Orientation::NoTransforms);
     if orientation == Orientation::NoTransforms {
         return Ok(reference);
     }
-    let mut picture = image::DynamicImage::from_decoder(decoder)
-        .map_err(|_| bad_request("The supplied picture is not available"))?;
+    let mut picture = image::load_from_memory(&reference.bytes).map_err(|_| unreadable())?;
     picture.apply_orientation(orientation);
     let mut png = Vec::new();
     picture
