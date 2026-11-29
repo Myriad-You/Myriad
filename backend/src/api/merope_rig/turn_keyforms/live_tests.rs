@@ -1516,6 +1516,61 @@ async fn a_start_under_a_key_let_go_is_not_refused_for_another_request() {
 }
 
 #[tokio::test]
+async fn a_step_written_while_it_ran_is_recorded_as_asking_none_when_it_asked_nothing() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_step_rewritten").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, true),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let work = {
+        let id = id.clone();
+        async move {
+            // Long enough for its record to be written while it runs (as the
+            // Space's step), then ended having asked nothing.
+            timed(&id, "decomposition", async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                ApiResult::Ok(())
+            })
+            .await?;
+            ApiResult::<Made>::Ok(plain(b"psd".to_vec(), "image/png".into()))
+        }
+    };
+    let running = tokio::spawn(run_job(db.clone(), id.clone(), work, meta(&db).await));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step.backend.as_str())
+            .collect::<Vec<_>>(),
+        ["hf_space"],
+        "written while it ran"
+    );
+    running.await.unwrap();
+    let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert_eq!(
+        (
+            steps[0].backend.as_str(),
+            steps[0].backend_target.as_deref(),
+            steps[0].attempts
+        ),
+        ("none", None, 0),
+        "{steps:?}"
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
 async fn a_step_that_asked_its_backend_nothing_is_recorded_as_asking_none() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_live_step_backend").await else {
