@@ -302,6 +302,7 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
         "{steps:?}"
     );
     assert_eq!(ended["servedFromCache"], json!(true));
+    assert_eq!(ended["notKept"], json!(false));
     // The result's canvas, and the submitted 512x640 picture on it: scaled
     // by 1088/512 to 1088x1360, centred top to bottom.
     assert_eq!(
@@ -405,6 +406,118 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     let listed = get(&app, "/rig-api/v1/jobs", &key).await;
     assert_eq!(listed.body["jobs"][0]["id"], json!(id));
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// A 512x640 JPEG whose EXIF says to turn it a quarter clockwise
+/// (orientation 6): upright, it is 640x512.
+fn turned_jpeg() -> Vec<u8> {
+    let id = *uuid::Uuid::new_v4().as_bytes();
+    let picture = image::RgbImage::from_fn(512, 640, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 241) as u8, id[(x as usize) % 16]])
+    });
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgb8(picture)
+        .write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+        .unwrap();
+    // APP1: `Exif`, a big-endian TIFF header, one IFD entry (Orientation = 6).
+    let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+    exif.extend(b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+    let mut segment = vec![0xff, 0xe1];
+    segment.extend(((exif.len() + 2) as u16).to_be_bytes());
+    segment.extend(exif);
+    [&jpeg[..2], &segment[..], &jpeg[2..]].concat()
+}
+
+#[tokio::test]
+async fn a_turned_jpegs_placement_is_of_the_upright_pixels_the_space_was_sent() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_turned_jpeg").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let jpeg = turned_jpeg();
+    let supplied = supply(&app, &key, jpeg.clone()).await;
+    assert_eq!(supplied.status, StatusCode::CREATED, "{}", supplied.body);
+    let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
+    let upright = super::super::input::upright(
+        image_generation::ImageReference::new(jpeg.clone(), "image/jpeg").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        image::load_from_memory(&upright.bytes)
+            .unwrap()
+            .into_rgb8()
+            .dimensions(),
+        (640, 512)
+    );
+    // The split is cached for the pixels as sent; one of the picture as
+    // stored would be taken instead were it sent unturned.
+    front_cached(&config, &storage, &upright.bytes, &psd(1088, 1664)).await;
+    front_cached(&config, &storage, &jpeg, &psd(1088, 1664)).await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    // 640x512 scaled by 1088/640 to 1088x870, centred top to bottom.
+    assert_eq!(
+        ended["result"]["placement"],
+        json!({ "x": 0, "y": 397, "width": 1088, "height": 870 }),
+        "{ended}"
+    );
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_result_its_archive_could_not_keep_is_said_not_kept() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_not_kept").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &storage, &whole, &psd(1088, 1664)).await;
+    // Its archive cannot be written: a file stands where the directory goes.
+    std::fs::write(archive::archive_root(&storage), b"not a directory").unwrap();
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["status"], &ended["notKept"]),
+        (&json!("succeeded"), &json!(true)),
+        "{ended}"
+    );
+    let listed = get(&app, "/rig-api/v1/jobs", &key).await;
+    assert_eq!(listed.body["jobs"][0]["notKept"], json!(true));
+    let _ = std::fs::remove_dir_all(storage.root());
     let_go_jobs();
     schema.drop().await;
 }

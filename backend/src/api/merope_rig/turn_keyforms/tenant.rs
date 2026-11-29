@@ -335,6 +335,9 @@ async fn job_json(job: &JobRow) -> Value {
         // Every step taken from what this tenant's earlier jobs made: nothing
         // was asked of a provider; counted all the same.
         "servedFromCache": job.progress["fromCache"].as_bool().unwrap_or(false),
+        // Succeeded with a result its archive could not keep: it is not
+        // kept as the tenant's other results are.
+        "notKept": job.progress["notKept"].as_bool().unwrap_or(false),
         "createdAt": job.created_at,
         "startedAt": job.started_at,
         "endedAt": job.ended_at,
@@ -345,7 +348,11 @@ async fn job_json(job: &JobRow) -> Value {
 
 /// A succeeded job's canvas (the PSD's and the keys', `{width, height}`)
 /// and where the submitted picture lies on it (`{x, y, width, height}`, in
-/// canvas pixels), from its archive; None for one kept without them.
+/// canvas pixels), from its archive; None for one kept without them. The
+/// placement is derived from the size of the picture the Space was sent
+/// (turned upright first, `input::upright`) and the canvas, under the fit
+/// rule the Space is documented to apply (`placement`); it is not measured
+/// from the result.
 async fn placed(job: &JobRow) -> Option<(Value, Value)> {
     let archive_id = job.result_ref.as_deref().and_then(archive::of_result_ref)?;
     let meta = archive::read_meta(&job.owner()?.storage(), archive_id).await?;
