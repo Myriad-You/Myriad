@@ -470,16 +470,11 @@ pub(crate) async fn answer_came_late(
             && metadata.get("unprompted").and_then(|on| on.as_bool()) != Some(true)
     });
     let at = line.created_at.timestamp_micros();
-    let within = super::origins::ANSWERED_WITHIN.num_microseconds().unwrap_or(i64::MAX);
-    let due =
-        super::forgotten::answers_due(&txn, user_id, Some(session_id), at - within, at).await?;
-    let mut answers = None;
-    for (mark, _, said) in due.into_iter().filter(|_| asked) {
-        if !theirs_since(&txn, user_id, Some(session_id), said, at).await? {
-            answers = Some(mark);
-            break;
-        }
-    }
+    let answers = if asked {
+        answer_due_in(&txn, user_id, session_id, at).await?
+    } else {
+        None
+    };
     let Some(mark) = answers else {
         txn.commit().await?;
         return Ok(false);
@@ -490,6 +485,29 @@ pub(crate) async fn answer_came_late(
     txn.commit().await?;
     crate::services::her_log::talk::forget_lines(db, &gone).await;
     Ok(true)
+}
+
+/// Of her line said at `at` (micros) in `user_id`'s `session_id`, asked
+/// for: the mark of the line of theirs it answers there, forgotten before
+/// it came ([`super::forgotten::ANSWER_DUE`]), when one is due: said within
+/// [`super::origins::ANSWERED_WITHIN`] before it, with no line of theirs in
+/// the conversation since. Wherever her line comes in (written here, copied
+/// from her log, merged from a device's her): one that answers a line
+/// forgotten does not stay.
+pub(crate) async fn answer_due_in<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    session_id: &str,
+    at: i64,
+) -> Result<Option<String>, DbErr> {
+    let within = super::origins::ANSWERED_WITHIN.num_microseconds().unwrap_or(i64::MAX);
+    let due = super::forgotten::answers_due(db, user_id, Some(session_id), at - within, at).await?;
+    for (mark, _, said) in due {
+        if !theirs_since(db, user_id, Some(session_id), said, at).await? {
+            return Ok(Some(mark));
+        }
+    }
+    Ok(None)
 }
 
 /// For her line said at `at` copied from another end: the conversation of
