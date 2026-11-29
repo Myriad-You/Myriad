@@ -239,6 +239,7 @@ async fn run() -> anyhow::Result<()> {
     if role == runtime_role::RuntimeRole::FederationWorker {
         return federation::worker::run().await;
     }
+    let _rig_job_resumer = api::merope_rig::start_rig_job_resumer();
 
     // Initialise the updater proxy client. Unset env 在 production/容器内仍默认
     // `http://updater-gateway:1104`；`None` 时路由仍注册、调用返回 503。

@@ -149,7 +149,11 @@ const TURN_KEYFORMS_LIMIT_MS = 90 * 60 * 1000
 export const TURN_KEYFORMS_LOST = 'turn_keyforms_missing'
 /** The code of a job that ended cancelled. */
 export const TURN_KEYFORMS_CANCELLED = 'turn_keyforms_cancelled'
-/** A job interrupted when the process running it went away: lost, never run again. */
+/**
+ * A job interrupted when the process running it went away and not run again:
+ * one the server could not take up again (no record to run it from, its time
+ * or its runs used up). One it takes up again reads as running, never this.
+ */
 export const TURN_KEYFORMS_INTERRUPTED = 'turn_keyforms_interrupted'
 
 /**
@@ -215,8 +219,8 @@ function startRefused(reason: ApiError): boolean {
 /**
  * The 404 codes by which the server says it no longer has the job for this
  * page, shown as lost with Start again: no such job (`turn_keyforms_missing`),
- * and a job interrupted when the process running it went away, which the
- * server never runs again (`turn_keyforms_interrupted`). Any other 404 (none,
+ * and a job interrupted when the process running it went away that the
+ * server did not run again (`turn_keyforms_interrupted`). Any other 404 (none,
  * a proxy's, a code not listed) is a read that did not get through.
  */
 const LOST_CODES: ReadonlySet<string> = new Set([TURN_KEYFORMS_LOST, TURN_KEYFORMS_INTERRUPTED])

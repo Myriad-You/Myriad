@@ -8,10 +8,15 @@
 //! 画完，照常记进账本（记在这个任务名下），图不留（`detached`）。已经做完的生图与拆层在
 //! `TurnCache` 里，再提交一次不必重做。
 //!
-//! 本进程不会把自己还在跑的任务记成中断。租约丢了（数据库有一阵连不上，别的进程把任务记成
-//! 中断）时，没有别的任务顶替它、它的主人也还有位置，就把租约拿回来接着跑；否则让这一路
-//! 停下，免得和顶替它的那个一起花钱。任务的记录没了（账号被删）时任务停下。任务最多跑
-//! `JOB_DEADLINE`，过了就记成超时失败，不让卡住的任务一直占着位置。
+//! 本进程不会把自己还在跑的任务记成中断，也不会在还拿着它的一次跑时再接手它。租约丢了（数据库
+//! 有一阵连不上，别的进程把任务记成中断或放回去）时，没有别的跑顶替它、它的主人也还有位置，就
+//! 把租约拿回来接着跑；否则让这一路停下，免得和顶替它的那个一起花钱。任务的记录没了（账号被删）
+//! 时任务停下。任务从开始算最多跑 `JOB_DEADLINE`，过了就记成超时失败，不让卡住的任务一直占着
+//! 位置；接着跑的那次时间不够，是中断和等人接手耽误的，记成中断（平台的失败）。
+//!
+//! 每一次跑在开跑时定下它是谁（`ThisRun`：任务、本进程、第几次），整个跑都在这个范围里
+//! （`RUN`）：续租、写步骤、记付费调用、写结束都以它为准，从不按任务 id 回头去读；本进程记的
+//! 任务若已换成同一任务的另一次跑，这一次跑读不到也改不了它。
 //!
 //! 任务记录没写成结束之前，页面看到的一直是做完前的最后一个阶段，不会先看到「done」再去取
 //! 还没交出来的结果。
@@ -30,7 +35,9 @@ use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use super::{ApiResult, ArchiveMeta, Job, Made, finish};
+pub(super) use super::holding::Holding;
+pub(super) use super::keeper::write_steps;
+use super::{ApiResult, ArchiveMeta, Holds, Job, Made, finish};
 use crate::services::{ai_cost_ledger::AiLedgerAttribution, rig_jobs};
 
 /// The process running the jobs it claims.
@@ -55,17 +62,15 @@ fn at_once_from(value: Option<&str>) -> u32 {
         .unwrap_or(1)
 }
 
-const WRITE_EVERY: Duration = Duration::from_secs(1);
-const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// The longest a job runs before it is failed as timed out: well past the
 /// tens of minutes a figure with its body takes, short of holding the place
 /// for good.
 #[cfg(not(test))]
-const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60 * 60);
+pub(super) const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60 * 60);
 /// In a test build, a job a test left running against a provider that never
 /// answers ends within minutes, not hours.
 #[cfg(test)]
-const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60);
+pub(super) const JOB_DEADLINE: Duration = Duration::from_secs(3 * 60);
 
 /// Where a job's steps run.
 #[derive(Clone, Debug, Default)]
@@ -85,10 +90,12 @@ pub(super) struct Step {
     /// from them at its end.
     calls_before: Option<rig_jobs::BackendCalls>,
     version: u64,
-    written: u64,
+    pub(super) written: u64,
 }
 
 tokio::task_local! {
+    /// The run of a job this future works for, and its keeper.
+    static RUN: ThisRun;
     /// The step running in this future: its job and its place among the job's steps.
     static STEP: (String, usize);
     /// The job this future works for: what its paid calls are recorded in
@@ -96,12 +103,119 @@ tokio::task_local! {
     static LEDGER: JobLedger;
 }
 
+/// One run of a job by this process, as it was when the run started: the
+/// job, the run (`rig_jobs::Run`: what it writes is fenced by), whose the
+/// job is, what its result must hold, and how it is told to stop. Passed
+/// down the run, never read again from the job's id.
+#[derive(Clone)]
+pub(super) struct ThisRun {
+    pub id: String,
+    pub run: rig_jobs::Run,
+    pub owner: rig_jobs::Owner,
+    pub holds: Holds,
+    pub cancel: Arc<Notify>,
+    /// Set once its work is over and its end is being written.
+    pub ending: Arc<std::sync::atomic::AtomicBool>,
+    /// Told when the run has lost its job for good (`abort_lost_runs`).
+    pub lost: Arc<Lost>,
+}
+
+/// A run told it has lost its job for good: it is aborted where it stands.
+#[derive(Default)]
+pub(super) struct Lost {
+    told: Notify,
+    aborted: std::sync::atomic::AtomicBool,
+}
+
+impl Lost {
+    /// Whether the run was aborted as lost: its holding then writes nothing.
+    pub(super) fn aborted(&self) -> bool {
+        self.aborted.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// The runs this process has under way, by job and attempt, so that one
+/// that lost its job for good is aborted (`abort_lost_runs`).
+static UNDER_WAY: LazyLock<Mutex<HashMap<(String, i32), ThisRun>>> =
+    LazyLock::new(Default::default);
+
+/// How long a run of this process's may go on after its job stopped being
+/// its (put back, or ended) or its lease was last renewed, before it is
+/// taken as lost for good: well past a lease and a database that is out of
+/// reach for a while.
+const LOST_AFTER: Duration = Duration::from_secs(4 * rig_jobs::LEASE.as_secs());
+
+/// This process's runs under way that have lost their jobs for good, as
+/// their records say (`rig_jobs::run_lost`): another attempt runs the job,
+/// or the job stopped being theirs, or their lease went unrenewed, longer
+/// than `LOST_AFTER` ago. Each is aborted where it stands: its work, its
+/// end and its keeper are dropped, so it sends nothing more, and its hold
+/// is let go, so that the job can be taken up again. How many.
+pub(super) async fn abort_lost_runs(db: &DatabaseConnection) -> usize {
+    let runs: Vec<ThisRun> = UNDER_WAY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let mut aborted = 0;
+    for this in runs {
+        match rig_jobs::run_lost(db, &this.id, &this.run, LOST_AFTER).await {
+            Ok(true) => {
+                tracing::warn!(job = %this.id, attempt = this.run.epoch, "turn keyforms run lost its job for good; aborted");
+                this.lost
+                    .aborted
+                    .store(true, std::sync::atomic::Ordering::Release);
+                this.lost.told.notify_one();
+                aborted += 1;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, job = %this.id, "whether a turn keyforms run lost its job could not be read")
+            }
+        }
+    }
+    aborted
+}
+
+/// A task aborted when this is dropped: a run's keeper, gone with its run.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl ThisRun {
+    /// The run this process has just set up for job `id` (`track`).
+    pub(super) fn of(id: &str) -> Option<Self> {
+        with_job(id, |job| Self {
+            id: job.id.clone(),
+            run: rig_jobs::Run::here(job.epoch),
+            owner: job.owner.clone(),
+            holds: job.holds,
+            cancel: job.cancel.clone(),
+            ending: Default::default(),
+            lost: Default::default(),
+        })
+    }
+}
+
+/// Whether `job` is the run this future works for, or this future works for
+/// no run of its job: only then is it read or changed from here.
+pub(super) fn is_this_runs(job: &Job) -> bool {
+    RUN.try_with(|this| this.id != job.id || this.run.epoch == job.epoch)
+        .unwrap_or(true)
+}
+
 /// What a job's paid calls are recorded in and written under: its id (their
-/// record, `rig_job_calls`), the database it is kept in, its ledger task id
-/// and whom they are paid under.
+/// record, `rig_job_calls`), the run sending them, the database it is kept
+/// in, its ledger task id and whom they are paid under.
 #[derive(Clone)]
 struct JobLedger {
     job_id: String,
+    run: rig_jobs::Run,
     db: DatabaseConnection,
     task_id: String,
     subject: rig_jobs::LedgerSubject,
@@ -138,11 +252,12 @@ impl Job {
     ) -> usize {
         let seq = self.steps.len();
         let (backend, target) = backend_of(name, &self.targets);
+        let place = self.first_step + seq;
         let started_at =
             crate::clock::now() - chrono::Duration::from_std(began.elapsed()).unwrap_or_default();
         self.steps.push(Step {
             row: rig_jobs::StepRow {
-                seq: seq as i32,
+                seq: place as i32,
                 name: name.to_owned(),
                 state: rig_jobs::State::Running,
                 attempts: 1,
@@ -218,7 +333,7 @@ impl Job {
     }
 
     /// Steps changed since they were written, with the version each is at.
-    fn unwritten_steps(&self) -> Vec<(usize, u64, rig_jobs::StepRow)> {
+    pub(super) fn unwritten_steps(&self) -> Vec<(usize, u64, rig_jobs::StepRow)> {
         self.steps
             .iter()
             .enumerate()
@@ -228,17 +343,19 @@ impl Job {
     }
 }
 
-/// `read` of the job, when this process runs it.
+/// `read` of the job, when this process runs it (and, in a run's scope,
+/// when it is that run: `is_this_runs`).
 pub(super) fn with_job<T>(id: &str, read: impl FnOnce(&Job) -> T) -> Option<T> {
     let jobs = JOBS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    jobs.get(id).map(read)
+    jobs.get(id).filter(|job| is_this_runs(job)).map(read)
 }
 
 /// A job this process has just claimed, tracked from now; the jobs that
-/// ended before it are let go.
+/// ended before it are let go, but for those whose run still holds them
+/// (writing its end).
 pub(super) fn track(job: Job) {
     let mut jobs = JOBS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    jobs.retain(|_, job| !job.ended());
+    jobs.retain(|_, job| !job.ended() || rig_jobs::holds_run(&job.id, job.epoch));
     jobs.insert(job.id.clone(), job);
 }
 
@@ -264,6 +381,11 @@ pub(in crate::api::merope_rig) fn note_retry() {
 /// `work` run as the job's step `seq`.
 pub(super) async fn as_step<T>(id: &str, seq: usize, work: impl Future<Output = T>) -> T {
     STEP.scope((id.to_owned(), seq), work).await
+}
+
+/// `work` run in `this` run's scope (`RUN`), as all of a run is.
+pub(super) fn in_scope<F: Future>(this: ThisRun, work: F) -> impl Future<Output = F::Output> {
+    RUN.scope(this, work)
 }
 
 /// The ledger attribution of a turned drawing: under the job's ledger id and
@@ -294,10 +416,11 @@ pub(super) fn drawing_attribution() -> ApiResult<AiLedgerAttribution> {
 }
 
 /// `work` run with the job's ledger id and whom its paid calls are written
-/// under (`Owner::ledger_subject`), its calls recorded in `db`.
+/// under (`Owner::ledger_subject`), its calls recorded in `db` as `run`'s.
 pub(super) async fn for_ledger<T>(
     db: &DatabaseConnection,
     id: &str,
+    run: rig_jobs::Run,
     subject: rig_jobs::LedgerSubject,
     work: impl Future<Output = T>,
 ) -> T {
@@ -305,6 +428,7 @@ pub(super) async fn for_ledger<T>(
         .scope(
             JobLedger {
                 job_id: id.to_owned(),
+                run,
                 db: db.clone(),
                 task_id: rig_jobs::ledger_task_id(id),
                 subject,
@@ -323,6 +447,32 @@ fn call_unrecorded() -> super::ApiError {
         axum::Json(json!({
             "error": "The paid call could not be recorded before it was sent",
             "code": "rig_call_unrecorded"
+        })),
+    )
+}
+
+/// A paid call an earlier run of its job made already: answered (an answered
+/// call is never sent again), or sent and its answer lost more often than
+/// `rig_jobs::PAID_RESENDS` allows (one whose answer was lost may be sent
+/// once more, and so may be paid twice). Not sent. The platform's own failure.
+fn resend_refused() -> super::ApiError {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({
+            "error": "The paid call was made by an earlier run of the job and is not made again",
+            "code": "rig_call_resend_refused"
+        })),
+    )
+}
+
+/// A paid call of a run its job was taken from (run again by another run):
+/// nothing is sent for it.
+fn superseded() -> super::ApiError {
+    (
+        axum::http::StatusCode::CONFLICT,
+        axum::Json(json!({
+            "error": "The job is run by another run now",
+            "code": "turn_keyforms_superseded"
         })),
     )
 }
@@ -371,6 +521,7 @@ pub(super) async fn detached<T: Send + 'static>(
     let call_id = match rig_jobs::call_sent(
         &ledger.db,
         &ledger.job_id,
+        &ledger.run,
         &step,
         artefact,
         target,
@@ -378,7 +529,18 @@ pub(super) async fn detached<T: Send + 'static>(
     )
     .await
     {
-        Ok(id) => id,
+        Ok(rig_jobs::CallRecorded::Sent(id)) => id,
+        Ok(rig_jobs::CallRecorded::Superseded) => {
+            tracing::warn!(job = %ledger.job_id, artefact, "a paid call of a run its job was taken from; not sent");
+            return Err(superseded());
+        }
+        Ok(
+            refused
+            @ (rig_jobs::CallRecorded::AnsweredBefore | rig_jobs::CallRecorded::ResendsUsed),
+        ) => {
+            tracing::warn!(job = %ledger.job_id, artefact, ?refused, "a paid call earlier runs of its job already made; not sent again");
+            return Err(resend_refused());
+        }
         Err(error) => {
             tracing::warn!(%error, job = %ledger.job_id, artefact, "a paid call could not be recorded; not sent");
             return Err(call_unrecorded());
@@ -427,181 +589,18 @@ async fn settle(db: &DatabaseConnection, call_id: &str, answered: Option<bool>) 
     }
 }
 
-/// What was last written of a job.
-#[derive(Default)]
-struct Written {
-    version: u64,
-    renewed: Option<Instant>,
-}
-
-/// What the keeper found the job is to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Keep {
-    Go,
-    /// Cancelled, or its record is gone: it stops.
-    Stop,
-}
-
-/// The lease renewed when anything changed or it is due, with the progress;
-/// then changed steps written. A step that cannot be written is logged and
-/// written again next time; it never holds back the lease.
-async fn write(db: &DatabaseConnection, id: &str, written: &mut Written) -> Keep {
-    let Some((version, progress, ending)) =
-        with_job(id, |job| (job.version, job.progress(), job.ending))
-    else {
-        return Keep::Stop;
-    };
-    let changed = version != written.version;
-    let due = written
-        .renewed
-        .is_none_or(|renewed| renewed.elapsed() >= RENEW_EVERY);
-    let keep = if changed || due {
-        renew(
-            db,
-            id,
-            written,
-            version,
-            changed.then_some(&progress),
-            ending,
-        )
-        .await
-    } else {
-        Keep::Go
-    };
-    let Some(writing) = with_job(id, |job| job.steps_writing.clone()) else {
-        return keep;
-    };
-    let _writing = writing.lock().await;
-    let steps = with_job(id, Job::unwritten_steps).unwrap_or_default();
-    if !steps.is_empty() {
-        let rows: Vec<_> = steps.iter().map(|(_, _, row)| row.clone()).collect();
-        #[cfg(test)]
-        tests::between_reading_and_writing(id, &rows).await;
-        match rig_jobs::save_steps(db, id, rig_jobs::this_process(), &rows).await {
-            Ok(()) => super::update_quietly(id, |job| {
-                for (seq, at, _) in &steps {
-                    if let Some(step) = job.steps.get_mut(*seq) {
-                        step.written = *at;
-                    }
-                }
-            }),
-            Err(error) => {
-                tracing::warn!(%error, job = %id, "turn keyforms steps could not be written; trying again")
-            }
-        }
-    }
-    keep
-}
-
-/// The lease renewed. Lost while the job still works (a sweep elsewhere took
-/// it for interrupted), it is taken back when nothing took its place;
-/// otherwise the job stops, so that it does not run beside the job that took
-/// its place. While its end is being written the job only holds on.
-async fn renew(
-    db: &DatabaseConnection,
-    id: &str,
-    written: &mut Written,
-    version: u64,
-    progress: Option<&Value>,
-    ending: bool,
-) -> Keep {
-    match rig_jobs::heartbeat(db, id, rig_jobs::this_process(), progress).await {
-        Ok(rig_jobs::Beat::Renewed { cancel_requested }) => {
-            written.version = version;
-            written.renewed = Some(Instant::now());
-            if cancel_requested && !ending {
-                Keep::Stop
-            } else {
-                Keep::Go
-            }
-        }
-        Ok(rig_jobs::Beat::Lost) if ending => Keep::Go,
-        // Read again: its work may have ended since this tick began, and a
-        // job whose work is over is never taken back.
-        Ok(rig_jobs::Beat::Lost) if with_job(id, |job| job.ending).unwrap_or(true) => Keep::Go,
-        Ok(rig_jobs::Beat::Lost) => match rig_jobs::retake(db, id, at_once()).await {
-            Ok(true) => {
-                tracing::warn!(job = %id, "turn keyforms lease was lost while the job ran; taken back");
-                // Its steps were ended with it: written again as they stand.
-                super::update_quietly(id, |job| {
-                    for step in &mut job.steps {
-                        step.written = 0;
-                    }
-                });
-                written.renewed = None;
-                Keep::Go
-            }
-            Ok(false) => {
-                tracing::warn!(job = %id, "turn keyforms lease was lost and its place taken; stopping the job");
-                Keep::Stop
-            }
-            Err(error) => {
-                tracing::warn!(%error, job = %id, "turn keyforms lease could not be taken back");
-                Keep::Go
-            }
-        },
-        Ok(rig_jobs::Beat::Gone) if ending => Keep::Go,
-        Ok(rig_jobs::Beat::Gone) => {
-            tracing::warn!(job = %id, "turn keyforms job's record is gone; stopping it");
-            Keep::Stop
-        }
-        Err(error) => {
-            tracing::warn!(%error, job = %id, "turn keyforms lease could not be renewed");
-            Keep::Go
-        }
-    }
-}
-
-/// The job's steps as they stand, written, after any write of the keeper's
-/// still under way (`Job::steps_writing`).
-pub(super) async fn write_steps(db: &DatabaseConnection, id: &str) -> Result<(), sea_orm::DbErr> {
-    let Some(writing) = with_job(id, |job| job.steps_writing.clone()) else {
-        return Ok(());
-    };
-    let _writing = writing.lock().await;
-    let Some(steps) = with_job(id, Job::unwritten_steps) else {
-        return Ok(());
-    };
-    let rows: Vec<_> = steps.into_iter().map(|(_, _, row)| row).collect();
-    rig_jobs::save_steps(db, id, rig_jobs::this_process(), &rows).await
-}
-
-/// Keeps a job's record up while it runs and ends, on its own task, until
-/// `done`: writes it (`write`) once a second, and tells the job to stop when
-/// it is cancelled or its record is gone.
-async fn keep(db: DatabaseConnection, id: String, mut done: tokio::sync::watch::Receiver<bool>) {
-    let Some(cancel) = with_job(&id, |job| job.cancel.clone()) else {
-        return;
-    };
-    let mut tick = tokio::time::interval(WRITE_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut written = Written::default();
-    let mut told = false;
-    loop {
-        tokio::select! {
-            _ = done.changed() => return,
-            _ = tick.tick() => {
-                if write(&db, &id, &mut written).await == Keep::Stop && !told {
-                    told = true;
-                    cancel.notify_one();
-                }
-            }
-        }
-    }
-}
-
-/// Runs a claimed job's `work` to its end, or until it is cancelled, its
-/// record kept up meanwhile by a keeper on its own task (`keep`); then ends
-/// it (`finish`) with the lease still kept. Cancelled, the work is dropped
-/// where it stands: what it was waiting on is let go. Past `JOB_DEADLINE` it
-/// fails as timed out.
+/// Runs the job this process has just claimed (`track`) as its run
+/// (`ThisRun::of`, read once, here): `run_job_within`, within `JOB_DEADLINE`.
 pub(super) async fn run_job(
     db: DatabaseConnection,
     id: String,
     work: impl Future<Output = ApiResult<Made>>,
     meta: ArchiveMeta,
 ) {
-    run_job_within(db, id, work, meta, JOB_DEADLINE).await
+    let Some(this) = ThisRun::of(&id) else {
+        return;
+    };
+    run_job_within(db, this, work, meta, JOB_DEADLINE).await
 }
 
 /// How a job's run ended.
@@ -611,121 +610,104 @@ enum Ran {
     TimedOut,
 }
 
+/// Runs `this` run of a job's `work` to its end, or until it is cancelled,
+/// all of it in the run's scope (`RUN`), its record kept up meanwhile by a
+/// keeper on its own task (`keeper::keep`); then ends it (`finish`) with the
+/// lease still kept. Cancelled, the work is dropped where it stands: what it
+/// was waiting on is let go. Past `deadline` it fails as timed out; a run
+/// taken up again (`launch::resume`), whose time is what its interruption
+/// and the wait for it left, fails as interrupted instead, the platform's
+/// own failure, and one left no time at all does not start its work.
 pub(super) async fn run_job_within(
     db: DatabaseConnection,
-    id: String,
+    this: ThisRun,
     work: impl Future<Output = ApiResult<Made>>,
     meta: ArchiveMeta,
     deadline: Duration,
 ) {
-    let Some((cancel, owner)) = with_job(&id, |job| (job.cancel.clone(), job.owner.clone())) else {
-        return;
-    };
-    let holding = Holding::new(db.clone(), id.clone());
+    let key = (this.id.clone(), this.run.epoch);
+    UNDER_WAY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key.clone(), this.clone());
+    let lost = this.lost.clone();
+    // Aborted as lost, the run is dropped where it stands: its holding lets
+    // the job go, writing nothing.
+    tokio::select! {
+        () = in_scope(this.clone(), run_within(db, this, work, meta, deadline)) => {}
+        () = lost.told.notified() => {}
+    }
+    UNDER_WAY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&key);
+}
+
+async fn run_within(
+    db: DatabaseConnection,
+    this: ThisRun,
+    work: impl Future<Output = ApiResult<Made>>,
+    meta: ArchiveMeta,
+    deadline: Duration,
+) {
+    let id = this.id.clone();
+    let holding = Holding::new(db.clone(), &this);
     let (done, watching) = tokio::sync::watch::channel(false);
-    let keeper = tokio::spawn(keep(db.clone(), id.clone(), watching));
+    let mut keeper = AbortOnDrop(tokio::spawn(RUN.scope(
+        this.clone(),
+        super::keeper::keep(db.clone(), this.clone(), watching),
+    )));
     // Its paid calls are written under someone: a tenant that is gone has
     // nothing run for it.
-    let subject = match owner.ledger_subject(&db).await {
+    let subject = match this.owner.ledger_subject(&db).await {
         Ok(Some(subject)) => Ok(subject),
         Ok(None) => Err(owner_gone()),
         Err(error) => Err(super::internal_error(error)),
     };
-    let (job_id, ledger_db) = (id.clone(), db.clone());
+    let (job_id, ledger_db, run) = (id.clone(), db.clone(), this.run.clone());
     let work = async move {
         match subject {
-            Ok(subject) => for_ledger(&ledger_db, &job_id, subject, work).await,
+            Ok(subject) => for_ledger(&ledger_db, &job_id, run, subject, work).await,
             Err(error) => Err(error),
         }
     };
     // A panic in the work ends the job as failed, as any failure does.
     let work = std::panic::AssertUnwindSafe(work).catch_unwind();
-    let ran = tokio::select! {
-        result = work => Ran::Made(Box::new(result.unwrap_or_else(|_| {
-            tracing::error!(job = %id, "turn keyforms job's work panicked");
-            Err(crashed())
-        }))),
-        () = cancel.notified() => Ran::Stopped,
-        () = tokio::time::sleep(deadline) => Ran::TimedOut,
+    let resumed = this.run.epoch > 1;
+    let ran = if deadline.is_zero() {
+        Ran::TimedOut
+    } else {
+        tokio::select! {
+            result = work => Ran::Made(Box::new(result.unwrap_or_else(|_| {
+                tracing::error!(job = %id, "turn keyforms job's work panicked");
+                Err(crashed())
+            }))),
+            () = this.cancel.notified() => Ran::Stopped,
+            () = tokio::time::sleep(deadline) => Ran::TimedOut,
+        }
     };
+    this.ending
+        .store(true, std::sync::atomic::Ordering::Release);
     super::update_quietly(&id, |job| job.ending = true);
     match ran {
-        Ran::Made(result) => finish(&db, &id, *result, meta).await,
-        Ran::Stopped => super::cancelled(&db, &id).await,
+        Ran::Made(result) => finish(&db, &this, *result, meta).await,
+        Ran::Stopped => super::cancelled(&db, &this).await,
+        Ran::TimedOut if resumed => {
+            tracing::warn!(job = %id, ?deadline, "turn keyforms job taken up again ran out of what its interruption left of its time");
+            finish(&db, &this, Err(out_of_time_after_interruption()), meta).await
+        }
         Ran::TimedOut => {
             tracing::warn!(job = %id, ?deadline, "turn keyforms job ran past its deadline");
-            finish(&db, &id, Err(timed_out()), meta).await
+            finish(&db, &this, Err(timed_out()), meta).await
         }
     }
     holding.end_reached();
     let _ = done.send(true);
-    let _ = keeper.await;
-}
-
-/// A job held by this process (`rig_jobs::hold`) while it runs and ends. Let
-/// go however its run ends; when it did not reach its end (a panic while it
-/// ended, the run dropped), it is written failed, so that its place is free
-/// rather than held by a record nobody keeps; unless it was let go as
-/// interrupted first (the process stopping), which is its end.
-pub(super) struct Holding {
-    db: DatabaseConnection,
-    id: String,
-    ended: bool,
-}
-
-impl Holding {
-    pub(super) fn new(db: DatabaseConnection, id: String) -> Self {
-        rig_jobs::hold(&id);
-        Self {
-            db,
-            id,
-            ended: false,
-        }
-    }
-}
-
-impl Holding {
-    /// The job's end was written (or given up on at the process's stop): let go only.
-    pub(super) fn end_reached(mut self) {
-        self.ended = true;
-    }
-}
-
-impl Drop for Holding {
-    fn drop(&mut self) {
-        rig_jobs::let_go(&self.id);
-        if self.ended {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let (db, id) = (self.db.clone(), self.id.clone());
-        runtime.spawn(async move {
-            // Let go as interrupted already (this process stopping, its jobs let
-            // go at its exit; or a sweep): that is its end, nothing went wrong here.
-            if let Ok(Some(job)) = rig_jobs::get(&db, &id).await
-                && job.interrupted()
-            {
-                tracing::info!(job = %id, "turn keyforms job stopped after it was let go as interrupted");
-                return;
-            }
-            tracing::error!(job = %id, "turn keyforms job stopped before its end was written");
-            let (_, json) = crashed();
-            let ending = rig_jobs::Ending::Failed {
-                code: json["code"].as_str().map(str::to_owned),
-                message: json["error"].as_str().map(str::to_owned),
-                detail: json.0,
-            };
-            if let Err(error) = rig_jobs::finish(&db, &id, ending, &json!({})).await {
-                tracing::warn!(%error, job = %id, "turn keyforms job that stopped could not be written failed");
-            }
-        });
-    }
+    let _ = (&mut keeper.0).await;
 }
 
 /// The failure of a job that stopped on an internal error.
-fn crashed() -> super::ApiError {
+pub(super) fn crashed() -> super::ApiError {
     (
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         axum::Json(json!({
@@ -742,6 +724,19 @@ fn timed_out() -> super::ApiError {
         axum::Json(json!({
             "error": "The turn keys job took too long",
             "code": "turn_keyforms_timed_out"
+        })),
+    )
+}
+
+/// The failure of a run taken up again that ran out of the time its job's
+/// interruption, and the wait for it to be taken up, left it: interrupted,
+/// the platform's own failure, not the caller's timeout.
+fn out_of_time_after_interruption() -> super::ApiError {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({
+            "error": "The turn keys job ran out of time after the process running it went away",
+            "code": rig_jobs::INTERRUPTED
         })),
     )
 }

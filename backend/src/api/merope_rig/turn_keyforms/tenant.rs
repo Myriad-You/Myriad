@@ -1,7 +1,7 @@
 //! 形象 API 的任务（`/rig-api/v1`，租户的 API 密钥）：租户先交一张自己的图（`supply`），再用它
 //! 开任务（`create_job`），读进度、取消、取结果、列出最近的任务。每一步都只碰这个租户自己的
 //! 任务、图和存储：任务按它的 caller（`Owner::Tenant`）找，图按内容存在它自己的根下，站点的
-//! 媒体它点不了名。任务从记录跑（`run_recorded`），跑它的进程不在了就中断、不再接着跑；取消
+//! 媒体它点不了名。任务从记录跑（`run_recorded`），跑它的进程不在了就放回去由别的进程接着跑（在时限里），接不上就中断；取消
 //! 时已经发出去的付费调用照常计费。结果是拆层后的 PSD 和关键形 JSON（`result`），存在租户
 //! 自己的存档里。
 
@@ -423,7 +423,7 @@ pub(super) fn failure_of(job: &JobRow) -> (&'static str, &'static str) {
     if job.interrupted() {
         return (
             "rig_api_job_interrupted",
-            "The server running the job went away; it is not resumed. Start another.",
+            "The server running the job went away and the job could not be run again in time. Start another.",
         );
     }
     match job.error_code.as_deref() {

@@ -32,6 +32,7 @@ pub(super) async fn start_supplied(
         input,
         holds: Holds::AsMade,
         requires,
+        run_spec: None,
     };
     start_claimed(db, claim, providers, Lineage::default()).await
 }
@@ -79,20 +80,7 @@ pub(super) async fn start_claimed(
         )));
     };
     let (stage, total) = make.first_stage();
-    let targets = live::Targets {
-        space: Some(providers.space_name.clone()),
-        image: Some(format!(
-            "{}/{}",
-            providers.generation.provider, providers.generation.model
-        )),
-    };
-    let (id, new) = claim_as(&db, claim, make.phase(), stage, total, targets)
-        .await
-        .map_err(StartError::Claim)?;
-    if !new {
-        return Ok((id, false));
-    }
-    tracing::info!(job = %id, outfit = ?lineage.outfit_id, "turn keyforms started");
+    let targets = targets_of(&providers);
     let meta = ArchiveMeta {
         id: archive::new_id(),
         created_at: crate::clock::now(),
@@ -113,12 +101,229 @@ pub(super) async fn start_claimed(
         picture_size: None,
         canvas: None,
     };
-    let task_id = id.clone();
+    let spec = RunSpec {
+        holds: claim.holds,
+        archive: meta.clone(),
+        provider: providers.generation.provider.clone(),
+        model: providers.generation.model.clone(),
+        space: providers.space_name.clone(),
+    };
+    let claim = Claim {
+        run_spec: Some(
+            serde_json::to_value(&spec).map_err(|error| StartError::Api(internal_error(error)))?,
+        ),
+        ..claim
+    };
+    let (id, new) = claim_as(&db, claim, make.phase(), stage, total, targets)
+        .await
+        .map_err(StartError::Claim)?;
+    if !new {
+        return Ok((id, false));
+    }
+    tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
+    let Some(this) = live::ThisRun::of(&id) else {
+        return Ok((id, true));
+    };
     tokio::spawn(async move {
-        let work = run_recorded(db.clone(), task_id.clone(), providers);
-        live::run_job(db.clone(), task_id.clone(), work, meta).await;
+        let work = run_recorded(db.clone(), this.id.clone(), providers);
+        live::run_job_within(db, this, work, meta, live::JOB_DEADLINE).await;
     });
     Ok((id, true))
+}
+
+/// Where a job's steps run, as its providers have them.
+fn targets_of(providers: &Providers) -> live::Targets {
+    live::Targets {
+        space: Some(providers.space_name.clone()),
+        image: Some(format!(
+            "{}/{}",
+            providers.generation.provider, providers.generation.model
+        )),
+    }
+}
+
+/// What a run of a job of a picture needs besides its input
+/// (`rig_jobs::NewJob::run_spec`), kept at its start: what its result must
+/// hold, the archive it is to be kept as, and the providers it was started
+/// with (named only: their credentials are the site's settings, read again
+/// by the run that resumes it).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RunSpec {
+    holds: Holds,
+    archive: ArchiveMeta,
+    provider: String,
+    model: String,
+    space: String,
+}
+
+/// The jobs put back to be run again (their process went away while they
+/// ran: `rig_jobs::interrupt`) taken up by this process one by one and run
+/// from their records, with the site's providers as `config` has them, each
+/// within what is left of its deadline. The jobs whose lease lapsed are let
+/// go first (`rig_jobs::interrupt_lapsed`). How many were taken up.
+pub(crate) async fn resume(
+    db: &DatabaseConnection,
+    config: &crate::config::DynamicConfig,
+) -> usize {
+    // This process's runs that lost their jobs for good let them go first,
+    // so that a run that never stops does not hold its job here forever.
+    live::abort_lost_runs(db).await;
+    if let Err(error) = rig_jobs::interrupt_lapsed(db).await {
+        tracing::warn!(%error, "rig jobs whose process went away could not be swept");
+    }
+    let mut taken = 0;
+    loop {
+        let row = match rig_jobs::pick_up(db, live::at_once()).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return taken,
+            Err(error) => {
+                tracing::warn!(%error, "a rig job put back could not be taken up");
+                return taken;
+            }
+        };
+        taken += 1;
+        resume_one(db, config, row).await;
+    }
+}
+
+/// One job taken up again (`rig_jobs::pick_up`) set running from its record:
+/// tracked as this process's run of it at the attempt it took, and run as
+/// at its start, its archive its own (a run before it may have written one
+/// under the id its record keeps). One whose record cannot rebuild its run
+/// ends at once, failed as interrupted (the platform's own failure);
+/// one whose providers the site no longer has as they were ends failed for
+/// the platform's reasons too.
+async fn resume_one(
+    db: &DatabaseConnection,
+    config: &crate::config::DynamicConfig,
+    row: rig_jobs::JobRow,
+) {
+    let id = row.id.clone();
+    let run = rig_jobs::Run::here(row.attempts);
+    let spec = row
+        .run_spec
+        .clone()
+        .and_then(|spec| serde_json::from_value::<RunSpec>(spec).ok());
+    let input = row
+        .pipeline_input
+        .clone()
+        .and_then(|input| serde_json::from_value::<JobInput>(input).ok());
+    let (Some(owner), Some(spec), Some(JobInput::Picture { make, .. })) =
+        (row.owner(), spec, input)
+    else {
+        tracing::error!(job = %id, "a rig job put back has no record to run it from; ended");
+        unresumable(db, &id, &run).await;
+        return;
+    };
+    let (stage, total) = make.first_stage();
+    let providers = resumed_providers(config, &owner, &spec).await;
+    let targets = match &providers {
+        Ok(providers) => targets_of(providers),
+        Err(_) => live::Targets::default(),
+    };
+    let mut job = Job::new(
+        id.clone(),
+        make.phase(),
+        stage,
+        total,
+        targets,
+        owner.clone(),
+        spec.holds,
+    );
+    job.epoch = row.attempts;
+    // Its steps follow those of the runs before it in its record.
+    job.first_step = rig_jobs::steps(db, &id)
+        .await
+        .map(|steps| steps.len())
+        .unwrap_or(0);
+    let this = live::ThisRun {
+        id: id.clone(),
+        run,
+        owner,
+        holds: spec.holds,
+        cancel: job.cancel.clone(),
+        ending: Default::default(),
+        lost: Default::default(),
+    };
+    live::track(job);
+    let deadline = row
+        .deadline_at
+        .and_then(|at| (at - crate::clock::now()).to_std().ok())
+        .unwrap_or_default();
+    tracing::info!(job = %id, attempt = row.attempts, ?deadline, "turn keyforms taken up again");
+    let db = db.clone();
+    let meta = ArchiveMeta {
+        id: archive::new_id(),
+        ..spec.archive
+    };
+    tokio::spawn(async move {
+        match providers {
+            Ok(providers) => {
+                let work = run_recorded(db.clone(), id, providers);
+                live::run_job_within(db, this, work, meta, deadline).await;
+            }
+            Err(error) => {
+                let work = async move { Err::<Made, _>(error) };
+                live::run_job_within(db, this, work, meta, deadline).await;
+            }
+        }
+    });
+}
+
+/// A job taken up again whose record cannot rebuild its run, ended at once
+/// as `run`'s: failed as interrupted, the platform's own failure, before
+/// anything of it runs again.
+async fn unresumable(db: &DatabaseConnection, id: &str, run: &rig_jobs::Run) {
+    let message = "The job's process went away and its record cannot run it again";
+    let ending = rig_jobs::Ending::Failed {
+        code: Some(rig_jobs::INTERRUPTED.to_owned()),
+        message: Some(message.to_owned()),
+        detail: json!({ "error": message, "code": rig_jobs::INTERRUPTED }),
+    };
+    if let Err(error) = rig_jobs::finish(db, id, run, ending, &json!({})).await {
+        // Its lease lapses unrenewed: the sweep lets it go again.
+        tracing::warn!(%error, job = %id, "a rig job put back that cannot run again could not be ended");
+    }
+}
+
+/// The providers a job taken up again runs with: the site's, as `config`
+/// has them for the job's owner, when they are still the ones it started
+/// with; else the platform's own failure.
+async fn resumed_providers(
+    config: &crate::config::DynamicConfig,
+    owner: &rig_jobs::Owner,
+    spec: &RunSpec,
+) -> ApiResult<Providers> {
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "The site's providers are not the ones the job started with",
+                "code": "service_unavailable"
+            })),
+        )
+    };
+    let generation = image_generation::config_from_dynamic(config).map_err(|_| unavailable())?;
+    let (client, space_name) = served::space_client_of(config, &owner.storage())
+        .await
+        .map_err(|_| unavailable())?;
+    if (
+        generation.provider.as_str(),
+        generation.model.as_str(),
+        space_name.as_str(),
+    ) != (
+        spec.provider.as_str(),
+        spec.model.as_str(),
+        spec.space.as_str(),
+    ) {
+        return Err(unavailable());
+    }
+    Ok(Providers {
+        generation,
+        client,
+        space_name,
+    })
 }
 
 /// A claimed job of a picture run from its record alone: whose it is (the
@@ -131,6 +336,10 @@ pub(super) async fn run_recorded(
     providers: Providers,
 ) -> ApiResult<Made> {
     let (owner, input) = recorded(&db, &id).await?;
+    #[cfg(test)]
+    if let JobInput::Picture { picture, .. } = &input {
+        super::live::tests::held_at_start(&picture.name()).await;
+    }
     let JobInput::Picture { picture, make } = input else {
         return Err(internal_error("a kept job is not run from a picture"));
     };

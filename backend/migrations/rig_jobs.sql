@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
         CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
     -- Where the work stands, as the pipeline reports it.
     progress JSONB NOT NULL DEFAULT '{}'::jsonb,
-    -- Times a process began running the job.
+    -- Times a process began running the job: the attempt a run is, by which
+    -- a run whose job was run again is fenced out.
     attempts INTEGER NOT NULL DEFAULT 0,
     error_code VARCHAR(64),
     error_message TEXT,
@@ -48,6 +49,14 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
     refunded_at TIMESTAMPTZ,
     -- Which parts of its end the caller has had: `psd`, `keys`, `failure`.
     delivered JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- What a run of the job needs besides its input, so that a job whose
+    -- process went away is run again from its record; NULL for one that is not.
+    run_spec JSONB,
+    -- When the job is past its time, over all its runs.
+    deadline_at TIMESTAMPTZ,
+    -- The process whose run wrote the job's end (with `attempts`, that run);
+    -- NULL for an end a sweep or a cancel of a job put back wrote.
+    ended_by VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     started_at TIMESTAMPTZ,
     ended_at TIMESTAMPTZ,
@@ -57,6 +66,9 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS owner_scope VARCHAR(96) NOT NULL DEFAULT 'site';
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS pipeline_input JSONB;
 ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ;
+ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS run_spec JSONB;
+ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS deadline_at TIMESTAMPTZ;
+ALTER TABLE rig_jobs ADD COLUMN IF NOT EXISTS ended_by VARCHAR(64);
 
 CREATE INDEX IF NOT EXISTS idx_rig_jobs_caller_created
     ON rig_jobs (caller, created_at);

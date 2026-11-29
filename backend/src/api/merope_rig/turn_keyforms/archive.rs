@@ -154,21 +154,110 @@ fn figure_file(media_type: &str) -> &'static str {
     }
 }
 
-/// Writes a job whole in its owner's storage (into a temporary directory,
-/// then renamed). A tenant's older jobs are pruned (`prune_tenant`); the
-/// site's are all kept, however many (`ADVISED_PER_MASTER`).
+/// Writes a job whole in its owner's storage, kept from the start (an
+/// archive handed in, no job's run), then prunes the owner's older ones
+/// (`pruned_after`).
 pub(super) async fn save(
     storage: &Storage,
     mut meta: ArchiveMeta,
     files: &ArchiveFiles,
 ) -> std::io::Result<String> {
+    let id = save_in(&archive_root(storage), &mut meta, files, true).await?;
+    pruned_after(storage, &meta).await;
+    Ok(id)
+}
+
+/// A file in an archive a run wrote whose end has not named it yet: such an
+/// archive is neither listed, nor counted or chosen by pruning, until it is
+/// `recorded`; one left so past `UNRECORDED_GRACE` is settled by what job
+/// records name (`settle_unrecorded`).
+const UNRECORDED: &str = ".unrecorded";
+
+/// How long an archive a run wrote may wait for its end to name it: far
+/// past any run still ending.
+const UNRECORDED_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Writes a job's run's archive whole in its owner's storage, as archive
+/// `meta.id` (into a temporary directory of that id's, then renamed), not
+/// yet recorded (`UNRECORDED`) and pruning nothing.
+pub(super) async fn write(
+    storage: &Storage,
+    mut meta: ArchiveMeta,
+    files: &ArchiveFiles,
+) -> std::io::Result<String> {
+    save_in(&archive_root(storage), &mut meta, files, false).await
+}
+
+/// Archive `id`, named by its job's record now, kept as any other.
+pub(super) async fn recorded(storage: &Storage, id: &str) -> std::io::Result<()> {
+    if !valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    match tokio::fs::remove_file(archive_root(storage).join(id).join(UNRECORDED)).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The owner's archives runs wrote that no end named within
+/// `UNRECORDED_GRACE`, settled by the job records: one a record names is
+/// kept (`recorded`: its run stopped between its end and this); one none
+/// names is removed. One whose records cannot be read is left for next time.
+pub(super) async fn settle_unrecorded(db: &sea_orm::DatabaseConnection, storage: &Storage) {
+    use sea_orm::ConnectionTrait;
     let root = archive_root(storage);
-    let id = save_in(&root, &mut meta, files).await?;
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let waited = tokio::fs::metadata(entry.path().join(UNRECORDED))
+            .await
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|at| at.elapsed().ok());
+        if !valid_id(&id) || waited.is_none_or(|waited| waited < UNRECORDED_GRACE) {
+            continue;
+        }
+        let named = db
+            .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT EXISTS (SELECT 1 FROM rig_jobs WHERE result_ref = $1) AS named",
+                [result_ref(&id).into()],
+            ))
+            .await
+            .and_then(|row| row.map(|row| row.try_get::<bool>("", "named")).transpose());
+        let settled = match named {
+            Ok(Some(true)) => recorded(storage, &id).await,
+            Ok(_) => remove(storage, &id).await.map(|_| ()),
+            Err(error) => {
+                tracing::warn!(%error, archive = %id, "whether a turn keys archive is recorded could not be read");
+                continue;
+            }
+        };
+        if let Err(error) = settled {
+            tracing::warn!(%error, archive = %id, "an unrecorded turn keys archive could not be settled");
+        }
+    }
+}
+
+/// The owner's older jobs pruned now that `kept` is kept: a tenant's
+/// (`prune_master`, `prune_tenant`); the site's are all kept, however many
+/// (`ADVISED_PER_MASTER`).
+pub(super) async fn pruned_after(storage: &Storage, kept: &ArchiveMeta) {
     if storage.tenant_id().is_some() {
-        prune_master(storage, &meta).await;
+        prune_master(storage, kept).await;
         prune_tenant(storage).await;
     }
-    Ok(id)
+}
+
+/// Archive `id` removed from its owner's storage, through the owner's
+/// guarded removal (`Storage::remove_within`).
+pub(super) async fn remove(storage: &Storage, id: &str) -> std::io::Result<bool> {
+    if !valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    storage.remove_within(&[ARCHIVE_DIR, id]).await
 }
 
 /// The kept jobs of a tenant's at most: its newest, whatever their pictures.
@@ -198,6 +287,7 @@ async fn save_in(
     root: &Path,
     meta: &mut ArchiveMeta,
     files: &ArchiveFiles,
+    recorded: bool,
 ) -> std::io::Result<String> {
     meta.master = master_file(&meta.master_media_type).to_string();
     let mut entries: Vec<(&str, &[u8])> = vec![(meta.master.as_str(), &files.master)];
@@ -228,6 +318,9 @@ async fn save_in(
     let partial = root.join(&partial_name);
     let _ = remove_within(root, &[&partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
+    if !recorded {
+        tokio::fs::write(partial.join(UNRECORDED), b"").await?;
+    }
     for (name, bytes) in &entries {
         tokio::fs::write(partial.join(name), bytes).await?;
     }
@@ -281,7 +374,11 @@ async fn list_in(root: &Path) -> Vec<ArchiveMeta> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !valid_id(&name) {
+        if !valid_id(&name)
+            || tokio::fs::try_exists(entry.path().join(UNRECORDED))
+                .await
+                .unwrap_or(true)
+        {
             continue;
         }
         if let Some(meta) = read_meta_in(root, &name).await {
@@ -382,6 +479,7 @@ fn zip_in(root: &Path, id: &str) -> std::io::Result<Vec<u8>> {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != UNRECORDED)
         .collect();
     names.sort();
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -639,11 +737,13 @@ mod tests {
             let mut kept = meta(&format!("supplied:{n}"), n);
             kept.id = format!("20261008-0000{n:02}-abcdef{n:02}");
             kept.created_at = chrono::DateTime::from_timestamp(now - 1000 + n, 0).unwrap();
-            save_in(&root, &mut kept, &files(n as u8)).await.unwrap();
+            save_in(&root, &mut kept, &files(n as u8), true)
+                .await
+                .unwrap();
         }
         let mut old = meta("supplied:old", 99);
         old.created_at = chrono::DateTime::from_timestamp(now - 100 * 24 * 3600, 0).unwrap();
-        save_in(&root, &mut old, &files(9)).await.unwrap();
+        save_in(&root, &mut old, &files(9), true).await.unwrap();
         prune_tenant(&tenant).await;
         let left = list_in(&root).await;
         assert_eq!(left.len(), TENANT_ARCHIVES_KEPT);
@@ -663,7 +763,7 @@ mod tests {
     async fn a_job_is_kept_whole_and_read_back_as_written() {
         let root = scratch();
         let mut kept = meta("/media/assets/a/master.png", 1);
-        let id = save_in(&root, &mut kept, &files(7)).await.unwrap();
+        let id = save_in(&root, &mut kept, &files(7), true).await.unwrap();
         let read = read_meta_in(&root, &id).await.unwrap();
         assert_eq!(read.master, "master.png");
         assert_eq!(read.bytes, 3 + 4 * 2 + 5 * 2 + 30 + 5);
@@ -695,7 +795,7 @@ mod tests {
             master: vec![9; 4],
             decomposition: vec![9; 6],
         });
-        let id = save_in(&root, &mut kept, &made).await.unwrap();
+        let id = save_in(&root, &mut kept, &made, true).await.unwrap();
         let read = read_meta_in(&root, &id).await.unwrap();
         let figure = read.figure.clone().unwrap();
         assert_eq!(figure.master, "figure.webp");
@@ -754,6 +854,95 @@ mod tests {
         std::fs::remove_dir_all(tenant.root()).unwrap();
     }
 
+    #[tokio::test]
+    async fn an_archive_no_record_names_is_never_listed_nor_kept_over_one_and_is_settled_by_the_records()
+     {
+        use sea_orm::ConnectionTrait;
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+            return;
+        };
+        let schema = crate::db::IsolatedSchema::migrated(&url, "rig_archive_unrecorded").await;
+        let tenant = Storage::tenant(
+            &crate::services::rig_jobs::TenantId::parse(&format!(
+                "ten_{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .unwrap(),
+        );
+        let root = archive_root(&tenant);
+        // Two archives the jobs' records name, the older first.
+        let mut recorded_ids = Vec::new();
+        for n in 1..=2 {
+            let made = ArchiveMeta {
+                id: new_id(),
+                ..meta("supplied:one", n)
+            };
+            recorded_ids.push(write(&tenant, made, &files(1)).await.unwrap());
+            recorded(&tenant, recorded_ids.last().unwrap())
+                .await
+                .unwrap();
+        }
+        // Two that runs wrote and no end named, newer than both.
+        let mut orphans = Vec::new();
+        for n in 3..=4 {
+            let made = ArchiveMeta {
+                id: new_id(),
+                ..meta("supplied:one", n)
+            };
+            orphans.push(write(&tenant, made, &files(1)).await.unwrap());
+        }
+        pruned_after(&tenant, &meta("supplied:one", 2)).await;
+        // Neither is listed, nor counted, nor chosen over the recorded ones.
+        let listed: Vec<_> = list_in(&root)
+            .await
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            recorded_ids.iter().all(|id| listed.contains(id)),
+            "{listed:?}"
+        );
+        assert!(orphans.iter().all(|id| root.join(id).is_dir()));
+        // A package of one carries nothing of its marking.
+        let zipped = zip_in(&root, &orphans[0]).unwrap();
+        assert!(!String::from_utf8_lossy(&zipped).contains(UNRECORDED));
+        // Within their grace they wait, however the records stand.
+        settle_unrecorded(&schema.db, &tenant).await;
+        assert!(orphans.iter().all(|id| root.join(id).is_dir()));
+        // Past it: the one a record names after all is kept and listed; the
+        // one none names is removed.
+        schema
+            .db
+            .execute_unprepared(&format!(
+                "INSERT INTO rig_jobs (id, kind, caller, input, ledger_task_id, state, result_ref) \
+                 VALUES ('named', 'plain', 'tenant:x', '{{}}', 'rig-job:named', 'succeeded', '{}')",
+                result_ref(&orphans[0])
+            ))
+            .await
+            .unwrap();
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for id in &orphans {
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(id).join(UNRECORDED))
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        settle_unrecorded(&schema.db, &tenant).await;
+        let listed: Vec<_> = list_in(&root)
+            .await
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect();
+        assert!(listed.contains(&orphans[0]), "{listed:?}");
+        assert!(!root.join(&orphans[1]).exists());
+        assert!(recorded_ids.iter().all(|id| root.join(id).is_dir()));
+        std::fs::remove_dir_all(tenant.root()).unwrap();
+        schema.drop().await;
+    }
+
     fn kept_files() -> ArchiveFiles {
         let psd = |tag: u8| [b"8BPS".as_slice(), &[tag]].concat();
         let png = |tag: u8| [b"\x89PNG".as_slice(), &[tag]].concat();
@@ -782,7 +971,7 @@ mod tests {
     #[tokio::test]
     async fn a_downloaded_job_uploaded_again_reads_back_whole() {
         let root = scratch();
-        let id = save_in(&root, &mut meta("/m/one.png", 1), &kept_files())
+        let id = save_in(&root, &mut meta("/m/one.png", 1), &kept_files(), true)
             .await
             .unwrap();
         let path = root.join("upload.zip");

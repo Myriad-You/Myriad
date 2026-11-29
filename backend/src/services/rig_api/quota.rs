@@ -297,22 +297,25 @@ pub async fn count_request<C: ConnectionTrait>(
     })
 }
 
-/// A tenant's jobs that hold a place now: queued or running with a live
-/// lease, or run by this process (whose jobs `rig_jobs::fail_interrupted`
-/// never fails). Read only: no job is failed or locked.
+/// A tenant's jobs that hold a place now (`except` aside): put back to be run
+/// again (`rig_jobs::pick_up`), or running with a live lease or run by this
+/// process (whose jobs `rig_jobs::interrupt_lapsed` never interrupts). Read
+/// only: no job is interrupted or locked.
 pub(crate) async fn running_jobs<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,
+    except: Option<&str>,
 ) -> Result<i64, DbErr> {
     Ok(db
         .query_one_raw(statement(
             "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
-             WHERE caller = $1 AND state IN ('queued', 'running') \
-               AND (heartbeat_at >= NOW() - $2::interval OR runner = $3)",
+             WHERE caller = $1 AND state IN ('queued', 'running') AND id IS DISTINCT FROM $4 \
+               AND (state = 'queued' OR heartbeat_at >= NOW() - $2::interval OR runner = $3)",
             vec![
                 tenant_caller(tenant_id).into(),
                 format!("{} seconds", crate::services::rig_jobs::LEASE.as_secs()).into(),
                 crate::services::rig_jobs::this_process().into(),
+                except.map(str::to_owned).into(),
             ],
         ))
         .await?
@@ -486,7 +489,7 @@ pub async fn usage<C: ConnectionTrait>(
         .await?
         .ok_or(DbErr::RecordNotFound("the database's time".into()))?;
     Ok(Usage {
-        concurrent_jobs: running_jobs(db, &tenant.id).await?,
+        concurrent_jobs: running_jobs(db, &tenant.id, None).await?,
         jobs_this_period: period.used,
         period_start: period.start,
         period_resets_at: period.resets_at,

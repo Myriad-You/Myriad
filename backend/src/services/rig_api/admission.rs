@@ -108,11 +108,12 @@ impl From<DbErr> for AdmitError {
 ///
 /// Admissions of one tenant wait on one another for its row lock until
 /// their transactions end, from any process; admissions of different
-/// tenants take different rows. A job holds a place while it is queued or
-/// running with a live lease (renewed within `rig_jobs::LEASE`), or while
-/// this process runs it: the rule `rig_jobs::fail_interrupted` applies, read
-/// without failing anything or locking a job, so a job whose process went
-/// away frees its place whether or not a sweep has failed it yet.
+/// tenants take different rows. A job holds a place while it is put back to
+/// be run again, running with a live lease (renewed within
+/// `rig_jobs::LEASE`), or run by this process: the rule
+/// `rig_jobs::interrupt_lapsed` applies, read without interrupting anything
+/// or locking a job, so a job whose process went away and that is not to be
+/// run again frees its place whether or not a sweep has failed it yet.
 pub async fn admit_job_in(
     txn: &DatabaseTransaction,
     tenant_id: &str,
@@ -143,7 +144,7 @@ pub async fn admit_job_in(
         return Err(AdmitError::Refused(Refusal::TenantDisabled));
     }
     let limits = limits_for(txn, tenant.overrides).await?;
-    let running = running_jobs(txn, tenant_id).await?;
+    let running = running_jobs(txn, tenant_id, None).await?;
     if running >= i64::from(limits.concurrent_jobs) {
         return Err(AdmitError::Refused(Refusal::Concurrency {
             limit: limits.concurrent_jobs,

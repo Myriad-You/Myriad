@@ -15,13 +15,21 @@
 //! the tenants'. Keys last `KEY_TTL`; ended jobs are kept `RETENTION`.
 //!
 //! The process running a job renews its lease (`heartbeat`); a running job
-//! whose lease has lapsed is one whose process went away, and is failed as
-//! interrupted (`fail_interrupted`): always before a claim, and at most every
-//! `SWEEP_EVERY` before a read. A process never fails the jobs it still runs
-//! itself (`hold`): their lease lapsing means its database was out of reach,
-//! not that they stopped. A job failed as interrupted by another process
-//! while its own lived on takes its lease back when nothing has taken its
-//! place (`retake`).
+//! whose lease has lapsed is one whose process went away (`interrupt_lapsed`:
+//! always before a claim, and at most every `SWEEP_EVERY` before a read). One
+//! its record can run again (`run_spec`), within its deadline and `RESUMES`
+//! runs, is put back to be run again and taken up as its next attempt
+//! (`pick_up`); any other is failed as interrupted. Each run is fenced by its
+//! runner and attempt (`Run`): a run whose job was taken from it writes no
+//! progress, step, paid call or end. A paid call whose answer came is never
+//! sent again by a later run; one whose answer was lost with its run may be
+//! sent once more (`PAID_RESENDS`, `call_sent`). A cancel asked of a job put
+//! back ends it cancelled before it runs again. A process never sweeps the
+//! jobs it still runs itself (`hold`), nor takes one up again while it still
+//! holds a run of it: their lease lapsing means its database was out of
+//! reach, not that they stopped. A job swept by another process while its
+//! own lived on takes its lease back when nothing has taken its place
+//! (`retake`).
 //!
 //! A process told to stop claims nothing more (`begin_stopping`), and lets
 //! its jobs go once it has stopped answering requests (`release_at_exit`):
@@ -131,8 +139,11 @@ static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// This process's jobs were let go at its exit.
 static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The jobs this process runs and still holds, by id: no sweep of its own fails them.
-static HELD: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+/// The runs of jobs this process still holds, by job and attempt: no sweep
+/// of its own interrupts their jobs, and none is taken up again here
+/// (`pick_up`) while a run of it is held.
+static HELD: LazyLock<Mutex<std::collections::HashSet<(String, i32)>>> =
+    LazyLock::new(Default::default);
 
 /// This process stops claiming jobs: it is going away.
 pub fn begin_stopping() {
@@ -143,25 +154,74 @@ pub fn stopping() -> bool {
     STOPPING.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// A job this process runs, held until `let_go`: its own sweeps leave it be.
-pub fn hold(id: &str) {
+/// Run `run` of job `id`, held by this process until `let_go`.
+pub fn hold(id: &str, run: &Run) {
     HELD.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(id.to_owned());
+        .insert((id.to_owned(), run.epoch));
 }
 
-pub fn let_go(id: &str) {
+pub fn let_go(id: &str, run: &Run) {
     HELD.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(id);
+        .remove(&(id.to_owned(), run.epoch));
 }
 
-fn held() -> Vec<String> {
+/// Whether `run` has lost job `id` for good, as its record says: it is gone,
+/// another attempt runs it, it stopped being `run`'s (put back, or ended)
+/// longer than `after` ago, or `run`'s lease went unrenewed that long.
+pub async fn run_lost(
+    db: &impl ConnectionTrait,
+    id: &str,
+    run: &Run,
+    after: Duration,
+) -> Result<bool, DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT attempts <> $3 \
+               OR ((state <> 'running' OR runner IS DISTINCT FROM $2) \
+                   AND updated_at < NOW() - $4::interval) \
+               OR (state = 'running' AND runner = $2 \
+                   AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - $4::interval)) AS lost \
+             FROM rig_jobs WHERE id = $1",
+            [
+                id.into(),
+                run.runner.clone().into(),
+                run.epoch.into(),
+                format!("{} seconds", after.as_secs()).into(),
+            ],
+        ))
+        .await?;
+    match row {
+        Some(row) => row.try_get("", "lost"),
+        None => Ok(true),
+    }
+}
+
+/// Whether this process holds run `epoch` of job `id` (`hold`).
+pub fn holds_run(id: &str, epoch: i32) -> bool {
+    HELD.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&(id.to_owned(), epoch))
+}
+
+/// Whether this process holds a run of job `id` (`hold`).
+#[cfg(test)]
+pub fn held_here(id: &str) -> bool {
     HELD.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .cloned()
-        .collect()
+        .any(|(held, _)| held == id)
+}
+
+/// The jobs this process holds a run of.
+fn held() -> Vec<String> {
+    let held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut ids: Vec<String> = held.iter().map(|(id, _)| id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// This process, as the runner of the jobs it claims.
@@ -232,6 +292,32 @@ pub struct NewJob {
     /// refused (`ClaimError::InputGone`) when it is not there under the claim
     /// lock, which is the lock what removes such files holds.
     pub requires: Option<std::path::PathBuf>,
+    /// What a run of the job needs besides its input, kept so that a job
+    /// whose process went away is run again from its record (`resume`):
+    /// None for a job that is not.
+    pub run_spec: Option<Value>,
+    /// How long the job may take, from its claim, over all its runs.
+    pub deadline: Duration,
+}
+
+/// One run of a job: the process running it and the job's attempt it is
+/// (`rig_jobs.attempts`, its epoch). A run is fenced by both: once its job
+/// was taken from it (run again by another run, or ended), nothing it
+/// writes lands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub runner: String,
+    pub epoch: i32,
+}
+
+impl Run {
+    /// A run by this process of the job's attempt `epoch`.
+    pub fn here(epoch: i32) -> Self {
+        Self {
+            runner: this_process().to_owned(),
+            epoch,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,7 +440,7 @@ pub async fn claim(
 /// transaction left nothing behind. One is possible with a site account
 /// being deleted, whose cascade takes that account's job rows and its
 /// tenants' rows in an order the schema does not fix, while a claim holds
-/// job rows (`fail_interrupted`) and then waits on a tenant's row.
+/// job rows (`interrupt_lapsed`) and then waits on a tenant's row.
 pub(crate) async fn claim_unless(
     db: &DatabaseConnection,
     job: NewJob,
@@ -405,7 +491,7 @@ async fn claim_once(
         }
     }
     lock_claims(&txn).await?;
-    fail_interrupted(&txn).await?;
+    interrupt_lapsed(&txn).await?;
     tidy(&txn).await?;
     let caller = job.owner.caller();
     if let Some(key) = &job.idempotency_key
@@ -480,8 +566,9 @@ async fn claim_once(
         DbBackend::Postgres,
         "INSERT INTO rig_jobs (id, kind, caller, owner_user_id, owner_scope, subject, input, \
          pipeline_input, state, progress, attempts, ledger_task_id, runner, heartbeat_at, \
-         started_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'running', $9, 1, $10, $11, NOW(), NOW())",
+         started_at, run_spec, deadline_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'running', $9, 1, $10, $11, NOW(), NOW(), \
+         $12, NOW() + $13::interval)",
         [
             job.id.clone().into(),
             job.kind.clone().into(),
@@ -494,6 +581,8 @@ async fn claim_once(
             job.progress.clone().into(),
             job.ledger_task_id.clone().into(),
             job.runner.clone().into(),
+            job.run_spec.clone().into(),
+            format!("{} seconds", job.deadline.as_secs()).into(),
         ],
     ))
     .await?;
@@ -595,9 +684,7 @@ async fn room(
             if all >= i64::from(pool) {
                 return Ok(Room::Full);
             }
-            // A job taken back is failed while it is asked about: it is not
-            // among these whatever `except` says.
-            let running = quota::running_jobs(txn, tenant_id).await?;
+            let running = quota::running_jobs(txn, tenant_id, except).await?;
             Ok(if running < i64::from(limit) {
                 Room::Free
             } else {
@@ -630,17 +717,25 @@ enum Room {
     },
 }
 
-/// A job of this process's, failed as interrupted by a sweep while it ran on,
-/// taken back as running: only while no other job has taken the place of it
-/// (none active for its subject) and its owner has room for it again
-/// (`room`), under the claim lock. False: it stays as it ended.
-pub async fn retake(db: &DatabaseConnection, id: &str, site_at_once: u32) -> Result<bool, DbErr> {
-    retake_unless(db, id, site_at_once, &STOPPING).await
+/// A job of this process's taken from `run` by a sweep while it ran on
+/// (failed as interrupted, or put back to be run again and not run again
+/// yet), taken back as running by it: only while no later attempt has run
+/// it, no other job has taken the place of it (none active for its subject)
+/// and its owner has room for it again (`room`), under the claim lock.
+/// False: it stays as the sweep left it.
+pub async fn retake(
+    db: &DatabaseConnection,
+    id: &str,
+    run: &Run,
+    site_at_once: u32,
+) -> Result<bool, DbErr> {
+    retake_unless(db, id, run, site_at_once, &STOPPING).await
 }
 
 async fn retake_unless(
     db: &DatabaseConnection,
     id: &str,
+    run: &Run,
     site_at_once: u32,
     stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<bool, DbErr> {
@@ -680,9 +775,15 @@ async fn retake_unless(
             DbBackend::Postgres,
             "UPDATE rig_jobs SET state = 'running', error_code = NULL, error_message = NULL, \
              ended_at = NULL, runner = $2, heartbeat_at = NOW(), updated_at = NOW(), \
-             refunded_at = NULL \
-             WHERE id = $1 AND state = 'failed' AND error_code = $3",
-            [id.into(), this_process().into(), INTERRUPTED.into()],
+             refunded_at = NULL, ended_by = NULL \
+             WHERE id = $1 AND attempts = $4 AND ((state = 'failed' AND error_code = $3) \
+             OR (state = 'queued' AND runner IS NULL))",
+            [
+                id.into(),
+                run.runner.clone().into(),
+                INTERRUPTED.into(),
+                run.epoch.into(),
+            ],
         ))
         .await?
         .rows_affected()
@@ -771,17 +872,21 @@ pub async fn by_key(
     .transpose()
 }
 
-/// Running jobs whose lease lapsed, failed as interrupted, with their running
-/// steps; never those this process still runs itself (`hold`). How many
-/// there were.
-pub async fn fail_interrupted(
+/// Running jobs whose lease lapsed, put back to be run again or failed as
+/// interrupted (`interrupt`), with their running steps; never those this
+/// process still runs itself (`hold`). Jobs put back whose cancel was asked
+/// end cancelled (`end_waiting_cancelled`); those not run again within their
+/// deadline are failed as interrupted. How many were put back or failed.
+pub async fn interrupt_lapsed(
     db: &(impl ConnectionTrait + TransactionTrait),
 ) -> Result<u64, DbErr> {
+    end_waiting_cancelled(db).await?;
     interrupt(
         db,
-        "state IN ('queued', 'running') \
-         AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - $2::interval) \
-         AND NOT (runner IS NOT DISTINCT FROM $3 AND id = ANY($4))",
+        "(state = 'running' \
+          AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - $2::interval) \
+          AND NOT (runner IS NOT DISTINCT FROM $3 AND id = ANY($4))) \
+         OR (state = 'queued' AND runner IS NULL AND deadline_at <= NOW())",
         vec![
             format!("{} seconds", LEASE.as_secs()).into(),
             this_process().into(),
@@ -791,9 +896,10 @@ pub async fn fail_interrupted(
     .await
 }
 
-/// This process's running jobs failed as interrupted at once, so that they do
-/// not hold their places until their leases lapse. Once, at its exit, after
-/// it stopped answering requests; given at most `RELEASE_WITHIN`.
+/// This process's running jobs let go at once (`interrupt`: put back to be
+/// run again, or failed as interrupted), so that they do not wait for their
+/// leases to lapse. Once, at its exit, after it stopped answering requests;
+/// given at most `RELEASE_WITHIN`.
 pub async fn release_at_exit(db: &(impl ConnectionTrait + TransactionTrait)) {
     release_once(db, &RELEASED).await;
 }
@@ -839,21 +945,52 @@ async fn interrupt(
     // In a transaction of its own (a savepoint in a claim's): a tenant's job
     // interrupted is given back with its failure, or not at all.
     let txn = db.begin().await?;
+    // A job its record can run again, within its deadline and its runs, is
+    // put back to be run again (`pick_up`): the same job, counted once, its
+    // step under way and its calls still out ended as its run's. Any other
+    // is failed as interrupted.
     let rows = txn
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
-                "UPDATE rig_jobs SET state = 'failed', error_code = $1, \
-                 error_message = 'The job stopped when the process running it went away', \
-                 ended_at = NOW(), updated_at = NOW(), runner = NULL \
-                 WHERE {which} \
-                 RETURNING id, owner_scope, (created_at AT TIME ZONE 'UTC')::date AS counted_on"
+                "WITH requeued AS ( \
+                   UPDATE rig_jobs SET state = 'queued', runner = NULL, heartbeat_at = NULL, \
+                   updated_at = NOW() \
+                   WHERE ({which}) AND run_spec IS NOT NULL \
+                   AND deadline_at > NOW() AND attempts <= {RESUMES} \
+                   RETURNING id), \
+                 failed AS ( \
+                   UPDATE rig_jobs SET state = 'failed', error_code = $1, \
+                   error_message = 'The job stopped when the process running it went away', \
+                   ended_at = NOW(), updated_at = NOW(), runner = NULL \
+                   WHERE ({which}) AND id NOT IN (SELECT id FROM requeued) \
+                   RETURNING id, owner_scope, (created_at AT TIME ZONE 'UTC')::date AS counted_on) \
+                 SELECT id, NULL::varchar AS owner_scope, NULL::date AS counted_on, TRUE AS requeued \
+                 FROM requeued \
+                 UNION ALL SELECT id, owner_scope, counted_on, FALSE FROM failed"
             ),
             std::iter::once(SeaValue::from(INTERRUPTED))
                 .chain(values)
                 .collect::<Vec<_>>(),
         ))
         .await?;
+    let mut requeued = Vec::new();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| match row.try_get::<bool>("", "requeued") {
+            Ok(true) => {
+                requeued.push(row.try_get::<String>("", "id"));
+                None
+            }
+            Ok(false) => Some(Ok(row)),
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<Result<_, _>>()?;
+    let requeued = requeued.into_iter().collect::<Result<Vec<_>, _>>()?;
+    // Given back tenant by tenant in the order of their ids, as every
+    // transaction that locks more than one tenant's row takes them.
+    let mut rows = rows;
+    rows.sort_by_cached_key(|row| row.try_get::<String>("", "owner_scope").unwrap_or_default());
     let mut ids = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: String = row.try_get("", "id")?;
@@ -868,9 +1005,15 @@ async fn interrupt(
         }
         ids.push(id);
     }
-    let db = &txn;
     if !ids.is_empty() {
         tracing::warn!(jobs = ?ids, "rig jobs interrupted: their process went away");
+    }
+    if !requeued.is_empty() {
+        tracing::warn!(jobs = ?requeued, "rig jobs put back to run again: their process went away");
+    }
+    let db = &txn;
+    let ids: Vec<String> = ids.into_iter().chain(requeued).collect();
+    if !ids.is_empty() {
         db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "UPDATE rig_job_steps SET state = 'failed', ended_at = NOW() \
@@ -883,6 +1026,141 @@ async fn interrupt(
     txn.commit().await?;
     Ok(ids.len() as u64)
 }
+
+/// A job put back to be run again (`interrupt`), taken by this process as
+/// the job's next attempt (`attempts` one more: the run before it, should it
+/// still be about, is fenced out): the longest waiting whose owner has room
+/// for it (`room`, the job itself aside), and never one this process still
+/// holds a run of (`hold`): that run is the job's until it stops. Jobs
+/// waiting whose cancel was asked end cancelled first, never run again
+/// (`end_waiting_cancelled`). Each job found is tried in a transaction of
+/// its own (`pick_up_one`), so that no transaction here locks more than one
+/// tenant's row. The same job, not counted again; None when none waits or
+/// none has room.
+pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Option<JobRow>, DbErr> {
+    if stopping() {
+        return Ok(None);
+    }
+    end_waiting_cancelled(db).await?;
+    let waiting = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id FROM rig_jobs \
+             WHERE state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
+             AND NOT (id = ANY($1)) ORDER BY created_at LIMIT 20",
+            [held().into()],
+        ))
+        .await?;
+    for row in waiting {
+        let id: String = row.try_get("", "id")?;
+        if let Some(taken) = pick_up_one(db, &id, site_at_once).await? {
+            return Ok(Some(taken));
+        }
+    }
+    Ok(None)
+}
+
+/// Job `id` taken up as `pick_up` takes one, in one transaction under the
+/// claim lock: its row locked first (skipped when another transaction holds
+/// it), then at most its tenant's (the order every end takes them in), then
+/// taken and read in one statement. One whose tenant is gone or disabled is
+/// failed as interrupted where it waits (`fail_waiting`), so that it holds
+/// no place it will never run in. None when it is not to be taken.
+async fn pick_up_one(
+    db: &DatabaseConnection,
+    id: &str,
+    site_at_once: u32,
+) -> Result<Option<JobRow>, DbErr> {
+    let txn = db.begin().await?;
+    lock_claims(&txn).await?;
+    let Some(row) = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT owner_scope, owner_user_id FROM rig_jobs \
+             WHERE id = $1 AND state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
+             AND cancel_requested_at IS NULL AND NOT (id = ANY($2)) FOR UPDATE SKIP LOCKED",
+            [id.into(), held().into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(owner) = Owner::of_record(
+        &row.try_get::<String>("", "owner_scope")?,
+        row.try_get("", "owner_user_id")?,
+    ) else {
+        return Ok(None);
+    };
+    if let Owner::Tenant { tenant_id } = &owner
+        && crate::services::rig_api::quota::concurrent_jobs_locked(&txn, tenant_id)
+            .await?
+            .is_none()
+    {
+        fail_waiting(&txn, id, tenant_id).await?;
+        txn.commit().await?;
+        return Ok(None);
+    }
+    if room(&txn, &owner, Some(id), site_at_once).await? != Room::Free {
+        return Ok(None);
+    }
+    let taken = JobRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "UPDATE rig_jobs SET state = 'running', runner = $2, attempts = attempts + 1, \
+             heartbeat_at = NOW(), updated_at = NOW() \
+             WHERE id = $1 AND state = 'queued' AND runner IS NULL \
+             AND cancel_requested_at IS NULL AND deadline_at > NOW() \
+             RETURNING {JOB_COLUMNS}"
+        ),
+        [id.into(), this_process().into()],
+    ))
+    .one(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(taken)
+}
+
+/// Tenant `tenant_id`'s job `id`, put back to be run again, failed as
+/// interrupted where it waits, in `txn` (its row locked already): given
+/// back as any interrupted job is (`give_back`, nothing for a tenant gone).
+async fn fail_waiting(txn: &impl ConnectionTrait, id: &str, tenant_id: &str) -> Result<(), DbErr> {
+    let failed = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE rig_jobs SET state = 'failed', error_code = $2, \
+             error_message = 'The job stopped when the process running it went away', \
+             ended_at = NOW(), updated_at = NOW() \
+             WHERE id = $1 AND state = 'queued' AND runner IS NULL \
+             RETURNING (created_at AT TIME ZONE 'UTC')::date AS counted_on",
+            [id.into(), INTERRUPTED.into()],
+        ))
+        .await?;
+    if let Some(failed) = failed {
+        tracing::warn!(job = %id, tenant = %tenant_id, "rig job put back failed as interrupted: its tenant is gone or disabled");
+        let day: chrono::NaiveDate = failed.try_get("", "counted_on")?;
+        give_back(txn, id, tenant_id, day, Some(INTERRUPTED), None).await?;
+    }
+    Ok(())
+}
+
+/// Jobs put back to be run again (`interrupt`) whose cancel was asked,
+/// ended cancelled where they wait: no run of them starts again, and nothing
+/// more is paid for them. Their steps and calls were ended with the run they
+/// were taken from. How many.
+async fn end_waiting_cancelled(db: &impl ConnectionTrait) -> Result<u64, DbErr> {
+    Ok(db
+        .execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "UPDATE rig_jobs SET state = 'cancelled', ended_at = NOW(), updated_at = NOW() \
+             WHERE state = 'queued' AND runner IS NULL AND cancel_requested_at IS NOT NULL",
+        ))
+        .await?
+        .rows_affected())
+}
+
+/// How many times a job whose process went away is run again (`pick_up`)
+/// before it is failed as interrupted.
+pub const RESUMES: i32 = 3;
 
 /// The source and operation a job's paid drawing is written under in the
 /// ledger (`live::drawing_attribution`), and so its estimate too.
@@ -977,43 +1255,91 @@ async fn reconcile_calls(db: &(impl ConnectionTrait + TransactionTrait)) -> Resu
     txn.commit().await
 }
 
-/// A paid call of job `job_id`'s about to be sent, recorded first: for
-/// `step` (as the job's steps are named), making `artefact`, to `target`
-/// (`<provider>/<model>`), under the job's current attempt, with what the
-/// ledger is to be told of it if no answer comes (`estimate`, input and
-/// output tokens). Its id, for the ledger row of its answer
-/// (`AiLedgerAttribution::call_id`) and `call_settled`. A job that is gone
-/// records none: nothing is to be sent for it.
+/// How many times a paid call of an artefact whose answer never came (its
+/// run went away with it: `unsettled`) is sent again by a later run of the
+/// job. One whose answer came is never sent again.
+pub const PAID_RESENDS: i64 = 1;
+
+/// A paid call of a job's about to be sent, as its record has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallRecorded {
+    /// Recorded under this id: it may be sent.
+    Sent(String),
+    /// The run asking is not the job's run any more: nothing is sent for it.
+    Superseded,
+    /// An earlier run of the job had this artefact answered (paid for): an
+    /// answered call is never sent again, whether or not what it made was kept.
+    AnsweredBefore,
+    /// Earlier runs sent this artefact and lost it more than `PAID_RESENDS`
+    /// times.
+    ResendsUsed,
+}
+
+/// A paid call of job `job_id`'s about to be sent by `run`, recorded first:
+/// for `step` (as the job's steps are named), making `artefact`, to `target`
+/// (`<provider>/<model>`), under the run's attempt, with what the ledger is
+/// to be told of it if no answer comes (`estimate`, input and output
+/// tokens). Its id, for the ledger row of its answer
+/// (`AiLedgerAttribution::call_id`) and `call_settled`. Recorded only while
+/// `run` runs the job (`CallRecorded::Superseded` otherwise, as for a job
+/// that is gone), and only within what earlier runs of it sent of the same
+/// artefact (`PAID_RESENDS`); calls of the run's own attempt are its own to
+/// make.
 pub async fn call_sent(
     db: &impl ConnectionTrait,
     job_id: &str,
+    run: &Run,
     step: &str,
     artefact: &str,
     target: &str,
     estimate: (i32, i32),
-) -> Result<String, DbErr> {
+) -> Result<CallRecorded, DbErr> {
+    let artefact = cut(artefact, 64);
+    let before = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT COUNT(*) FILTER (WHERE state = 'answered') AS answered, \
+             COUNT(*) FILTER (WHERE state IN ('sent', 'unsettled')) AS lost \
+             FROM rig_job_calls WHERE job_id = $1 AND artefact = $2 AND attempt < $3",
+            [job_id.into(), artefact.clone().into(), run.epoch.into()],
+        ))
+        .await?;
+    if let Some(before) = before {
+        if before.try_get::<i64>("", "answered")? > 0 {
+            return Ok(CallRecorded::AnsweredBefore);
+        }
+        if before.try_get::<i64>("", "lost")? > PAID_RESENDS {
+            return Ok(CallRecorded::ResendsUsed);
+        }
+    }
     let id = format!("call_{}", uuid::Uuid::new_v4().simple());
-    db.query_one_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "INSERT INTO rig_job_calls \
-             (id, job_id, attempt, step, artefact, target, \
-              estimated_input_tokens, estimated_output_tokens, runner) \
-         SELECT $1, id, attempts, $3, $4, $5, $6, $7, $8 FROM rig_jobs WHERE id = $2 \
-         RETURNING id",
-        [
-            id.clone().into(),
-            job_id.into(),
-            cut(step, 64).into(),
-            cut(artefact, 64).into(),
-            backend_target(target).into(),
-            estimate.0.max(0).into(),
-            estimate.1.max(0).into(),
-            this_process().into(),
-        ],
-    ))
-    .await?
-    .ok_or_else(|| DbErr::RecordNotFound(format!("rig job {job_id}")))?;
-    Ok(id)
+    let recorded = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO rig_job_calls \
+                 (id, job_id, attempt, step, artefact, target, \
+                  estimated_input_tokens, estimated_output_tokens, runner) \
+             SELECT $1, id, attempts, $3, $4, $5, $6, $7, $10 FROM rig_jobs \
+             WHERE id = $2 AND state = 'running' AND runner = $8 AND attempts = $9 \
+             RETURNING id",
+            [
+                id.clone().into(),
+                job_id.into(),
+                cut(step, 64).into(),
+                artefact.into(),
+                backend_target(target).into(),
+                estimate.0.max(0).into(),
+                estimate.1.max(0).into(),
+                run.runner.clone().into(),
+                run.epoch.into(),
+                this_process().into(),
+            ],
+        ))
+        .await?;
+    Ok(match recorded {
+        Some(_) => CallRecorded::Sent(id),
+        None => CallRecorded::Superseded,
+    })
 }
 
 /// Paid call `id`'s answer come: `answered`, or failed. A call let go as
@@ -1094,7 +1420,7 @@ pub async fn calls(db: &impl ConnectionTrait, job_id: &str) -> Result<Vec<CallRo
         .collect()
 }
 
-/// `fail_interrupted`, when this process has not swept for `SWEEP_EVERY`.
+/// `interrupt_lapsed`, when this process has not swept for `SWEEP_EVERY`.
 async fn sweep(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<(), DbErr> {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
@@ -1104,7 +1430,7 @@ async fn sweep(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<(), DbE
         }
         *last = Some(Instant::now());
     }
-    fail_interrupted(db).await?;
+    interrupt_lapsed(db).await?;
     reconcile_calls(db).await
 }
 
@@ -1136,6 +1462,10 @@ pub struct JobRow {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// What a run of it needs besides its input (`NewJob::run_spec`).
+    pub run_spec: Option<Value>,
+    /// When it is past its time, over all its runs.
+    pub deadline_at: Option<DateTime<Utc>>,
 }
 
 impl JobRow {
@@ -1161,9 +1491,9 @@ impl JobRow {
 const JOB_COLUMNS: &str = "id, kind, caller, owner_user_id, owner_scope, input, pipeline_input, \
     state, progress, attempts, error_code, error_message, error_detail, result_ref, \
     ledger_task_id, runner, cancel_requested_at, refunded_at, delivered, created_at, started_at, \
-    ended_at";
+    ended_at, run_spec, deadline_at";
 
-/// The job, the jobs whose lease lapsed failed first (`sweep`).
+/// The job, the jobs whose lease lapsed let go first (`sweep`).
 pub async fn get(db: &DatabaseConnection, id: &str) -> Result<Option<JobRow>, DbErr> {
     sweep(db).await?;
     JobRow::find_by_statement(Statement::from_sql_and_values(
@@ -1175,7 +1505,7 @@ pub async fn get(db: &DatabaseConnection, id: &str) -> Result<Option<JobRow>, Db
     .await
 }
 
-/// The caller's job claimed last, the jobs whose lease lapsed failed first (`sweep`).
+/// The caller's job claimed last, the jobs whose lease lapsed let go first (`sweep`).
 pub async fn latest(db: &DatabaseConnection, caller: &str) -> Result<Option<JobRow>, DbErr> {
     sweep(db).await?;
     JobRow::find_by_statement(Statement::from_sql_and_values(
@@ -1191,7 +1521,7 @@ pub async fn latest(db: &DatabaseConnection, caller: &str) -> Result<Option<JobR
 }
 
 /// The caller's jobs claimed last, newest first, at most `limit`, the jobs
-/// whose lease lapsed failed first (`sweep`).
+/// whose lease lapsed let go first (`sweep`).
 pub async fn recent(
     db: &DatabaseConnection,
     caller: &str,
@@ -1213,10 +1543,11 @@ pub async fn recent(
 /// What a lease renewal found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Beat {
-    /// Still this runner's and running: renewed.
+    /// Still this run's and running: renewed.
     Renewed { cancel_requested: bool },
-    /// The job is there but no longer this runner's running job: it was
-    /// failed as interrupted while its lease could not be renewed.
+    /// The job is there but no longer this run's running job: it was failed
+    /// as interrupted, or put back to be run again (and maybe run again by
+    /// another run), while its lease could not be renewed.
     Lost,
     /// The job is gone: its account was deleted.
     Gone,
@@ -1226,7 +1557,7 @@ pub enum Beat {
 pub async fn heartbeat(
     db: &impl ConnectionTrait,
     id: &str,
-    runner: &str,
+    run: &Run,
     progress: Option<&Value>,
 ) -> Result<Beat, DbErr> {
     let row = db
@@ -1234,11 +1565,16 @@ pub async fn heartbeat(
             DbBackend::Postgres,
             "WITH renewed AS (UPDATE rig_jobs SET heartbeat_at = NOW(), updated_at = NOW(), \
              progress = COALESCE($3, progress) \
-             WHERE id = $1 AND runner = $2 AND state = 'running' \
+             WHERE id = $1 AND runner = $2 AND attempts = $4 AND state = 'running' \
              RETURNING cancel_requested_at IS NOT NULL AS cancel) \
              SELECT (SELECT cancel FROM renewed) AS cancel, \
              EXISTS (SELECT 1 FROM rig_jobs WHERE id = $1) AS there",
-            [id.into(), runner.into(), progress.cloned().into()],
+            [
+                id.into(),
+                run.runner.clone().into(),
+                progress.cloned().into(),
+                run.epoch.into(),
+            ],
         ))
         .await?
         .ok_or_else(|| DbErr::Custom("lease renewal answered nothing".into()))?;
@@ -1266,15 +1602,17 @@ pub struct StepRow {
 
 /// The job's steps written to its record. A step that has ended is written
 /// as it ended. One still running is written only while the job itself
-/// runs under `runner` (running or queued, `runner` its runner): once
-/// its end, or another process's sweep, has ended the job and its steps,
-/// no reading taken before that sets them running again. A run that takes
-/// its job back (`retake`) is the job's runner again, so it rewrites as
-/// they stand the steps its interruption ended.
+/// runs as `run` (running, with its runner and attempt): once its end, or
+/// another process's sweep, has ended the job and its steps or put it back
+/// to be run again, no reading taken before that sets them running again.
+/// A run that takes its job back (`retake`) is the job's run again, so it
+/// rewrites as they stand the steps its interruption ended; a run whose job
+/// was run again by another (`pick_up`, a later attempt) writes nothing,
+/// ended or not.
 pub async fn save_steps(
     db: &impl ConnectionTrait,
     job_id: &str,
-    runner: &str,
+    run: &Run,
     steps: &[StepRow],
 ) -> Result<(), DbErr> {
     const COLUMNS: &str = "INSERT INTO rig_job_steps (job_id, seq, name, state, attempts, backend, \
@@ -1297,16 +1635,24 @@ pub async fn save_steps(
             step.wall_seconds.into(),
             step.gpu_seconds.into(),
         ];
-        let sql = if step.state.ended() {
-            format!("{COLUMNS}VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11){UPDATE}")
+        values.push(run.runner.clone().into());
+        values.push(run.epoch.into());
+        // An ended step lands while no later attempt runs the job; a running
+        // one only while this run runs it. The job's row is read locked
+        // (`FOR SHARE`): an end or a sweep that has changed it and its steps
+        // but not committed is waited for, and the fence is read again over
+        // what it committed, rather than over the row as it was. Every writer
+        // takes the job's row before its steps' (`finish`, `interrupt`), so
+        // the two never wait on each other the other way round.
+        let fence = if step.state.ended() {
+            "attempts = $13 AND (state <> 'running' OR runner = $12)"
         } else {
-            values.push(runner.into());
-            format!(
-                "{COLUMNS}SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 \
-                 WHERE EXISTS (SELECT 1 FROM rig_jobs WHERE id = $1 \
-                 AND state IN ('queued', 'running') AND runner = $12){UPDATE}"
-            )
+            "attempts = $13 AND state = 'running' AND runner = $12"
         };
+        let sql = format!(
+            "{COLUMNS}SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 \
+             WHERE EXISTS (SELECT 1 FROM rig_jobs WHERE id = $1 AND {fence} FOR SHARE){UPDATE}"
+        );
         db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             sql,
@@ -1367,16 +1713,27 @@ pub enum Ended {
     Written,
     /// A success written over the job failed as interrupted while it ran on.
     Reconciled,
-    /// Not written: the job had ended already, or is gone.
+    /// Not written again: this very run's end, as given, is the job's record
+    /// already (its first write was committed, and its answer lost).
+    WrittenBefore,
+    /// Not written: the job had ended otherwise already, or is gone.
     Already,
+    /// Not written: the run ending it is not the job's run any more (the job
+    /// was put back to be run again, or run again by a later attempt).
+    Superseded,
 }
 
-/// The job's end written, with its progress as it ended; steps still running
-/// end with it. A success is written over a job failed as interrupted too:
-/// the process went on and the result was kept.
+/// The job's end written, with its progress as it ended, as `run`'s
+/// (`ended_by`); steps still running end with it. A success is written over
+/// a job failed as interrupted too: the process went on and the result was
+/// kept. An end the record already has as this run's, as given (its state,
+/// code and result, by this runner at this attempt), is told apart
+/// (`Ended::WrittenBefore`): an end tried again after its commit's answer
+/// was lost changes, counts and gives back nothing more.
 pub async fn finish(
     db: &DatabaseConnection,
     id: &str,
+    run: &Run,
     ending: Ending,
     progress: &Value,
 ) -> Result<Ended, DbErr> {
@@ -1397,11 +1754,41 @@ pub async fn finish(
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "SELECT state, error_code, owner_scope, refunded_at IS NOT NULL AS refunded, \
-             (created_at AT TIME ZONE 'UTC')::date AS counted_on \
+             (created_at AT TIME ZONE 'UTC')::date AS counted_on, \
+             runner IS NOT DISTINCT FROM $2 AND attempts = $3 AS this_run, attempts = $3 AS this_attempt, \
+             (attempts = $3 AND ended_by = $2 AND state = $4 AND error_code IS NOT DISTINCT FROM $5 \
+              AND result_ref IS NOT DISTINCT FROM $6) AS written_before \
              FROM rig_jobs WHERE id = $1 FOR UPDATE",
-            [id.into()],
+            [
+                id.into(),
+                run.runner.clone().into(),
+                run.epoch.into(),
+                state.as_str().into(),
+                code.clone().into(),
+                result_ref.clone().into(),
+            ],
         ))
         .await?;
+    if row
+        .as_ref()
+        .map(|row| row.try_get::<Option<bool>>("", "written_before"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(false)
+    {
+        txn.commit().await?;
+        return Ok(Ended::WrittenBefore);
+    }
+    let this_run = row
+        .as_ref()
+        .map(|row| row.try_get::<bool>("", "this_run"))
+        .transpose()?
+        .unwrap_or(false);
+    let this_attempt = row
+        .as_ref()
+        .map(|row| row.try_get::<bool>("", "this_attempt"))
+        .transpose()?
+        .unwrap_or(false);
     let was = row
         .as_ref()
         .map(|row| {
@@ -1412,18 +1799,26 @@ pub async fn finish(
         })
         .transpose()?;
     let ended = match &was {
-        Some((State::Queued | State::Running, _)) => Ended::Written,
-        Some((State::Failed, Some(code))) if code == INTERRUPTED && state == State::Succeeded => {
+        Some((State::Running, _)) if this_run => Ended::Written,
+        Some((State::Queued | State::Running, _)) => Ended::Superseded,
+        Some((State::Failed, Some(code)))
+            if code == INTERRUPTED && state == State::Succeeded && this_attempt =>
+        {
             Ended::Reconciled
         }
+        Some(_) if !this_attempt => Ended::Superseded,
         _ => Ended::Already,
     };
-    if ended != Ended::Already {
+    if ended == Ended::Superseded {
+        txn.commit().await?;
+        return Ok(ended);
+    }
+    if matches!(ended, Ended::Written | Ended::Reconciled) {
         txn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "UPDATE rig_jobs SET state = $2, error_code = $3, error_message = $4, \
              error_detail = $5, result_ref = $6, progress = $7, ended_at = NOW(), \
-             updated_at = NOW(), runner = NULL WHERE id = $1",
+             updated_at = NOW(), runner = NULL, ended_by = $8 WHERE id = $1",
             [
                 id.into(),
                 state.as_str().into(),
@@ -1432,6 +1827,7 @@ pub async fn finish(
                 detail.clone().into(),
                 result_ref.into(),
                 progress.clone().into(),
+                run.runner.clone().into(),
             ],
         ))
         .await?;
@@ -1477,8 +1873,89 @@ pub async fn finish(
         [id.into(), step_state.as_str().into()],
     ))
     .await?;
+    #[cfg(test)]
+    held_before_commit(id).await;
     txn.commit().await?;
+    #[cfg(test)]
+    if answer_lost(id) {
+        return Err(DbErr::Custom(
+            "the answer to a committed end was lost".into(),
+        ));
+    }
     Ok(ended)
+}
+
+/// Ends held with all written and not yet committed, by job: each told it is
+/// held, then let go (`hold_next_end_before_commit`).
+#[cfg(test)]
+static HELD_ENDS: LazyLock<
+    Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                std::sync::Arc<tokio::sync::Notify>,
+                std::sync::Arc<tokio::sync::Notify>,
+            ),
+        >,
+    >,
+> = LazyLock::new(Default::default);
+
+/// Job `id`'s next end held before its commit: told on the first returned
+/// once it is, committed once the second is told.
+#[cfg(test)]
+pub fn hold_next_end_before_commit(
+    id: &str,
+) -> (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    let held = (Default::default(), Default::default());
+    HELD_ENDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            id.to_owned(),
+            (
+                std::sync::Arc::clone(&held.0),
+                std::sync::Arc::clone(&held.1),
+            ),
+        );
+    held
+}
+
+#[cfg(test)]
+async fn held_before_commit(id: &str) {
+    let held = HELD_ENDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(id);
+    if let Some((held, go)) = held {
+        held.notify_one();
+        go.notified().await;
+    }
+}
+
+/// Jobs whose next committed end answers its writer with an error, as a
+/// connection lost between the commit and its answer would (`lose_next_answer`).
+#[cfg(test)]
+static ANSWERS_LOST: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(Default::default);
+
+/// The answer to job `id`'s next committed end lost: its writer is told it failed.
+#[cfg(test)]
+pub fn lose_next_answer(id: &str) {
+    ANSWERS_LOST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id.to_owned());
+}
+
+#[cfg(test)]
+fn answer_lost(id: &str) -> bool {
+    ANSWERS_LOST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(id)
 }
 
 /// The failures that are the platform's own, the only ones a tenant's job
@@ -1513,6 +1990,7 @@ const PLATFORM_FAILURES: &[&str] = &[
     "turn_keyforms_untracked",
     "turn_keyforms_end_unwritable",
     "rig_call_unrecorded",
+    "rig_call_resend_refused",
 ];
 
 /// Whether a failure is the platform's own (`PLATFORM_FAILURES`), its
@@ -1628,8 +2106,9 @@ async fn settle_count(
     Ok(())
 }
 
-/// Cancel asked of the caller's job. The job as it stands; None: no such
-/// job of the caller's.
+/// Cancel asked of the caller's job: told to its run at its next renewal,
+/// or, for a job put back to be run again and not run yet, ended cancelled
+/// at once. The job as it stands; None: no such job of the caller's.
 pub async fn request_cancel(
     db: &DatabaseConnection,
     caller: &str,
@@ -1638,6 +2117,8 @@ pub async fn request_cancel(
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "UPDATE rig_jobs SET cancel_requested_at = COALESCE(cancel_requested_at, NOW()), \
+         state = CASE WHEN state = 'queued' AND runner IS NULL THEN 'cancelled' ELSE state END, \
+         ended_at = CASE WHEN state = 'queued' AND runner IS NULL THEN NOW() ELSE ended_at END, \
          updated_at = NOW() WHERE id = $1 AND caller = $2 AND state IN ('queued', 'running')",
         [id.into(), caller.into()],
     ))
