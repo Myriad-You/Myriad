@@ -172,6 +172,23 @@ pub async fn resolve_speaking_soul() -> Option<String> {
         .and_then(|id| id.soul)
 }
 
+/// How what was said in a turn is kept as theirs: at work (`true`) or in
+/// talk; none for a piece she handed off. That one's input is the tail of
+/// their message, quoting all of it (what they forwarded from someone else
+/// and their files' text too), and their message is kept already where
+/// they said it, their own words as theirs and what they passed on as
+/// passed on (`chat_remember::settle_raw`): kept again from the piece, all
+/// of it would be theirs.
+fn kept_as_said(context: Option<&crate::services::agent::RequestContext>) -> Option<bool> {
+    match context {
+        Some(context) if context.handed_off => None,
+        Some(context) => {
+            Some(context.interaction_mode != crate::services::agent::AgentInteractionMode::Chat)
+        }
+        None => Some(true),
+    }
+}
+
 /// Returns the persisted mood transition for this utterance, if Merope applied.
 /// Their words only let her settle as they land; how they made her feel is
 /// hers to judge, after ([`appraisal::spawn`]), never read off the words by a
@@ -207,7 +224,9 @@ pub async fn note_user_turn(
     }
     // Held for what she keeps of them as they land: a line she does not get
     // to answer (they said more first) is still gone over.
-    if let Some(input_at) = saved.last_user_message_at {
+    if let Some(input_at) = saved.last_user_message_at
+        && let Some(work) = kept_as_said(request.context.as_ref())
+    {
         chat_remember::hold_chat_words(
             db,
             user_id,
@@ -215,9 +234,7 @@ pub async fn note_user_turn(
             input_at,
             audience_for(request),
             turn_context(request),
-            request.context.as_ref().is_none_or(|context| {
-                context.interaction_mode != crate::services::agent::AgentInteractionMode::Chat
-            }),
+            work,
         )
         .await;
     }
@@ -738,5 +755,27 @@ mod tests {
                 super::format_mood_section(70.0, 48.0)
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod kept_as_said_tests {
+    use super::kept_as_said;
+    use crate::services::agent::{AgentInteractionMode, RequestContext};
+
+    /// A piece she handed off is not kept again as theirs: its input quotes
+    /// their whole message, what they forwarded with it, and that message is
+    /// kept where they said it. Their own Work, and talk, are kept as ever.
+    #[test]
+    fn a_piece_she_handed_off_is_not_kept_again_as_theirs() {
+        let context = |interaction_mode, handed_off| RequestContext {
+            interaction_mode,
+            handed_off,
+            ..Default::default()
+        };
+        assert_eq!(kept_as_said(Some(&context(AgentInteractionMode::Work, true))), None);
+        assert_eq!(kept_as_said(Some(&context(AgentInteractionMode::Work, false))), Some(true));
+        assert_eq!(kept_as_said(Some(&context(AgentInteractionMode::Chat, false))), Some(false));
+        assert_eq!(kept_as_said(None), Some(true));
     }
 }

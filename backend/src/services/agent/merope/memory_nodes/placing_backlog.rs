@@ -173,8 +173,8 @@ async fn lines(
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT m.id, m.role, m.content, m.created_at FROM agent_messages m \
-             JOIN agent_sessions s ON s.id = m.session_id \
+            "SELECT m.id, m.role, m.content, m.created_at, (m.metadata->'passed')::jsonb AS passed \
+             FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
              WHERE (s.context->>'past') IS NULL AND s.user_id = $1 AND s.context->>'mode' = 'chat' \
                AND (s.context->>'venue') IS NULL \
                AND m.role IN ('user', 'assistant') AND (m.metadata->>'piece') IS NULL \
@@ -189,13 +189,24 @@ async fn lines(
             ],
         ))
         .await?;
+    // Of theirs, only their own words: what they passed on is no span of
+    // their talk (`sessions::PASSED`), and one all passed on is placed nowhere.
     Ok(rows
         .iter()
         .filter_map(|row| {
+            let content: String = row.try_get("", "content").ok()?;
+            let passed = row.try_get::<Option<serde_json::Value>>("", "passed").ok()?;
+            let passed = crate::services::agent::sessions::passed_in(&content, passed.as_ref());
+            let text = if passed.is_empty() {
+                content
+            } else {
+                myriad_merope::settle_raw::own_words(&content, &passed)
+            };
+            (!text.is_empty() || passed.is_empty()).then_some(())?;
             Some(Line {
                 id: row.try_get("", "id").ok()?,
                 theirs: row.try_get::<String>("", "role").ok()? == "user",
-                text: row.try_get("", "content").ok()?,
+                text,
                 at: row.try_get("", "created_at").ok()?,
             })
         })

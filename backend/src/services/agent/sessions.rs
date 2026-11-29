@@ -6,6 +6,7 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::models::entities::{agent_messages, agent_sessions};
@@ -184,18 +185,92 @@ pub(crate) async fn persist_user_message(
     session_id: &str,
     content: &str,
 ) -> Result<(), String> {
-    persist_user_message_from(db, session_id, content, "web").await
+    persist_user_message_from(db, session_id, content, "web", &[]).await
 }
 
 /// [`persist_user_message`] said where `place` names (`web`, `app`, a chat
-/// app): in the owner's private chat it goes into her log too (D6).
+/// app): in the owner's private chat it goes into her log too (D6). `passed`
+/// is what of `content` they passed on (a message forwarded from someone
+/// else), kept with it ([`PASSED`]).
 pub(crate) async fn persist_user_message_from(
     db: &DatabaseConnection,
     session_id: &str,
     content: &str,
     place: &str,
+    passed: &[PassedOn],
 ) -> Result<(), String> {
-    persist_user_message_as(db, session_id, content, place, None).await
+    let metadata = passed_metadata(content, passed);
+    persist_user_message_as(db, session_id, content, place, metadata).await
+}
+
+/// Where a message of theirs keeps the words in it they passed on, not
+/// their own (`agent_messages.metadata`): where each stands in the message
+/// (byte offsets of `content`, recorded when the message was put together,
+/// never found again by its words), with whom it came from. Going over the
+/// talk reads those as passed on (`myriad_merope::settle_raw::Who::Passed`):
+/// nothing is kept of them as theirs, while the rest of the message is gone
+/// over as ever.
+pub(crate) const PASSED: &str = "passed";
+
+/// Words passed on in a message of theirs, as kept ([`PASSED`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PassedOn {
+    /// Who wrote it, as the chat app named them; empty when it named no one.
+    #[serde(default)]
+    pub from: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Of `passed`, those that stand in `content`: on its characters, not
+/// empty, each after the one before.
+fn standing<'a>(content: &str, passed: &'a [PassedOn]) -> Vec<&'a PassedOn> {
+    let mut at = 0;
+    passed
+        .iter()
+        .filter(|one| {
+            let stands = one.start >= at
+                && one.start < one.end
+                && one.end <= content.len()
+                && content.is_char_boundary(one.start)
+                && content.is_char_boundary(one.end)
+                && !content[one.start..one.end].trim().is_empty();
+            if stands {
+                at = one.end;
+            }
+            stands
+        })
+        .collect()
+}
+
+/// The metadata keeping `passed` with `content`: those that stand in it, or
+/// none.
+fn passed_metadata(content: &str, passed: &[PassedOn]) -> Option<Value> {
+    let kept = standing(content, passed);
+    (!kept.is_empty()).then(|| json!({ PASSED: kept }))
+}
+
+/// Of `content`, where the words passed on that `passed` (the message's
+/// `metadata->'passed'`) keeps are: only those that stand in it.
+pub(crate) fn passed_in(content: &str, passed: Option<&Value>) -> Vec<std::ops::Range<usize>> {
+    let kept: Vec<PassedOn> = passed
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    standing(content, &kept)
+        .into_iter()
+        .map(|one| one.start..one.end)
+        .collect()
+}
+
+/// Of their message `content` (its `metadata->'passed'` beside it), their
+/// own words: what they passed on taken out (`settle_raw::own_words`).
+pub(crate) fn own_words_of(content: &str, passed: Option<&Value>) -> String {
+    let ranges = passed_in(content, passed);
+    if ranges.is_empty() {
+        return content.to_string();
+    }
+    myriad_merope::settle_raw::own_words(content, &ranges)
 }
 
 /// [`persist_user_message_from`], of a line her mind on another device
@@ -207,8 +282,24 @@ pub(crate) async fn persist_user_message_left_for_her(
     content: &str,
     place: &str,
 ) -> Result<(), String> {
-    let left = serde_json::json!({ "leftForHer": true });
-    persist_user_message_as(db, session_id, content, place, Some(left)).await
+    persist_user_message_left_for_her_with(db, session_id, content, place, &[]).await
+}
+
+/// [`persist_user_message_left_for_her`], with what of it they passed on
+/// ([`PASSED`]).
+pub(crate) async fn persist_user_message_left_for_her_with(
+    db: &DatabaseConnection,
+    session_id: &str,
+    content: &str,
+    place: &str,
+    passed: &[PassedOn],
+) -> Result<(), String> {
+    let mut left = serde_json::Map::new();
+    left.insert("leftForHer".into(), true.into());
+    if let Some(Value::Object(passed)) = passed_metadata(content, passed) {
+        left.extend(passed);
+    }
+    persist_user_message_as(db, session_id, content, place, Some(Value::Object(left))).await
 }
 
 /// `metadata`, with whether she was there as the line was said: with her

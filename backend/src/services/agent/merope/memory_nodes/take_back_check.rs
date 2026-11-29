@@ -323,14 +323,24 @@ async fn ask(
         Some(said) => db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT m.content FROM agent_messages m \
+                "SELECT m.content, (m.metadata->'passed')::jsonb AS passed FROM agent_messages m \
                  JOIN agent_sessions s ON s.id = m.session_id \
                  WHERE (s.context->>'past') IS NULL AND m.id = $1 AND s.user_id = $2 AND m.role = 'user'",
                 [said.into(), user_id.into()],
             ))
             .await?
-            .map(|row| row.try_get::<String>("", "content"))
-            .transpose()?,
+            // Their own words only: what they passed on in it (a message
+            // forwarded from someone else) takes back nothing of theirs.
+            .map(|row| {
+                let content: String = row.try_get("", "content")?;
+                let passed: Option<serde_json::Value> = row.try_get("", "passed")?;
+                Ok::<_, sea_orm::DbErr>(crate::services::agent::sessions::own_words_of(
+                    &content,
+                    passed.as_ref(),
+                ))
+            })
+            .transpose()?
+            .filter(|own| !own.trim().is_empty()),
         None => None,
     };
     let kept = db
@@ -374,6 +384,11 @@ async fn ask(
     );
     match answer {
         Some(check::Says::TakesBack) => confirm(db, user_id, claimed).await?,
+        // Their line takes nothing of it back: beside a forward, it is back.
+        Some(check::Says::Neither) => {
+            settle(db, user_id, claimed, CHANGED).await?;
+            back_beside_passed(db, user_id, claimed).await?;
+        }
         Some(_) => settle(db, user_id, claimed, CHANGED).await?,
         None => {
             db.execute_raw(Statement::from_sql_and_values(
@@ -394,6 +409,63 @@ async fn ask(
         }
     }
     Ok(Asked::Answered)
+}
+
+/// How long before their line a stretch it was gone over with may begin
+/// (`settle_raw::AT_MOST_SECS`, and the lines shown before it).
+const STRETCH_BEFORE_MINUTES: i64 = 30;
+
+/// One the second look says their line does not take back at all
+/// (`Says::Neither`), let go with words they passed on (a message forwarded
+/// from someone else, `sessions::PASSED`) after what was kept and before
+/// their line, within the stretch: those words may have made the taking
+/// back, so it is not left let go but is back, and shown again on her
+/// nodes. No answer, a line too long to read, a part taken back or a change
+/// leave it let go, as their own taking back. One confirmed, what they asked
+/// her not to keep, or one let go since in favour of another, is left as it
+/// is.
+async fn back_beside_passed(
+    db: &DatabaseConnection,
+    user_id: i32,
+    claimed: &Claimed,
+) -> Result<(), Error> {
+    let Some(said) = claimed.said else {
+        return Ok(());
+    };
+    let back = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE agent_memories kept SET invalid_at = NULL, invalid_reason = NULL, updated_at = now() \
+             WHERE kept.id = $1 AND kept.user_id = $2 AND kept.invalid_reason = 'superseded' \
+               AND kept.superseded_by IS NULL AND kept.source <> $4 \
+               AND EXISTS (SELECT 1 FROM agent_takeback_check c WHERE c.user_id = $2 \
+                 AND c.memory_id = $1 AND c.state IN ($5, $6)) \
+               AND EXISTS (SELECT 1 FROM agent_messages m \
+                 JOIN agent_sessions s ON s.id = m.session_id \
+                 JOIN agent_messages other ON other.session_id = m.session_id \
+                 WHERE (s.context->>'past') IS NULL AND m.id = $3 AND other.role = 'user' \
+                   AND (other.metadata->'passed') IS NOT NULL \
+                   AND other.created_at >= GREATEST(kept.created_at, \
+                     m.created_at - $7 * interval '1 minute') \
+                   AND other.created_at <= m.created_at) \
+             RETURNING kept.id",
+            [
+                claimed.memory.as_str().into(),
+                user_id.into(),
+                said.into(),
+                unified::ASKED_SOURCE.into(),
+                CHANGED.into(),
+                UNSURE.into(),
+                STRETCH_BEFORE_MINUTES.into(),
+            ],
+        ))
+        .await?;
+    if !back.is_empty() {
+        tracing::info!("[memory-nodes] a taking back beside words passed on, not agreed: back");
+        // Shown again where it was hidden (its heads written again).
+        super::forget::hide_taken_back(db, std::slice::from_ref(&claimed.memory)).await;
+    }
+    Ok(())
 }
 
 /// What their line does to what she kept; none when the answer is not one.

@@ -453,6 +453,7 @@ pub(crate) async fn start(
                 &session_id,
                 &req.input,
                 place,
+                channel_chat.as_ref().map_or(&[], |chat| chat.passed.as_slice()),
             )
             .await,
         ) {

@@ -60,6 +60,10 @@ impl PrivateText for TelegramText<'_> {
         self.event.chat_id_key()
     }
 
+    fn forwarded(&self) -> Option<&str> {
+        self.event.forwarded.as_ref().map(|from| from.from.as_str())
+    }
+
     async fn reply(&self, _db: &DatabaseConnection, text: &str) {
         send_text(self.token, &self.event.chat_id_key(), text).await;
     }

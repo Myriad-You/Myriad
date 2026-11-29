@@ -71,6 +71,7 @@ pub(in super::super) async fn session(
             at: session_at + chrono::Duration::minutes(index as i64),
             gone: false,
             in_game: false,
+            passed: Vec::new(),
         });
         answer_here.push(answers);
     }
@@ -276,6 +277,7 @@ mod tests {
                 .fixed_offset(),
             gone: false,
             in_game: false,
+            passed: Vec::new(),
         }
     }
 

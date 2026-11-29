@@ -197,6 +197,7 @@ async fn what_they_ask_not_to_keep_holds_everywhere_and_is_taken_back_anywhere()
             at,
             gone: false,
             in_game: false,
+            passed: Vec::new(),
         };
         let known = what_she_knows(&db, 31, present, &[line]).await.unwrap();
         assert_eq!(known.asked, [ASK]);
