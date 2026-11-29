@@ -733,27 +733,32 @@ async fn a_tenants_job_whose_process_went_away_mid_step_is_run_again_and_finishe
     // The step its first run was at ended with that run.
     let steps = rig_jobs::steps(&db, &id).await.unwrap();
     assert_eq!(steps[0].state, rig_jobs::State::Failed, "{steps:?}");
-    // What the run it replaced still writes lands nowhere.
+    // What the run it replaced still writes lands nowhere; nor what an
+    // earlier attempt of this very process would.
     let gone = rig_jobs::Run {
         runner: "proc-gone".into(),
         epoch: 1,
     };
-    let late = rig_jobs::finish(&db, &id, &gone, rig_jobs::Ending::Cancelled, &json!({}))
-        .await
-        .unwrap();
-    assert_eq!(late, rig_jobs::Ended::Superseded);
-    let ended_step = rig_jobs::StepRow {
-        state: rig_jobs::State::Running,
-        ended_at: None,
-        ..steps[0].clone()
-    };
-    rig_jobs::save_steps(&db, &id, &gone, std::slice::from_ref(&ended_step))
-        .await
-        .unwrap();
-    assert_eq!(
-        rig_jobs::steps(&db, &id).await.unwrap()[0].state,
-        rig_jobs::State::Failed
-    );
+    let earlier_here = rig_jobs::Run::here(1);
+    for late_run in [&gone, &earlier_here] {
+        let late = rig_jobs::finish(&db, &id, late_run, rig_jobs::Ending::Cancelled, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(late, rig_jobs::Ended::Superseded);
+        let ended_step = rig_jobs::StepRow {
+            state: rig_jobs::State::Succeeded,
+            ended_at: Some(crate::clock::now()),
+            ..steps[0].clone()
+        };
+        rig_jobs::save_steps(&db, &id, late_run, std::slice::from_ref(&ended_step))
+            .await
+            .unwrap();
+        assert_eq!(
+            rig_jobs::steps(&db, &id).await.unwrap()[0].state,
+            rig_jobs::State::Failed,
+            "{late_run:?}"
+        );
+    }
     let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
     assert_eq!(job.body["job"]["status"], json!("succeeded"));
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
@@ -793,6 +798,40 @@ async fn a_tenants_job_whose_deadline_passed_while_it_was_down_fails_and_is_give
             &json!("rig_api_job_interrupted"),
             &json!(true)
         ),
+        "{ended}"
+    );
+    assert_eq!(counted(&db).await, 0, "given back");
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_put_back_whose_record_cannot_run_it_again_ends_at_once_and_is_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_unresumable").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, _) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_gone(&db, &id).await;
+    // Its record, as an older or broken build wrote it, cannot rebuild its run.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = '{{\"holds\": 7}}'::jsonb WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    // Ended where it was taken up, not left for its lease to lapse.
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.state(), rig_jobs::State::Failed);
+    assert_eq!(row.attempts, 2);
+    assert!(!live::JOBS.lock().unwrap().contains_key(&id), "not run");
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["error"]["code"], &ended["refunded"]),
+        (&json!("rig_api_job_interrupted"), &json!(true)),
         "{ended}"
     );
     assert_eq!(counted(&db).await, 0, "given back");
@@ -1934,7 +1973,7 @@ async fn interrupted_elsewhere(db: &DatabaseConnection, id: &str) -> impl FnOnce
     ))
     .await
     .unwrap();
-    rig_jobs::fail_interrupted(db).await.unwrap();
+    rig_jobs::interrupt_lapsed(db).await.unwrap();
     let row = rig_jobs::get(db, id).await.unwrap().unwrap();
     assert!(row.interrupted(), "{:?}", row.error_code);
     move || cancel.notify_one()

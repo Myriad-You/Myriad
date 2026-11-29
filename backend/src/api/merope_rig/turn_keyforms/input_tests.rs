@@ -627,7 +627,7 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
 }
 
 #[tokio::test]
-async fn a_job_ended_without_this_processs_entry_is_failed_not_given_the_sites_end() {
+async fn a_run_ends_as_itself_whatever_this_process_tracks_since_under_its_jobs_id() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = super::super::live::tests::schema("rig_input_untracked").await else {
         return;
@@ -643,18 +643,38 @@ async fn a_job_ended_without_this_processs_entry_is_failed_not_given_the_sites_e
     )
     .await
     .unwrap();
-    live::JOBS.lock().unwrap().remove(&id);
-    super::super::finish(
-        &db,
-        &id,
-        ApiResult::Ok(kept_bust()),
-        meta_of(&site_picture()),
+    let this = live::tests::this_run(&id);
+    // Another run of the job tracked here under its id since, another owner's.
+    let mut other = super::super::Job::new(
+        id.clone(),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        Default::default(),
+        Owner::Site { user_id: 8 },
+        Holds::AsMade,
+    );
+    other.epoch = 2;
+    live::track(other);
+    let failure = json!({ "error": "timed out", "code": "see_through_timeout" });
+    live::tests::as_run(
+        &this,
+        super::super::finish(
+            &db,
+            &this,
+            Err((StatusCode::GATEWAY_TIMEOUT, Json(failure))),
+            meta_of(&site_picture()),
+        ),
     )
     .await;
+    // Its end is its own, in its record.
     let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert_eq!(row.state(), rig_jobs::State::Failed);
-    assert_eq!(row.error_code.as_deref(), Some("turn_keyforms_untracked"));
-    assert_eq!(row.result_ref, None);
+    assert_eq!(row.error_code.as_deref(), Some("see_through_timeout"));
+    // The other run's entry is as it was.
+    let other = live::with_job(&id, |job| (job.epoch, job.stage, job.error.clone()));
+    assert_eq!(other, Some((2, Stage::Decomposing, None)));
+    live::JOBS.lock().unwrap().remove(&id);
     schema.drop().await;
 }
 
@@ -825,7 +845,12 @@ async fn the_site_records_its_owner_and_input_beside_its_request_and_key() {
         }))
     );
     update(&id, |job| job.stage = Stage::Done);
-    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    super::super::end(
+        &db,
+        &live::tests::this_run(&id),
+        rig_jobs::Ending::Cancelled,
+    )
+    .await;
     schema.drop().await;
 }
 
@@ -955,7 +980,12 @@ async fn a_start_of_the_same_portrait_asked_another_way_is_told_the_running_job(
         assert_eq!(body["jobId"], json!(id));
     }
     update(&id, |job| job.stage = Stage::Done);
-    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    super::super::end(
+        &db,
+        &live::tests::this_run(&id),
+        rig_jobs::Ending::Cancelled,
+    )
+    .await;
     schema.drop().await;
 }
 
@@ -1143,7 +1173,12 @@ async fn supplied_pictures_no_job_names_go_once_they_are_old() {
     )
     .await
     .unwrap();
-    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    super::super::end(
+        &db,
+        &live::tests::this_run(&id),
+        rig_jobs::Ending::Cancelled,
+    )
+    .await;
     super::super::supplied::prune_supplied(&db, &owner).await;
     assert!(file(&named).exists(), "a job names it");
     assert!(

@@ -362,14 +362,15 @@ pub async fn load_turn_archive(
         let result_ref = Some(archive::result_ref(&kept.id));
         // Written off the request: a database that fails it is tried again
         // for as long as it takes (`end`), and a page polls meanwhile.
-        let holding = live::Holding::new(db.clone(), job_id.clone());
-        let ending = (db.clone(), job_id.clone());
-        tokio::spawn(async move {
-            let (db, job_id) = ending;
-            update_quietly(&job_id, |job| job.ending = true);
-            end(&db, &job_id, rig_jobs::Ending::Succeeded { result_ref }).await;
-            holding.end_reached();
-        });
+        if let Some(this) = live::ThisRun::of(&job_id) {
+            let holding = live::Holding::new(db.clone(), &this);
+            let db = db.clone();
+            tokio::spawn(async move {
+                update_quietly(&this.id, |job| job.ending = true);
+                end(&db, &this, rig_jobs::Ending::Succeeded { result_ref }).await;
+                holding.end_reached();
+            });
+        }
         tracing::info!(job = %job_id, archive = %kept.id, "turn keyforms loaded from an archive");
     }
     Ok(Json(json!({ "jobId": job_id })))

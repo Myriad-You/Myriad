@@ -1,40 +1,38 @@
-//! 本进程拿着一个任务的那段时间（`rig_jobs::hold`）：任务跑完、写完结束就放手；没写到结束就停了
-//! （结束时 panic、整个跑被丢掉）的，记成失败，免得没人管的记录一直占着位置。
+//! 本进程拿着一个任务的一次跑的那段时间（`rig_jobs::hold`）：跑完、写完结束就放手。没写到结束就
+//! 停了（结束时 panic、整个跑被丢掉）的，记录上还是这一次跑在跑，就记成失败，免得没人管的记录
+//! 一直占着位置；记录已经不是它在跑（进程要停时放回去等人接手、记成中断、被别的跑接走、已经
+//! 结束）的，那就是它的结局，什么也不写。
 
 use sea_orm::DatabaseConnection;
 use serde_json::json;
 
-use super::Job;
-use super::live::{crashed, with_job};
+use super::live::{ThisRun, crashed};
 use crate::services::rig_jobs;
 
-/// A job held by this process (`rig_jobs::hold`) while it runs and ends. Let
-/// go however its run ends; when it did not reach its end (a panic while it
-/// ended, the run dropped), it is written failed, so that its place is free
-/// rather than held by a record nobody keeps; unless it was let go as
-/// interrupted first (the process stopping), which is its end.
+/// A run of a job held by this process (`rig_jobs::hold`) while it runs and
+/// ends. Let go however the run ends; when it did not reach its end (a
+/// panic while it ended, the run dropped) and its record is still this run's
+/// running job, it is written failed, so that its place is free rather than
+/// held by a record nobody keeps.
 pub(super) struct Holding {
     db: DatabaseConnection,
     id: String,
     /// The run it holds the job for: what is written of it is fenced by it.
-    run: Option<rig_jobs::Run>,
+    run: rig_jobs::Run,
     ended: bool,
 }
 
 impl Holding {
-    pub(super) fn new(db: DatabaseConnection, id: String) -> Self {
-        rig_jobs::hold(&id);
-        let run = with_job(&id, Job::run);
+    pub(super) fn new(db: DatabaseConnection, this: &ThisRun) -> Self {
+        rig_jobs::hold(&this.id, &this.run);
         Self {
             db,
-            id,
-            run,
+            id: this.id.clone(),
+            run: this.run.clone(),
             ended: false,
         }
     }
-}
 
-impl Holding {
     /// The job's end was written (or given up on at the process's stop): let go only.
     pub(super) fn end_reached(mut self) {
         self.ended = true;
@@ -43,24 +41,22 @@ impl Holding {
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        rig_jobs::let_go(&self.id);
+        rig_jobs::let_go(&self.id, &self.run);
         if self.ended {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let (db, id) = (self.db.clone(), self.id.clone());
-        let Some(run) = self.run.clone() else {
-            return;
-        };
+        let (db, id, run) = (self.db.clone(), self.id.clone(), self.run.clone());
         runtime.spawn(async move {
-            // Let go as interrupted already (this process stopping, its jobs let
-            // go at its exit; or a sweep): that is its end, nothing went wrong here.
-            if let Ok(Some(job)) = rig_jobs::get(&db, &id).await
-                && job.interrupted()
+            let row = rig_jobs::get(&db, &id).await;
+            if let Ok(Some(job)) = &row
+                && !(job.state() == rig_jobs::State::Running
+                    && job.attempts == run.epoch
+                    && job.runner.as_deref() == Some(run.runner.as_str()))
             {
-                tracing::info!(job = %id, "turn keyforms job stopped after it was let go as interrupted");
+                tracing::info!(job = %id, state = job.state().as_str(), "turn keyforms run stopped after its job was let go from it");
                 return;
             }
             tracing::error!(job = %id, "turn keyforms job stopped before its end was written");

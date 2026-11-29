@@ -121,10 +121,12 @@ pub(super) async fn start_claimed(
         return Ok((id, false));
     }
     tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
-    let task_id = id.clone();
+    let Some(this) = live::ThisRun::of(&id) else {
+        return Ok((id, true));
+    };
     tokio::spawn(async move {
-        let work = run_recorded(db.clone(), task_id.clone(), providers);
-        live::run_job(db.clone(), task_id.clone(), work, meta).await;
+        let work = run_recorded(db.clone(), this.id.clone(), providers);
+        live::run_job_within(db, this, work, meta, live::JOB_DEADLINE).await;
     });
     Ok((id, true))
 }
@@ -158,13 +160,13 @@ pub(super) struct RunSpec {
 /// The jobs put back to be run again (their process went away while they
 /// ran: `rig_jobs::interrupt`) taken up by this process one by one and run
 /// from their records, with the site's providers as `config` has them, each
-/// within what is left of its deadline. The jobs whose lease lapsed are put
-/// back first (`rig_jobs::fail_interrupted`). How many were taken up.
+/// within what is left of its deadline. The jobs whose lease lapsed are let
+/// go first (`rig_jobs::interrupt_lapsed`). How many were taken up.
 pub(crate) async fn resume(
     db: &DatabaseConnection,
     config: &crate::config::DynamicConfig,
 ) -> usize {
-    if let Err(error) = rig_jobs::fail_interrupted(db).await {
+    if let Err(error) = rig_jobs::interrupt_lapsed(db).await {
         tracing::warn!(%error, "rig jobs whose process went away could not be swept");
     }
     let mut taken = 0;
@@ -183,15 +185,19 @@ pub(crate) async fn resume(
 }
 
 /// One job taken up again (`rig_jobs::pick_up`) set running from its record:
-/// tracked as this process's at the attempt it took, and run as at its
-/// start. One its record cannot run, or whose providers the site no longer
-/// has as they were, ends failed for the platform's reasons.
+/// tracked as this process's run of it at the attempt it took, and run as
+/// at its start, its archive its own (a run before it may have written one
+/// under the id its record keeps). One whose record cannot rebuild its run
+/// ends at once, failed as interrupted (the platform's own failure);
+/// one whose providers the site no longer has as they were ends failed for
+/// the platform's reasons too.
 async fn resume_one(
     db: &DatabaseConnection,
     config: &crate::config::DynamicConfig,
     row: rig_jobs::JobRow,
 ) {
     let id = row.id.clone();
+    let run = rig_jobs::Run::here(row.attempts);
     let spec = row
         .run_spec
         .clone()
@@ -203,7 +209,8 @@ async fn resume_one(
     let (Some(owner), Some(spec), Some(JobInput::Picture { make, .. })) =
         (row.owner(), spec, input)
     else {
-        tracing::error!(job = %id, "a rig job put back has no record to run it from");
+        tracing::error!(job = %id, "a rig job put back has no record to run it from; ended");
+        unresumable(db, &id, &run).await;
         return;
     };
     let (stage, total) = make.first_stage();
@@ -218,7 +225,7 @@ async fn resume_one(
         stage,
         total,
         targets,
-        owner,
+        owner.clone(),
         spec.holds,
     );
     job.epoch = row.attempts;
@@ -227,6 +234,13 @@ async fn resume_one(
         .await
         .map(|steps| steps.len())
         .unwrap_or(0);
+    let this = live::ThisRun {
+        id: id.clone(),
+        run,
+        owner,
+        holds: spec.holds,
+        cancel: job.cancel.clone(),
+    };
     live::track(job);
     let deadline = row
         .deadline_at
@@ -234,19 +248,38 @@ async fn resume_one(
         .unwrap_or_default();
     tracing::info!(job = %id, attempt = row.attempts, ?deadline, "turn keyforms taken up again");
     let db = db.clone();
-    let meta = spec.archive;
+    let meta = ArchiveMeta {
+        id: archive::new_id(),
+        ..spec.archive
+    };
     tokio::spawn(async move {
         match providers {
             Ok(providers) => {
-                let work = run_recorded(db.clone(), id.clone(), providers);
-                live::run_job_within(db, id, work, meta, deadline).await;
+                let work = run_recorded(db.clone(), id, providers);
+                live::run_job_within(db, this, work, meta, deadline).await;
             }
             Err(error) => {
                 let work = async move { Err::<Made, _>(error) };
-                live::run_job_within(db, id, work, meta, deadline).await;
+                live::run_job_within(db, this, work, meta, deadline).await;
             }
         }
     });
+}
+
+/// A job taken up again whose record cannot rebuild its run, ended at once
+/// as `run`'s: failed as interrupted, the platform's own failure, before
+/// anything of it runs again.
+async fn unresumable(db: &DatabaseConnection, id: &str, run: &rig_jobs::Run) {
+    let message = "The job's process went away and its record cannot run it again";
+    let ending = rig_jobs::Ending::Failed {
+        code: Some(rig_jobs::INTERRUPTED.to_owned()),
+        message: Some(message.to_owned()),
+        detail: json!({ "error": message, "code": rig_jobs::INTERRUPTED }),
+    };
+    if let Err(error) = rig_jobs::finish(db, id, run, ending, &json!({})).await {
+        // Its lease lapses unrenewed: the sweep lets it go again.
+        tracing::warn!(%error, job = %id, "a rig job put back that cannot run again could not be ended");
+    }
 }
 
 /// The providers a job taken up again runs with: the site's, as `config`

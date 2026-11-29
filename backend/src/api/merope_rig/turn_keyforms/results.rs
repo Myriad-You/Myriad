@@ -1,8 +1,10 @@
 //! 不进存档的结果：站点的 plain 拆层（本来就不存档），以及该存档却没存成的结果。做完时写进
-//! 主人存储的 `turn-results/<任务 id>/`（烘焙后的 PSD 和关键形），任务记录上记
-//! `turn-result:<任务 id>`，所以别的进程、重启后的进程也能按记录交出结果。它们不是存档：
-//! 存档列表不列、不能下载或重做拟合；写下 `KEPT` 之后删掉（每写一份时清一遍它主人的，另外
-//! 跟着每十分钟的清理清一遍站点和每个租户的），之后按 id 再问就和结果不在了一样。
+//! 主人存储的 `turn-results/<任务 id>-<第几次>/`（烘焙后的 PSD 和关键形；每一次跑写自己的那份，
+//! 连写到一半的临时目录也是它自己的），任务记录上记 `turn-result:<任务 id>-<第几次>`，所以别的
+//! 进程、重启后的进程也能按记录交出结果。结束没写成这一次跑的（任务已经被别的跑接走、已经结束）
+//! 那份，由写它的那次跑删掉，别人的不动。它们不是存档：存档列表不列、不能下载或重做拟合；写下
+//! `KEPT` 之后删掉（每写成一份时清一遍它主人的，另外跟着每十分钟的清理清一遍站点和每个租户的），
+//! 之后按 id 再问就和结果不在了一样。
 
 use std::{
     path::{Path, PathBuf},
@@ -21,33 +23,39 @@ const DIR: &str = "turn-results";
 
 const RESULT_REF: &str = "turn-result:";
 
-/// How a job's record names its result kept here.
-pub(super) fn result_ref(job_id: &str) -> String {
-    format!("{RESULT_REF}{job_id}")
+/// The name run `epoch` of job `job_id` keeps its result here under: its own,
+/// no other run's.
+pub(super) fn name_of(job_id: &str, epoch: i32) -> String {
+    format!("{job_id}-{epoch}")
 }
 
-/// The job whose result a record's `result_ref` names as kept here.
+/// How a job's record names a result kept here as `name`.
+pub(super) fn result_ref(name: &str) -> String {
+    format!("{RESULT_REF}{name}")
+}
+
+/// The name of the result a record's `result_ref` names as kept here.
 pub(super) fn of_result_ref(result_ref: &str) -> Option<&str> {
     result_ref.strip_prefix(RESULT_REF)
 }
 
-/// Where job `job_id`'s result is in `storage`: its baked PSD and its keys.
-pub(super) fn paths(storage: &Storage, job_id: &str) -> Option<(PathBuf, PathBuf)> {
-    valid_id(job_id).then(|| {
-        let dir = storage.root().join(DIR).join(job_id);
+/// Where the result kept as `name` is in `storage`: its baked PSD and its keys.
+pub(super) fn paths(storage: &Storage, name: &str) -> Option<(PathBuf, PathBuf)> {
+    valid_id(name).then(|| {
+        let dir = storage.root().join(DIR).join(name);
         (dir.join(BAKED), dir.join(KEYFORMS))
     })
 }
 
-/// Job `job_id`'s result written whole in `storage` (into a temporary
-/// directory, then renamed), with the owner's results past `KEPT` removed.
+/// A result written whole in `storage` as `name` (into a temporary
+/// directory of that name's, then renamed), pruning nothing.
 pub(super) async fn save(
     storage: &Storage,
-    job_id: &str,
+    name: &str,
     baked: &[u8],
     keyforms: &[u8],
 ) -> std::io::Result<()> {
-    if !valid_id(job_id) {
+    if !valid_id(name) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let root = storage.root().join(DIR);
@@ -63,15 +71,22 @@ pub(super) async fn save(
             root.display()
         )));
     }
-    let partial_name = format!(".{job_id}.partial");
+    let partial_name = format!(".{name}.partial");
     let partial = root.join(&partial_name);
     let _ = storage.remove_within(&[DIR, &partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
     tokio::fs::write(partial.join(BAKED), baked).await?;
     tokio::fs::write(partial.join(KEYFORMS), keyforms).await?;
-    tokio::fs::rename(&partial, root.join(job_id)).await?;
-    prune(storage).await;
+    tokio::fs::rename(&partial, root.join(name)).await?;
     Ok(())
+}
+
+/// The result kept as `name` removed, through the owner's guarded removal.
+pub(super) async fn remove(storage: &Storage, name: &str) -> std::io::Result<bool> {
+    if !valid_id(name) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    storage.remove_within(&[DIR, name]).await
 }
 
 /// The owner's results kept past `KEPT`, and pieces left unfinished as long,

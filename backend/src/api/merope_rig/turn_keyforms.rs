@@ -81,6 +81,7 @@ mod head_first;
 mod holding;
 mod input;
 mod judge;
+mod keeper;
 mod launch;
 mod live;
 mod pickup;
@@ -304,12 +305,13 @@ fn update(id: &str, change: impl FnOnce(&mut Job)) {
     });
 }
 
-/// `update`, as nothing to write again.
+/// `update`, as nothing to write again. In a run's scope, only the job as
+/// that run has it is changed (`live::is_this_runs`).
 fn update_quietly(id: &str, change: impl FnOnce(&mut Job)) {
     let mut jobs = live::JOBS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(job) = jobs.get_mut(id) {
+    if let Some(job) = jobs.get_mut(id).filter(|job| live::is_this_runs(job)) {
         change(job);
     }
 }

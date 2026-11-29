@@ -154,21 +154,46 @@ fn figure_file(media_type: &str) -> &'static str {
     }
 }
 
-/// Writes a job whole in its owner's storage (into a temporary directory,
-/// then renamed). A tenant's older jobs are pruned (`prune_tenant`); the
-/// site's are all kept, however many (`ADVISED_PER_MASTER`).
+/// Writes a job whole in its owner's storage (`write`), then prunes the
+/// owner's older ones (`pruned_after`).
 pub(super) async fn save(
+    storage: &Storage,
+    meta: ArchiveMeta,
+    files: &ArchiveFiles,
+) -> std::io::Result<String> {
+    let kept = meta.clone();
+    let id = write(storage, meta, files).await?;
+    pruned_after(storage, &kept).await;
+    Ok(id)
+}
+
+/// Writes a job whole in its owner's storage, as archive `meta.id` (into a
+/// temporary directory of that id's, then renamed), pruning nothing.
+pub(super) async fn write(
     storage: &Storage,
     mut meta: ArchiveMeta,
     files: &ArchiveFiles,
 ) -> std::io::Result<String> {
-    let root = archive_root(storage);
-    let id = save_in(&root, &mut meta, files).await?;
+    save_in(&archive_root(storage), &mut meta, files).await
+}
+
+/// The owner's older jobs pruned now that `kept` is kept: a tenant's
+/// (`prune_master`, `prune_tenant`); the site's are all kept, however many
+/// (`ADVISED_PER_MASTER`).
+pub(super) async fn pruned_after(storage: &Storage, kept: &ArchiveMeta) {
     if storage.tenant_id().is_some() {
-        prune_master(storage, &meta).await;
+        prune_master(storage, kept).await;
         prune_tenant(storage).await;
     }
-    Ok(id)
+}
+
+/// Archive `id` removed from its owner's storage, through the owner's
+/// guarded removal (`Storage::remove_within`).
+pub(super) async fn remove(storage: &Storage, id: &str) -> std::io::Result<bool> {
+    if !valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    storage.remove_within(&[ARCHIVE_DIR, id]).await
 }
 
 /// The kept jobs of a tenant's at most: its newest, whatever their pictures.

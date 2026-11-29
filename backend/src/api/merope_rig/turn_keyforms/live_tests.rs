@@ -158,7 +158,9 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
     // A plain split is not archived: its result is kept for serving apart.
     assert_eq!(
         row.result_ref,
-        Some(super::super::results::result_ref(&id)),
+        Some(super::super::results::result_ref(
+            &super::super::results::name_of(&id, 1)
+        )),
         "a plain split is not archived"
     );
     let steps = rig_jobs::steps(&db, &id).await.unwrap();
@@ -369,7 +371,12 @@ async fn the_same_key_gives_the_same_job_and_another_request_under_it_is_refused
         .await
         .unwrap();
     assert!(new);
-    super::super::end(&db, &id, rig_jobs::Ending::Succeeded { result_ref: None }).await;
+    super::super::end(
+        &db,
+        &this_run(&id),
+        rig_jobs::Ending::Succeeded { result_ref: None },
+    )
+    .await;
     // Sent again after it ended: the same job, not a new one.
     assert_eq!(
         asked.given_before(&db, Phase::Bust).await.unwrap(),
@@ -400,7 +407,7 @@ async fn the_same_key_gives_the_same_job_and_another_request_under_it_is_refused
     )
     .await
     .unwrap();
-    super::super::end(&db, &first, rig_jobs::Ending::Cancelled).await;
+    super::super::end(&db, &this_run(&first), rig_jobs::Ending::Cancelled).await;
     assert_eq!(
         cancelled.given_before(&db, Phase::Bust).await.unwrap(),
         None
@@ -416,7 +423,7 @@ async fn the_same_key_gives_the_same_job_and_another_request_under_it_is_refused
     .await
     .unwrap();
     assert!(new && second != first);
-    super::super::end(&db, &second, rig_jobs::Ending::Cancelled).await;
+    super::super::end(&db, &this_run(&second), rig_jobs::Ending::Cancelled).await;
     // Without a key, a new submission is a new job.
     let (fresh, new) = claim(
         &db,
@@ -472,7 +479,7 @@ async fn a_job_whose_process_went_away_reads_as_interrupted_and_holds_no_place()
     ))
     .await
     .unwrap();
-    rig_jobs::fail_interrupted(&db).await.unwrap();
+    rig_jobs::interrupt_lapsed(&db).await.unwrap();
     // The page polling it reads it as interrupted, apart from a job that
     // never was; a page opened now picks up that end, to show it until the
     // user dismisses it; it is not cancelled or fetched.
@@ -543,7 +550,12 @@ async fn a_finished_job_survives_its_process_only_with_its_result_kept() {
         job.psd = Some(Arc::new(b"psd".to_vec()));
         job.keyforms = Some(Arc::new(b"null".to_vec()));
     });
-    super::super::end(&db, &id, rig_jobs::Ending::Succeeded { result_ref: None }).await;
+    super::super::end(
+        &db,
+        &this_run(&id),
+        rig_jobs::Ending::Succeeded { result_ref: None },
+    )
+    .await;
     assert!(pickup::to_pick_up(&db, &caller()).await.unwrap().is_some());
     // The process restarts: a result kept nowhere else is gone with it, and
     // is not handed to a page that cannot fetch it.
@@ -660,7 +672,7 @@ async fn a_job_whose_lease_was_lost_takes_it_back_when_nothing_took_its_place() 
     ));
     tokio::time::sleep(Duration::from_millis(1200)).await;
     // This process's own sweep leaves it be; another's took it for interrupted.
-    rig_jobs::fail_interrupted(&db).await.unwrap();
+    rig_jobs::interrupt_lapsed(&db).await.unwrap();
     assert_eq!(
         rig_jobs::get(&db, &id).await.unwrap().unwrap().state(),
         rig_jobs::State::Running
@@ -827,7 +839,7 @@ async fn a_job_past_its_deadline_fails_as_timed_out() {
     .unwrap();
     run_job_within(
         db.clone(),
-        id.clone(),
+        this_run(&id),
         std::future::pending::<ApiResult<Made>>(),
         meta(&db).await,
         Duration::from_millis(500),
@@ -973,7 +985,12 @@ async fn a_jobs_end_refused_by_the_database_is_written_again() {
     )
     .await
     .unwrap();
-    super::super::end(&db, &id, rig_jobs::Ending::Succeeded { result_ref: None }).await;
+    super::super::end(
+        &db,
+        &this_run(&id),
+        rig_jobs::Ending::Succeeded { result_ref: None },
+    )
+    .await;
     assert_eq!(
         rig_jobs::get(&db, &id).await.unwrap().unwrap().state(),
         rig_jobs::State::Succeeded
@@ -1057,7 +1074,7 @@ async fn a_paid_call_once_sent_is_seen_to_its_end_when_the_job_stops_waiting() {
         let _ = sent.send(attribution.map(|a| (a.task_id, a.call_id)));
         Ok::<(), ()>(())
     };
-    let waiting = for_ledger(&db, &id, site_subject(7), async {
+    let waiting = for_ledger(&db, &id, rig_jobs::Run::here(1), site_subject(7), async {
         detached(
             drawing_attribution().unwrap(),
             "turn-0",
@@ -1142,17 +1159,23 @@ async fn a_paid_call_that_panics_is_unsettled_with_its_estimate_unless_its_answe
             Ok::<(), ()>(())
         };
         async move {
-            for_ledger(&ledger_db, &ledger_id, site_subject(7), async {
-                detached(
-                    drawing_attribution().unwrap(),
-                    "turn-0",
-                    "openai/m",
-                    (1000, 2000),
-                    Result::is_ok,
-                    call,
-                )
-                .await
-            })
+            for_ledger(
+                &ledger_db,
+                &ledger_id,
+                rig_jobs::Run::here(1),
+                site_subject(7),
+                async {
+                    detached(
+                        drawing_attribution().unwrap(),
+                        "turn-0",
+                        "openai/m",
+                        (1000, 2000),
+                        Result::is_ok,
+                        call,
+                    )
+                    .await
+                },
+            )
             .await
         }
     };
@@ -1211,9 +1234,13 @@ fn site_subject(user_id: i32) -> rig_jobs::LedgerSubject {
 async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() {
     // Outside a job's scope a turned drawing is not sent: it would be paid for under no one.
     assert!(drawing_attribution().is_err());
-    let inside = for_ledger(&no_db(), "job-1", site_subject(7), async {
-        drawing_attribution()
-    })
+    let inside = for_ledger(
+        &no_db(),
+        "job-1",
+        rig_jobs::Run::here(1),
+        site_subject(7),
+        async { drawing_attribution() },
+    )
     .await
     .unwrap();
     assert_eq!(inside.task_id, rig_jobs::ledger_task_id("job-1"));
@@ -1232,9 +1259,11 @@ async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() 
         subject_id: 8,
         tenant_id: Some("ten_ledger".into()),
     };
-    let theirs = for_ledger(&no_db(), "job-2", tenant, async { drawing_attribution() })
-        .await
-        .unwrap();
+    let theirs = for_ledger(&no_db(), "job-2", rig_jobs::Run::here(1), tenant, async {
+        drawing_attribution()
+    })
+    .await
+    .unwrap();
     assert_eq!(
         (
             theirs.task_id.as_str(),
@@ -1244,12 +1273,18 @@ async fn a_jobs_drawings_are_written_to_the_ledger_under_its_id_and_its_owner() 
         ("rig-job:job-2", 8, Some("ten_ledger"))
     );
     // Steps run side by side within the job see the same id.
-    let (a, b) = for_ledger(&no_db(), "job-1", site_subject(7), async {
-        tokio::join!(async { drawing_attribution().unwrap().task_id }, async {
-            tokio::task::yield_now().await;
-            drawing_attribution().unwrap().task_id
-        })
-    })
+    let (a, b) = for_ledger(
+        &no_db(),
+        "job-1",
+        rig_jobs::Run::here(1),
+        site_subject(7),
+        async {
+            tokio::join!(async { drawing_attribution().unwrap().task_id }, async {
+                tokio::task::yield_now().await;
+                drawing_attribution().unwrap().task_id
+            })
+        },
+    )
     .await;
     assert_eq!((a.as_str(), b.as_str()), ("rig-job:job-1", "rig-job:job-1"));
 }
@@ -1322,7 +1357,7 @@ async fn a_job_let_go_before_its_end_was_written_is_written_failed() {
     .await
     .unwrap();
     // As when its run unwinds while it ends: the hold goes, the record ends failed.
-    drop(Holding::new(db.clone(), id.clone()));
+    drop(Holding::new(db.clone(), &this_run(&id)));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert_eq!(row.state(), rig_jobs::State::Failed);
@@ -1338,7 +1373,7 @@ async fn a_job_let_go_before_its_end_was_written_is_written_failed() {
     )
     .await
     .unwrap();
-    Holding::new(db.clone(), other.clone()).end_reached();
+    Holding::new(db.clone(), &this_run(&other)).end_reached();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         rig_jobs::get(&db, &other).await.unwrap().unwrap().state(),
@@ -1384,9 +1419,7 @@ async fn a_job_let_go_as_interrupted_as_the_process_stops_ends_so_with_no_error(
     )
     .await
     .unwrap();
-    let holding = Holding::new(db.clone(), id.clone());
-    // The process stops: its jobs are let go as interrupted, then its runs dropped.
-    rig_jobs::release_once(&db, &std::sync::atomic::AtomicBool::new(false)).await;
+    let holding = Holding::new(db.clone(), &this_run(&id));
     let log = Captured::default();
     let writer = log.clone();
     let _logging = tracing::subscriber::set_default(
@@ -1395,13 +1428,45 @@ async fn a_job_let_go_as_interrupted_as_the_process_stops_ends_so_with_no_error(
             .with_ansi(false)
             .finish(),
     );
+    // The process stops: its jobs are let go, then its runs dropped.
+    rig_jobs::release_once(&db, &std::sync::atomic::AtomicBool::new(false)).await;
     drop(holding);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert!(row.interrupted(), "its end stays interrupted, not crashed");
+    // A job its record can run again from is put back as the process stops.
+    let (again, _) = claim(
+        &db,
+        &submission(None, true),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = '{{}}'::jsonb WHERE id = '{again}'"
+    ))
+    .await
+    .unwrap();
+    let holding = Holding::new(db.clone(), &this_run(&again));
+    rig_jobs::release_once(&db, &std::sync::atomic::AtomicBool::new(false)).await;
+    drop(holding);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let row = rig_jobs::get(&db, &again).await.unwrap().unwrap();
+    assert_eq!(
+        (row.state(), row.runner),
+        (rig_jobs::State::Queued, None),
+        "put back, it waits to be run again"
+    );
     let text = log.text();
     assert!(!text.contains("ERROR"), "nothing went wrong: {text}");
-    assert!(text.contains("let go as interrupted"), "{text}");
+    assert_eq!(
+        text.matches("let go from it").count(),
+        2,
+        "both said so: {text}"
+    );
     schema.drop().await;
 }
 
@@ -1425,9 +1490,9 @@ async fn a_job_whose_work_is_over_is_not_taken_back_by_a_stale_tick() {
     interrupted_elsewhere(&db, &id).await;
     // The tick read the job still working; its work ended before the lease was found lost.
     super::super::update_quietly(&id, |job| job.ending = true);
-    let mut written = Written::default();
-    let keep = renew(&db, &id, &mut written, 1, None, false).await;
-    assert_eq!(keep, Keep::Go);
+    let mut written = super::super::keeper::Written::default();
+    let keep = super::super::keeper::renew(&db, &this_run(&id), &mut written, 1, None, false).await;
+    assert_eq!(keep, super::super::keeper::Keep::Go);
     assert!(
         rig_jobs::get(&db, &id)
             .await
@@ -1469,7 +1534,11 @@ async fn an_end_the_database_refuses_for_good_is_written_as_a_bare_failure() {
     .unwrap();
     tokio::time::timeout(
         Duration::from_secs(20),
-        super::super::end(&db, &id, rig_jobs::Ending::Succeeded { result_ref: None }),
+        super::super::end(
+            &db,
+            &this_run(&id),
+            rig_jobs::Ending::Succeeded { result_ref: None },
+        ),
     )
     .await
     .expect("it gives up on the refused end");
@@ -1518,7 +1587,7 @@ async fn a_start_under_a_key_let_go_is_not_refused_for_another_request() {
     assert_eq!(refused.1["code"], json!("idempotency_key_reused"));
     // Its job cancelled, the key is let go: another request under it goes on
     // past the key (here as far as the image provider, which a test leaves unset).
-    super::super::end(&db, &running, rig_jobs::Ending::Cancelled).await;
+    super::super::end(&db, &this_run(&running), rig_jobs::Ending::Cancelled).await;
     let went_on = start("held", true).await.unwrap_err();
     assert_ne!(went_on.1["code"], json!("idempotency_key_reused"));
     schema.drop().await;
@@ -1532,7 +1601,10 @@ static HELD_BETWEEN: std::sync::LazyLock<
 
 /// A keeper's write of job `id`'s steps `rows`, held here once when a test
 /// asked so and a step in them is running.
-pub(super) async fn between_reading_and_writing(id: &str, rows: &[rig_jobs::StepRow]) {
+pub(in crate::api::merope_rig::turn_keyforms) async fn between_reading_and_writing(
+    id: &str,
+    rows: &[rig_jobs::StepRow],
+) {
     if !rows.iter().any(|row| row.state == rig_jobs::State::Running) {
         return;
     }
@@ -1715,8 +1787,28 @@ async fn a_step_that_asked_its_backend_nothing_is_recorded_as_asking_none() {
         ]
     );
     update(&id, |job| job.stage = Stage::Done);
-    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    super::super::end(&db, &this_run(&id), rig_jobs::Ending::Cancelled).await;
     schema.drop().await;
+}
+
+/// The run this process has of job `id` now, as a run starting takes it
+/// (`ThisRun::of`); for a job it does not track, its first run here.
+pub(in crate::api::merope_rig::turn_keyforms) fn this_run(id: &str) -> ThisRun {
+    ThisRun::of(id).unwrap_or_else(|| ThisRun {
+        id: id.to_owned(),
+        run: rig_jobs::Run::here(1),
+        owner: rig_jobs::Owner::Site { user_id: 7 },
+        holds: super::super::Holds::PersonaMaster,
+        cancel: cancel_notifier(),
+    })
+}
+
+/// `work` run in `this` run's scope, as all of a run is (`run_job_within`).
+pub(in crate::api::merope_rig::turn_keyforms) async fn as_run<T>(
+    this: &ThisRun,
+    work: impl Future<Output = T>,
+) -> T {
+    RUN.scope(this.clone(), work).await
 }
 
 /// Runs of a picture's job held as they start, by the picture's name: each
@@ -1808,7 +1900,8 @@ async fn a_paid_call_an_earlier_run_made_is_not_made_again_past_its_resends() {
     .await
     .unwrap();
     let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let draw = |artefact: &'static str| {
+    // A drawing sent by the job's run at attempt `epoch`, as that run has it.
+    let draw = |epoch: i32, artefact: &'static str| {
         let (db, id, sent) = (db.clone(), id.clone(), sent.clone());
         async move {
             let call = {
@@ -1818,25 +1911,31 @@ async fn a_paid_call_an_earlier_run_made_is_not_made_again_past_its_resends() {
                     Ok::<(), ()>(())
                 }
             };
-            for_ledger(&db, &id, site_subject(7), async {
-                detached(
-                    drawing_attribution().unwrap(),
-                    artefact,
-                    "openai/m",
-                    (1, 1),
-                    Result::is_ok,
-                    call,
-                )
-                .await
-                .map(|_| ())
-                .map_err(|(_, body)| body["code"].as_str().unwrap_or_default().to_owned())
-            })
+            for_ledger(
+                &db,
+                &id,
+                rig_jobs::Run::here(epoch),
+                site_subject(7),
+                async {
+                    detached(
+                        drawing_attribution().unwrap(),
+                        artefact,
+                        "openai/m",
+                        (1, 1),
+                        Result::is_ok,
+                        call,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|(_, body)| body["code"].as_str().unwrap_or_default().to_owned())
+                },
+            )
             .await
         }
     };
     // The first run: one drawing answered, one sent and lost with its run.
-    assert_eq!(draw("turn-0").await, Ok(()));
-    assert_eq!(draw("turn-1").await, Ok(()));
+    assert_eq!(draw(1, "turn-0").await, Ok(()));
+    assert_eq!(draw(1, "turn-1").await, Ok(()));
     let lose = |artefact: &str| {
         let db = db.clone();
         let sql = format!(
@@ -1856,32 +1955,347 @@ async fn a_paid_call_an_earlier_run_made_is_not_made_again_past_its_resends() {
             .unwrap();
             let taken = rig_jobs::pick_up(&db, 1).await.unwrap().unwrap();
             assert_eq!(taken.attempts, epoch);
-            update(&id, |job| job.epoch = epoch);
         }
     };
     again(2).await;
-    // The answered one is not paid for twice; the lost one is sent once more.
+    // The answered one is never sent again; the lost one is sent once more.
     assert_eq!(
-        draw("turn-0").await,
+        draw(2, "turn-0").await,
         Err("rig_call_resend_refused".to_owned())
     );
-    assert_eq!(draw("turn-1").await, Ok(()));
+    assert_eq!(draw(2, "turn-1").await, Ok(()));
     assert_eq!(sent.load(Ordering::SeqCst), 3);
     // Lost again, it has had its one resend.
     lose("turn-1").await;
     again(3).await;
     assert_eq!(
-        draw("turn-1").await,
+        draw(3, "turn-1").await,
         Err("rig_call_resend_refused".to_owned())
     );
     assert_eq!(sent.load(Ordering::SeqCst), 3);
     // A run fenced out sends nothing either.
-    update(&id, |job| job.epoch = 2);
     assert_eq!(
-        draw("turn-2").await,
+        draw(2, "turn-2").await,
         Err("turn_keyforms_superseded".to_owned())
     );
     assert_eq!(sent.load(Ordering::SeqCst), 3);
     update(&id, |job| job.stage = Stage::Done);
+    schema.drop().await;
+}
+
+/// Job `id` taken up again by this process as its second attempt, as
+/// `launch::resume` takes one: its record this process's run of attempt 2,
+/// tracked as that run. The run.
+async fn taken_up_again(db: &DatabaseConnection, id: &str) -> ThisRun {
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET state = 'running', attempts = 2, runner = '{}', \
+         heartbeat_at = NOW() WHERE id = '{id}'",
+        rig_jobs::this_process()
+    ))
+    .await
+    .unwrap();
+    let mut job = super::super::Job::new(
+        id.to_owned(),
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        targets(),
+        rig_jobs::Owner::Site { user_id: 7 },
+        super::super::Holds::PersonaMaster,
+    );
+    job.epoch = 2;
+    track(job);
+    this_run(id)
+}
+
+/// The record's lease and progress as they stand, to tell they did not move.
+async fn lease_and_progress(db: &DatabaseConnection, id: &str) -> (String, String) {
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT heartbeat_at::text AS at, progress::text AS p FROM rig_jobs WHERE id = '{id}'"),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        row.try_get("", "at").unwrap(),
+        row.try_get("", "p").unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_run_whose_job_another_run_here_took_has_its_beat_steps_call_and_end_refused() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_two_runs_here").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, false),
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let (held, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    HELD_BETWEEN
+        .lock()
+        .unwrap()
+        .insert(id.clone(), (held.clone(), go.clone()));
+    let (call_now, called) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let sent = Arc::new(AtomicBool::new(false));
+    let answer = Arc::new(std::sync::Mutex::new(None::<String>));
+    let work = {
+        let (id, call_now, called, sent, answer) = (
+            id.clone(),
+            call_now.clone(),
+            called.clone(),
+            sent.clone(),
+            answer.clone(),
+        );
+        async move {
+            // A step of its own, its paid drawing sent when told.
+            timed(&id, "head-drawings", async {
+                call_now.notified().await;
+                let call = async move {
+                    sent.store(true, Ordering::SeqCst);
+                    Ok::<(), ()>(())
+                };
+                let drawn = detached(
+                    drawing_attribution().unwrap(),
+                    "turn-0",
+                    "openai/m",
+                    (1, 1),
+                    Result::is_ok,
+                    call,
+                )
+                .await;
+                *answer.lock().unwrap() = drawn
+                    .as_ref()
+                    .err()
+                    .and_then(|(_, body)| body["code"].as_str().map(str::to_owned));
+                called.notify_one();
+                drawn.map(|_| ())
+            })
+            .await?;
+            ApiResult::<Made>::Ok(plain(b"psd".to_vec(), "image/png".into()))
+        }
+    };
+    let running = tokio::spawn(run_job(db.clone(), id.clone(), work, meta(&db).await));
+    // Its keeper has read the step running, and is held before it writes it.
+    tokio::time::timeout(Duration::from_secs(10), held.notified())
+        .await
+        .expect("the keeper read the running step");
+    // The job is taken up again here, by a new run of this process.
+    let new = taken_up_again(&db, &id).await;
+    let before = lease_and_progress(&db, &id).await;
+    // The old run's drawing, then its keeper's older reading, go out.
+    call_now.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), called.notified())
+        .await
+        .expect("the old run tried its drawing");
+    go.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("the old run ends")
+        .unwrap();
+    // Its call was refused and never sent, nor recorded.
+    assert_eq!(
+        answer.lock().unwrap().as_deref(),
+        Some("turn_keyforms_superseded")
+    );
+    assert!(!sent.load(Ordering::SeqCst));
+    assert!(rig_jobs::calls(&db, &id).await.unwrap().is_empty());
+    // Its step landed nowhere, its beat moved nothing, its end wrote nothing.
+    assert!(rig_jobs::steps(&db, &id).await.unwrap().is_empty());
+    assert_eq!(lease_and_progress(&db, &id).await, before);
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(
+        (row.state(), row.attempts, row.runner.as_deref()),
+        (rig_jobs::State::Running, 2, Some(rig_jobs::this_process()))
+    );
+    // The new run's own is as it was.
+    let theirs = with_job(&id, |job| {
+        (job.epoch, job.stage, job.error.clone(), job.steps.len())
+    });
+    assert_eq!(theirs, Some((2, Stage::Generating, None, 0)));
+    assert_eq!(new.run.epoch, 2);
+    JOBS.lock().unwrap().remove(&id);
+    schema.drop().await;
+}
+
+/// Directories a test made, removed when it ends, however it ends.
+struct Cleaned(Vec<std::path::PathBuf>);
+
+impl Drop for Cleaned {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Two runs of one plain job, this process's first and another process's
+/// second that took it from it, each finishing with its own result, the
+/// second first when `second_first`; kept in the archive when `keep`.
+async fn two_runs_finish(second_first: bool, keep: bool) {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_two_finish").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, true),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let first = this_run(&id);
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET attempts = 2, runner = 'proc-b' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    let second = ThisRun {
+        run: rig_jobs::Run {
+            runner: "proc-b".into(),
+            epoch: 2,
+        },
+        ..first.clone()
+    };
+    let site = rig_jobs::Storage::site();
+    let (first_meta, second_meta) = (meta(&db).await, meta(&db).await);
+    let dirs = |run: &ThisRun, meta: &ArchiveMeta| {
+        if keep {
+            super::super::archive::site_root().join(&meta.id)
+        } else {
+            let name = super::super::results::name_of(&id, run.run.epoch);
+            let (baked, _) = super::super::results::paths(&site, &name).unwrap();
+            baked.parent().unwrap().to_owned()
+        }
+    };
+    let (first_dir, second_dir) = (dirs(&first, &first_meta), dirs(&second, &second_meta));
+    let _cleaned = Cleaned(vec![first_dir.clone(), second_dir.clone()]);
+    let made = |psd: &[u8]| {
+        let mut made = plain(psd.to_vec(), "image/png".into());
+        made.keep = keep;
+        ApiResult::<Made>::Ok(made)
+    };
+    let finish_first = as_run(
+        &first,
+        super::super::finish(&db, &first, made(b"8BPS first"), first_meta),
+    );
+    let finish_second = as_run(
+        &second,
+        super::super::finish(&db, &second, made(b"8BPS second"), second_meta.clone()),
+    );
+    if second_first {
+        finish_second.await;
+        finish_first.await;
+    } else {
+        finish_first.await;
+        finish_second.await;
+    }
+    // The record is the second run's, and names its result.
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.state(), rig_jobs::State::Succeeded);
+    let named = if keep {
+        super::super::archive::result_ref(&second_meta.id)
+    } else {
+        super::super::results::result_ref(&super::super::results::name_of(&id, 2))
+    };
+    assert_eq!(row.result_ref.as_deref(), Some(named.as_str()));
+    let baked = second_dir.join("baked.psd");
+    assert_eq!(std::fs::read(&baked).unwrap(), b"8BPS second");
+    // What the first run wrote is gone, and nothing of it is left half written.
+    assert!(!first_dir.exists(), "{}", first_dir.display());
+    let parent = first_dir.parent().unwrap();
+    let name = first_dir.file_name().unwrap().to_string_lossy();
+    assert!(!parent.join(format!(".{name}.partial")).exists());
+    JOBS.lock().unwrap().remove(&id);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn of_two_runs_finishing_the_later_attempt_keeps_its_result_whichever_ends_first() {
+    two_runs_finish(false, false).await;
+    two_runs_finish(true, false).await;
+}
+
+#[tokio::test]
+async fn of_two_runs_finishing_the_later_attempt_keeps_its_archive_whichever_ends_first() {
+    two_runs_finish(false, true).await;
+    two_runs_finish(true, true).await;
+}
+
+#[tokio::test]
+async fn a_run_taken_up_again_that_runs_out_of_time_fails_as_interrupted() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_resumed_late").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let claimed = || {
+        let db = db.clone();
+        async move {
+            claim(
+                &db,
+                &submission(None, false),
+                Phase::Bust,
+                Stage::Generating,
+                4,
+                targets(),
+            )
+            .await
+            .unwrap()
+            .0
+        }
+    };
+    let interrupted = |id: String| {
+        let db = db.clone();
+        async move {
+            let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+            assert_eq!(row.state(), rig_jobs::State::Failed);
+            assert_eq!(row.error_code.as_deref(), Some(rig_jobs::INTERRUPTED));
+            assert!(rig_jobs::platform_failure(
+                row.error_code.as_deref(),
+                row.error_detail.as_ref()
+            ));
+        }
+    };
+    // What its interruption left it of its time runs out while it works.
+    let id = claimed().await;
+    let again = taken_up_again(&db, &id).await;
+    run_job_within(
+        db.clone(),
+        again,
+        std::future::pending::<ApiResult<Made>>(),
+        meta(&db).await,
+        Duration::from_millis(300),
+    )
+    .await;
+    interrupted(id.clone()).await;
+    // Its time ran out between its taking up and its run: its work never starts.
+    let id = claimed().await;
+    let again = taken_up_again(&db, &id).await;
+    let started = Arc::new(AtomicBool::new(false));
+    let work = {
+        let started = started.clone();
+        async move {
+            started.store(true, Ordering::SeqCst);
+            std::future::pending::<ApiResult<Made>>().await
+        }
+    };
+    run_job_within(db.clone(), again, work, meta(&db).await, Duration::ZERO).await;
+    interrupted(id.clone()).await;
+    assert!(!started.load(Ordering::SeqCst));
     schema.drop().await;
 }

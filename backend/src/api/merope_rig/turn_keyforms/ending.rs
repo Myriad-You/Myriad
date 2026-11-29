@@ -1,6 +1,10 @@
 //! 任务的结束：做完的存档进主人的存储（不存档的结果另放一处，按记录也取得到：`results`）、交给导入；站点设定的任务在主立绘已经换了时记成失败；
 //! 取消的就此停下；结束的样子和它的步骤写进任务记录：该存档却没存成的记 `notKept`，
 //! 每一步都从缓存取、什么服务也没问的记 `fromCache`。
+//!
+//! 每一次跑把结果写在它自己的名字下（存档用这一次跑自己的 id，`results` 带上第几次），记录指向
+//! 写成结束的那一次跑的。结束写成了，才清主人旧的存档和结果；没写成这一次跑的（任务已经被
+//! 别的跑接走、已经结束，或结束只能写成一个空的失败），这一次跑删掉自己写的，别的不动。
 
 use super::*;
 
@@ -16,31 +20,19 @@ pub(super) enum Holds {
     AsMade,
 }
 
-/// Ends a job: kept in its owner's archive and handed out when what it
-/// `Holds` still does, else failed.
+/// Ends `this` run of a job: kept in its owner's archive and handed out when
+/// what it `Holds` still does, else failed. What it made is written under
+/// this run's own names, and stays only when its end is written as given
+/// (`Ended`): then the owner's older results are pruned; otherwise this run
+/// removes what it wrote, and nothing else.
 pub(super) async fn finish(
     db: &DatabaseConnection,
-    task_id: &str,
+    this: &live::ThisRun,
     result: ApiResult<Made>,
     meta: ArchiveMeta,
 ) {
-    let Some((holds, owner)) = live::with_job(task_id, |job| (job.holds, job.owner.clone())) else {
-        // Only a job this process runs is ended here: without its entry
-        // nothing says what it must hold or whose storage it goes to.
-        tracing::error!(job = %task_id, "turn keyforms job ended without this process running it");
-        let error = json!({
-            "error": "The turn keys job is not run by this process",
-            "code": "turn_keyforms_untracked"
-        });
-        let ending = rig_jobs::Ending::Failed {
-            code: Some("turn_keyforms_untracked".into()),
-            message: error["error"].as_str().map(str::to_owned),
-            detail: error,
-        };
-        end(db, task_id, ending).await;
-        return;
-    };
-    let still_current = match holds {
+    let task_id = this.id.as_str();
+    let still_current = match this.holds {
         Holds::PersonaMaster => require_master_match(
             db,
             slot_of(meta.outfit_id.as_deref()),
@@ -51,7 +43,7 @@ pub(super) async fn finish(
         .map(|_| ()),
         Holds::AsMade => Ok(()),
     };
-    let storage = owner.storage();
+    let storage = this.owner.storage();
     match (result, still_current) {
         (Ok(made), Ok(_)) => {
             let meta = ArchiveMeta {
@@ -66,7 +58,7 @@ pub(super) async fn finish(
             };
             // A tenant's job is kept whatever it made: its result is fetched
             // from the archive, never from a page that held it.
-            let kept = made.keep || matches!(owner, rig_jobs::Owner::Tenant { .. });
+            let kept = made.keep || matches!(this.owner, rig_jobs::Owner::Tenant { .. });
             // A job fitted again from a kept one keeps the picture size it had.
             let picture_size = live::with_job(task_id, |job| job.picture_size)
                 .flatten()
@@ -76,7 +68,7 @@ pub(super) async fn finish(
                 ..meta
             };
             let archive_id = match kept.then_some(()) {
-                Some(()) => match archive::save(&storage, meta, &made.files).await {
+                Some(()) => match archive::write(&storage, meta.clone(), &made.files).await {
                     Ok(id) => Some(id),
                     Err(error) => {
                         // Handed out all the same; the record says it was not kept.
@@ -93,16 +85,18 @@ pub(super) async fn finish(
             // A result not in the archive is kept for serving apart
             // (`results`), so that it is had from its record and not only
             // from this process.
+            let apart = results::name_of(task_id, this.run.epoch);
             let result_ref = match archive_id.as_deref() {
                 Some(id) => Some(archive::result_ref(id)),
-                None => match results::save(&storage, task_id, &baked, &keyforms).await {
-                    Ok(()) => Some(results::result_ref(task_id)),
+                None => match results::save(&storage, &apart, &baked, &keyforms).await {
+                    Ok(()) => Some(results::result_ref(&apart)),
                     Err(error) => {
                         tracing::warn!(%error, job = %task_id, "turn keys result could not be kept for serving");
                         None
                     }
                 },
             };
+            let written_apart = archive_id.is_none() && result_ref.is_some();
             // Served from where its record names it; held in this process
             // only when it could be kept nowhere.
             let held = result_ref
@@ -114,10 +108,27 @@ pub(super) async fn finish(
                     job.psd = Some(baked);
                     job.keyforms = Some(keyforms);
                 }
-                job.archive_id = archive_id;
+                job.archive_id = archive_id.clone();
                 tracing::info!(job = %job.id, seconds = job.started.elapsed().as_secs(), archive = ?job.archive_id, "turn keyforms done");
             });
-            end(db, task_id, rig_jobs::Ending::Succeeded { result_ref }).await;
+            let ended = end(db, this, rig_jobs::Ending::Succeeded { result_ref }).await;
+            match (ended, archive_id) {
+                (Ended::AsGiven, Some(_)) => archive::pruned_after(&storage, &meta).await,
+                (Ended::AsGiven, None) => results::prune(&storage).await,
+                (Ended::NotThisRuns | Ended::Otherwise, archive_id) => {
+                    let removed = match archive_id {
+                        Some(id) => archive::remove(&storage, &id).await,
+                        None if written_apart => results::remove(&storage, &apart).await,
+                        None => Ok(false),
+                    };
+                    if let Err(error) = removed {
+                        tracing::warn!(%error, job = %task_id, "turn keys of a run whose end was not written could not be removed");
+                    }
+                }
+                // Whether its end was written is not known: what the record
+                // may name stays.
+                (Ended::Unknown, _) => {}
+            }
         }
         (Err((_, Json(error))), _) | (_, Err((_, Json(error)))) => {
             update(task_id, |job| {
@@ -130,19 +141,32 @@ pub(super) async fn finish(
                 message: error["error"].as_str().map(str::to_owned),
                 detail: error,
             };
-            end(db, task_id, ending).await;
+            end(db, this, ending).await;
         }
     }
 }
 
-/// A cancelled job's end: what it was waiting on let go (`live::run_job`).
-pub(super) async fn cancelled(db: &DatabaseConnection, id: &str) {
-    update(id, |job| {
+/// A cancelled run's end: what it was waiting on let go (`live::run_job`).
+pub(super) async fn cancelled(db: &DatabaseConnection, this: &live::ThisRun) {
+    update(&this.id, |job| {
         tracing::info!(job = %job.id, seconds = job.started.elapsed().as_secs(), "turn keyforms cancelled");
         job.stage = Stage::Failed;
         job.error = Some(pickup::cancelled_error());
     });
-    end(db, id, rig_jobs::Ending::Cancelled).await;
+    end(db, this, rig_jobs::Ending::Cancelled).await;
+}
+
+/// What became of the end a run wrote (`end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// Written as given: the record is this run's end.
+    AsGiven,
+    /// Written, but not as given: a bare failure (`unwritable`).
+    Otherwise,
+    /// Not written: the job is not this run's any more, or had ended.
+    NotThisRuns,
+    /// Not known: given up on as the process stopped.
+    Unknown,
 }
 
 /// The pauses between tries at writing a job's end: growing, then at the
@@ -155,8 +179,9 @@ const END_PAUSES: [Duration; 4] = [
 ];
 const END_PAUSE_AFTER: Duration = Duration::from_secs(10);
 
-/// The job's end written to its record, with its steps as far as they can
-/// be. While the database fails it, it is tried again for as long as the
+/// `this` run's end written to its record, with its steps as far as they can
+/// be; fenced by the run, so that a run whose job was taken from it writes
+/// nothing (`Ended::NotThisRuns`). While the database fails it, it is tried again for as long as the
 /// process lives, the lease kept meanwhile (`live::run_job`): a finished,
 /// paid result is never left without its record. A process stopping gives
 /// up; its job is let go as interrupted (`rig_jobs::release_at_exit`). A
@@ -167,7 +192,12 @@ const END_PAUSE_AFTER: Duration = Duration::from_secs(10);
 /// the same way `REFUSED_TRIES` times in a row would be refused forever: the
 /// job is then written failed with nothing but a generic code, so that its
 /// place is freed.
-pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::Ending) {
+pub(super) async fn end(
+    db: &DatabaseConnection,
+    this: &live::ThisRun,
+    ending: rig_jobs::Ending,
+) -> Ended {
+    let id = this.id.as_str();
     let (progress, from_cache) = live::with_job(id, |job| (job.progress(), job.all_from_cache()))
         .unwrap_or_else(|| (json!({}), false));
     let mut ending = ending;
@@ -180,32 +210,36 @@ pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::End
     }
     let mut tries = 0usize;
     let mut refused: Option<(String, usize)> = None;
+    let mut as_given = true;
+    let written = |as_given: bool| {
+        if as_given {
+            Ended::AsGiven
+        } else {
+            Ended::Otherwise
+        }
+    };
     loop {
         // A step that cannot be written does not hold back the end.
-        if let Err(error) = live::write_steps(db, id).await {
+        if let Err(error) = live::write_steps(db, this).await {
             tracing::warn!(%error, job = %id, "turn keyforms steps could not be written at its end");
         }
-        let Some(run) = run_ending(db, id).await else {
-            tracing::error!(job = %id, "turn keyforms end of a job this process does not run");
-            return;
-        };
-        match rig_jobs::finish(db, id, &run, ending.clone(), &progress).await {
-            Ok(rig_jobs::Ended::Written) => return,
+        match rig_jobs::finish(db, id, &this.run, ending.clone(), &progress).await {
+            Ok(rig_jobs::Ended::Written) => return written(as_given),
             Ok(rig_jobs::Ended::Reconciled) => {
                 tracing::warn!(job = %id, "turn keyforms job ended after it was taken for interrupted; its success is recorded");
-                return;
+                return written(as_given);
             }
             Ok(rig_jobs::Ended::Superseded) => {
                 tracing::warn!(job = %id, "turn keyforms end of a run its job was taken from; not written");
-                return;
+                return Ended::NotThisRuns;
             }
             Ok(rig_jobs::Ended::Already) => {
                 tracing::info!(job = %id, "turn keyforms job had ended already");
-                return;
+                return Ended::NotThisRuns;
             }
             Err(error) if rig_jobs::stopping() => {
                 tracing::error!(%error, job = %id, "turn keyforms end could not be written before the process stopped");
-                return;
+                return Ended::Unknown;
             }
             Err(error) => {
                 let said = error.to_string();
@@ -222,6 +256,7 @@ pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::End
                     ending = unwritable();
                     progress = json!({});
                     refused = None;
+                    as_given = false;
                     continue;
                 }
                 let pause = END_PAUSES.get(tries).copied().unwrap_or(END_PAUSE_AFTER);
@@ -231,18 +266,6 @@ pub(super) async fn end(db: &DatabaseConnection, id: &str, ending: rig_jobs::End
             }
         }
     }
-}
-
-/// The run whose end is being written: this process's entry's, or, for a
-/// job it has no entry for, what its record says this process runs. None
-/// for a job this process does not run, or whose record cannot be read.
-async fn run_ending(db: &DatabaseConnection, id: &str) -> Option<rig_jobs::Run> {
-    if let Some(run) = live::with_job(id, Job::run) {
-        return Some(run);
-    }
-    let row = rig_jobs::get(db, id).await.ok().flatten()?;
-    (row.runner.as_deref() == Some(rig_jobs::this_process()))
-        .then(|| rig_jobs::Run::here(row.attempts))
 }
 
 /// How often an end refused the same way for good is tried before it is

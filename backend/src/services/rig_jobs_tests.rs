@@ -339,7 +339,7 @@ async fn a_running_job_whose_lease_lapsed_is_failed_as_interrupted() {
     );
     // Its process went away: the lease lapses, and the sweep finds it interrupted.
     lapse(db, "a").await;
-    assert_eq!(fail_interrupted(db).await.unwrap(), 1);
+    assert_eq!(interrupt_lapsed(db).await.unwrap(), 1);
     let row = get(db, "a").await.unwrap().unwrap();
     assert_eq!(row.state(), State::Failed);
     assert!(row.interrupted());
@@ -369,7 +369,7 @@ async fn a_job_that_finishes_after_it_was_taken_for_interrupted_is_recorded_as_s
     let db = &schema.db;
     claim(db, job("a", "m1", None), 1).await.unwrap();
     lapse(db, "a").await;
-    fail_interrupted(db).await.unwrap();
+    interrupt_lapsed(db).await.unwrap();
     // Its process went on and kept the result it paid for.
     assert_eq!(ended(db, "a", succeeded()).await, Ended::Reconciled);
     let row = get(db, "a").await.unwrap().unwrap();
@@ -429,14 +429,14 @@ async fn a_process_never_takes_the_jobs_it_still_runs_for_interrupted() {
         ..job(&id, "m1", None)
     };
     claim(db, mine, 1).await.unwrap();
-    hold(&id);
+    hold(&id, &Run::here(1));
     // Its database was out of reach long enough for the lease to lapse.
     lapse(db, &id).await;
-    assert_eq!(fail_interrupted(db).await.unwrap(), 0);
+    assert_eq!(interrupt_lapsed(db).await.unwrap(), 0);
     assert_eq!(get(db, &id).await.unwrap().unwrap().state(), State::Running);
     // Once it no longer runs it, a lapsed lease is an interrupted job.
-    let_go(&id);
-    assert_eq!(fail_interrupted(db).await.unwrap(), 1);
+    let_go(&id, &Run::here(1));
+    assert_eq!(interrupt_lapsed(db).await.unwrap(), 1);
     schema.drop().await;
 }
 
@@ -662,7 +662,7 @@ async fn a_reading_from_before_a_sweep_never_sets_its_steps_running_but_a_retake
     // Another process's sweep takes it for interrupted and fails its steps;
     // its own process, still at it, writes back what it holds.
     lapse(db, "a").await;
-    assert_eq!(fail_interrupted(db).await.unwrap(), 1);
+    assert_eq!(interrupt_lapsed(db).await.unwrap(), 1);
     save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
@@ -713,9 +713,9 @@ async fn a_step_write_waits_for_an_end_under_way_and_then_lands_nowhere() {
     // The keeper's write of the reading it had, meanwhile.
     let writing = {
         let (db, step) = (db.clone(), step.clone());
-        tokio::spawn(async move {
-            save_steps(&db, "a", &proc_a(), std::slice::from_ref(&step)).await
-        })
+        tokio::spawn(
+            async move { save_steps(&db, "a", &proc_a(), std::slice::from_ref(&step)).await },
+        )
     };
     // It waits on the end, as the database shows.
     let mut waited = false;
@@ -1140,14 +1140,14 @@ async fn a_tenants_places_are_counted_as_its_quotas_count_them() {
     let row = get(db, "a1").await.unwrap().unwrap();
     assert_eq!(row.owner_scope, row.caller);
     assert_eq!(
-        crate::services::rig_api::quota::running_jobs(db, "ten_a")
+        crate::services::rig_api::quota::running_jobs(db, "ten_a", None)
             .await
             .unwrap(),
         1
     );
     claim(db, owned("a2", tenant("ten_a")), 1).await.unwrap();
     assert_eq!(
-        crate::services::rig_api::quota::running_jobs(db, "ten_a")
+        crate::services::rig_api::quota::running_jobs(db, "ten_a", None)
             .await
             .unwrap(),
         2
@@ -1274,7 +1274,7 @@ async fn a_tenants_interrupted_job_is_given_back_and_counted_again_when_it_runs_
     // Taken back by its own process: counted again, and given back once more
     // only if it fails again.
     lapse(db, "a2").await;
-    fail_interrupted(db).await.unwrap();
+    interrupt_lapsed(db).await.unwrap();
     assert_eq!(count_of(db, "ten_a", "a2").await, (1, true));
     db.execute_unprepared(&format!(
         "UPDATE rig_jobs SET runner = '{}' WHERE id = 'a2'",
@@ -1401,7 +1401,7 @@ async fn a_job_given_back_as_interrupted_whose_process_ran_on_to_any_end_is_coun
     ] {
         claim(db, owned(id, tenant("ten_a")), 1).await.unwrap();
         lapse(db, id).await;
-        fail_interrupted(db).await.unwrap();
+        interrupt_lapsed(db).await.unwrap();
         assert!(
             count_of(db, "ten_a", id).await.1,
             "given back as interrupted"
@@ -1750,5 +1750,296 @@ async fn calls_still_out_are_unsettled_at_exit_and_at_the_sweep_whatever_became_
     assert_eq!(state_of_call(db, &answered).await, "answered");
     assert_eq!(state_of_call(db, &fresh).await, "sent");
     assert!(ledger_of_call(db, &fresh).await.is_none());
+    schema.drop().await;
+}
+
+/// A job that can be run again (`run_spec`), its process gone: put back by
+/// the sweep, waiting to be taken up.
+async fn put_back(db: &DatabaseConnection, id: &str) {
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = '{{}}'::jsonb WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    lapse(db, id).await;
+    interrupt_lapsed(db).await.unwrap();
+    let row = get(db, id).await.unwrap().unwrap();
+    assert_eq!((row.state(), row.runner), (State::Queued, None), "put back");
+}
+
+#[tokio::test]
+async fn a_lapsed_job_is_put_back_only_with_a_record_time_and_runs_left_to_run_it_again() {
+    let Some(schema) = schema("rig_jobs_requeue").await else {
+        return;
+    };
+    let db = &schema.db;
+    for id in ["again", "no-spec", "past", "capped"] {
+        claim(db, owned(id, Owner::Site { user_id: 7 }), 4)
+            .await
+            .unwrap();
+    }
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = '{{}}'::jsonb WHERE id <> 'no-spec'; \
+         UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = 'past'; \
+         UPDATE rig_jobs SET attempts = {} WHERE id = 'capped'",
+        RESUMES + 1
+    ))
+    .await
+    .unwrap();
+    for id in ["again", "no-spec", "past", "capped"] {
+        lapse(db, id).await;
+    }
+    assert_eq!(interrupt_lapsed(db).await.unwrap(), 4);
+    let again = get(db, "again").await.unwrap().unwrap();
+    assert_eq!((again.state(), again.runner), (State::Queued, None));
+    assert_eq!(again.attempts, 1, "taken up, it is the next attempt");
+    // No record to run it from, no time left, or its runs used up: interrupted.
+    for id in ["no-spec", "past", "capped"] {
+        assert!(get(db, id).await.unwrap().unwrap().interrupted(), "{id}");
+    }
+    // One run short of the cap is put back still.
+    claim(db, owned("last", Owner::Site { user_id: 7 }), 4)
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET attempts = {RESUMES} WHERE id = 'last'"
+    ))
+    .await
+    .unwrap();
+    put_back(db, "last").await;
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn two_pickers_at_once_take_a_job_put_back_once() {
+    let Some(schema) = schema("rig_jobs_two_pickers").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    put_back(db, "a").await;
+    let (first, second) = tokio::join!(pick_up(db, 1), pick_up(db, 1));
+    let taken: Vec<_> = [first.unwrap(), second.unwrap()]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(taken.len(), 1, "taken once");
+    // What it returns is the row as it took it.
+    assert_eq!(taken[0].state(), State::Running);
+    assert_eq!(taken[0].attempts, 2);
+    assert_eq!(taken[0].runner.as_deref(), Some(this_process()));
+    assert_eq!(get(db, "a").await.unwrap().unwrap().attempts, 2);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_put_back_waits_while_its_owner_has_no_room() {
+    let Some(schema) = schema("rig_jobs_pick_up_room").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    put_back(db, "a").await;
+    // Another of the site's jobs holds the place meanwhile (claimed while
+    // two were allowed: the one waiting holds the other).
+    claim(db, job("b", "m2", None), 2).await.unwrap();
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    assert_eq!(get(db, "a").await.unwrap().unwrap().state(), State::Queued);
+    // With a place for it, it is taken up.
+    assert_eq!(pick_up(db, 2).await.unwrap().unwrap().id, "a");
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_put_back_holds_its_place_and_ends_once_its_tenant_is_disabled_or_gone() {
+    let Some(schema) = schema("rig_jobs_pick_up_tenant").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 1, 4).await;
+    claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
+    put_back(db, "a1").await;
+    // Waiting, it holds its tenant's place: counted as its quotas count it.
+    assert_eq!(
+        crate::services::rig_api::quota::running_jobs(db, "ten_a", None)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        claim(db, owned("a2", tenant("ten_a")), 1).await,
+        Err(ClaimError::Refused(Refusal::Concurrency { .. }))
+    ));
+    // Disabled while it waits: not run again, failed where it waits, its
+    // place free, given back as an interrupted job is.
+    db.execute_unprepared("UPDATE rig_api_tenants SET disabled_at = NOW() WHERE id = 'ten_a'")
+        .await
+        .unwrap();
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    let a1 = get(db, "a1").await.unwrap().unwrap();
+    assert!(a1.interrupted());
+    assert!(a1.refunded_at.is_some());
+    assert_eq!(
+        crate::services::rig_api::quota::running_jobs(db, "ten_a", None)
+            .await
+            .unwrap(),
+        0
+    );
+    // So too once its tenant is gone.
+    claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap();
+    put_back(db, "b1").await;
+    db.execute_unprepared("DELETE FROM rig_api_tenants WHERE id = 'ten_b'")
+        .await
+        .unwrap();
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    assert!(get(db, "b1").await.unwrap().unwrap().interrupted());
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_process_never_takes_up_again_a_job_it_still_holds_a_run_of() {
+    let Some(schema) = schema("rig_jobs_held_pick_up").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    put_back(db, "a").await;
+    let held = Run::here(1);
+    hold("a", &held);
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    assert_eq!(get(db, "a").await.unwrap().unwrap().state(), State::Queued);
+    let_go("a", &held);
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().attempts, 2);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_asked_of_a_job_put_back_ends_it_cancelled_and_it_never_runs_again() {
+    let Some(schema) = schema("rig_jobs_cancel_waiting").await else {
+        return;
+    };
+    let db = &schema.db;
+    // Asked while it waits: cancelled at once.
+    claim(db, job("a", "m1", None), 4).await.unwrap();
+    put_back(db, "a").await;
+    let asked = request_cancel(db, &user_caller(7), "a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(asked.state(), State::Cancelled);
+    assert!(asked.ended_at.is_some());
+    // Asked while it ran, then put back before its run saw it: ended
+    // cancelled where it is taken up, not run.
+    claim(db, job("b", "m2", None), 4).await.unwrap();
+    request_cancel(db, &user_caller(7), "b").await.unwrap();
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET state = 'queued', runner = NULL, heartbeat_at = NULL WHERE id = 'b'",
+    )
+    .await
+    .unwrap();
+    assert!(pick_up(db, 4).await.unwrap().is_none());
+    let b = get(db, "b").await.unwrap().unwrap();
+    assert_eq!((b.state(), b.attempts), (State::Cancelled, 1));
+    // Never taken up, and its time over: cancelled, not interrupted.
+    claim(db, job("c", "m3", None), 4).await.unwrap();
+    request_cancel(db, &user_caller(7), "c").await.unwrap();
+    put_back(db, "c").await;
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = 'c'",
+    )
+    .await
+    .unwrap();
+    interrupt_lapsed(db).await.unwrap();
+    assert_eq!(
+        get(db, "c").await.unwrap().unwrap().state(),
+        State::Cancelled
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn every_write_of_a_run_is_fenced_by_its_runner_and_by_its_attempt_each() {
+    let Some(schema) = schema("rig_jobs_fences").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, job("a", "m1", None), 1).await.unwrap();
+    // Its second attempt runs, by `proc-a`.
+    db.execute_unprepared("UPDATE rig_jobs SET attempts = 2 WHERE id = 'a'")
+        .await
+        .unwrap();
+    let this = Run {
+        runner: "proc-a".into(),
+        epoch: 2,
+    };
+    let earlier_attempt = Run {
+        runner: "proc-a".into(),
+        epoch: 1,
+    };
+    let other_runner = Run {
+        runner: "proc-b".into(),
+        epoch: 2,
+    };
+    let ended_step = StepRow {
+        state: State::Succeeded,
+        ended_at: Some(crate::clock::now()),
+        ..running_step("fit")
+    };
+    for (fenced, name) in [(&earlier_attempt, "earlier"), (&other_runner, "other")] {
+        assert_eq!(
+            heartbeat(db, "a", fenced, None).await.unwrap(),
+            Beat::Lost,
+            "{name}"
+        );
+        let running = StepRow {
+            name: format!("{name}-running"),
+            ..running_step("fit")
+        };
+        let ended = StepRow {
+            seq: 1,
+            name: format!("{name}-ended"),
+            ..ended_step.clone()
+        };
+        save_steps(db, "a", fenced, &[running, ended])
+            .await
+            .unwrap();
+        assert_eq!(steps(db, "a").await.unwrap(), Vec::new(), "{name}");
+        assert_eq!(
+            call_sent(db, "a", fenced, "bust", "turn-0", "openai/m", (1, 1))
+                .await
+                .unwrap(),
+            CallRecorded::Superseded,
+            "{name}"
+        );
+        assert!(!retake(db, "a", fenced, 4).await.unwrap(), "{name}");
+        assert_eq!(
+            finish(db, "a", fenced, succeeded(), &json!({}))
+                .await
+                .unwrap(),
+            Ended::Superseded,
+            "{name}"
+        );
+    }
+    assert_eq!(calls(db, "a").await.unwrap().len(), 0);
+    // The run the record names writes all of them.
+    assert!(matches!(
+        heartbeat(db, "a", &this, None).await.unwrap(),
+        Beat::Renewed { .. }
+    ));
+    save_steps(db, "a", &this, std::slice::from_ref(&ended_step))
+        .await
+        .unwrap();
+    assert_eq!(steps(db, "a").await.unwrap().len(), 1);
+    sent_id(
+        call_sent(db, "a", &this, "bust", "turn-0", "openai/m", (1, 1))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        finish(db, "a", &this, succeeded(), &json!({}))
+            .await
+            .unwrap(),
+        Ended::Written
+    );
     schema.drop().await;
 }
