@@ -221,6 +221,9 @@ struct Job {
     started: Instant,
     /// The steps begun, in order (`timed`, `took`).
     steps: Vec<live::Step>,
+    /// Held while its steps are read and written to its record, so that a
+    /// write of an older reading never lands after a newer one.
+    steps_writing: Arc<tokio::sync::Mutex<()>>,
     /// Where the steps run.
     targets: live::Targets,
     /// Bumped by every change, so that only what changed is written.
@@ -264,6 +267,7 @@ impl Job {
             picture_size: None,
             started: Instant::now(),
             steps: Vec::new(),
+            steps_writing: Default::default(),
             targets,
             version: 0,
             cancel: live::cancel_notifier(),

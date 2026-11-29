@@ -458,6 +458,13 @@ async fn a_turned_jpegs_placement_is_of_the_upright_pixels_the_space_was_sent() 
             .dimensions(),
         (640, 512)
     );
+    // An opaque picture turned is written as a JPEG, near its own size.
+    assert_eq!(upright.media_type, "image/jpeg");
+    assert!(
+        upright.bytes.len() < jpeg.len() * 2,
+        "{} bytes",
+        upright.bytes.len()
+    );
     // The split is cached for the pixels as sent; one of the picture as
     // stored would be taken instead were it sent unturned.
     front_cached(&config, &storage, &upright.bytes, &psd(1088, 1664)).await;
@@ -613,6 +620,62 @@ async fn a_link_planted_at_a_tenants_results_never_has_what_it_points_at_removed
     assert!(written.is_err());
     assert_eq!(std::fs::read_dir(&archives).unwrap().count(), 1);
     std::fs::remove_dir_all(storage.root()).unwrap();
+}
+
+#[tokio::test]
+async fn a_result_kept_nowhere_is_served_while_its_process_holds_it_and_not_advertised_after() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_kept_nowhere").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    front_cached(&config, &storage, &whole, &split).await;
+    // Neither its archive nor the place results are kept apart can be written.
+    std::fs::write(archive::archive_root(&storage), b"not a directory").unwrap();
+    std::fs::write(storage.root().join("turn-results"), b"not a directory").unwrap();
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["notKept"], &ended["resultKeptUntil"]),
+        (&json!(true), &Value::Null),
+        "{ended}"
+    );
+    // Advertised while this process holds it, and served as advertised.
+    let path = ended["result"]["psd"].as_str().unwrap().to_owned();
+    let psd_now = get(&app, &path, &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    let keys = get(&app, &format!("/rig-api/v1/jobs/{id}/result/keys"), &key).await;
+    assert_eq!(keys.status, StatusCode::OK);
+    // Once it is gone with its process, it is neither advertised nor served.
+    live::JOBS.lock().unwrap().clear();
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_eq!(job.body["job"]["result"], Value::Null, "{}", job.body);
+    let gone = get(&app, &path, &key).await;
+    assert_eq!(
+        (gone.status, gone.body["code"].clone()),
+        (StatusCode::NOT_FOUND, json!("rig_api_result_missing"))
+    );
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
 }
 
 #[tokio::test]
@@ -1956,14 +2019,24 @@ async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
             "myriad-test-data-{}",
             alone.id().expect("the child's id while it runs")
         ));
-        let ran = tokio::time::timeout(Duration::from_secs(10 * 60), alone.wait_with_output()).await;
+        let ran =
+            tokio::time::timeout(Duration::from_secs(10 * 60), alone.wait_with_output()).await;
         let _ = std::fs::remove_dir_all(data);
-        let output = ran.expect("the run alone ended within ten minutes").unwrap();
+        let output = ran
+            .expect("the run alone ended within ten minutes")
+            .unwrap();
         let said = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "run alone: {}\n{said}", output.status);
+        assert!(
+            output.status.success(),
+            "run alone: {}\n{said}",
+            output.status
+        );
         // It ran this test and only it: a name that no longer matches runs
         // none, and passes.
-        assert!(said.contains("test result: ok. 1 passed"), "run alone: {said}");
+        assert!(
+            said.contains("test result: ok. 1 passed"),
+            "run alone: {said}"
+        );
         return;
     }
     let _slot = JOB_TESTS.lock().await;

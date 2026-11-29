@@ -468,9 +468,15 @@ async fn write(db: &DatabaseConnection, id: &str, written: &mut Written) -> Keep
     } else {
         Keep::Go
     };
+    let Some(writing) = with_job(id, |job| job.steps_writing.clone()) else {
+        return keep;
+    };
+    let _writing = writing.lock().await;
     let steps = with_job(id, Job::unwritten_steps).unwrap_or_default();
     if !steps.is_empty() {
         let rows: Vec<_> = steps.iter().map(|(_, _, row)| row.clone()).collect();
+        #[cfg(test)]
+        tests::between_reading_and_writing(id, &rows).await;
         match rig_jobs::save_steps(db, id, &rows).await {
             Ok(()) => super::update_quietly(id, |job| {
                 for (seq, at, _) in &steps {
@@ -546,8 +552,13 @@ async fn renew(
     }
 }
 
-/// The job's steps as they stand, written.
+/// The job's steps as they stand, written, after any write of the keeper's
+/// still under way (`Job::steps_writing`).
 pub(super) async fn write_steps(db: &DatabaseConnection, id: &str) -> Result<(), sea_orm::DbErr> {
+    let Some(writing) = with_job(id, |job| job.steps_writing.clone()) else {
+        return Ok(());
+    };
+    let _writing = writing.lock().await;
     let Some(steps) = with_job(id, Job::unwritten_steps) else {
         return Ok(());
     };

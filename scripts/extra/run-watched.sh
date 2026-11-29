@@ -15,25 +15,39 @@ fi
 limit=$(( $1 * 60 ))
 shift
 
-# This relies on setsid running the command in place (exec, no fork): it
-# does so when it is not a process group leader, which a job started in the
-# background of a non-interactive shell (job control off) never is, as on
-# GitHub's Ubuntu runners. Its pid is then its session's and its group's;
-# anything else is refused below rather than watched wrongly.
+# Session ids are read with `ps -o sid`, which procps has and macOS's ps does
+# not: without it nothing here can be checked, so it refuses to run.
+session_of() {
+  ps -o sid= -p "$1" 2>/dev/null | tr -d ' \n'
+}
+case "$(session_of "$$")" in
+  '' | *[!0-9]*)
+    echo "::error::this ps cannot show session ids (ps -o sid, as on macOS); not watching '$*'" >&2
+    exit 2
+    ;;
+esac
+
+# setsid runs the command in place (exec, no fork) when it is not a process
+# group leader. With job control off, a job started in the background is put
+# in this shell's group, never its own, so setsid never forks here: the
+# command's pid is its session's and its group's, and signalling that group
+# reaches it and all it starts.
+set +m
 setsid "$@" &
 pid=$!
 # Cancelled (the step's or job's own limit, a cancel): the session is told too.
 trap 'kill -TERM -- "-$pid" 2>/dev/null' TERM INT
 
+# Until setsid has run in the started process, it is still in this shell's
+# session: give it a moment before taking it as not its session's leader.
 sid=""
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  sid=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d ' ')
-  [ -n "$sid" ] && break
+for _ in $(seq 1 30); do
+  sid=$(session_of "$pid")
+  [ -z "$sid" ] || [ "$sid" = "$pid" ] && break
   sleep 0.1
 done
 if [ -n "$sid" ] && [ "$sid" != "$pid" ]; then
-  echo "::error::'$*' (pid $pid) is not its session's leader (session $sid): setsid forked; not watching it" >&2
-  kill -TERM "$pid" 2>/dev/null
+  echo "::error::'$*' (pid $pid) is not its session's leader (session $sid); not watching it" >&2
   exit 2
 fi
 
