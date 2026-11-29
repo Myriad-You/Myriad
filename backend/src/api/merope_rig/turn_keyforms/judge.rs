@@ -169,15 +169,22 @@ impl Judging<'_> {
             done += 1;
             cache.write(&marker, done.to_string().as_bytes()).await;
             tracing::info!(side, attempt = done, faults = ?best.faults, fringe = ?best.fringe, head = ?best.head, "turned drawing redrew what a turn keeps; drawing it again");
-            let again =
-                match draw_turn(generation, &turn_prompts()[index], reference, width, height).await
-                {
-                    Ok(png) => png,
-                    Err(error) => {
-                        tracing::warn!(side, ?error, "turned drawing could not be drawn again");
-                        break;
-                    }
-                };
+            let again = match draw_turn(
+                generation,
+                &format!("judged-redraw-{index}"),
+                &turn_prompts()[index],
+                reference,
+                width,
+                height,
+            )
+            .await
+            {
+                Ok(png) => png,
+                Err(error) => {
+                    tracing::warn!(side, ?error, "turned drawing could not be drawn again");
+                    break;
+                }
+            };
             update(id, |job| job.stage = Stage::Decomposing);
             let bytes = axum::body::Bytes::from(again.clone());
             let (psd, settled) =

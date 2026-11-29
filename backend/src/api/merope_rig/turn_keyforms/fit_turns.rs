@@ -345,6 +345,7 @@ impl Steps for Turns<'_> {
         let (width, height) = self.size;
         draw_turn(
             self.generation,
+            &format!("hair-redraw-{index}"),
             &turn_prompts()[index],
             self.reference,
             width,

@@ -36,9 +36,11 @@ pub(super) fn turn_prompts() -> [String; 4] {
     ]
 }
 
-/// One turned drawing of the master, at the master's size.
+/// One turned drawing of the master, at the master's size: `artefact`, as
+/// its paid call is recorded (`live::detached`).
 pub(super) async fn draw_turn(
     generation: &image_generation::ImageGenerationConfig,
+    artefact: &str,
     prompt: &str,
     reference: &image_generation::ImageReference,
     width: u32,
@@ -53,6 +55,12 @@ pub(super) async fn draw_turn(
     let (request_width, request_height) = frame.request();
     // Once sent, the call is seen to its end and into the ledger, the job
     // cancelled or not (`live::detached`).
+    let target = format!("{}/{}", generation.provider, generation.model);
+    let estimate = crate::services::ai_cost_ledger::estimate_image_tokens(
+        prompt,
+        request_width,
+        request_height,
+    );
     let (generation, prompt) = (generation.clone(), prompt.to_owned());
     let call = async move {
         let generated = image_generation::generate_image(
@@ -65,10 +73,17 @@ pub(super) async fn draw_turn(
         .await?;
         image_generation::load_generated_bytes(generated).await
     };
-    let (bytes, _) = super::live::detached(super::live::drawing_attribution()?, call)
-        .await
-        .ok_or_else(|| internal_error("a turned drawing's call stopped"))?
-        .map_err(portrait_generation_provider_error)?;
+    let (bytes, _) = super::live::detached(
+        super::live::drawing_attribution()?,
+        artefact,
+        &target,
+        estimate,
+        Result::is_ok,
+        call,
+    )
+    .await?
+    .ok_or_else(|| internal_error("a turned drawing's call stopped"))?
+    .map_err(portrait_generation_provider_error)?;
     // The provider may answer at its own size; lined up means the master's.
     frame.fit(&bytes)
 }
@@ -243,6 +258,7 @@ impl TurnedSteps for Turns<'_> {
         let (width, height) = self.size;
         draw_turn(
             self.generation,
+            &format!("redraw-{index}"),
             &turn_prompts()[index],
             self.reference,
             width,
@@ -319,7 +335,17 @@ pub(super) async fn redraw_misfit(
         before,
         "turned drawing's front hair not followed; drawing it again"
     );
-    let png = match draw_turn(generation, &turn_prompts()[index], reference, width, height).await {
+    let artefact = format!("hair-redraw-{index}");
+    let png = match draw_turn(
+        generation,
+        &artefact,
+        &turn_prompts()[index],
+        reference,
+        width,
+        height,
+    )
+    .await
+    {
         Ok(png) => png,
         Err(error) => {
             tracing::warn!(side, ?error, "turned drawing could not be drawn again");

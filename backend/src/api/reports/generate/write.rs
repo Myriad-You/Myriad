@@ -101,6 +101,7 @@ pub(crate) async fn ask_model(request: &WriteRequest<'_>) -> Result<ModelReport,
             tapp_id: None,
             tenant_id: None,
             task_id: request.purpose.task_id(request.platform),
+            call_id: None,
         };
         let answer = crate::services::ai_cost_ledger::with_ai_ledger_attribution(attr, async {
             analyzer

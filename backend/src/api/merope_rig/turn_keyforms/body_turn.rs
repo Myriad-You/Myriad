@@ -258,7 +258,16 @@ impl BodySteps for Body<'_> {
         kept_or_made(self.cache, &file, async {
             let prompt = self.motion.prompt(side);
             let (width, height) = self.size;
-            let png = draw_turn(self.generation, &prompt, &self.padded, width, height).await?;
+            let artefact = format!("{}-{side}", self.motion.cache());
+            let png = draw_turn(
+                self.generation,
+                &artefact,
+                &prompt,
+                &self.padded,
+                width,
+                height,
+            )
+            .await?;
             cropped(&png, self.place)
         })
         .await

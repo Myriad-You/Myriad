@@ -30,9 +30,11 @@ pub async fn cancel_turn_keyforms(
 }
 
 /// A job's record as the generation service keeps it: what it was asked,
-/// where it stands, each step with its time and compute, and what its paid
-/// calls cost as the ledger has them, those that completed apart from those
-/// that failed.
+/// where it stands, each step with its time and compute, each paid call it
+/// sent (recorded before it was sent) and how it settled, and what its paid
+/// calls cost as the ledger has them: those that completed, those that
+/// failed, and those still unsettled (estimates of calls whose process went
+/// away before their answer).
 pub async fn get_turn_keyforms_record(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
@@ -50,6 +52,7 @@ pub(super) async fn record(db: &DatabaseConnection, caller: &str, id: &str) -> A
         .ok_or_else(missing_job)?;
     let steps = rig_jobs::steps(db, id).await.map_err(internal_error)?;
     let spend = rig_jobs::spend(db, &job).await.map_err(internal_error)?;
+    let calls = rig_jobs::calls(db, id).await.map_err(internal_error)?;
     Ok(json!({
         "jobId": job.id,
         "kind": job.kind,
@@ -79,9 +82,20 @@ pub(super) async fn record(db: &DatabaseConnection, caller: &str, id: &str) -> A
             "wallSeconds": step.wall_seconds,
             "gpuSeconds": step.gpu_seconds,
         })).collect::<Vec<_>>(),
+        "calls": calls.iter().map(|call| json!({
+            "id": call.id,
+            "attempt": call.attempt,
+            "step": call.step,
+            "artefact": call.artefact,
+            "target": call.target,
+            "state": call.state,
+            "sentAt": call.sent_at,
+            "settledAt": call.settled_at,
+        })).collect::<Vec<_>>(),
         "spend": {
             "completed": calls_json(&spend.completed),
             "failed": calls_json(&spend.failed),
+            "unsettled": calls_json(&spend.unsettled),
         },
     }))
 }

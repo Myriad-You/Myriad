@@ -185,6 +185,7 @@ impl AgentTurnBudget {
                 tapp_id: None,
                 tenant_id: None,
                 task_id,
+                call_id: None,
             },
         })
     }

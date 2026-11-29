@@ -578,7 +578,7 @@ async fn ended_jobs_past_their_retention_are_removed_at_a_claim() {
 }
 
 #[tokio::test]
-async fn a_jobs_spend_is_its_completed_calls_with_its_failed_ones_apart() {
+async fn a_jobs_spend_is_its_completed_calls_with_its_failed_and_unsettled_ones_apart() {
     let Some(schema) = schema("rig_jobs_spend").await else {
         return;
     };
@@ -613,6 +613,7 @@ async fn a_jobs_spend_is_its_completed_calls_with_its_failed_ones_apart() {
     record_ai_cost(db, row("rig-job:a", Some(2_500), "completed")).await;
     record_ai_cost(db, row("rig-job:a", None, "completed")).await;
     record_ai_cost(db, row("rig-job:a", None, "failed")).await;
+    record_ai_cost(db, row("rig-job:a", None, "unsettled")).await;
     record_ai_cost(db, row("rig-job:b", Some(70_000), "completed")).await;
     record_ai_cost(db, row("turn-reference", Some(70_000), "completed")).await;
     let job = get(db, "a").await.unwrap().unwrap();
@@ -627,6 +628,13 @@ async fn a_jobs_spend_is_its_completed_calls_with_its_failed_ones_apart() {
                 unpriced_calls: 1,
             },
             failed: Calls {
+                calls: 1,
+                input_tokens: 10,
+                output_tokens: 1000,
+                priced_micro_usd: 0,
+                unpriced_calls: 1,
+            },
+            unsettled: Calls {
                 calls: 1,
                 input_tokens: 10,
                 output_tokens: 1000,
