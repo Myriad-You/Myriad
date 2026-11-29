@@ -1049,6 +1049,50 @@ async fn a_paid_call_once_sent_is_seen_to_its_end_when_the_job_stops_waiting() {
     schema.drop().await;
 }
 
+#[tokio::test]
+async fn a_paid_call_that_panics_is_settled_failed() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_live_call_panics").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (id, _) = claim(
+        &db,
+        &submission(None, false),
+        Phase::Bust,
+        Stage::Generating,
+        4,
+        targets(),
+    )
+    .await
+    .unwrap();
+    let call = async {
+        panic!("the provider's client panicked");
+        #[allow(unreachable_code)]
+        Ok::<(), ()>(())
+    };
+    let out = for_ledger(&db, &id, site_subject(7), async {
+        detached(
+            drawing_attribution().unwrap(),
+            "turn-0",
+            "openai/m",
+            (1, 1),
+            Result::is_ok,
+            call,
+        )
+        .await
+    })
+    .await;
+    assert!(matches!(out, Ok(None)), "the call's result is lost with it");
+    let calls = rig_jobs::calls(&db, &id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].state, "failed",
+        "never left sent behind a task that is gone"
+    );
+    schema.drop().await;
+}
+
 /// No database: what is read of the ledger scope alone.
 fn no_db() -> sea_orm::DatabaseConnection {
     sea_orm::DatabaseConnection::default()

@@ -208,15 +208,17 @@ async fn finished(
     pickup::fetched(db, &caller, id, part).await
 }
 
-/// The configured See-through Space, and its name.
+/// The configured See-through Space, and its name, for the site's own jobs.
 pub(super) async fn space_client() -> ApiResult<(see_through::SeeThroughClient, String)> {
     let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
-    space_client_of(&config).await
+    space_client_of(&config, &rig_jobs::Storage::site()).await
 }
 
-/// `space_client`, as `config` has the Space set.
+/// `space_client`, as `config` has the Space set, for the owner whose
+/// storage is `storage`: what it finds on the Space is that owner's to know.
 pub(super) async fn space_client_of(
     config: &crate::config::DynamicConfig,
+    storage: &rig_jobs::Storage,
 ) -> ApiResult<(see_through::SeeThroughClient, String)> {
     let (token, space) = (
         see_through::configured_hf_token(config),
@@ -227,7 +229,8 @@ pub(super) async fn space_client_of(
     let space_name = space.name().to_owned();
     let client = see_through::SeeThroughClient::new(token, space)
         .await
-        .map_err(see_through_error)?;
+        .map_err(see_through_error)?
+        .keeping_files_in(storage.root());
     Ok((client, space_name))
 }
 

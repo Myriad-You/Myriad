@@ -381,14 +381,33 @@ pub(super) async fn detached<T: Send + 'static>(
     };
     let db = ledger.db;
     let call = async move {
-        let out =
-            crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, call).await;
-        if let Err(error) = rig_jobs::call_settled(&db, &call_id, answered(&out)).await {
-            tracing::warn!(%error, call = %call_id, "a paid call's answer could not be recorded");
-        }
+        // A panic in the call settles it too, as failed: its record never
+        // stays `sent` behind a task that is gone.
+        let out = std::panic::AssertUnwindSafe(
+            crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, call),
+        )
+        .catch_unwind()
+        .await
+        .ok();
+        settle(&db, &call_id, out.as_ref().is_some_and(answered)).await;
         out
     };
-    Ok(tokio::spawn(call).await.ok())
+    Ok(tokio::spawn(call).await.ok().flatten())
+}
+
+/// Paid call `call_id` settled, tried again once after a pause; one still
+/// not written is settled from the ledger at the next sweep
+/// (`rig_jobs::reconcile_calls`).
+async fn settle(db: &DatabaseConnection, call_id: &str, answered: bool) {
+    for wait in [Duration::ZERO, Duration::from_secs(2)] {
+        tokio::time::sleep(wait).await;
+        match rig_jobs::call_settled(db, call_id, answered).await {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::warn!(%error, call = %call_id, "a paid call's answer could not be recorded")
+            }
+        }
+    }
 }
 
 /// What was last written of a job.

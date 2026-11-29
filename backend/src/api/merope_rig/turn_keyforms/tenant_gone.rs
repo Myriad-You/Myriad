@@ -137,6 +137,8 @@ async fn remove_storage(storage: &Storage) {
     if storage.tenant_id().is_none() {
         return;
     }
+    // What it knew of the Space goes with it, and is not written again.
+    crate::services::see_through::forget_list_kept_in(storage.root());
     match storage.remove_within(&[]).await {
         Ok(_) => {}
         Err(error) => {

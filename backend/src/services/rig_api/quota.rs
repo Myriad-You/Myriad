@@ -412,17 +412,24 @@ pub struct Usage {
     pub spend_this_period: Spend,
 }
 
-/// A tenant's paid calls in a period, as the cost ledger has them.
+/// A tenant's paid calls in a period, as the cost ledger has them: what the
+/// providers reported apart from what is estimated, and from calls whose
+/// answer never came.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spend {
     pub calls: i64,
     pub failed_calls: i64,
-    /// The cost the providers reported, in micro-dollars: of the calls that
-    /// reported one.
-    pub cost_micro_usd: i64,
+    /// Calls sent whose answer never came (their process went away): their
+    /// tokens are estimates, and they have no cost.
+    pub unsettled_calls: i64,
+    /// The cost the providers reported, in micro-dollars, of the calls that
+    /// reported one; None when no call did (no price is guessed: not 0).
+    pub cost_micro_usd: Option<i64>,
     /// Calls whose provider reported no cost: not in `cost_micro_usd`.
     pub calls_without_cost: i64,
+    /// Calls whose tokens are estimates (the answer said no usage, or none came).
+    pub calls_with_estimated_tokens: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
 }
@@ -437,8 +444,10 @@ pub async fn spend_since<C: ConnectionTrait>(
         .query_one_raw(statement(
             "SELECT COUNT(*)::BIGINT AS calls, \
                     COUNT(*) FILTER (WHERE status = 'failed')::BIGINT AS failed_calls, \
-                    COALESCE(SUM(cost_micro_usd), 0)::BIGINT AS cost_micro_usd, \
+                    COUNT(*) FILTER (WHERE status = 'unsettled')::BIGINT AS unsettled_calls, \
+                    SUM(cost_micro_usd)::BIGINT AS cost_micro_usd, \
                     COUNT(*) FILTER (WHERE cost_micro_usd IS NULL)::BIGINT AS calls_without_cost, \
+                    COUNT(*) FILTER (WHERE tokens_estimated)::BIGINT AS estimated, \
                     COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens, \
                     COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens \
              FROM ai_cost_ledger WHERE tenant_id = $1 AND occurred_at >= $2",
@@ -449,8 +458,10 @@ pub async fn spend_since<C: ConnectionTrait>(
     Ok(Spend {
         calls: row.try_get("", "calls")?,
         failed_calls: row.try_get("", "failed_calls")?,
+        unsettled_calls: row.try_get("", "unsettled_calls")?,
         cost_micro_usd: row.try_get("", "cost_micro_usd")?,
         calls_without_cost: row.try_get("", "calls_without_cost")?,
+        calls_with_estimated_tokens: row.try_get("", "estimated")?,
         input_tokens: row.try_get("", "input_tokens")?,
         output_tokens: row.try_get("", "output_tokens")?,
     })

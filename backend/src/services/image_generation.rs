@@ -315,10 +315,9 @@ pub async fn generate_image_with_references(
             "image prompt must contain 1 to {MAX_PROMPT_CHARS} characters"
         )));
     }
+    let (input_tokens, output_tokens) = estimated_tokens(config, prompt, width, height);
     let (width, height) =
         provider_dimensions(config, width.clamp(256, 2048), height.clamp(256, 2048));
-    let (input_tokens, output_tokens) =
-        crate::services::ai_cost_ledger::estimate_image_tokens(prompt, width, height);
     crate::services::analyzer::request_budget::charge_units(
         input_tokens.max(0) as u64 + output_tokens.max(0) as u64,
     )
@@ -326,19 +325,51 @@ pub async fn generate_image_with_references(
     let result =
         generate_image_provider(config, prompt, width, height, references, background).await;
     let error_code = result.as_ref().err().map(image_generation_failure_code);
-    crate::services::ai_cost_ledger::record_ai_tokens_from_attribution(
-        &config.provider,
-        &config.model,
-        input_tokens,
-        output_tokens,
-        if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        },
-        error_code,
-    )
-    .await;
+    let status = if result.is_ok() {
+        "completed"
+    } else {
+        "failed"
+    };
+    // What the provider's answer said it used and cost, when it said: else
+    // the estimate, with no cost (none is guessed).
+    match result
+        .as_ref()
+        .ok()
+        .and_then(|(_, answered)| answered.as_ref())
+    {
+        Some(answered) if answered.usage.is_some() => {
+            let usage = answered.usage.unwrap_or_default();
+            let reported = crate::services::ai_cost_ledger::Reported {
+                usage,
+                answers: 1,
+                cost_usd: answered.cost_usd.unwrap_or(0.0),
+                unpriced: answered.cost_usd.is_none(),
+                stops: Vec::new(),
+            };
+            crate::services::ai_cost_ledger::record_ai_call_reported(
+                &config.provider,
+                &config.model,
+                0,
+                0,
+                Some(&reported),
+                status,
+                error_code,
+            )
+            .await;
+        }
+        _ => {
+            crate::services::ai_cost_ledger::record_ai_tokens_from_attribution(
+                &config.provider,
+                &config.model,
+                input_tokens,
+                output_tokens,
+                status,
+                error_code,
+            )
+            .await;
+        }
+    }
+    let result = result.map(|(image, _)| image);
     if let Err(error) = &result {
         tracing::error!(
             provider = %config.provider,
@@ -353,6 +384,22 @@ pub async fn generate_image_with_references(
     result
 }
 
+/// What the ledger is told of a drawing of `width` by `height` that `config`
+/// is asked for, should its answer say no usage: the prompt and the size
+/// the provider is sent (after its own sizes, `provider_dimensions`).
+pub fn estimated_tokens(
+    config: &ImageGenerationConfig,
+    prompt: &str,
+    width: u32,
+    height: u32,
+) -> (i32, i32) {
+    let (width, height) =
+        provider_dimensions(config, width.clamp(256, 2048), height.clamp(256, 2048));
+    crate::services::ai_cost_ledger::estimate_image_tokens(prompt.trim(), width, height)
+}
+
+/// The drawing, and what its answer said it used and cost (None: an answer
+/// that is the picture itself, or from a provider read otherwise).
 async fn generate_image_provider(
     config: &ImageGenerationConfig,
     prompt: &str,
@@ -360,12 +407,19 @@ async fn generate_image_provider(
     height: u32,
     references: &[ImageReference],
     background: Option<ImageBackground>,
-) -> Result<GeneratedImage, ImageGenerationError> {
+) -> Result<
+    (
+        GeneratedImage,
+        Option<crate::services::ai_pricing::Answered>,
+    ),
+    ImageGenerationError,
+> {
     if config.provider == "gemini" {
         return crate::services::gemini_media::generate_image(
             config, prompt, width, height, references,
         )
-        .await;
+        .await
+        .map(|image| (image, None));
     }
     let client = get_long_running_client().await;
     let asked = std::time::Instant::now();
@@ -413,7 +467,7 @@ async fn generate_image_provider(
         }
     })?;
     let answered_after = asked.elapsed();
-    read_image_api_response(response, &config.provider, width, height)
+    read_image_api_response(response, config, width, height)
         .await
         .map_err(|error| served_by(answered_after, error))
 }
@@ -525,9 +579,9 @@ fn image_edit_form(
             reqwest::Body::from(reference.bytes.clone()),
             reference.bytes.len() as u64,
         )
-            .file_name(reference_file_name(&reference.media_type))
-            .mime_str(&reference.media_type)
-            .map_err(|error| ImageGenerationError::Provider(error.to_string()))?;
+        .file_name(reference_file_name(&reference.media_type))
+        .mime_str(&reference.media_type)
+        .map_err(|error| ImageGenerationError::Provider(error.to_string()))?;
         form = form.part(field, part);
     }
     Ok(form)
@@ -618,7 +672,9 @@ pub(crate) async fn read_public_local_media_on(
     let outcome = if let Some(rest) = path.strip_prefix("/media/assets/") {
         let (id, file) = rest.split_once('/')?;
         let public_id = uuid::Uuid::parse_str(id).ok()?;
-        resolve_public_asset(db, store, public_id, file).await.ok()?
+        resolve_public_asset(db, store, public_id, file)
+            .await
+            .ok()?
     } else {
         resolve_cached_image(db, store, &path).await.ok()?
     };
@@ -1068,10 +1124,17 @@ fn display_error(error: &dyn std::error::Error) -> String {
 
 async fn read_image_api_response(
     response: reqwest::Response,
-    provider: &str,
+    config: &ImageGenerationConfig,
     width: u32,
     height: u32,
-) -> Result<GeneratedImage, ImageGenerationError> {
+) -> Result<
+    (
+        GeneratedImage,
+        Option<crate::services::ai_pricing::Answered>,
+    ),
+    ImageGenerationError,
+> {
+    let provider = config.provider.as_str();
     let status = response.status();
     let content_type = header_value(response.headers(), reqwest::header::CONTENT_TYPE);
     let content_encoding = header_value(response.headers(), reqwest::header::CONTENT_ENCODING);
@@ -1094,10 +1157,11 @@ async fn read_image_api_response(
     }
     let body = decompress_provider_body(bytes, content_encoding.as_deref())?;
     if let Some(media_type) = raw_image_media_type(&body) {
-        return raw_image(body, media_type, width, height);
+        return raw_image(body, media_type, width, height).map(|image| (image, None));
     }
     let value = decode_provider_body(&body, content_type.as_deref())?;
-    parse_image_response(&value, width, height)
+    let answered = crate::services::ai_pricing::answered(&value, Some(&config.model));
+    Ok((parse_image_response(&value, width, height)?, Some(answered)))
 }
 
 fn header_value(
@@ -1461,7 +1525,17 @@ mod tests {
             .unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            read_image_api_response(response, "openai", 1024, 1024),
+            read_image_api_response(
+                response,
+                &ImageGenerationConfig {
+                    provider: "openai".to_string(),
+                    model: "gpt-image-1".to_string(),
+                    api_key: "k".to_string(),
+                    base_url: "https://example.com/v1".to_string(),
+                },
+                1024,
+                1024,
+            ),
         )
         .await;
         server.abort();

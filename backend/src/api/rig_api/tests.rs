@@ -891,6 +891,7 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
     .unwrap()
     .id;
     let call_for = |tenant: &str, task: &'static str, cost: Option<i64>, status: &'static str| {
+        let estimated = status == "unsettled";
         let db = db.clone();
         let tenant = tenant.to_owned();
         async move {
@@ -908,7 +909,7 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
                     model: "m",
                     input_tokens: 10,
                     output_tokens: 20,
-                    tokens_estimated: false,
+                    tokens_estimated: estimated,
                     cost_micro_usd: cost,
                     status,
                     error_code: None,
@@ -919,6 +920,8 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
     };
     call_for(&tenant, "rig-job:a", Some(400), "completed").await;
     call_for(&tenant, "rig-job:a", None, "failed").await;
+    // Sent, and no answer came: an estimate, told apart.
+    call_for(&tenant, "rig-job:a", None, "unsettled").await;
     call_for(&other, "rig-job:b", Some(9_000), "completed").await;
     db.execute_unprepared(&format!(
         "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id, refunded_at) \
@@ -929,12 +932,14 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
     let me = get_me(&site, Some(&secret)).await;
     assert_eq!(me.status, StatusCode::OK, "{}", me.body);
     let spend = json!({
-        "calls": 2,
+        "calls": 3,
         "failedCalls": 1,
+        "unsettledCalls": 1,
         "costMicroUsd": 400,
-        "callsWithoutCost": 1,
-        "inputTokens": 20,
-        "outputTokens": 40,
+        "callsWithoutCost": 2,
+        "callsWithEstimatedTokens": 1,
+        "inputTokens": 30,
+        "outputTokens": 60,
     });
     // What the platform paid is not the tenant's to see.
     assert!(

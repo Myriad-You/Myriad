@@ -14,6 +14,7 @@ use std::{sync::OnceLock, time::Duration};
 
 mod remote_files;
 use remote_files::FileKey;
+pub use remote_files::forget_list_kept_in;
 
 /// Myriad's copy of the demo, serving `decompose`: used unless the owner names
 /// another Space. Calls count against the caller's ZeroGPU quota, not its owner's.
@@ -338,6 +339,9 @@ pub struct SeeThroughClient {
     /// Whether the Space serves `hair_fit`, once it was asked: a job asks
     /// for five at most, four of them together.
     serves_hair_fit: std::sync::Arc<tokio::sync::OnceCell<bool>>,
+    /// Which files are on the Space already, as the owner of the job this
+    /// client works for knows them (`keeping_files_in`).
+    files: std::sync::Arc<remote_files::Kept>,
 }
 
 impl SeeThroughClient {
@@ -358,7 +362,23 @@ impl SeeThroughClient {
             token,
             space,
             serves_hair_fit: Default::default(),
+            files: remote_files::list_kept_in(None),
         })
+    }
+
+    /// This client working for the owner whose storage is at `root`: the
+    /// files it finds on the Space, and those it puts there, are that
+    /// owner's to know, kept in its storage (`remote_files`).
+    pub fn keeping_files_in(mut self, root: &std::path::Path) -> Self {
+        self.files = remote_files::list_kept_in(Some(root));
+        self
+    }
+
+    /// The file this client's list of files on the Space is kept in; None
+    /// for a list in memory only.
+    #[cfg(test)]
+    pub fn files_kept_at(&self) -> Option<std::path::PathBuf> {
+        self.files.file()
     }
 
     /// A client for tests of what is refused before anything is asked of the Space.
@@ -369,6 +389,7 @@ impl SeeThroughClient {
             token: String::new(),
             space: Space::parse(DEFAULT_SPACE).expect("the default Space id is valid"),
             serves_hair_fit: Default::default(),
+            files: remote_files::list_kept_in(None),
         }
     }
 
@@ -1078,7 +1099,7 @@ impl SeeThroughClient {
         })?;
         validate_remote_temp_path(&path)?;
         if let Some(key) = key {
-            remote_files::remember(key, &path);
+            self.files.remember(key, &path);
         }
         Ok(path)
     }
@@ -1087,9 +1108,9 @@ impl SeeThroughClient {
     /// no longer serves is forgotten.
     async fn on_space(&self, key: Option<&FileKey>, name: &str, length: u64) -> Option<String> {
         let key = key?;
-        let path = remote_files::path(key)?;
+        let path = self.files.path(key)?;
         if !self.still_there(&path, length).await {
-            remote_files::forget(key, &path);
+            self.files.forget(key, &path);
             return None;
         }
         tracing::info!(
@@ -1192,7 +1213,7 @@ impl SeeThroughClient {
         if let Some(path) = file.path
             && let Some(key) = self.file_key(bytes.clone(), &path).await
         {
-            remote_files::remember(key, &path);
+            self.files.remember(key, &path);
         }
         Ok(bytes.into())
     }

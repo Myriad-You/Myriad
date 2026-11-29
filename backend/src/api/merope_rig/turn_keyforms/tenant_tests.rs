@@ -1387,7 +1387,12 @@ async fn held_provider() -> (
                 answering.notified().await;
                 use base64::Engine;
                 let png = base64::engine::general_purpose::STANDARD.encode(portrait());
-                let body = json!({ "data": [{ "b64_json": png }] }).to_string();
+                // With what it used and cost, as OpenRouter's answer says them.
+                let body = json!({
+                    "data": [{ "b64_json": png }],
+                    "usage": { "input_tokens": 1200, "output_tokens": 4000, "cost": 0.042 }
+                })
+                .to_string();
                 let answer = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1565,6 +1570,25 @@ async fn an_answer_after_its_job_was_interrupted_replaces_the_estimate_with_no_s
         vec![("completed".to_owned(), true); sent],
         "one row a call: the estimate replaced, never added to"
     );
+    // What the provider said it used and cost, not the estimate.
+    let reported = db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT tokens_estimated, cost_micro_usd, input_tokens, output_tokens \
+             FROM ai_cost_ledger WHERE task_id = $1",
+            [rig_jobs::ledger_task_id(&id).into()],
+        ))
+        .await
+        .unwrap();
+    for row in reported {
+        assert!(!row.try_get::<bool>("", "tokens_estimated").unwrap());
+        assert_eq!(
+            row.try_get::<Option<i64>>("", "cost_micro_usd").unwrap(),
+            Some(42_000)
+        );
+        assert_eq!(row.try_get::<i32>("", "input_tokens").unwrap(), 1200);
+        assert_eq!(row.try_get::<i32>("", "output_tokens").unwrap(), 4000);
+    }
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
     let_go_jobs();
     schema.drop().await;
@@ -1595,6 +1619,91 @@ async fn a_drawing_whose_record_cannot_be_written_is_never_sent() {
         "no request reached the provider"
     );
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// Every file under `root` but its kept jobs (`turn-archive`, which tests of
+/// the archive write side by side): its path and its bytes.
+fn files_under(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let Ok(entries) = std::fs::read_dir(at) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if relative.starts_with("turn-archive") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push((relative, std::fs::read(&path).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_site_untouched").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    // What the tenant's jobs find on the Space is kept in its own storage.
+    let (client, _) = super::super::served::space_client_of(&config, &storage)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.files_kept_at(),
+        Some(storage.root().join("see-through/remote-files.json"))
+    );
+    let site = rig_jobs::Storage::site();
+    let before = files_under(site.root());
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &storage, &whole, b"8BPS front").await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let removed = crate::api::merope_rig::remove_rig_api_tenant(
+        &db,
+        &crate::services::rig_jobs::TenantId::parse(&tenant_id).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(removed.is_some());
+    assert!(!storage.root().exists(), "its storage went with it");
+    assert_eq!(
+        files_under(site.root()),
+        before,
+        "nothing of the tenant's was written to the site's storage, nor left there"
+    );
     let_go_jobs();
     schema.drop().await;
 }
