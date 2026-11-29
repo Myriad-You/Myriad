@@ -441,9 +441,10 @@ async fn a_macs_her_is_merged_into_the_sites() {
 }
 
 /// What she was made to forget on the site stays forgotten when a device's
-/// her that still holds it is merged in: a memory the owner forgot, and a
-/// line of theirs forgotten, do not come back with the Mac's copies; what
-/// was not forgotten comes as ever.
+/// her that still holds it is merged in: a memory the owner forgot, a line
+/// of theirs forgotten and her answer to it (said on the Mac, never here),
+/// do not come back with the Mac's copies; what was not forgotten comes as
+/// ever.
 #[tokio::test]
 async fn what_the_site_forgot_does_not_come_back_with_a_merge() {
     let Some(target) = crate::federation::test_db::SchemaDb::new_or_media().await else {
@@ -538,9 +539,16 @@ async fn what_the_site_forgot_does_not_come_back_with_a_merge() {
         .collect();
     assert_eq!(
         lines,
-        ["assistant:那你出门记得带伞，我刚才也在看雨"],
-        "the forgotten line stays forgotten; her answer, never forgotten, comes"
+        Vec::<String>::new(),
+        "the forgotten line stays forgotten, and her answer to it does not come"
     );
+    let due: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_forgotten WHERE what = 'answer_due'",
+        "n",
+    )
+    .await;
+    assert_eq!(due, 0, "the answer that was due went");
     let theirs: i64 = one(
         db,
         "SELECT COUNT(*)::BIGINT AS n FROM agent_memories WHERE id = 'm_owner'",
