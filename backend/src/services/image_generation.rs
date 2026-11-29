@@ -331,12 +331,13 @@ pub async fn generate_image_with_references(
         "failed"
     };
     // What the provider's answer said it used and cost, when it said: else
-    // the estimate, with no cost (none is guessed).
-    match result
+    // the estimate, with the cost it reported if it reported one, and none
+    // otherwise (an image model has no list price here).
+    let answered = result
         .as_ref()
         .ok()
-        .and_then(|(_, answered)| answered.as_ref())
-    {
+        .and_then(|(_, answered)| answered.as_ref());
+    match answered {
         Some(answered) if answered.usage.is_some() => {
             let usage = answered.usage.unwrap_or_default();
             let reported = crate::services::ai_cost_ledger::Reported {
@@ -357,12 +358,12 @@ pub async fn generate_image_with_references(
             )
             .await;
         }
-        _ => {
-            crate::services::ai_cost_ledger::record_ai_tokens_from_attribution(
+        answered => {
+            crate::services::ai_cost_ledger::record_ai_estimate_from_attribution(
                 &config.provider,
                 &config.model,
-                input_tokens,
-                output_tokens,
+                (input_tokens, output_tokens),
+                answered.and_then(|answered| answered.cost_usd),
                 status,
                 error_code,
             )
@@ -1491,6 +1492,130 @@ fn provider_label(provider: &str) -> &str {
 mod tests {
     use super::*;
     use crate::config::DynamicConfig;
+    /// A provider at a local address answering each drawing with a picture
+    /// and, in turn, each of `usages` as the answer's `usage`.
+    async fn answering_with(usages: Vec<serde_json::Value>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(8, 8))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        tokio::spawn(async move {
+            for usage in usages {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut read = Vec::new();
+                let mut chunk = [0u8; 16 * 1024];
+                let body_at = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    read.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&read[..body_at]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while read.len() < body_at + length {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    read.extend_from_slice(&chunk[..n]);
+                }
+                use base64::Engine;
+                let picture = base64::engine::general_purpose::STANDARD.encode(&png);
+                let body = serde_json::json!({ "data": [{ "b64_json": picture }], "usage": usage })
+                    .to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_reported_cost_is_kept_within_bounds_and_kept_without_usage() {
+        use sea_orm::ConnectionTrait;
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+            return;
+        };
+        let schema = crate::db::IsolatedSchema::migrated(&url, "image_reported_cost").await;
+        schema
+            .db
+            .execute_unprepared(
+                "INSERT INTO users (id, username, is_admin, is_owner) VALUES (7, 'owner', true, true)",
+            )
+            .await
+            .unwrap();
+        let _pointed = crate::services::process_db::pointed_for_test(schema.db.clone()).await;
+        let usages = vec![
+            serde_json::json!({ "input_tokens": 1200, "output_tokens": 4000, "cost": 0.042 }),
+            serde_json::json!({ "input_tokens": 1200, "output_tokens": 4000, "cost": -3.0 }),
+            serde_json::json!({ "input_tokens": 1200, "output_tokens": 4000, "cost": 1.0e9 }),
+            // A cost and no usage: the estimate's tokens, the cost it said.
+            serde_json::json!({ "cost": 0.05 }),
+        ];
+        let config = ImageGenerationConfig {
+            provider: "openai".into(),
+            model: "gpt-image-test".into(),
+            api_key: "k".into(),
+            base_url: answering_with(usages).await,
+        };
+        for _ in 0..4 {
+            let attribution = crate::services::ai_cost_ledger::AiLedgerAttribution::site(
+                7,
+                "test",
+                "reported-cost",
+            );
+            crate::services::ai_cost_ledger::with_ai_ledger_attribution(
+                attribution,
+                generate_image_with_references(&config, "a drawing", 1024, 1024, &[], None),
+            )
+            .await
+            .unwrap();
+        }
+        let rows = schema
+            .db
+            .query_all_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT cost_micro_usd, tokens_estimated FROM ai_cost_ledger \
+                 WHERE operation = 'reported-cost' ORDER BY id",
+            ))
+            .await
+            .unwrap();
+        let kept: Vec<(Option<i64>, bool)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get("", "cost_micro_usd").unwrap(),
+                    row.try_get("", "tokens_estimated").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (Some(42_000), false),
+                (Some(0), false),
+                (
+                    Some((crate::services::ai_pricing::MAX_CALL_COST_USD * 1e6) as i64),
+                    false
+                ),
+                (Some(50_000), true),
+            ]
+        );
+        drop(_pointed);
+        schema.drop().await;
+    }
+
     #[tokio::test]
     async fn provider_body_limit_rejects_before_chunked_response_finishes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
