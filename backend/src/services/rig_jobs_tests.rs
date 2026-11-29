@@ -1312,3 +1312,125 @@ async fn a_claim_waiting_on_its_owners_pictures_holds_up_no_other_owners_claim()
     let _ = std::fs::remove_file(path);
     schema.drop().await;
 }
+
+/// The backends waiting on a lock that `on` (backend pids) hold, but `not`.
+async fn waiting_on(db: &DatabaseConnection, on: &[i32], not: &[i32]) -> Vec<i32> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT pid FROM pg_stat_activity \
+             WHERE pg_blocking_pids(pid) && $1::int[] AND NOT (pid = ANY($2::int[]))",
+            [on.to_vec().into(), not.to_vec().into()],
+        ))
+        .await
+        .unwrap();
+    rows.iter()
+        .map(|row| row.try_get::<i32>("", "pid").unwrap())
+        .collect()
+}
+
+/// Until one more backend than `known` waits on what `on` hold: its pid.
+async fn next_waiting(db: &DatabaseConnection, on: &[i32], known: &[i32]) -> i32 {
+    for _ in 0..500 {
+        if let Some(pid) = waiting_on(db, on, known).await.first() {
+            return *pid;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no backend came to wait on {on:?}");
+}
+
+#[tokio::test]
+async fn a_tenant_removed_while_its_job_ends_in_a_refundable_failure_never_deadlocks() {
+    use sea_orm::TransactionTrait;
+    let Some(schema) = schema("rig_jobs_remove_while_ending").await else {
+        return;
+    };
+    let db = &schema.db;
+    // Both orders: the end waiting first, then the removal; the removal first, then the end.
+    for (round, end_first) in [true, false].into_iter().enumerate() {
+        let tenant_id = format!("ten_end{round}");
+        tenants(db, &[tenant_id.as_str()], 5, 5).await;
+        let id = format!("e{round}");
+        claim(db, owned(&id, tenant(&tenant_id)), 1).await.unwrap();
+        // The job's row held, so that the end and the removal both come to wait on it, in turn.
+        let holder = db.begin().await.unwrap();
+        let pid = holder
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid FROM rig_jobs WHERE id = $1 FOR UPDATE",
+                [id.clone().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i32>("", "pid")
+            .unwrap();
+        let ending = {
+            let db = db.clone();
+            let id = id.clone();
+            async move { finish(&db, &id, outage(), &json!({})).await }
+        };
+        let removing = {
+            let db = db.clone();
+            let tenant_id = crate::services::rig_jobs::TenantId::parse(&tenant_id).unwrap();
+            async move { crate::api::merope_rig::remove_rig_api_tenant(&db, &tenant_id).await }
+        };
+        let (ending, removing) = if end_first {
+            let ending = tokio::spawn(ending);
+            let first = next_waiting(db, &[pid], &[]).await;
+            let removing = tokio::spawn(removing);
+            next_waiting(db, &[pid, first], &[first]).await;
+            (ending, removing)
+        } else {
+            let removing = tokio::spawn(removing);
+            let first = next_waiting(db, &[pid], &[]).await;
+            let ending = tokio::spawn(ending);
+            next_waiting(db, &[pid, first], &[first]).await;
+            (ending, removing)
+        };
+        holder.commit().await.unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), ending)
+            .await
+            .expect("the end is not held up")
+            .unwrap()
+            .expect("the end is never broken off as a deadlock");
+        let removed = tokio::time::timeout(std::time::Duration::from_secs(20), removing)
+            .await
+            .expect("the removal is not held up")
+            .unwrap()
+            .expect("the removal is never broken off as a deadlock")
+            .expect("the tenant was there");
+        assert_eq!(removed.jobs, 1, "round {round}: its job went with it");
+        // Ended before the removal took the job, it was written; after, it was gone already.
+        assert_eq!(
+            ended,
+            if end_first {
+                Ended::Written
+            } else {
+                Ended::Already
+            },
+            "round {round}"
+        );
+        let left = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT (SELECT COUNT(*) FROM rig_jobs WHERE owner_scope = $1)::BIGINT AS jobs, \
+                 (SELECT COUNT(*) FROM rig_api_tenants WHERE id = $2)::BIGINT AS tenants",
+                [
+                    format!("tenant:{tenant_id}").into(),
+                    tenant_id.clone().into(),
+                ],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            left.try_get::<i64>("", "jobs").unwrap(),
+            0,
+            "round {round}: no job left without its tenant"
+        );
+        assert_eq!(left.try_get::<i64>("", "tenants").unwrap(), 0);
+    }
+    schema.drop().await;
+}

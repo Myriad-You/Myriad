@@ -1,5 +1,6 @@
-//! 形象 API 租户不在了之后它留下的东西：管理员删掉一个租户时（`remove_tenant`），在同一个事务里先删它的
-//! 租户行（密钥、计数跟着删；行锁住，它的任务不再能进来或被领走），再删它的任务记录（步骤和幂等键跟着删），提交之后叫停这个进程里还在跑的它的任务，
+//! 形象 API 租户不在了之后它留下的东西：管理员删掉一个租户时（`remove_tenant`），在同一个事务里先锁住它的
+//! 任务行（和任务结束时同一个加锁顺序：先任务行、再租户行），再删租户行（密钥、计数跟着删；从此它的任务不再能进来或被领走），
+//! 最后删它的任务记录（步骤和幂等键跟着删；这一句重新读，期间新插进来的任务也删掉），提交之后叫停这个进程里还在跑的它的任务，
 //! 真删了租户行才删它的存储 `rig-tenants/<id>/`（交来的图、缓存、存档；只经 `Storage::remove_within`）。租户随它的站点账号一起被删时没人调这个：
 //! 定期清理（`sweep_gone`）把已经没有租户行的任务记录和存储删掉。
 
@@ -18,11 +19,11 @@ pub(crate) struct Removed {
     pub bytes: u64,
 }
 
-/// Tenant `id` removed with everything of its own: its row first (so that
-/// no job of it is let in or claimed while its jobs go, the row locked by
-/// its deletion until the end), then its job records, in one transaction;
-/// then its jobs running here told to stop, then its storage. None, with
-/// nothing touched, when there is no such tenant.
+/// Tenant `id` removed with everything of its own: its job records and its
+/// row in one transaction (`remove_rows`), then its jobs running here told
+/// to stop, then its storage. None, with nothing touched, when there is no
+/// such tenant. Broken off as one side of a deadlock, it is made once more,
+/// as a claim is (`rig_jobs::deadlocked`): its transaction left nothing.
 pub(crate) async fn remove_tenant(
     db: &DatabaseConnection,
     id: &TenantId,
@@ -30,7 +31,48 @@ pub(crate) async fn remove_tenant(
     let owner = Owner::Tenant {
         tenant_id: id.clone(),
     };
+    let jobs = match remove_rows(db, id, &owner.scope()).await {
+        Err(error) if crate::services::rig_jobs::deadlocked(&error) => {
+            tracing::warn!(tenant = %id, "[rig-api] tenant removal broke off as a deadlock; made again");
+            remove_rows(db, id, &owner.scope()).await
+        }
+        removed => removed,
+    }?;
+    let Some(jobs) = jobs else {
+        return Ok(None);
+    };
+    for job in &jobs {
+        live::tell_cancel(job);
+    }
+    let storage = owner.storage();
+    let bytes = bytes_under(storage.root()).await;
+    remove_storage(&storage).await;
+    Ok(Some(Removed {
+        jobs: jobs.len(),
+        bytes,
+    }))
+}
+
+/// The tenant's rows removed in one transaction, in the order a job's end
+/// takes them (`rig_jobs::finish`, `fail_interrupted`: its job's row, then
+/// the tenant's in `give_back`), so that the two never wait on each other:
+/// its job rows locked first, then its row deleted (from then on no job of
+/// it is let in or claimed), then its job records deleted. That last
+/// statement reads anew (read committed), so a job a claim inserted
+/// meanwhile goes too. The removed jobs' ids; None, rolled back, when there
+/// is no such tenant.
+async fn remove_rows(
+    db: &DatabaseConnection,
+    id: &TenantId,
+    scope: &str,
+) -> Result<Option<Vec<String>>, DbErr> {
     let txn = db.begin().await?;
+    txn.query_all_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT id FROM rig_jobs WHERE owner_scope = $1 FOR UPDATE",
+        [scope.into()],
+    ))
+    .await?;
     let deleted = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -43,18 +85,9 @@ pub(crate) async fn remove_tenant(
         txn.rollback().await?;
         return Ok(None);
     }
-    let jobs = forget_jobs(&txn, &owner.scope()).await?;
+    let jobs = forget_jobs(&txn, scope).await?;
     txn.commit().await?;
-    for job in &jobs {
-        live::tell_cancel(job);
-    }
-    let storage = owner.storage();
-    let bytes = bytes_under(storage.root()).await;
-    remove_storage(&storage).await;
-    Ok(Some(Removed {
-        jobs: jobs.len(),
-        bytes,
-    }))
+    Ok(Some(jobs))
 }
 
 /// What the files under `root` hold, symlinks counted as themselves and

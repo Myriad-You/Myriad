@@ -75,12 +75,12 @@ async fn write_in(root: &Path, master: &[u8], picture: &[u8]) {
         if entry.path().extension().is_some_and(|ext| ext == "png")
             && let Ok(meta) = entry.metadata().await
         {
-            files.push((meta.modified().ok(), entry.path()));
+            files.push((meta.modified().ok(), entry.file_name()));
         }
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in files.into_iter().skip(KEEP) {
-        let _ = tokio::fs::remove_file(path).await;
+    for (_, name) in files.into_iter().skip(KEEP) {
+        let _ = crate::services::rig_jobs::remove_within(root, &[&name.to_string_lossy()]).await;
     }
 }
 
