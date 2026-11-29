@@ -56,11 +56,9 @@ pub(super) async fn draw_turn(
     // Once sent, the call is seen to its end and into the ledger, the job
     // cancelled or not (`live::detached`).
     let target = format!("{}/{}", generation.provider, generation.model);
-    let estimate = crate::services::ai_cost_ledger::estimate_image_tokens(
-        prompt,
-        request_width,
-        request_height,
-    );
+    // As the drawing's own row would have it, the provider's sizes applied.
+    let estimate =
+        image_generation::estimated_tokens(generation, prompt, request_width, request_height);
     let (generation, prompt) = (generation.clone(), prompt.to_owned());
     let call = async move {
         let generated = image_generation::generate_image(

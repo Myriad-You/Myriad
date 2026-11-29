@@ -806,14 +806,17 @@ pub(crate) async fn release_once(
     if released.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    let released = tokio::time::timeout(
-        RELEASE_WITHIN,
-        interrupt(
+    let released = tokio::time::timeout(RELEASE_WITHIN, async {
+        let jobs = interrupt(
             db,
             "state IN ('queued', 'running') AND runner = $2",
             vec![this_process().into()],
-        ),
-    )
+        )
+        .await?;
+        // The calls still out of jobs that ended here already.
+        unsettle_own_calls(db).await?;
+        Ok::<_, DbErr>(jobs)
+    })
     .await;
     match released {
         Ok(Ok(0)) => {}
@@ -875,7 +878,7 @@ async fn interrupt(
             [ids.clone().into()],
         ))
         .await?;
-        unsettle_calls(db, &ids).await?;
+        unsettle_calls(db, "c.job_id = ANY($3)", vec![ids.clone().into()]).await?;
     }
     txn.commit().await?;
     Ok(ids.len() as u64)
@@ -886,41 +889,92 @@ async fn interrupt(
 pub const DRAWING_SOURCE: &str = "merope";
 pub const DRAWING_OPERATION: &str = "turn-reference";
 
-/// The paid calls of `jobs` still waiting for an answer, in `db`'s
-/// transaction with the jobs' interruption: `unsettled`, and each written
-/// to the ledger under its id as the estimate it was sent with, under the
-/// job's ledger id and whom it is paid under (the site account, or the
-/// account keeping the tenant, with the tenant). An answer that still comes
-/// writes over the estimate (`ai_cost_ledger::record_ai_cost_of_call`); one
-/// already in the ledger is left as it is.
-async fn unsettle_calls(db: &impl ConnectionTrait, jobs: &[String]) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
+/// The paid calls still waiting for an answer that `which` names (`c`, from
+/// `$3` on its `values`), in `db`'s transaction: `unsettled`, and each
+/// written to the ledger under its id as the estimate it was sent with,
+/// under the job's ledger id and whom it is paid under (the site account,
+/// or the account keeping the tenant, with the tenant: as its job's
+/// `owner_scope` names it, so a tenant gone since keeps its id on the row).
+/// An answer that still comes writes over the estimate
+/// (`ai_cost_ledger::record_ai_cost_of_call`); one already in the ledger is
+/// left as it is.
+async fn unsettle_calls(
+    db: &impl ConnectionTrait,
+    which: &str,
+    values: Vec<SeaValue>,
+) -> Result<u64, DbErr> {
+    let values: Vec<SeaValue> = [DRAWING_SOURCE.into(), DRAWING_OPERATION.into()]
+        .into_iter()
+        .chain(values)
+        .collect();
+    let unsettled = db
+        .execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "WITH unsettled AS (\
-             UPDATE rig_job_calls SET state = 'unsettled' \
-             WHERE job_id = ANY($1) AND state = 'sent' \
-             RETURNING id, job_id, target, estimated_input_tokens, estimated_output_tokens) \
+        format!("WITH unsettled AS (\
+             UPDATE rig_job_calls c SET state = 'unsettled' \
+             WHERE ({which}) AND c.state = 'sent' \
+             RETURNING c.id, c.job_id, c.target, c.estimated_input_tokens, c.estimated_output_tokens) \
          INSERT INTO ai_cost_ledger \
              (subject_id, owner_id, task_id, source, operation, provider, model, \
               input_tokens, output_tokens, tokens_estimated, status, tenant_id, call_id) \
          SELECT COALESCE(j.owner_user_id, t.owner_user_id, 0), \
                 COALESCE(j.owner_user_id, t.owner_user_id, 0), \
-                j.ledger_task_id, $2, $3, \
+                j.ledger_task_id, $1, $2, \
                 split_part(c.target, '/', 1), \
                 substr(c.target, length(split_part(c.target, '/', 1)) + 2), \
                 c.estimated_input_tokens, c.estimated_output_tokens, TRUE, 'unsettled', \
-                t.id, c.id \
+                CASE WHEN j.owner_scope LIKE 'tenant:%' THEN substr(j.owner_scope, 8) END, c.id \
          FROM unsettled c JOIN rig_jobs j ON j.id = c.job_id \
          LEFT JOIN rig_api_tenants t ON j.owner_scope = 'tenant:' || t.id \
-         ON CONFLICT (call_id) WHERE call_id IS NOT NULL DO NOTHING",
-        [
-            jobs.to_vec().into(),
-            DRAWING_SOURCE.into(),
-            DRAWING_OPERATION.into(),
-        ],
+         ON CONFLICT (call_id) WHERE call_id IS NOT NULL DO NOTHING"),
+        values,
+    ))
+    .await?
+    .rows_affected();
+    Ok(unsettled)
+}
+
+/// How long a paid call may still be answered after it was sent: past the
+/// image client's whole request limit (15 minutes), with room to spare. A
+/// call still `sent` past it was lost with whoever sent it.
+const CALL_ANSWERED_WITHIN: Duration = Duration::from_secs(30 * 60);
+
+/// The paid calls this process sent that wait for an answer still, at its
+/// exit: their jobs may have ended (cancelled, or done with a redrawing
+/// still out), so the jobs' interruption does not reach them. `unsettled`,
+/// with their estimates in the ledger.
+async fn unsettle_own_calls(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<u64, DbErr> {
+    use sea_orm::TransactionSession;
+    let txn = db.begin().await?;
+    let unsettled = unsettle_calls(&txn, "c.runner = $3", vec![this_process().into()]).await?;
+    txn.commit().await?;
+    Ok(unsettled)
+}
+
+/// The record of paid calls kept true, at the periodic sweep: a call whose
+/// answer is in the ledger (its settling could not be written) settled as
+/// the ledger has it; and a call `sent` longer ago than an answer can still
+/// come (`CALL_ANSWERED_WITHIN`), its sender gone without saying (a crash),
+/// `unsettled` with its estimate.
+async fn reconcile_calls(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<(), DbErr> {
+    use sea_orm::TransactionSession;
+    let txn = db.begin().await?;
+    txn.execute_raw(Statement::from_string(
+        DbBackend::Postgres,
+        "UPDATE rig_job_calls c SET \
+             state = CASE WHEN l.status = 'completed' THEN 'answered' ELSE 'failed' END, \
+             settled_at = NOW() \
+         FROM ai_cost_ledger l \
+         WHERE l.call_id = c.id AND l.status <> 'unsettled' AND c.state IN ('sent', 'unsettled')",
     ))
     .await?;
-    Ok(())
+    unsettle_calls(
+        &txn,
+        "c.sent_at < NOW() - $3::interval",
+        vec![format!("{} seconds", CALL_ANSWERED_WITHIN.as_secs()).into()],
+    )
+    .await?;
+    txn.commit().await
 }
 
 /// A paid call of job `job_id`'s about to be sent, recorded first: for
@@ -943,8 +997,8 @@ pub async fn call_sent(
         DbBackend::Postgres,
         "INSERT INTO rig_job_calls \
              (id, job_id, attempt, step, artefact, target, \
-              estimated_input_tokens, estimated_output_tokens) \
-         SELECT $1, id, attempts, $3, $4, $5, $6, $7 FROM rig_jobs WHERE id = $2 \
+              estimated_input_tokens, estimated_output_tokens, runner) \
+         SELECT $1, id, attempts, $3, $4, $5, $6, $7, $8 FROM rig_jobs WHERE id = $2 \
          RETURNING id",
         [
             id.clone().into(),
@@ -954,6 +1008,7 @@ pub async fn call_sent(
             backend_target(target).into(),
             estimate.0.max(0).into(),
             estimate.1.max(0).into(),
+            this_process().into(),
         ],
     ))
     .await?
@@ -1029,7 +1084,8 @@ async fn sweep(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<(), DbE
         }
         *last = Some(Instant::now());
     }
-    fail_interrupted(db).await.map(|_| ())
+    fail_interrupted(db).await?;
+    reconcile_calls(db).await
 }
 
 /// A job as its row has it.

@@ -4,12 +4,15 @@
 //! megabit or two; a decomposition is over ten megabytes and goes into several
 //! calls.
 //!
+//! One list for each owner of jobs (the site, each rig API tenant), kept in
+//! that owner's storage (`see-through/remote-files.json` under its root) and
+//! gone with it: one owner's entries are never read, nor kept, for another.
 //! Kept across clients (each job builds its own) and across restarts of the
-//! backend: the list is written to a file under the data directory and read
-//! back when the process first uses it, so a job run again after a deploy
-//! names what its last run left on the Space. The file holds, for each entry,
-//! the Space, the digest of the bytes, the extension and the path; never the
-//! bytes, a credential or a header.
+//! backend: the list is written to its file and read back when the process
+//! first uses it, so a job run again after a deploy names what its last run
+//! left on the Space. The file holds, for each entry, the Space, the digest
+//! of the bytes, the extension and the path; never the bytes, a credential or
+//! a header.
 //!
 //! A Space's files are gone when it restarts: a caller asks the Space whether
 //! the file is still there before naming it (`found`), and uploads when it is
@@ -31,8 +34,8 @@ use super::validate_remote_temp_path;
 /// Files remembered, over all Spaces; past it the oldest are forgotten. A
 /// full-body job names about fifty.
 const MAX_FILES: usize = 512;
-/// The list's file, under the data directory.
-const KEPT_FILE: &str = "merope/see-through/remote-files.json";
+/// The list's file, under its owner's storage root.
+const KEPT_FILE: &str = "see-through/remote-files.json";
 /// The layout of the list's file; a file of another version reads as empty.
 const KEPT_VERSION: u64 = 1;
 /// More than a list's file comes to (`MAX_FILES` entries of the paths Gradio
@@ -180,9 +183,11 @@ impl RemoteFiles {
 }
 
 /// A list and the file it is kept in.
-struct Kept {
+pub(super) struct Kept {
     /// None: in memory only.
     file: Option<PathBuf>,
+    /// Its owner is gone (`forget_list_kept_in`): nothing more is written.
+    gone: std::sync::atomic::AtomicBool,
     /// How long a change waits to be written with the ones just after it.
     write_after: Duration,
     state: Mutex<State>,
@@ -235,6 +240,7 @@ impl Kept {
         }
         Arc::new(Self {
             file,
+            gone: std::sync::atomic::AtomicBool::new(false),
             write_after,
             state: Mutex::new(State {
                 files,
@@ -244,13 +250,19 @@ impl Kept {
         })
     }
 
+    /// The file it is kept in; None in memory only.
+    #[cfg(test)]
+    pub(super) fn file(&self) -> Option<PathBuf> {
+        self.file.clone()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn remember(self: &Arc<Self>, key: FileKey, path: &str) -> bool {
+    pub(super) fn remember(self: &Arc<Self>, key: FileKey, path: &str) -> bool {
         let mut state = self.state();
         let remembered = state.files.remember(key, path);
         if remembered {
@@ -259,11 +271,11 @@ impl Kept {
         remembered
     }
 
-    fn path(&self, key: &FileKey) -> Option<String> {
+    pub(super) fn path(&self, key: &FileKey) -> Option<String> {
         self.state().files.path(key)
     }
 
-    fn forget(self: &Arc<Self>, key: &FileKey, path: &str) {
+    pub(super) fn forget(self: &Arc<Self>, key: &FileKey, path: &str) {
         let mut state = self.state();
         let before = state.files.len();
         state.files.forget(key, path);
@@ -285,6 +297,9 @@ impl Kept {
         let Some(file) = self.file.clone() else {
             return;
         };
+        if self.gone.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -312,6 +327,11 @@ impl Kept {
                 state.unwritten = false;
                 state.files.clone()
             };
+            // Its owner went meanwhile: its storage is not made again.
+            if self.gone.load(std::sync::atomic::Ordering::Acquire) {
+                self.state().writing = false;
+                return;
+            }
             let to = file.clone();
             let written = tokio::task::spawn_blocking(move || write_whole(&to, &files.as_kept()))
                 .await
@@ -357,28 +377,42 @@ fn write_whole(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&partial, file)
 }
 
-fn kept_file() -> PathBuf {
-    crate::services::data_paths::paths().root.join(KEPT_FILE)
+/// The file the list of the owner whose storage is at `root` is kept in.
+fn kept_file(root: &Path) -> PathBuf {
+    root.join(KEPT_FILE)
 }
 
-/// The process's list, read from its file by the first call here: one small
-/// read, once. Tests of other things share this list, and the data directory
-/// is not theirs to write: theirs is in memory only.
-fn files() -> &'static Arc<Kept> {
-    static KEPT: OnceLock<Arc<Kept>> = OnceLock::new();
-    KEPT.get_or_init(|| Kept::open((!cfg!(test)).then(kept_file), MAX_FILES, WRITE_AFTER))
+/// The lists of the process, by the storage root of their owner; the one
+/// under None is of a client no owner was given (`SeeThroughClient::new`),
+/// in memory only.
+fn lists() -> MutexGuard<'static, std::collections::HashMap<Option<PathBuf>, Arc<Kept>>> {
+    static LISTS: OnceLock<Mutex<std::collections::HashMap<Option<PathBuf>, Arc<Kept>>>> =
+        OnceLock::new();
+    LISTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(super) fn remember(key: FileKey, path: &str) -> bool {
-    files().remember(key, path)
+/// The list of the owner whose storage is at `root`, read from its file by
+/// the first call for it: one small read, once. None: a list in memory only,
+/// of clients given no owner.
+pub(super) fn list_kept_in(root: Option<&Path>) -> Arc<Kept> {
+    let key = root.map(Path::to_path_buf);
+    Arc::clone(
+        lists()
+            .entry(key.clone())
+            .or_insert_with(|| Kept::open(key.as_deref().map(kept_file), MAX_FILES, WRITE_AFTER)),
+    )
 }
 
-pub(super) fn path(key: &FileKey) -> Option<String> {
-    files().path(key)
-}
-
-pub(super) fn forget(key: &FileKey, path: &str) {
-    files().forget(key, path)
+/// The list of the owner whose storage was at `root` let go, its owner gone
+/// (a rig API tenant removed): nothing more of it is written, and its file
+/// went with the owner's storage.
+pub fn forget_list_kept_in(root: &Path) {
+    if let Some(kept) = lists().remove(&Some(root.to_path_buf())) {
+        kept.gone.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// One upload at a time, for the process. What an upload waits on is the
@@ -570,22 +604,52 @@ mod tests {
         assert!(files.path(&key(b"front")).is_none());
     }
 
-    #[test]
-    fn the_process_keeps_one_list_for_every_client() {
+    #[tokio::test]
+    async fn each_owner_has_its_own_list_kept_in_its_storage_and_gone_with_it() {
+        let site = Scratch::new();
+        let tenant = Scratch::new();
         let key = FileKey::new("remote-files-test/space", b"shared", "keyforms.json");
-        assert!(remember(key.clone(), "/tmp/gradio/k/keyforms.json"));
-        assert_eq!(path(&key).as_deref(), Some("/tmp/gradio/k/keyforms.json"));
-        forget(&key, "/tmp/gradio/k/keyforms.json");
-        assert!(path(&key).is_none());
+        // One owner's file on the Space is never named to another's clients.
+        let theirs = list_kept_in(Some(&tenant.0));
+        assert!(theirs.remember(key.clone(), "/tmp/gradio/k/keyforms.json"));
+        assert!(list_kept_in(Some(&site.0)).path(&key).is_none());
+        assert!(list_kept_in(None).path(&key).is_none());
+        // Every client of the owner shares its list.
+        assert_eq!(
+            list_kept_in(Some(&tenant.0)).path(&key).as_deref(),
+            Some("/tmp/gradio/k/keyforms.json")
+        );
+        written(&theirs).await;
+        assert!(tenant.0.join("see-through/remote-files.json").is_file());
+        assert!(
+            !site.0.join("see-through").exists(),
+            "nothing written for another"
+        );
+        // Its owner gone with its storage: nothing more is written there.
+        forget_list_kept_in(&tenant.0);
+        std::fs::remove_dir_all(&tenant.0).unwrap();
+        assert!(theirs.remember(key.clone(), "/tmp/gradio/k2/keyforms.json"));
+        tokio::time::sleep(WRITE_AFTER + Duration::from_millis(500)).await;
+        assert!(
+            !tenant.0.exists(),
+            "a gone owner's storage is not made again"
+        );
+        assert!(list_kept_in(Some(&tenant.0)).path(&key).is_none());
+        forget_list_kept_in(&tenant.0);
+        let _ = std::fs::remove_dir_all(&site.0);
+        let _ = std::fs::remove_dir_all(&tenant.0);
     }
 
     #[test]
-    fn the_processes_list_is_kept_under_the_data_directory() {
-        let file = kept_file();
+    fn the_sites_list_is_where_it_always_was() {
+        let file = kept_file(
+            crate::services::rig_jobs::Storage::site_under(
+                &crate::services::data_paths::paths().root,
+            )
+            .root(),
+        );
         assert!(file.starts_with(crate::services::data_paths::paths().root.as_path()));
         assert!(file.ends_with("merope/see-through/remote-files.json"));
-        // The list the tests share is not written there.
-        assert!(files().file.is_none());
     }
 
     #[tokio::test]

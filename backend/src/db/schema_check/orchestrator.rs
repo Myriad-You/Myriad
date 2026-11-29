@@ -163,7 +163,9 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// `ai_cost_ledger` 加 `call_id`（这行是哪一笔调用的：一笔一行，估计被迟到的回答替换；带唯一部分索引
 /// `idx_ai_cost_call`，没回答的调用的部分索引 `idx_rig_job_calls_sent`，都不进 `get_expected_indexes`）
 /// （`rig_jobs.sql`，随 004 与 `ensure_rig_jobs_tables` 一起建，旧库走同一份文件）。旧二进制不认识它们也照常启动。
-pub const SCHEMA_VERSION: &str = "2026.11.30.1";
+/// 2026.11.30.2：`rig_job_calls` 加 `runner`（发出它的进程：进程退出时它还没回答的调用记成没结清，不管任务结束没有）
+/// （`rig_jobs.sql`，旧库走同一份文件里的 ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.11.30.2";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);

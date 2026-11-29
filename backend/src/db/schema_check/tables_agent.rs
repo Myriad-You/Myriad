@@ -1231,6 +1231,7 @@ pub(crate) fn tables() -> Vec<TableDef> {
                     .not_null()
                     .default_value("now()"),
                 ColumnDef::new("settled_at", "timestamp with time zone"),
+                ColumnDef::new("runner", "character varying"),
             ],
         },
         TableDef {

@@ -153,7 +153,7 @@ pub async fn create_job(
     let Some(picture) = SuppliedPicture::kept(&owner.storage(), &body.picture).await else {
         return picture_missing();
     };
-    let providers = match site_providers(&config).await {
+    let providers = match site_providers(&config, &owner.storage()).await {
         Ok(providers) => providers,
         Err(message) => {
             return refused(
@@ -194,12 +194,16 @@ pub async fn create_job(
 }
 
 /// The image provider and the See-through Space as the site has them set,
-/// or what is missing.
-async fn site_providers(config: &RwLock<DynamicConfig>) -> Result<Providers, String> {
+/// for the owner whose storage is `storage` (what is found on the Space is
+/// kept in it), or what is missing.
+async fn site_providers(
+    config: &RwLock<DynamicConfig>,
+    storage: &rig_jobs::Storage,
+) -> Result<Providers, String> {
     let dynamic = config.read().await.clone();
     let generation = image_generation::config_from_dynamic(&dynamic)
         .map_err(|_| "The site has no image provider set up for jobs.".to_owned())?;
-    let (client, space_name) = served::space_client_of(&dynamic)
+    let (client, space_name) = served::space_client_of(&dynamic, storage)
         .await
         .map_err(|_| "The site has no decomposition service set up for jobs.".to_owned())?;
     Ok(Providers {

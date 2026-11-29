@@ -132,6 +132,9 @@ CREATE TABLE IF NOT EXISTS rig_job_calls (
     sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     settled_at TIMESTAMPTZ
 );
+-- The process that sent it: its calls still out when it stops are unsettled
+-- then (`services::rig_jobs::release_at_exit`), whether or not their job ended.
+ALTER TABLE rig_job_calls ADD COLUMN IF NOT EXISTS runner VARCHAR(64);
 CREATE INDEX IF NOT EXISTS idx_rig_job_calls_job ON rig_job_calls (job_id, sent_at);
 -- The calls not yet answered, for a job interrupted.
 CREATE INDEX IF NOT EXISTS idx_rig_job_calls_sent

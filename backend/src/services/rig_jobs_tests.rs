@@ -1447,3 +1447,99 @@ async fn a_tenant_removed_while_its_job_ends_in_a_refundable_failure_never_deadl
     }
     schema.drop().await;
 }
+
+/// A ledger row of call `id`: its status, tenant, and whether its tokens are estimates.
+async fn ledger_of_call(
+    db: &DatabaseConnection,
+    id: &str,
+) -> Option<(String, Option<String>, bool)> {
+    db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT status, tenant_id, tokens_estimated FROM ai_cost_ledger WHERE call_id = $1",
+        [id.into()],
+    ))
+    .await
+    .unwrap()
+    .map(|row| {
+        (
+            row.try_get("", "status").unwrap(),
+            row.try_get("", "tenant_id").unwrap(),
+            row.try_get("", "tokens_estimated").unwrap(),
+        )
+    })
+}
+
+async fn state_of_call(db: &DatabaseConnection, call: &str) -> String {
+    db.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT state FROM rig_job_calls WHERE id = $1",
+        [call.into()],
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "state")
+    .unwrap()
+}
+
+#[tokio::test]
+async fn calls_still_out_are_unsettled_at_exit_and_at_the_sweep_whatever_became_of_their_jobs() {
+    let Some(schema) = schema("rig_jobs_calls_out").await else {
+        return;
+    };
+    let db = &schema.db;
+    // A tenant's job, its tenant gone since (its row deleted).
+    tenants(db, &["ten_gone"], 5, 5).await;
+    claim(db, owned("t1", tenant("ten_gone")), 1).await.unwrap();
+    let out = call_sent(db, "t1", "bust", "redraw-0", "openai/m", (10, 100))
+        .await
+        .unwrap();
+    db.execute_unprepared("DELETE FROM rig_api_tenants WHERE id = 'ten_gone'")
+        .await
+        .unwrap();
+    // Its job ended (cancelled) while a redrawing was still out.
+    ended(db, "t1", Ending::Cancelled).await;
+    release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
+    assert_eq!(state_of_call(db, &out).await, "unsettled");
+    assert_eq!(
+        ledger_of_call(db, &out).await,
+        Some(("unsettled".to_owned(), Some("ten_gone".to_owned()), true)),
+        "its estimate, under the tenant its job names"
+    );
+    // Sent by a process gone without saying, longer ago than an answer can come.
+    claim(db, job("s1", "m1", None), 1).await.unwrap();
+    let lost = call_sent(db, "s1", "bust", "turn-0", "openai/m", (10, 100))
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE rig_job_calls SET runner = 'proc-gone', sent_at = NOW() - INTERVAL '2 hours' \
+         WHERE id = '{lost}'"
+    ))
+    .await
+    .unwrap();
+    // Answered, but its settling was never written: the ledger says how it went.
+    let answered = call_sent(db, "s1", "bust", "turn-1", "openai/m", (10, 100))
+        .await
+        .unwrap();
+    db.execute_unprepared(&format!(
+        "INSERT INTO ai_cost_ledger (subject_id, owner_id, task_id, source, operation, provider, \
+         model, status, call_id) VALUES (7, 7, 'rig-job:s1', 'merope', 'turn-reference', 'openai', \
+         'm', 'completed', '{answered}')"
+    ))
+    .await
+    .unwrap();
+    // Just sent, and its sender here: left as it is.
+    let fresh = call_sent(db, "s1", "bust", "turn-2", "openai/m", (10, 100))
+        .await
+        .unwrap();
+    reconcile_calls(db).await.unwrap();
+    assert_eq!(state_of_call(db, &lost).await, "unsettled");
+    assert_eq!(
+        ledger_of_call(db, &lost).await,
+        Some(("unsettled".to_owned(), None, true))
+    );
+    assert_eq!(state_of_call(db, &answered).await, "answered");
+    assert_eq!(state_of_call(db, &fresh).await, "sent");
+    assert!(ledger_of_call(db, &fresh).await.is_none());
+    schema.drop().await;
+}
