@@ -271,6 +271,18 @@ mod tests {
         assert!(!system.contains("现在: "));
     }
 
+    /// The header says what she knows is in the sections below: how their
+    /// life stands, what she heard, what is going on, what was brought to
+    /// mind and what she scrolled back to are each a section of their own,
+    /// not lines in one section about this person.
+    #[test]
+    fn the_header_says_what_she_knows_is_in_the_sections_below() {
+        let header = prompts()["answer"]["sectioned"].as_str().unwrap();
+        assert!(header.contains("What you know of them is in the sections below,"));
+        assert!(header.contains("If nothing in those sections bears on what they ask,"));
+        assert!(!header.contains("section about this person"), "{header}");
+    }
+
     /// Sections given out of order are laid out by their part, those of
     /// one part as they came, as `private_prompt::system` does; with none,
     /// the header alone.
