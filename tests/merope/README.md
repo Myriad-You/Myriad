@@ -173,6 +173,16 @@ RUST_MIN_STACK=8388608 MYRIAD_MEDIA_TEST_DATABASE_URL=… cargo test -p myriad-b
 - `offTopic`：背景里每条记忆在它不负责回答的题里被想起的次数，`most` 列出出现最多的几条。
 - 和 `full_size.rs` 的区别：那边直接把旧报告里的记忆塞进去量召回，不走写入；这里从对话开始全程照生产的路径走。
 
+### 拿掉一层（消融）
+
+每个开关拿掉她记忆里的一层，看这一层值多少。都只在评测里有，默认关；不设或不是 `1` 时，评测照旧调用生产的函数，报告逐字节和以前一样。开着任何一个，报告和每行都多一个 `ablation` 键；拿掉「现在」或证据门时，报告还多一个 `ablationNotes`，把下面对应的说明写在结果里。
+
+- `MEROPE_MEMORY_BENCH_NO_NODES=1`：什么都不放上她的节点（整理前不切到节点上，整理出来的也不放上去，所以也没有「现在」），节点维护也不做。
+- `MEROPE_MEMORY_BENCH_NO_NIGHTLY=1`：不做夜里的节点整理；没放上节点的照每小时那样归位。
+- `MEROPE_MEMORY_BENCH_NO_STANDING=1`：**只在作答时**拿掉「现在」：读节点作答时去掉它，既不常驻显示，也不当节点里的行显示。聊天过程中「现在」照生产一样建、一样放在节点上，这笔钱照样花，所以这一路的花费和什么都不拿掉一样。它量的是「给她看现在」值多少，不是「建现在」值多少。
+- `MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE=1`：私聊整理时不再要求事实的原话在对方的话里找得到（证据门）。整理走的还是生产的 `chat_remember::settle_raw::go_over`，每一步都在，只是读整理结果时用核心里不带证据门的读法（`parse_raw_settle_without_evidence_gate`，只在测试构建里有：核心的 `test-ablation` 只由站点的 dev-dependencies 打开）。转述的话（`Who::Passed`）和游戏里的话照旧什么都不留。只有 settle 方式（`MEROPE_MEMORY_BENCH_WAY=settle`）按生产那样整理私聊，逐句记的方式开着它会直接拒跑；群聊仍逐句记，证据门还在。
+- 开着任何一个开关，都不接别人留下的东西，除非是在同样的开关下写的：背景快照（`MEROPE_MEMORY_BENCH_SNAPSHOT`、`_RESUME`）一律不接，因为快照不记它是在什么开关下写的；`MEROPE_MEMORY_BENCH_FROM_WRITTEN` 和 `MEROPE_MEMORY_BENCH_ANSWERS_OF` 只接同样开关下的行。
+
 ## 换模型时
 
 - `MEROPE_MEMORY_BENCH_LITE=<来源>:<模型>`（例如 `openrouter:anthropic/claude-haiku-5.5`）：只在这次评测里把 Lite 换到这个来源和模型，站点配置不动。三个入口（`her_memory_on_longmemeval`、`her_memory_over_weeks`、`her_memory_after_a_long_background`）都认这个变量。不设就用站点配置的 Lite。站点换了模型之后，用它把跑到一半的那套接着在原模型上跑完。

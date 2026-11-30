@@ -44,6 +44,7 @@ pub(in super::super) async fn remember_turn(
     reply: &str,
     at: chrono::DateTime<chrono::FixedOffset>,
 ) -> Option<super::super::chat_remember::ChatMemoryUpdates> {
+    super::ablation::current().notes_line_by_line();
     let (existing, _) = super::super::store::recall_remembered_primed(
         db,
         user_id,

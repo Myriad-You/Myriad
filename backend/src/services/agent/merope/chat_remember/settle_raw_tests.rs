@@ -344,3 +344,133 @@ fn what_they_passed_on_stays_where_it_was_in_each_part() {
         "看看这个"
     );
 }
+
+fn said(who: Who, text: &str) -> raw::Line<'_> {
+    raw::Line {
+        who,
+        text,
+        in_game: false,
+        before: false,
+        at: None,
+        message: None,
+    }
+}
+
+/// Going over reads an answer as production reads it, holding each fact to
+/// their words; only the memory bench's switch reads it without the
+/// evidence gate, and then words they passed on still keep nothing.
+#[tokio::test]
+async fn going_over_is_read_without_the_evidence_gate_only_for_the_bench() {
+    let lines = [
+        said(Who::Them, "我下个月搬去杭州"),
+        said(Who::Passed, "你爸膝盖又疼了"),
+    ];
+    let fact = |fact: &str, evidence: &str| {
+        serde_json::json!({"fact": fact, "evidence": evidence, "from": [0], "concepts": [],
+            "whenFor": [], "topic": {"on": "", "name": ""},
+            "happened": {"from": "", "to": "", "about": false}, "state": "", "open": null,
+            "replaces": []})
+    };
+    let answer = serde_json::json!({
+        "lasting": [
+            fact("下个月搬去杭州", "我下个月搬去杭州"),
+            fact("很爱吃辣", "我超爱吃辣的"),
+            fact("爸爸膝盖又疼了", "你爸膝盖又疼了"),
+        ],
+        "tookBack": [], "letGo": [], "moment": [], "known": [], "notToKeep": [],
+        "said": [], "own": [], "putOnto": [],
+    })
+    .to_string();
+    let read = || parse(&answer, &lines, &[], &[], 0, None).unwrap();
+    let facts = |got: raw::RawSettled| -> Vec<String> {
+        (got.settled.lasting.into_iter())
+            .map(|one| one.fact)
+            .collect()
+    };
+    let held = read();
+    assert_eq!(
+        held,
+        raw::parse_raw_settle(&answer, &lines, &[], &[], 0, None).unwrap()
+    );
+    assert_eq!(facts(held), ["下个月搬去杭州"]);
+    let off = super::super::super::memory_bench::with_no_evidence_gate(async { read() }).await;
+    assert_eq!(facts(off), ["下个月搬去杭州", "很爱吃辣"]);
+}
+
+/// Production cannot go over a talk without the evidence gate. The core's
+/// reading without it is compiled only with `test-ablation`, which the
+/// backend asks for in its dev-dependencies alone (a build of the site has
+/// none of them), and the backend names it only in test code: the memory
+/// bench (a `#[cfg(test)]` module), tests, and the seam in `settle_raw.rs`
+/// behind `#[cfg(test)]`.
+#[test]
+fn production_cannot_take_the_evidence_gate_out() {
+    let backend = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(backend.join("Cargo.toml")).unwrap();
+    let (built, dev) = manifest.split_once("\n[dev-dependencies]\n").unwrap();
+    assert!(!built.contains("test-ablation"));
+    let dev = dev.split("\n[").next().unwrap();
+    assert!(
+        dev.lines()
+            .any(|line| line.starts_with("myriad-merope =") && line.contains("\"test-ablation\""))
+    );
+    // Nor does any other member of the workspace.
+    let root = backend.parent().unwrap();
+    for other in ["Cargo.toml", "backend/migrations", "crates"] {
+        let path = root.join(other);
+        let mut stack = vec![path];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                if path.ends_with("target") || path.ends_with("node_modules") {
+                    continue;
+                }
+                stack.extend(std::fs::read_dir(&path).unwrap().map(|one| one.unwrap().path()));
+            } else if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(!text.contains("test-ablation"), "{}", path.display());
+            }
+        }
+    }
+    let merope = backend.join("src/services/agent/merope");
+    let module = std::fs::read_to_string(merope.join("mod.rs")).unwrap();
+    assert!(module.contains("#[cfg(test)]\nmod memory_bench;\n"));
+    let seam = std::fs::read_to_string(merope.join("chat_remember/settle_raw.rs")).unwrap();
+    let guarded = "    #[cfg(test)]\n    if super::super::memory_bench::without_evidence_gate() {\n        \
+                   return raw::parse_raw_settle_without_evidence_gate(\n";
+    let mut stack = vec![backend.join("src")];
+    let mut named = Vec::new();
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            stack.extend(std::fs::read_dir(&path).unwrap().map(|one| one.unwrap().path()));
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let code: Vec<&str> = (text.lines())
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| {
+                ["without_evidence_gate", "no_evidence_gate", "NO_EVIDENCE_GATE"]
+                    .iter()
+                    .any(|word| line.contains(word))
+            })
+            .collect();
+        if code.is_empty() {
+            continue;
+        }
+        let relative = path.strip_prefix(backend).unwrap().to_string_lossy().to_string();
+        let test_only = relative.contains("/memory_bench/")
+            || relative.ends_with("/memory_bench.rs")
+            || relative.ends_with("_tests.rs");
+        if !test_only {
+            assert!(
+                relative.ends_with("chat_remember/settle_raw.rs"),
+                "{relative} names taking the evidence gate out"
+            );
+            assert_eq!(code.len(), 2, "{code:?}");
+            assert_eq!(seam.matches(guarded).count(), 1);
+        }
+        named.push(relative);
+    }
+    assert!(named.iter().any(|path| path.ends_with("chat_remember/settle_raw.rs")));
+}

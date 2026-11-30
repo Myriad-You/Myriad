@@ -59,6 +59,7 @@ mod weeks;
 mod wishing;
 mod writing;
 
+pub(super) use ablation::{with_no_evidence_gate, without_evidence_gate};
 pub(super) use writing::remember_turn;
 use writing::{Written, apply_at, keep_chat, new_user, write_for};
 

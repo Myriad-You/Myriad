@@ -18,10 +18,26 @@
 //!   their life stands: it is taken off her nodes as they are read for an
 //!   answer, so it is neither shown every time nor among a node's lines,
 //!   and what it would have stood for is shown as the facts it is
-//!   (`MEROPE_MEMORY_BENCH_STANDING` is not read either). It is still
-//!   written, and paid for, as production writes it: the bench cannot keep
-//!   production from writing it without going around production's own
-//!   functions.
+//!   (`MEROPE_MEMORY_BENCH_STANDING` is not read either). Only at answer
+//!   time: while the talks are lived it is still built, and paid for, as
+//!   production builds it, and kept on her nodes. The bench cannot keep
+//!   production from building it without going around production's own
+//!   functions, so this arm costs what a run with every layer in costs.
+//! - `MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE=1`: going over a private talk
+//!   keeps a lasting fact whether or not its evidence is found in their
+//!   words. It is production's own going over
+//!   (`chat_remember::settle_raw::go_over`), every step of it, reading the
+//!   answer with the core's reading without the gate
+//!   (`settle_raw::parse_raw_settle_without_evidence_gate`, there only in
+//!   test builds). What keeps nothing whatever its evidence still keeps
+//!   nothing: words they passed on, and their moves in a game. Only the
+//!   settle way goes over a private talk so (`MEROPE_MEMORY_BENCH_WAY=
+//!   settle`); noting line by line (the other way) refuses to run with it.
+//!   A group is still noted line by line, with its gate.
+//!
+//! With any of them on, nothing kept by another run is taken up unless it
+//! was written under the same (a background snapshot never is: it does not
+//! say what it was written under).
 
 use serde::Serialize;
 
@@ -34,6 +50,7 @@ pub(super) struct Ablation {
     pub(super) no_nodes: bool,
     pub(super) no_nightly: bool,
     pub(super) no_standing: bool,
+    pub(super) no_evidence_gate: bool,
 }
 
 tokio::task_local! {
@@ -49,8 +66,27 @@ pub(super) fn current() -> Ablation {
             no_nodes: on("MEROPE_MEMORY_BENCH_NO_NODES"),
             no_nightly: on("MEROPE_MEMORY_BENCH_NO_NIGHTLY"),
             no_standing: on("MEROPE_MEMORY_BENCH_NO_STANDING"),
+            no_evidence_gate: on("MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE"),
         }
     })
+}
+
+/// Whether going over a private talk is read without the evidence gate
+/// (`chat_remember::settle_raw`, test builds only).
+pub(in super::super) fn without_evidence_gate() -> bool {
+    current().no_evidence_gate
+}
+
+/// `work` run with the evidence gate alone taken out: for the tests of
+/// where production reads it (`chat_remember::settle_raw`).
+pub(in super::super) async fn with_no_evidence_gate<F: std::future::Future>(
+    work: F,
+) -> F::Output {
+    let set = Ablation {
+        no_evidence_gate: true,
+        ..Default::default()
+    };
+    with(set, work).await
 }
 
 /// `work` run with `set` as this run's, whatever the environment says.
@@ -68,6 +104,26 @@ impl Ablation {
     /// run without one reports as it always did.
     pub(super) fn label(self) -> Option<serde_json::Value> {
         self.any().then(|| serde_json::json!(self))
+    }
+
+    /// What a report says beside the ablation, so its numbers are read
+    /// for what they are: nothing when none of this applies.
+    pub(super) fn notes(self) -> Vec<&'static str> {
+        let mut notes = Vec::new();
+        if self.no_standing {
+            notes.push(
+                "noStanding takes 「现在」 out only at answer time: while the talks were lived it \
+                 was still built, paid for and kept on her nodes, as production builds it",
+            );
+        }
+        if self.no_evidence_gate {
+            notes.push(
+                "noEvidenceGate takes the gate out of going over a private talk only: words \
+                 passed on and moves of a game still keep nothing, and a group is still noted \
+                 line by line with its gate",
+            );
+        }
+        notes
     }
 
     /// Writing kept by another run, `under` the ablation its row says (none
@@ -97,6 +153,19 @@ impl Ablation {
         }
     }
 
+    /// A turn about to be noted line by line (the bench's way that is not
+    /// settle): the evidence gate is taken out only where a private talk is
+    /// gone over from what was said, so a run without it is refused here,
+    /// before anything is asked, rather than scored with the gate and
+    /// labelled without it.
+    pub(super) fn notes_line_by_line(self) {
+        assert!(
+            !self.no_evidence_gate,
+            "the evidence gate is taken out only in going over a private talk: run \
+             MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE=1 with MEROPE_MEMORY_BENCH_WAY=settle"
+        );
+    }
+
     /// Her nodes as read for an answer, without how their life stands when
     /// it is taken out: off every node's head, and what was kept beside it.
     pub(super) fn read(self, mut nodes: NodeTurn) -> NodeTurn {
@@ -110,6 +179,29 @@ impl Ablation {
         }
         nodes
     }
+}
+
+/// Each layer taken out on its own, the evidence gate too.
+pub(super) fn each_alone() -> [Ablation; 4] {
+    let none = Ablation::default();
+    [
+        Ablation {
+            no_nodes: true,
+            ..none
+        },
+        Ablation {
+            no_nightly: true,
+            ..none
+        },
+        Ablation {
+            no_standing: true,
+            ..none
+        },
+        Ablation {
+            no_evidence_gate: true,
+            ..none
+        },
+    ]
 }
 
 /// A node's head without how things stand on it: everything that reads
@@ -140,8 +232,43 @@ mod tests {
         assert!(standing.any());
         assert_eq!(
             standing.label(),
-            Some(serde_json::json!({"noNodes": false, "noNightly": false, "noStanding": true}))
+            Some(serde_json::json!({
+                "noNodes": false, "noNightly": false, "noStanding": true, "noEvidenceGate": false
+            }))
         );
+        let gate = Ablation {
+            no_evidence_gate: true,
+            ..Default::default()
+        };
+        assert!(with(gate, async { without_evidence_gate() }).await);
+        assert!(!with(standing, async { without_evidence_gate() }).await);
+        assert_eq!(gate.label().unwrap()["noEvidenceGate"], true);
+    }
+
+    /// With any layer taken out, the evidence gate too, no background
+    /// snapshot is taken up, to ask from or to write on from; with every
+    /// layer in, one is.
+    #[test]
+    fn no_snapshot_is_taken_up_with_any_layer_taken_out() {
+        for set in each_alone() {
+            for (kept, resume) in [(Some("kept"), None), (None, Some("resume"))] {
+                let taken = std::panic::catch_unwind(|| set.takes_up_background(kept, resume));
+                assert!(taken.is_err(), "{set:?} took up {kept:?} {resume:?}");
+            }
+            set.takes_up_background(None, None);
+        }
+        Ablation::default().takes_up_background(Some("kept"), None);
+        Ablation::default().takes_up_background(None, Some("resume"));
+    }
+
+    /// Noting line by line has no evidence gate to take out: a run asking
+    /// for it so is refused; with any other layer taken out it is not.
+    #[test]
+    fn noting_line_by_line_refuses_to_run_without_the_evidence_gate() {
+        for set in each_alone() {
+            let noted = std::panic::catch_unwind(|| set.notes_line_by_line());
+            assert_eq!(noted.is_err(), set.no_evidence_gate, "{set:?}");
+        }
     }
 
     /// Taken out, how things stand goes from a head and nothing else does.
