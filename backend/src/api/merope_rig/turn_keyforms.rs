@@ -531,7 +531,9 @@ async fn start_as(
         outfit_id,
         fingerprint,
     };
-    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage)
+    // The site's settings as this page read them: the process's.
+    let settings = crate::GLOBAL_DYNAMIC_CONFIG.clone();
+    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage, settings)
         .await
         .map_err(StartError::for_site)?;
     Ok(Json(json!({ "jobId": id })))

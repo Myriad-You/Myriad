@@ -43,12 +43,15 @@ mod style_source_tests;
 mod turn_keyforms;
 pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
 
-/// How often this process looks for rig jobs put back to be run again.
+/// How often this process looks for rig jobs waiting for a place.
 const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Rig jobs whose process went away, run again here from their records
+/// Rig jobs waiting for a place (never started, or put back when their
+/// process went away), run here from their records
 /// (`turn_keyforms::launch::resume`), every `RESUME_EVERY`, with the site's
-/// settings as they are then. Stopped with the process's job runner.
+/// settings as they are then. Stopped with the process's job runner. A run
+/// of this process that ends, and a job accepted waiting, have the waiting
+/// jobs looked for at once besides (`turn_keyforms::launch::take_up_soon`).
 pub(crate) fn start_rig_job_resumer() -> crate::services::jobs::JobHandle {
     crate::services::jobs::jobs().periodic(
         "rig job resume",
@@ -57,8 +60,8 @@ pub(crate) fn start_rig_job_resumer() -> crate::services::jobs::JobHandle {
             let Ok(db) = crate::services::process_db::database() else {
                 return;
             };
-            let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
-            turn_keyforms::resume(&db, &config).await;
+            let settings = crate::GLOBAL_DYNAMIC_CONFIG.clone();
+            turn_keyforms::resume(&db, &settings).await;
         },
     )
 }

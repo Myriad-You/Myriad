@@ -1805,6 +1805,7 @@ pub(in crate::api::merope_rig::turn_keyforms) fn this_run(id: &str) -> ThisRun {
         ending: Default::default(),
         lost: Default::default(),
         pinned: None,
+        settings: None,
     })
 }
 
@@ -1853,13 +1854,47 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone(
     id: &str,
 ) {
     its_process_went_away(db, id).await;
-    // Another process's sweep puts it back, and its back-off is waited out.
+    swept_elsewhere(db, id).await;
+}
+
+/// `its_process_gone`, its run having begun no step: its record has nothing
+/// of any run of it.
+pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone_with_nothing_run(
+    db: &DatabaseConnection,
+    id: &str,
+) {
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour' \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    let_go_here(id).await;
+    swept_elsewhere(db, id).await;
+}
+
+/// Another process's sweep lets job `id` go (put back, or failed), and its
+/// back-off is waited out.
+async fn swept_elsewhere(db: &DatabaseConnection, id: &str) {
     rig_jobs::interrupt_lapsed(db).await.unwrap();
     db.execute_unprepared(&format!(
         "UPDATE rig_jobs SET not_before = NULL WHERE id = '{id}'"
     ))
     .await
     .unwrap();
+}
+
+/// This process's run of job `id` let go: its keeper finds no entry, stops
+/// the run, and lets the job go.
+async fn let_go_here(id: &str) {
+    JOBS.lock().unwrap().remove(id);
+    for _ in 0..100 {
+        if !rig_jobs::held_here(id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("this process's run of the job was not let go");
 }
 
 /// `its_process_gone`, with no sweep yet.
@@ -1892,15 +1927,7 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_went_away(
     rig_jobs::save_steps(db, id, &gone, std::slice::from_ref(&step))
         .await
         .unwrap();
-    // Its keeper finds no entry, stops the run, and lets the job go.
-    JOBS.lock().unwrap().remove(id);
-    for _ in 0..100 {
-        if !rig_jobs::held_here(id) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("this process's run of the job was not let go");
+    let_go_here(id).await;
 }
 
 #[tokio::test]

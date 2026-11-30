@@ -202,6 +202,7 @@ async fn a_job_for_an_owner_with_no_persona_runs_from_its_record_into_its_own_st
             supplied.clone(),
             Make::Plain,
             providers(),
+            Default::default(),
         )
     };
     let (id, new) = start().await.unwrap();
@@ -1114,9 +1115,15 @@ async fn only_the_sites_own_jobs_read_the_sites_media() {
     // A record of another owner's that names the site's media is run to a
     // failure, not to the site's picture.
     let claim = claim_of(&owner, None, &picture, Make::Plain, Holds::AsMade);
-    let (id, _) = start_claimed(db.clone(), claim, providers(), Default::default())
-        .await
-        .unwrap();
+    let (id, _) = start_claimed(
+        db.clone(),
+        claim,
+        providers(),
+        Default::default(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let row = ended(&db, &id).await;
     assert_eq!(row.state(), rig_jobs::State::Failed);
     schema.drop().await;
