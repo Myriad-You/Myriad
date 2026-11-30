@@ -334,7 +334,7 @@ async fn job_json(job: &JobRow) -> Value {
         "progress": { "done": job.progress["done"], "total": job.progress["total"] },
         "cancelRequested": job.cancel_requested_at.is_some(),
         // Given back to the period's count: it failed for the platform's own
-        // reasons, or nothing of it ever ran (it waited and never started).
+        // reasons, or nothing of it ever ran.
         "refunded": job.refunded_at.is_some(),
         // Every step taken from what this tenant's earlier jobs made: nothing
         // was asked of a provider; counted all the same.
@@ -433,7 +433,7 @@ pub(super) fn failure_of(job: &JobRow) -> (&'static str, &'static str) {
     match job.error_code.as_deref() {
         Some(rig_jobs::NOT_STARTED) => (
             "rig_api_job_not_started",
-            "The job waited for a place and could not be started. Nothing of it ran; it is not counted. Start another.",
+            "The job could not be started. Nothing of it ran; it is not counted. Start another.",
         ),
         Some("see_through_invalid_input") => (
             "rig_api_job_picture_unusable",

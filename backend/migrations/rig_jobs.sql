@@ -46,8 +46,7 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
     cancel_requested_at TIMESTAMPTZ,
     -- When a tenant's job was given back to its period's count
     -- (`rig_api_job_usage`): it failed for the platform's own reasons, or
-    -- nothing of it ever ran (it waited for a place and never started);
-    -- given back once.
+    -- nothing of it ever ran; given back once.
     refunded_at TIMESTAMPTZ,
     -- Which parts of its end the caller has had: `psd`, `keys`, `failure`.
     delivered JSONB NOT NULL DEFAULT '{}'::jsonb,

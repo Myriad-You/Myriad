@@ -184,13 +184,36 @@ pub(super) async fn claim_for(
     total: u8,
     targets: live::Targets,
 ) -> ApiResult<(String, bool)> {
-    claim_as(db, claim, phase, stage, total, targets)
-        .await
-        .map_err(site_claim_error)
+    match claim_as(db, claim, phase, stage, total, targets).await {
+        Ok(Taken::Run(id)) => Ok((id, true)),
+        Ok(Taken::Given(id)) => Ok((id, false)),
+        // Only a tenant's job is ever claimed waiting.
+        Ok(Taken::Waiting(id)) => Err(internal_error(format!(
+            "a site job claimed waiting for a place: {id}"
+        ))),
+        Err(error) => Err(site_claim_error(error)),
+    }
 }
 
-/// `claim_for`, refused with why the claim was (`rig_jobs::ClaimError`), for
-/// the caller to answer in its own terms.
+/// What a claim gave (`claim_as`), as the claim itself tells it: what this
+/// process tracks of the job by the time its claimant looks says nothing of
+/// it, since a job claimed waiting may have been taken up meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Taken {
+    /// A new job, claimed running: tracked here (`live::track`), for its
+    /// claimant to run.
+    Run(String),
+    /// A new job, claimed waiting for a place: taken up in its turn
+    /// (`launch::take_up_waiting`) by whichever process, never run by its
+    /// claimant.
+    Waiting(String),
+    /// The job its key gave before, or the one already running for the
+    /// same subject asked the same way.
+    Given(String),
+}
+
+/// A job claimed as `claim` has it (`Taken`), refused with why the claim
+/// was (`rig_jobs::ClaimError`), for the caller to answer in its own terms.
 pub(super) async fn claim_as(
     db: &DatabaseConnection,
     claim: Claim,
@@ -198,7 +221,7 @@ pub(super) async fn claim_as(
     stage: Stage,
     total: u8,
     targets: live::Targets,
-) -> Result<(String, bool), rig_jobs::ClaimError> {
+) -> Result<Taken, rig_jobs::ClaimError> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let job = Job::new(
         id.clone(),
@@ -233,12 +256,10 @@ pub(super) async fn claim_as(
     Ok(match claimed {
         rig_jobs::Claimed::New(id) => {
             live::track(job);
-            (id, true)
+            Taken::Run(id)
         }
-        // Waiting for a place: not run here now, taken up in its turn
-        // (`launch::take_up_waiting`), by whichever process.
-        rig_jobs::Claimed::Queued(id) => (id, true),
-        rig_jobs::Claimed::Existing(id) => (id, false),
+        rig_jobs::Claimed::Queued(id) => Taken::Waiting(id),
+        rig_jobs::Claimed::Existing(id) => Taken::Given(id),
     })
 }
 

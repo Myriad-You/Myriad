@@ -573,22 +573,17 @@ async fn claim_once(
     }
     // A tenant's job runs now only with a place free and no tenant's job
     // waiting for one: with none free, or behind those waiting, it waits
-    // too, within the queue, and `pick_up` says whose turn it is. The site's
-    // has its own share and is refused.
+    // too, and `pick_up` says whose turn it is. The site's has its own
+    // share and is refused.
     let found = room(&txn, &job.owner, None, site_at_once).await?;
+    let tenants = matches!(job.owner, Owner::Tenant { .. });
+    let waiting = if tenants && matches!(found, Room::Free | Room::Full) {
+        tenants_waiting(&txn).await?
+    } else {
+        0
+    };
     let queued = match found {
-        Room::Free | Room::Full if matches!(job.owner, Owner::Tenant { .. }) => {
-            let waiting = tenants_waiting(&txn).await?;
-            if found == Room::Free && waiting == 0 {
-                false
-            } else if waiting
-                >= i64::from(crate::services::rig_api::quota::tenants_queued_max(&txn).await?)
-            {
-                return Err(ClaimError::QueueFull);
-            } else {
-                true
-            }
-        }
+        Room::Free | Room::Full if tenants => found == Room::Full || waiting > 0,
         Room::Free => false,
         Room::Full => return Err(ClaimError::Busy),
         Room::Closed => return Err(closed(&txn, &job.owner).await),
@@ -611,6 +606,15 @@ async fn claim_once(
             Err(AdmitError::Refused(refusal)) => return Err(ClaimError::Refused(refusal)),
             Err(AdmitError::Db(error)) => return Err(ClaimError::Db(error)),
         }
+    }
+    // The queue's bound is told only to a job its tenant's quotas let start:
+    // one they refuse is told so, since no wait would change it. Refused
+    // here, the transaction is dropped uncommitted: its count and its key
+    // are not kept.
+    if queued
+        && waiting >= i64::from(crate::services::rig_api::quota::tenants_queued_max(&txn).await?)
+    {
+        return Err(ClaimError::QueueFull);
     }
     // One waiting (`$14`) has no runner, no lease and no attempt yet: its
     // first run is the attempt `pick_up` takes, and until then its deadline
@@ -729,10 +733,14 @@ async fn advisory_lock(db: &impl ConnectionTrait, name: &str) -> Result<(), DbEr
 /// limit of jobs at once, read under its row lock (taken after the claim
 /// lock), and within the pool all tenants share (`quota::tenants_at_once`),
 /// so that no tenant takes the site's places or all the tenants'. A tenant
-/// that is gone or disabled has none. A tenant's own jobs are counted as its
-/// quotas count them (`quota::running_jobs`: waiting ones too), so the two
-/// cannot disagree; the pool's places are held by running jobs only, so
-/// that jobs waiting for one never keep each other from it.
+/// that is gone or disabled has none. At a claim (no `except`) a tenant's
+/// own jobs are counted as its quotas count them (`quota::running_jobs`:
+/// waiting ones too), so the two cannot disagree. A job taken up or taken
+/// back (`except`) is held only to its tenant's jobs running
+/// (`quota::jobs_running`): the others waiting run nothing yet, so a limit
+/// lowered under them lets them start one by one. The pool's places are
+/// held by running jobs only, so that jobs waiting for one never keep each
+/// other from it.
 async fn room(
     txn: &impl ConnectionTrait,
     owner: &Owner,
@@ -771,7 +779,10 @@ async fn room(
             if pool == 0 {
                 return Ok(Room::NotOffered);
             }
-            let running = quota::running_jobs(txn, tenant_id, except).await?;
+            let running = match except {
+                Some(_) => quota::jobs_running(txn, tenant_id, except).await?,
+                None => quota::running_jobs(txn, tenant_id, None).await?,
+            };
             if running >= i64::from(limit) {
                 return Ok(Room::AtOwnLimit { limit, running });
             }
@@ -1345,8 +1356,9 @@ async fn end_waiting_cancelled(
 /// The failure of a job that never ran anything: it waited for a place past
 /// the latest it might start (`fail_unstarted`), its tenant was disabled
 /// while it waited (`fail_waiting`), or it could not be started as it was
-/// accepted when its turn came (`fail_not_started`). The platform's own;
-/// given back whatever the tenant's refunds (`give_back_unstarted`).
+/// accepted when it was taken up with nothing of it run
+/// (`fail_not_started`). The platform's own; given back whatever the
+/// tenant's refunds (`give_back_unstarted`).
 pub const NOT_STARTED: &str = "job_not_started";
 
 /// Jobs that waited for a place and never started, past the latest they
@@ -1405,14 +1417,20 @@ async fn give_back_if_unstarted(
 /// Job `id` of `tenant_id`'s, counted on `day`, of which nothing ever ran,
 /// given back to its period's count and marked (`refunded_at`), in `txn`:
 /// whatever the tenant's refunds (`refunds_per_period`), of which it is not
-/// one (`CAPPED_REFUND`). The requests that asked for it still count
-/// against its per-minute limit, which is not of jobs.
+/// one (`CAPPED_REFUND`). Under the tenant's row lock, taken before its
+/// count's row as every end takes them (`give_back`); nothing for a tenant
+/// gone. The requests that asked for it still count against its per-minute
+/// limit, which is not of jobs.
 async fn give_back_unstarted(
     txn: &impl ConnectionTrait,
     id: &str,
     tenant_id: &str,
     day: chrono::NaiveDate,
 ) -> Result<(), DbErr> {
+    use crate::services::rig_api::tenants;
+    if tenants::get_locked(txn, tenant_id).await?.is_none() {
+        return Ok(());
+    }
     crate::services::rig_api::admission::refund_job_in(txn, tenant_id, day).await?;
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -1423,13 +1441,19 @@ async fn give_back_unstarted(
     Ok(())
 }
 
-/// Job `id`, taken up for its first run (`run`) and found unable to start
-/// as it was accepted, failed as not started (`NOT_STARTED`), saying
-/// `message`, and given back whatever its tenant's refunds
-/// (`give_back_unstarted`), in one transaction: only while it is `run`'s
-/// running job and no paid call of it was ever recorded, so that nothing
-/// of it ran. It is as if it had not begun (`started_at` none). False: it
-/// is left as it is.
+/// Job `id`, taken up as `run` and found unable to start as it was
+/// accepted, failed as not started (`NOT_STARTED`), saying `message`, and
+/// given back whatever its tenant's refunds (`give_back_unstarted`), in one
+/// transaction: only while it is `run`'s running job and its record has
+/// nothing of any run of it, neither a step (`rig_job_steps`) nor a paid
+/// call (`rig_job_calls`), whichever attempt `run` is: a job taken up
+/// before and put back with nothing begun never started either. A paid
+/// call is recorded before it is sent, so none was sent; a step is written
+/// by its run's keeper within about a second of beginning (`save_steps`),
+/// so a run that went away sooner after its first step began, or while the
+/// database was out of its reach, leaves none, though it may have asked
+/// the Space. It is as if the job had not begun (`started_at` none).
+/// False: it is left as it is.
 pub async fn fail_not_started(
     db: &DatabaseConnection,
     id: &str,
@@ -1445,6 +1469,7 @@ pub async fn fail_not_started(
              ended_by = $2 \
              WHERE id = $1 AND state = 'running' AND runner = $2 AND attempts = $3 \
              AND NOT EXISTS (SELECT 1 FROM rig_job_calls c WHERE c.job_id = rig_jobs.id) \
+             AND NOT EXISTS (SELECT 1 FROM rig_job_steps s WHERE s.job_id = rig_jobs.id) \
              RETURNING owner_scope, (created_at AT TIME ZONE 'UTC')::date AS counted_on",
             [
                 id.into(),
@@ -2397,8 +2422,8 @@ pub const CAPPED_REFUND: &str =
 /// Job `id` of `tenant_id`'s, counted on `day`, that failed with `code`,
 /// given back to the count when the failure is the platform's own and the
 /// tenant has not had `refunds_per_period` given back this period
-/// (`CAPPED_REFUND`); marked (`refunded_at`) in `db`'s transaction. Whether
-/// it was.
+/// (`quota::refunds_used`); marked (`refunded_at`) in `db`'s transaction.
+/// Whether it was.
 async fn give_back(
     db: &impl ConnectionTrait,
     id: &str,
@@ -2419,19 +2444,7 @@ async fn give_back(
     let limits = quota::limits_for(db, tenant.overrides).await?;
     let period =
         quota::period_use(db, tenant_id, limits.job_period, quota::Clock::Database).await?;
-    let given: i64 = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            format!(
-                "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
-                 WHERE caller = $1 AND {CAPPED_REFUND} AND refunded_at >= $2"
-            ),
-            [Owner::tenant_caller(tenant_id).into(), period.start.into()],
-        ))
-        .await?
-        .map(|row| row.try_get::<i64>("", "n"))
-        .transpose()?
-        .unwrap_or(0);
+    let given = quota::refunds_used(db, tenant_id, period.start).await?;
     if given >= i64::from(limits.refunds_per_period) {
         tracing::info!(job = %id, tenant = %tenant_id, given, "tenant's refunds this period used up");
         return Ok(false);
