@@ -610,11 +610,11 @@ async fn a_link_planted_at_a_tenants_results_never_has_what_it_points_at_removed
         "what the link points at stays"
     );
     // Nor is a result written through it.
-    let written = super::super::results::save(
+    let (written, ..) = super::super::results::save(
         &storage,
         &uuid::Uuid::new_v4().simple().to_string(),
-        b"8BPS",
-        b"null",
+        b"8BPS".to_vec(),
+        b"null".to_vec(),
     )
     .await;
     assert!(written.is_err());

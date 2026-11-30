@@ -65,9 +65,12 @@ const LOST_AFTER: Duration = Duration::from_secs(4 * rig_jobs::LEASE.as_secs());
 /// only not have reached the database again yet, after an outage), and is
 /// lost only when that renewal is refused, or when its keeper is hung. Each
 /// lost run is aborted where it stands: its work, its end and its keeper are
-/// dropped, so it sends nothing more (what it was writing cleans up after
-/// itself: `rig_jobs::Unsent`, the result's partial), and its hold is let
-/// go, so that the job can be taken up again. How many.
+/// dropped. A paid call it had handed to its provider already is seen to
+/// its end and settled; one still being recorded is not sent, its record
+/// withdrawn (`live::detached`); nothing more is made. A result it was
+/// writing is written to its end and left for the sweeps to settle
+/// (`archive::settle_unrecorded`, `results::prune`). Its hold is let go, so
+/// that the job can be taken up again. How many.
 pub(super) async fn abort_lost_runs(db: &DatabaseConnection) -> usize {
     let runs: Vec<ThisRun> = UNDER_WAY
         .lock()
