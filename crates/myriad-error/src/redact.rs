@@ -11,6 +11,7 @@ const SECRET_ENV_KEYS: &[&str] = &[
     "POSTGRES_PASSWORD",
     "PERSONA_DB_PASSWORD",
     "FEDERATION_DB_PASSWORD",
+    "RIG_DB_PASSWORD",
     "GITHUB_TOKEN",
     "MYRIAD_SETUP_SECRET",
     "MYRIAD_BOOTSTRAP_TOKEN",
@@ -279,17 +280,21 @@ mod tests {
 
     #[test]
     fn redacts_worker_db_passwords_when_present() {
-        const KEY: &str = "PERSONA_DB_PASSWORD";
-        const VAL: &str = "test-persona-db-password-xyz";
-        let prev = std::env::var(KEY).ok();
-        unsafe { std::env::set_var(KEY, VAL) };
-        let r = redact_secrets(&format!("role login used {VAL}"));
-        if let Some(p) = prev {
-            unsafe { std::env::set_var(KEY, p) };
-        } else {
-            unsafe { std::env::remove_var(KEY) };
+        for (key, val) in [
+            ("PERSONA_DB_PASSWORD", "test-persona-db-password-xyz"),
+            ("FEDERATION_DB_PASSWORD", "test-federation-db-password-xyz"),
+            ("RIG_DB_PASSWORD", "test-rig-db-password-xyz"),
+        ] {
+            let prev = std::env::var(key).ok();
+            unsafe { std::env::set_var(key, val) };
+            let r = redact_secrets(&format!("role login used {val}"));
+            if let Some(p) = prev {
+                unsafe { std::env::set_var(key, p) };
+            } else {
+                unsafe { std::env::remove_var(key) };
+            }
+            assert!(!r.contains(val), "secret value must not leak: {r}");
+            assert!(r.contains(&format!("[{key}_REDACTED]")), "got: {r}");
         }
-        assert!(!r.contains(VAL), "secret value must not leak: {r}");
-        assert!(r.contains("[PERSONA_DB_PASSWORD_REDACTED]"), "got: {r}");
     }
 }

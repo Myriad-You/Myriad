@@ -282,10 +282,16 @@ that may be stale. The jobs it is running go on, and its 15-second tick still
 sweeps jobs whose process went away.
 
 Its DB pool has at most eight connections, with the persona worker's
-connection, statement and lock deadlines. It uses the `DATABASE_URL` it is
-given; no database login is provisioned or checked for it. Do not give it
-persona-worker's restricted login: that login's server-side limit of eight
-connections is sized for one pool, and the rig worker's pool is as large.
+connection, statement and lock deadlines. In production it verifies the login
+of the `DATABASE_URL` it is given before it looks at the schema, as the other
+workers do, and refuses to start on a privileged login, one with no connection
+limit or more than eight, or one that may create tables or temporary tables:
+web's own login is refused. Its reserved login is `myriad_rig`, which web
+provisions when `RIG_DB_PASSWORD` is set in web's environment; see
+[Worker database budgets](WORKER_DATABASE.md#rig-worker-login). That login's
+limit of eight connections is one rig worker's pool, so each further rig worker
+needs a login of its own, and persona-worker's login is not to be shared with
+it. Outside production the login is not checked.
 
 The worker looks at waiting jobs every two seconds and whenever one of its own
 runs ends, and every 15 seconds also sweeps jobs whose process went away. One

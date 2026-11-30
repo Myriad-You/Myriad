@@ -657,6 +657,7 @@ mod tests {
             "UPDATE_TOKEN",
             "PERSONA_DB_PASSWORD",
             "FEDERATION_DB_PASSWORD",
+            "RIG_DB_PASSWORD",
             "MYRIAD_DATA_KEY",
             "OAUTH_STATE_SECRET",
         ] {

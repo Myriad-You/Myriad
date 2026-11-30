@@ -1,30 +1,42 @@
 //! First-party worker database budgets. These are deployment controls, not TAPP grants.
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerKind {
     Persona,
     Federation,
+    Rig,
 }
 
 impl WorkerKind {
+    /// How many connections its login may hold at once: one pool of the
+    /// worker's.
     pub fn connection_limit(self) -> i32 {
         match self {
             Self::Persona => 8,
             Self::Federation => 4,
+            Self::Rig => 8,
         }
     }
     fn role(self) -> &'static str {
         match self {
             Self::Persona => "myriad_persona",
             Self::Federation => "myriad_federation",
+            Self::Rig => "myriad_rig",
         }
     }
-    fn statement_ms(self) -> i32 {
+    /// Its login's statement timeout, in milliseconds.
+    pub fn statement_ms(self) -> i32 {
         match self {
             Self::Persona => 30_000,
             Self::Federation => 10_000,
+            Self::Rig => 30_000,
         }
+    }
+    /// Its login's transaction timeout, in milliseconds: five seconds past a
+    /// statement's.
+    pub fn transaction_ms(self) -> i32 {
+        self.statement_ms() + 5_000
     }
 }
 
@@ -35,23 +47,45 @@ fn valid_password(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Official bundled deployment provisions after migrations, before web is ready.
-/// An external managed DB may instead pre-provision roles and omit both passwords.
+/// The roles a web start provisions, each with its password, from the three
+/// password variables as the environment has them (empty: not set). Persona
+/// and federation go together: with neither set, neither role is
+/// provisioned; with either set, both must be valid. The rig worker's stands
+/// alone: not set, `myriad_rig` is not provisioned, whatever the other two
+/// are. An invalid password provisions nothing.
+fn roles_to_provision<'a>(
+    persona: &'a str,
+    federation: &'a str,
+    rig: &'a str,
+) -> anyhow::Result<Vec<(WorkerKind, &'a str)>> {
+    const INVALID: &str =
+        "Worker database passwords must each be 32..128 URL-safe ASCII characters";
+    let mut roles = Vec::new();
+    if !(persona.is_empty() && federation.is_empty()) {
+        anyhow::ensure!(
+            valid_password(persona) && valid_password(federation),
+            INVALID
+        );
+        roles.push((WorkerKind::Persona, persona));
+        roles.push((WorkerKind::Federation, federation));
+    }
+    if !rig.is_empty() {
+        anyhow::ensure!(valid_password(rig), INVALID);
+        roles.push((WorkerKind::Rig, rig));
+    }
+    Ok(roles)
+}
+
+/// Official bundled deployment provisions after migrations, before web is ready
+/// (`roles_to_provision`: `PERSONA_DB_PASSWORD` with `FEDERATION_DB_PASSWORD`,
+/// and `RIG_DB_PASSWORD` on its own).
+/// An external managed DB may instead pre-provision roles and omit their passwords.
 /// Application errors are redacted; DBA statement logging must protect role DDL.
 pub async fn provision(db: &DatabaseConnection) -> anyhow::Result<()> {
     let persona = std::env::var("PERSONA_DB_PASSWORD").unwrap_or_default();
     let federation = std::env::var("FEDERATION_DB_PASSWORD").unwrap_or_default();
-    if persona.is_empty() && federation.is_empty() {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        valid_password(&persona) && valid_password(&federation),
-        "Worker database passwords must each be 32..128 URL-safe ASCII characters"
-    );
-    for (kind, password) in [
-        (WorkerKind::Persona, persona),
-        (WorkerKind::Federation, federation),
-    ] {
+    let rig = std::env::var("RIG_DB_PASSWORD").unwrap_or_default();
+    for (kind, password) in roles_to_provision(&persona, &federation, &rig)? {
         // Role identifiers are fixed, and password alphabet excludes SQL syntax.
         let role = kind.role();
         let sql = format!(
@@ -84,7 +118,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO {r
 "#,
             connections = kind.connection_limit(),
             statement = kind.statement_ms(),
-            transaction = kind.statement_ms() + 5_000
+            transaction = kind.transaction_ms()
         );
         db.execute_unprepared(&sql).await.map_err(|_| anyhow::anyhow!(
             "Could not provision worker database role; PostgreSQL 17+ and role administration are required"))?;
@@ -98,6 +132,14 @@ pub async fn verify(db: &DatabaseConnection, kind: WorkerKind) -> anyhow::Result
     if !crate::config::AppConfig::is_production_environment() {
         return Ok(());
     }
+    inspect(db, kind).await
+}
+
+/// The login `db` is connected as, held to what `kind`'s worker may run as:
+/// no privileged attribute or membership, no TEMP or schema CREATE, a
+/// connection limit within the worker's, a temporary file limit of 64 MiB at
+/// most and a transaction timeout within the worker's.
+async fn inspect(db: &DatabaseConnection, kind: WorkerKind) -> anyhow::Result<()> {
     let row = db
         .query_one_raw(Statement::from_string(
             DbBackend::Postgres,
@@ -132,7 +174,7 @@ FROM pg_roles r WHERE r.rolname = current_user
             && limit <= kind.connection_limit()
             && (0..=64 * 1024 * 1024).contains(&temp)
             && transaction > 0
-            && transaction <= i64::from(kind.statement_ms() + 5_000),
+            && transaction <= i64::from(kind.transaction_ms()),
         "Worker requires an unprivileged connection-limited PostgreSQL 17+ role, no DDL/TEMP privileges, temp_file_limit<=64MB and bounded transaction_timeout; provision worker DB roles before startup"
     );
     Ok(())
@@ -153,5 +195,76 @@ mod tests {
         ] {
             assert!(!valid_password(&bad));
         }
+    }
+
+    #[test]
+    fn the_rig_workers_role_is_provisioned_on_its_own_and_the_other_two_together() {
+        use WorkerKind::{Federation, Persona, Rig};
+        let (p, f, r) = ("p".repeat(40), "f".repeat(40), "r".repeat(40));
+        let kinds = |persona: &str, federation: &str, rig: &str| {
+            roles_to_provision(persona, federation, rig)
+                .map(|roles| roles.into_iter().map(|(kind, _)| kind).collect::<Vec<_>>())
+        };
+        // None set: nothing is provisioned.
+        assert_eq!(kinds("", "", "").unwrap(), []);
+        // Persona and federation as they are without a rig password.
+        assert_eq!(kinds(&p, &f, "").unwrap(), [Persona, Federation]);
+        assert!(kinds(&p, "", "").is_err());
+        assert!(kinds("", &f, "").is_err());
+        assert!(kinds(&p, "short", "").is_err());
+        assert!(kinds("short", &f, "").is_err());
+        // The rig worker's alone, and beside the other two.
+        assert_eq!(kinds("", "", &r).unwrap(), [Rig]);
+        assert_eq!(kinds(&p, &f, &r).unwrap(), [Persona, Federation, Rig]);
+        // A rig password does not stand in for either of the two, and an
+        // invalid one provisions nothing, the other two valid or not set.
+        assert!(kinds(&p, "", &r).is_err());
+        assert!(kinds("", &f, &r).is_err());
+        assert!(kinds("", "", "short").is_err());
+        assert!(kinds(&p, &f, "short").is_err());
+        assert!(kinds(&p, &f, &format!("{}'", "r".repeat(40))).is_err());
+        // Each role with its own password.
+        let roles = roles_to_provision(&p, &f, &r).unwrap();
+        assert_eq!(
+            roles,
+            [
+                (Persona, p.as_str()),
+                (Federation, f.as_str()),
+                (Rig, r.as_str())
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rig_workers_login_has_one_pool_and_the_persona_workers_deadlines() {
+        let (rig, persona) = (WorkerKind::Rig, WorkerKind::Persona);
+        assert_eq!(rig.role(), "myriad_rig");
+        assert_eq!(rig.connection_limit(), 8);
+        assert_eq!(
+            (rig.statement_ms(), rig.transaction_ms()),
+            (persona.statement_ms(), persona.transaction_ms())
+        );
+        assert_eq!((rig.statement_ms(), rig.transaction_ms()), (30_000, 35_000));
+        // No two workers share a login.
+        let roles = [rig.role(), persona.role(), WorkerKind::Federation.role()];
+        assert!(roles[0] != roles[1] && roles[0] != roles[2] && roles[1] != roles[2]);
+    }
+
+    #[tokio::test]
+    async fn a_login_that_is_privileged_or_unbounded_is_refused_for_every_worker() {
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+            return;
+        };
+        // The login the tests run as owns schemas: it creates tables and has
+        // no connection limit, as an administrator's or web's own login.
+        let db = sea_orm::Database::connect(url).await.unwrap();
+        for kind in [WorkerKind::Persona, WorkerKind::Federation, WorkerKind::Rig] {
+            let refused = inspect(&db, kind).await.unwrap_err().to_string();
+            assert!(
+                refused.starts_with("Worker requires an unprivileged connection-limited"),
+                "{kind:?}: {refused}"
+            );
+        }
+        db.close().await.unwrap();
     }
 }

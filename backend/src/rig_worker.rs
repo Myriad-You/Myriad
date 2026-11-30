@@ -45,6 +45,7 @@ use tokio::sync::watch;
 
 use crate::{
     config::AppConfig,
+    db::worker_policy::{self, WorkerKind},
     services::{config_service::ConfigService, rig_site::RigSite},
 };
 
@@ -72,27 +73,30 @@ struct HealthState {
     taking_up: Arc<AtomicBool>,
 }
 
-/// A pool of eight, as the persona worker has, with its deadlines: a
-/// running job holds no connection; its keeper writes once a second and its
-/// paid calls and end are short statements, so the site's share and a
-/// tenants' pool of several jobs fit beside the looks and the sweep.
+/// A pool as large as its login's connection limit (`WorkerKind::Rig`:
+/// eight, as the persona worker has), with that login's statement and
+/// transaction deadlines: a running job holds no connection; its keeper
+/// writes once a second and its paid calls and end are short statements, so
+/// the site's share and a tenants' pool of several jobs fit beside the looks
+/// and the sweep.
 fn connection_options(url: &str) -> ConnectOptions {
+    let login = WorkerKind::Rig;
     let mut options = ConnectOptions::new(url.to_owned());
     options
         .min_connections(1)
-        .max_connections(8)
+        .max_connections(login.connection_limit().unsigned_abs())
         .connect_timeout(Duration::from_secs(10))
         .acquire_timeout(Duration::from_secs(5))
         .idle_timeout(Duration::from_secs(60))
         .sqlx_logging(false)
-        .map_sqlx_postgres_opts(|opts| {
+        .map_sqlx_postgres_opts(move |opts| {
             opts.application_name("myriad-rig-worker").options([
-                ("statement_timeout", "30000"),
-                ("lock_timeout", "3000"),
-                ("idle_in_transaction_session_timeout", "10000"),
-                ("transaction_timeout", "35000"),
-                ("work_mem", "4MB"),
-                ("max_parallel_workers_per_gather", "0"),
+                ("statement_timeout", login.statement_ms().to_string()),
+                ("lock_timeout", "3000".to_owned()),
+                ("idle_in_transaction_session_timeout", "10000".to_owned()),
+                ("transaction_timeout", login.transaction_ms().to_string()),
+                ("work_mem", "4MB".to_owned()),
+                ("max_parallel_workers_per_gather", "0".to_owned()),
             ])
         });
     options
@@ -113,6 +117,9 @@ pub async fn run(rig: RigSite) -> anyhow::Result<()> {
     })?;
     *crate::GLOBAL_CONFIG.write().await = config.clone();
     let db = Database::connect(connection_options(&config.database_url)).await?;
+    // In production its login is the rig worker's own bounded one, or one
+    // held to the same policy: web's login is refused.
+    worker_policy::verify(&db, WorkerKind::Rig).await?;
     // The web process owns migrations. Starting a worker against an incomplete
     // deployment fails before the first job is taken up; the supervisor can
     // retry later.
@@ -406,6 +413,16 @@ mod tests {
             assert_eq!(asked(&state, path).await.0, StatusCode::NOT_FOUND, "{path}");
         }
         schema.drop().await;
+    }
+
+    #[test]
+    fn its_pool_is_no_larger_than_its_logins_connection_limit() {
+        let options = connection_options("postgres://rig@localhost/myriad");
+        assert_eq!(
+            options.get_max_connections(),
+            Some(WorkerKind::Rig.connection_limit().unsigned_abs())
+        );
+        assert_eq!(options.get_max_connections(), Some(8));
     }
 
     #[tokio::test(start_paused = true)]

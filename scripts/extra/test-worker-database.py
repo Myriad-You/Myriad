@@ -6,7 +6,7 @@ import os,secrets,subprocess,time,pathlib,json,re
 import tempfile
 root=pathlib.Path(tempfile.mkdtemp(prefix='myriad-db-budget-'));repo=pathlib.Path(__file__).resolve().parents[2]
 container='myriad-db-budget-'+secrets.token_hex(4)
-passwords={r:secrets.token_hex(24) for r in ['myriad','myriad_persona','myriad_federation']}
+passwords={r:secrets.token_hex(24) for r in ['myriad','myriad_persona','myriad_federation','myriad_rig']}
 def run(args,**kw):return subprocess.run(args,text=True,capture_output=True,**kw)
 try:
  if run(['docker','inspect',container]).returncode!=0:
@@ -25,7 +25,7 @@ try:
  else:raise AssertionError('Postgres not ready')
  sql('CREATE TABLE IF NOT EXISTS budget_probe(id int PRIMARY KEY, value text); INSERT INTO budget_probe VALUES(1,\'ok\') ON CONFLICT DO NOTHING;')
  source=(repo/'backend/src/db/worker_policy.rs').read_text();template=re.search(r'let sql = format!\(\s*r#"(.*?)"#',source,re.S)[1]
- for role,limit,ms in [('myriad_persona',8,30000),('myriad_federation',4,10000)]:
+ for role,limit,ms in [('myriad_persona',8,30000),('myriad_federation',4,10000),('myriad_rig',8,30000)]:
   sql(template.format(role=role,connections=limit,password=passwords[role],statement=ms,transaction=ms+5000))
   print(role,sql("SELECT current_user,current_setting('temp_file_limit'),current_setting('transaction_timeout');",role).stdout.strip(),flush=True)
   for query in ['CREATE TABLE forbidden(x int);','CREATE TEMP TABLE forbidden(x int);','SET temp_file_limit=-1;','SET ROLE myriad;']:
@@ -60,12 +60,12 @@ try:
  p.stdin.close();p.wait(timeout=12)
  # Execute the actual startup inspection against each login; catch SQL/type errors.
  verify=re.search(r'query_one_raw\(Statement::from_string\(\s*DbBackend::Postgres,\s*r#"(.*?)"#',source,re.S)[1]
- for role in ['myriad_persona','myriad_federation']:
+ for role in ['myriad_persona','myriad_federation','myriad_rig']:
   fields=sql(verify,role).stdout.strip().split('|')
   assert fields[0]=='f' and fields[-2:]==['f','f'],fields
  assert sql(verify).stdout.startswith('t|')
  print('PASS production inspection, web lock deadline and unrelated read during worker lock',flush=True)
- (root/'db-budget-results.json').write_text(json.dumps({'connection_caps':[8,4],'admin_connection_survived_saturation':True,'ddl_temp_and_privilege_escape_denied':True,'statement_timeout_seconds':statement,'transaction_timeout_seconds':transaction,'temp_file_limit_enforced':True,'startup_inspection_sql_passed':True,'web_lock_timeout_and_unrelated_read_passed':True},indent=2)+'\n')
+ (root/'db-budget-results.json').write_text(json.dumps({'connection_caps':[8,4,8],'admin_connection_survived_saturation':True,'ddl_temp_and_privilege_escape_denied':True,'statement_timeout_seconds':statement,'transaction_timeout_seconds':transaction,'temp_file_limit_enforced':True,'startup_inspection_sql_passed':True,'web_lock_timeout_and_unrelated_read_passed':True},indent=2)+'\n')
  
 finally:
  run(['docker','rm','-fv',container])
