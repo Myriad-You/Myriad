@@ -279,13 +279,18 @@ pub async fn revoke_key(
 }
 
 /// `GET /api/admin/rig-api/defaults`: the limits a tenant without its own
-/// has, and the jobs all tenants together may have at once.
+/// has, the jobs all tenants together may have at once, and how many may
+/// wait for a place.
 pub async fn get_defaults(Db(db): Db, _admin: AdminClaims) -> ApiResult {
     defaults_json(&db).await
 }
 
-/// The site's default limits of a tenant, and the jobs all tenants together
-/// may have at once.
+/// The site's default limits of a tenant, the jobs all tenants together may
+/// have at once, and how many of theirs may wait for a place: as it is set
+/// (`tenantsJobsQueuedMax`, null while it is not: the default, four times
+/// `tenantsJobsAtOnce`) and what that comes to now
+/// (`tenantsJobsQueuedMaxInEffect`). What is read here can be written back
+/// as it is (`set_defaults`): a null stays the default.
 async fn defaults_json(db: &sea_orm::DatabaseConnection) -> ApiResult {
     let defaults = quota::site_defaults(db)
         .await
@@ -293,9 +298,23 @@ async fn defaults_json(db: &sea_orm::DatabaseConnection) -> ApiResult {
     let tenants_at_once = quota::tenants_at_once(db)
         .await
         .map_err(database_error("could not read the default limits"))?;
-    Ok(Json(
-        json!({ "defaults": defaults, "tenantsJobsAtOnce": tenants_at_once }),
-    ))
+    let queued = quota::tenants_queued(db)
+        .await
+        .map_err(database_error("could not read the default limits"))?;
+    Ok(Json(json!({
+        "defaults": defaults,
+        "tenantsJobsAtOnce": tenants_at_once,
+        "tenantsJobsQueuedMax": queued.set,
+        "tenantsJobsQueuedMaxInEffect": queued.in_effect
+    })))
+}
+
+/// Absent leaves a setting as it is; `null` puts it back to its default.
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i32>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,10 +329,16 @@ pub struct SetDefaults {
     pub refunds_per_period: Option<i32>,
     /// The jobs all tenants together may have at once (`rig_api_jobs_at_once`).
     pub tenants_jobs_at_once: Option<i32>,
+    /// The tenants' jobs that may wait for a place at once
+    /// (`rig_api_jobs_queued_max`); null: the default, four times
+    /// `tenants_jobs_at_once`.
+    #[serde(default, deserialize_with = "present")]
+    pub tenants_jobs_queued_max: Option<Option<i32>>,
 }
 
 /// `PUT /api/admin/rig-api/defaults`: the site's default limits; one left
-/// out stays as it is. Saved as the `rig_api_*` settings.
+/// out stays as it is, and `tenantsJobsQueuedMax` given as null goes back
+/// to its default. Saved as the `rig_api_*` settings.
 pub async fn set_defaults(
     Db(db): Db,
     State(dynamic_config): State<Arc<RwLock<DynamicConfig>>>,
@@ -338,6 +363,23 @@ pub async fn set_defaults(
                 return Err(invalid_limit());
             }
             updates.insert(key.to_owned(), json!(value));
+        }
+    }
+    // Put back to its default, it is kept as the number that stands for
+    // "not set" (`quota::QUEUED_MAX_UNSET`), which no caller can give.
+    match body.tenants_jobs_queued_max {
+        None => {}
+        Some(None) => {
+            updates.insert(
+                "rig_api_jobs_queued_max".to_owned(),
+                json!(quota::QUEUED_MAX_UNSET),
+            );
+        }
+        Some(Some(value)) => {
+            if !(0..=MAX_LIMIT).contains(&value) {
+                return Err(invalid_limit());
+            }
+            updates.insert("rig_api_jobs_queued_max".to_owned(), json!(value));
         }
     }
     if let Some(period) = body.job_period {

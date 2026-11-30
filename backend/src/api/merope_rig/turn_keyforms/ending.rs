@@ -24,13 +24,13 @@ pub(super) enum Holds {
 /// what it `Holds` still does, else failed. What it made is written under
 /// this run's own names, and stays only when its end is written as given
 /// (`Ended`): then the owner's older results are pruned; otherwise this run
-/// removes what it wrote, and nothing else.
+/// removes what it wrote, and nothing else. What became of its end.
 pub(super) async fn finish(
     db: &DatabaseConnection,
     this: &live::ThisRun,
     result: ApiResult<Made>,
     meta: ArchiveMeta,
-) {
+) -> Ended {
     let task_id = this.id.as_str();
     let still_current = match this.holds {
         Holds::PersonaMaster => require_master_match(
@@ -67,32 +67,35 @@ pub(super) async fn finish(
                 picture_size: picture_size.or(meta.picture_size),
                 ..meta
             };
-            let archive_id = match kept.then_some(()) {
-                Some(()) => match archive::write(&storage, meta.clone(), &made.files).await {
-                    Ok(id) => Some(id),
-                    Err(error) => {
+            let (archive_id, files) = if kept {
+                match archive::write(&storage, meta.clone(), made.files).await {
+                    (Ok(id), files) => (Some(id), files),
+                    (Err(error), files) => {
                         // Handed out all the same; the record says it was not kept.
                         tracing::warn!(%error, job = %task_id, "turn keys could not be archived");
                         update(task_id, |job| job.not_kept = true);
-                        None
+                        (None, files)
                     }
-                },
-                None => None,
+                }
+            } else {
+                (None, made.files)
             };
             let ArchiveFiles {
                 keyforms, baked, ..
-            } = made.files;
+            } = files;
             // A result not in the archive is kept for serving apart
             // (`results`), so that it is had from its record and not only
             // from this process.
             let apart = results::name_of(task_id, this.run.epoch);
-            let result_ref = match archive_id.as_deref() {
-                Some(id) => Some(archive::result_ref(id)),
-                None => match results::save(&storage, &apart, &baked, &keyforms).await {
-                    Ok(()) => Some(results::result_ref(&apart)),
-                    Err(error) => {
+            let (result_ref, baked, keyforms) = match archive_id.as_deref() {
+                Some(id) => (Some(archive::result_ref(id)), baked, keyforms),
+                None => match results::save(&storage, &apart, baked, keyforms).await {
+                    (Ok(()), baked, keyforms) => {
+                        (Some(results::result_ref(&apart)), baked, keyforms)
+                    }
+                    (Err(error), baked, keyforms) => {
                         tracing::warn!(%error, job = %task_id, "turn keys result could not be kept for serving");
-                        None
+                        (None, baked, keyforms)
                     }
                 },
             };
@@ -135,6 +138,7 @@ pub(super) async fn finish(
                 // may name stays.
                 (Ended::Unknown, _) => {}
             }
+            ended
         }
         (Err((_, Json(error))), _) | (_, Err((_, Json(error)))) => {
             update(task_id, |job| {
@@ -147,19 +151,20 @@ pub(super) async fn finish(
                 message: error["error"].as_str().map(str::to_owned),
                 detail: error,
             };
-            end(db, this, ending).await;
+            end(db, this, ending).await
         }
     }
 }
 
 /// A cancelled run's end: what it was waiting on let go (`live::run_job`).
-pub(super) async fn cancelled(db: &DatabaseConnection, this: &live::ThisRun) {
+/// What became of it.
+pub(super) async fn cancelled(db: &DatabaseConnection, this: &live::ThisRun) -> Ended {
     update(&this.id, |job| {
         tracing::info!(job = %job.id, seconds = job.started.elapsed().as_secs(), "turn keyforms cancelled");
         job.stage = Stage::Failed;
         job.error = Some(pickup::cancelled_error());
     });
-    end(db, this, rig_jobs::Ending::Cancelled).await;
+    end(db, this, rig_jobs::Ending::Cancelled).await
 }
 
 /// What became of the end a run wrote (`end`).

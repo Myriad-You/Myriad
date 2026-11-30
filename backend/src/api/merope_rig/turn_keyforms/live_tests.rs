@@ -1805,6 +1805,7 @@ pub(in crate::api::merope_rig::turn_keyforms) fn this_run(id: &str) -> ThisRun {
         ending: Default::default(),
         lost: Default::default(),
         pinned: None,
+        settings: None,
     })
 }
 
@@ -1853,13 +1854,47 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone(
     id: &str,
 ) {
     its_process_went_away(db, id).await;
-    // Another process's sweep puts it back, and its back-off is waited out.
+    swept_elsewhere(db, id).await;
+}
+
+/// `its_process_gone`, its run having begun no step: its record has nothing
+/// of any run of it.
+pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone_with_nothing_run(
+    db: &DatabaseConnection,
+    id: &str,
+) {
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour' \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    let_go_here(id).await;
+    swept_elsewhere(db, id).await;
+}
+
+/// Another process's sweep lets job `id` go (put back, or failed), and its
+/// back-off is waited out.
+async fn swept_elsewhere(db: &DatabaseConnection, id: &str) {
     rig_jobs::interrupt_lapsed(db).await.unwrap();
     db.execute_unprepared(&format!(
         "UPDATE rig_jobs SET not_before = NULL WHERE id = '{id}'"
     ))
     .await
     .unwrap();
+}
+
+/// This process's run of job `id` let go: its keeper finds no entry, stops
+/// the run, and lets the job go.
+async fn let_go_here(id: &str) {
+    JOBS.lock().unwrap().remove(id);
+    for _ in 0..100 {
+        if !rig_jobs::held_here(id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("this process's run of the job was not let go");
 }
 
 /// `its_process_gone`, with no sweep yet.
@@ -1892,15 +1927,7 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_went_away(
     rig_jobs::save_steps(db, id, &gone, std::slice::from_ref(&step))
         .await
         .unwrap();
-    // Its keeper finds no entry, stops the run, and lets the job go.
-    JOBS.lock().unwrap().remove(id);
-    for _ in 0..100 {
-        if !rig_jobs::held_here(id) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("this process's run of the job was not let go");
+    let_go_here(id).await;
 }
 
 #[tokio::test]
@@ -2592,8 +2619,93 @@ async fn a_run_whose_task_is_dropped_is_under_way_no_more() {
     schema.drop().await;
 }
 
+/// Paid calls' tasks held at a point (`recording`: before they are recorded;
+/// `sending`: recorded, before they are handed on), by point and artefact,
+/// then let go (`HeldCall`).
+static HELD_CALLS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), (Arc<Notify>, Arc<Notify>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Paid calls' tasks that ended, by artefact (`HeldCall`).
+static CALLS_ENDED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<Notify>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A paid call's task for `artefact` at `point`: held there once when a test asked so.
+pub(in crate::api::merope_rig::turn_keyforms) async fn held_at(point: &str, artefact: &str) {
+    let held = HELD_CALLS
+        .lock()
+        .unwrap()
+        .remove(&(point.to_owned(), artefact.to_owned()));
+    if let Some((held, go)) = held {
+        held.notify_one();
+        go.notified().await;
+    }
+}
+
+/// A paid call's task for `artefact` ended, told to a test that waits on it.
+pub(in crate::api::merope_rig::turn_keyforms) fn call_task_ended(artefact: &str) {
+    if let Some(ended) = CALLS_ENDED.lock().unwrap().remove(artefact) {
+        ended.notify_one();
+    }
+}
+
+/// A paid call's task for an artefact held at a point, and its end told,
+/// until this is dropped, however the test ends: nothing of it is left to
+/// hold another test's call.
+struct HeldCall {
+    point: String,
+    artefact: String,
+    held: Arc<Notify>,
+    go: Arc<Notify>,
+    ended: Arc<Notify>,
+}
+
+impl HeldCall {
+    fn at(point: &str, artefact: &str) -> Self {
+        let held = Self {
+            point: point.to_owned(),
+            artefact: artefact.to_owned(),
+            held: Arc::new(Notify::new()),
+            go: Arc::new(Notify::new()),
+            ended: Arc::new(Notify::new()),
+        };
+        HELD_CALLS.lock().unwrap().insert(
+            (held.point.clone(), held.artefact.clone()),
+            (held.held.clone(), held.go.clone()),
+        );
+        CALLS_ENDED
+            .lock()
+            .unwrap()
+            .insert(held.artefact.clone(), held.ended.clone());
+        held
+    }
+}
+
+impl Drop for HeldCall {
+    fn drop(&mut self) {
+        HELD_CALLS
+            .lock()
+            .unwrap()
+            .remove(&(self.point.clone(), self.artefact.clone()));
+        CALLS_ENDED.lock().unwrap().remove(&self.artefact);
+    }
+}
+
+/// What becomes of a run held at a point of its paid call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// It goes on.
+    Goes,
+    /// It is dropped there.
+    Dropped,
+    /// It is dropped there, and a sweep takes its call for lost before it
+    /// is let go.
+    DroppedAndSwept,
+}
+
 #[tokio::test]
-async fn a_paid_call_whose_run_is_dropped_as_it_is_recorded_is_sent_or_never_recorded() {
+async fn a_paid_call_whose_run_is_dropped_before_it_is_handed_on_is_never_sent_nor_left_recorded() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_live_call_dropped").await else {
         return;
@@ -2610,47 +2722,110 @@ async fn a_paid_call_whose_run_is_dropped_as_it_is_recorded_is_sent_or_never_rec
     .await
     .unwrap();
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-    // Runs dropped at every point from before their call is recorded to
-    // after it is handed on.
-    for n in 0..8u64 {
+    // Artefacts of this test's own: its holds are by artefact, process-wide.
+    let artefact = |n: u8| format!("turn-{id}-{n}");
+    // A run sending `artefact`, held at `point`, then as `then` says.
+    let run_held = |point: &'static str, artefact: String, then: Then| {
         let (db, id, sent) = (db.clone(), id.clone(), sent.clone());
-        let artefact = format!("turn-{n}");
-        let run = tokio::spawn(async move {
-            let call = {
-                let (sent, artefact) = (sent.clone(), artefact.clone());
+        async move {
+            let hold = HeldCall::at(point, &artefact);
+            let run = tokio::spawn({
+                let (artefact, db) = (artefact.clone(), db.clone());
                 async move {
-                    sent.lock().unwrap().push(artefact);
-                    Ok::<(), ()>(())
+                    let call = {
+                        let (sent, artefact) = (sent.clone(), artefact.clone());
+                        async move {
+                            sent.lock().unwrap().push(artefact);
+                            Ok::<(), ()>(())
+                        }
+                    };
+                    for_ledger(&db, &id, rig_jobs::Run::here(1), site_subject(7), async {
+                        detached(
+                            drawing_attribution().unwrap(),
+                            &artefact,
+                            "openai/m",
+                            (1, 1),
+                            Result::is_ok,
+                            call,
+                        )
+                        .await
+                        .map(|_| ())
+                    })
+                    .await
                 }
-            };
-            for_ledger(&db, &id, rig_jobs::Run::here(1), site_subject(7), async {
-                detached(
-                    drawing_attribution().unwrap(),
-                    &artefact,
-                    "openai/m",
-                    (1, 1),
-                    Result::is_ok,
-                    call,
-                )
+            });
+            tokio::time::timeout(Duration::from_secs(10), hold.held.notified())
                 .await
-            })
+                .expect("held at its point");
+            if then == Then::Goes {
+                hold.go.notify_one();
+                run.await.unwrap().unwrap();
+            } else {
+                run.abort();
+                let _ = run.await;
+                if then == Then::DroppedAndSwept {
+                    // This process lets go as it stops: its calls still out
+                    // are taken for lost, their estimates written.
+                    rig_jobs::release_once(&db, &std::sync::atomic::AtomicBool::new(false)).await;
+                }
+                hold.go.notify_one();
+            }
+            tokio::time::timeout(Duration::from_secs(10), hold.ended.notified())
+                .await
+                .expect("its task ended");
+        }
+    };
+    let recorded = || {
+        let (db, id) = (db.clone(), id.clone());
+        async move {
+            rig_jobs::calls(&db, &id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|call| (call.artefact, call.state))
+                .collect::<Vec<_>>()
+        }
+    };
+    let ledger_rows = || {
+        let (db, task) = (db.clone(), rig_jobs::ledger_task_id(&id));
+        async move {
+            db.query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                format!(
+                    "SELECT COUNT(*)::BIGINT AS n FROM ai_cost_ledger WHERE task_id = '{task}'"
+                ),
+            ))
             .await
-        });
-        tokio::time::sleep(Duration::from_millis(n * 3)).await;
-        run.abort();
-        let _ = run.await;
-    }
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    // Every call recorded was sent and answered; none waits as sent.
-    let sent = sent.lock().unwrap().clone();
-    for call in rig_jobs::calls(&db, &id).await.unwrap() {
-        assert!(
-            sent.contains(&call.artefact),
-            "{} recorded, never sent",
-            call.artefact
-        );
-        assert_eq!(call.state, "answered", "{}", call.artefact);
-    }
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap()
+        }
+    };
+    // Dropped before it is recorded: nothing is recorded, nothing sent.
+    run_held("recording", artefact(0), Then::Dropped).await;
+    // Dropped once recorded, before it is handed on: its record is withdrawn.
+    run_held("sending", artefact(1), Then::Dropped).await;
+    // So too when a sweep took it for lost meanwhile, with its estimate.
+    run_held("sending", artefact(2), Then::DroppedAndSwept).await;
+    assert!(recorded().await.is_empty(), "{:?}", recorded().await);
+    assert_eq!(
+        ledger_rows().await,
+        0,
+        "no estimate is left for a call never made"
+    );
+    assert!(sent.lock().unwrap().is_empty());
+    // Not dropped: recorded, sent and answered.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET state = 'running', runner = '{}', ended_at = NULL, \
+         error_code = NULL WHERE id = '{id}'",
+        rig_jobs::this_process()
+    ))
+    .await
+    .unwrap();
+    run_held("sending", artefact(3), Then::Goes).await;
+    assert_eq!(recorded().await, vec![(artefact(3), "answered".to_owned())]);
+    assert_eq!(*sent.lock().unwrap(), vec![artefact(3)]);
     update(&id, |job| job.stage = Stage::Done);
     schema.drop().await;
 }

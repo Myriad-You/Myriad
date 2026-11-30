@@ -2,7 +2,7 @@
   "answer": {
     "group": "This is a group chat: other people in the group read what you say.",
     "other": "The one asking is someone else in the group; what you remember is about the person they ask about.",
-    "sectioned": "Someone you have talked with before asks you something. What you know of them is in the section about this person below, laid out as you see it when chatting; it is all you know of your past conversations. Today is the date given. If nothing in that section bears on what they ask, say you do not know. Answer briefly."
+    "sectioned": "Someone you have talked with before asks you something. What you know of them is in the sections below, laid out as you see it when chatting; it is all you know of your past conversations. Today is the date given. If nothing in those sections bears on what they ask, say you do not know. Answer briefly."
   },
   "grade": {
     "system": "You grade an answer to a question about past conversations. {rule} Reply with only a JSON object {\"correct\": true or false, \"why\": \"a few words on why\"}.",

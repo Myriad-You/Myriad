@@ -1,6 +1,8 @@
 //! 开一个任务：领下它（`claim_as`），再在它自己的任务里从任务记录跑——归谁、从哪张图做、
 //! 做成什么都从记录读回（`run_recorded`），生图和拆层服务用站点配置的。站点设定的页面从当前
-//! 主立绘开（`start_as`），调用方自己带来的图从 `start_supplied` 开。
+//! 主立绘开（`start_as`），调用方自己带来的图从 `start_supplied` 开。领下时没有位置的任务等着，
+//! 轮到它时从记录接手（`take_up_waiting`）：定时看一遍（`resume`），本进程有任务结束、或者收下
+//! 一个等着的任务时立刻看一遍（`take_up_soon`）。
 
 use super::*;
 
@@ -9,7 +11,8 @@ use super::*;
 /// at its end. The picture's file is checked to be there under the claim
 /// lock, the lock its removal holds (`supplied`). The job's id, and whether
 /// this call claimed it (false: the one its key gave before, or the one
-/// running already for the same picture).
+/// running already for the same picture). `settings` are the site's, for
+/// the jobs taken up when a place frees (`take_up_soon`).
 pub(super) async fn start_supplied(
     db: DatabaseConnection,
     owner: rig_jobs::Owner,
@@ -17,6 +20,7 @@ pub(super) async fn start_supplied(
     picture: SuppliedPicture,
     make: Make,
     providers: Providers,
+    settings: live::Settings,
 ) -> Result<(String, bool), StartError> {
     let requires = picture.path(&owner.storage());
     let picture = PictureRef::from(picture);
@@ -34,7 +38,7 @@ pub(super) async fn start_supplied(
         requires,
         run_spec: None,
     };
-    start_claimed(db, claim, providers, Lineage::default()).await
+    start_claimed(db, claim, providers, Lineage::default(), settings).await
 }
 
 /// Why a start did not set a job running: its claim refused
@@ -64,15 +68,20 @@ pub(super) struct Lineage {
     pub(super) fingerprint: Option<String>,
 }
 
-/// A job of a picture claimed as `claim` has it and, when it is new, set
-/// running on its own task from what its record keeps (`run_recorded`).
-/// Its caller has read the picture the input names before, so that a
-/// picture that cannot be had refuses the start.
+/// A job of a picture claimed as `claim` has it and, when it is claimed
+/// running (`claim::Taken::Run`), set running on its own task from what its
+/// record keeps (`run_recorded`). A tenant's claimed waiting for a place
+/// (`Taken::Waiting`) is never run from here, whatever this process tracks
+/// of it by now: it is taken up in its turn, looked for at once
+/// (`take_up_soon`, with the site's `settings`). The job's id, and whether
+/// this call claimed it. Its caller has read the picture the input names
+/// before, so that a picture that cannot be had refuses the start.
 pub(super) async fn start_claimed(
     db: DatabaseConnection,
     claim: Claim,
     providers: Providers,
     lineage: Lineage,
+    settings: live::Settings,
 ) -> Result<(String, bool), StartError> {
     let JobInput::Picture { picture, make } = claim.input.clone() else {
         return Err(StartError::Api(internal_error(
@@ -118,16 +127,28 @@ pub(super) async fn start_claimed(
         ),
         ..claim
     };
-    let (id, new) = claim_as(&db, claim, make.phase(), stage, total, targets)
+    let id = match claim_as(&db, claim, make.phase(), stage, total, targets)
         .await
-        .map_err(StartError::Claim)?;
-    if !new {
-        return Ok((id, false));
-    }
-    tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
+        .map_err(StartError::Claim)?
+    {
+        claim::Taken::Given(id) => return Ok((id, false)),
+        // Its turn may be at once: a place may be free, with others waiting
+        // ahead of it.
+        claim::Taken::Waiting(id) => {
+            tracing::info!(job = %id, "turn keyforms queued for a place");
+            take_up_soon(&db, &settings);
+            return Ok((id, true));
+        }
+        claim::Taken::Run(id) => id,
+    };
     let Some(this) = live::ThisRun::of(&id) else {
         return Ok((id, true));
     };
+    let this = live::ThisRun {
+        settings: Some(settings),
+        ..this
+    };
+    tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
     tokio::spawn(async move {
         let work = run_recorded(db.clone(), this.id.clone(), providers);
         live::run_job_within(db, this, work, meta, live::JOB_DEADLINE).await;
@@ -210,48 +231,64 @@ fn pinned_of(spec: &RunSpec) -> Option<live::Pinned> {
     })
 }
 
-/// The jobs put back to be run again (their process went away while they
-/// ran: `rig_jobs::interrupt`) taken up by this process one by one and run
-/// from their records, with the site's providers as `config` has them, each
-/// within what is left of its deadline. The jobs whose lease lapsed are let
-/// go first (`rig_jobs::interrupt_lapsed`). How many were taken up.
-pub(crate) async fn resume(
-    db: &DatabaseConnection,
-    config: &crate::config::DynamicConfig,
-) -> usize {
+/// The jobs waiting for a place taken up by this process and run from their
+/// records (`take_up_waiting`), at the resumer's tick: first this process's
+/// runs that lost their jobs for good are aborted (`lost::abort_lost_runs`)
+/// and the jobs whose process went away, or whose time to start is over,
+/// are let go (`rig_jobs::interrupt_lapsed`). How many were taken up.
+pub(crate) async fn resume(db: &DatabaseConnection, settings: &live::Settings) -> usize {
     // This process's runs that lost their jobs for good let them go first,
     // so that a run that never stops does not hold its job here forever.
     lost::abort_lost_runs(db).await;
     if let Err(error) = rig_jobs::interrupt_lapsed(db).await {
         tracing::warn!(%error, "rig jobs whose process went away could not be swept");
     }
+    take_up_waiting(db, settings).await
+}
+
+/// The jobs waiting for a place (never started, or put back to be run
+/// again) taken up by this process one by one, in their turn
+/// (`rig_jobs::pick_up`), and run from their records, each with the site's
+/// providers as `settings` has them when it is taken up, within its
+/// deadline, until none is left that has room. How many.
+pub(super) async fn take_up_waiting(db: &DatabaseConnection, settings: &live::Settings) -> usize {
     let mut taken = 0;
     loop {
         let row = match rig_jobs::pick_up(db, live::at_once()).await {
             Ok(Some(row)) => row,
             Ok(None) => return taken,
             Err(error) => {
-                tracing::warn!(%error, "a rig job put back could not be taken up");
+                tracing::warn!(%error, "a rig job waiting could not be taken up");
                 return taken;
             }
         };
         taken += 1;
-        resume_one(db, config, row).await;
+        resume_one(db, settings, row).await;
     }
 }
 
-/// One job taken up again (`rig_jobs::pick_up`) set running from its record:
+/// `take_up_waiting` on a task of its own, when a job may be due a place
+/// now: a run of this process ended (its place is free), or a job was
+/// claimed waiting. Every such moment has a pass of its own, begun after
+/// it, so none is missed by a pass already under way; the resumer's tick
+/// (`resume`) is what takes up a job whose place freed any other way.
+pub(super) fn take_up_soon(db: &DatabaseConnection, settings: &live::Settings) {
+    let (db, settings) = (db.clone(), settings.clone());
+    tokio::spawn(async move {
+        take_up_waiting(&db, &settings).await;
+    });
+}
+
+/// One job taken up (`rig_jobs::pick_up`) set running from its record:
 /// tracked as this process's run of it at the attempt it took, and run as
 /// at its start, its archive its own (a run before it may have written one
-/// under the id its record keeps). One whose record cannot rebuild its run
-/// ends at once, failed as interrupted (the platform's own failure);
-/// one whose providers the site no longer has as they were ends failed for
-/// the platform's reasons too.
-async fn resume_one(
-    db: &DatabaseConnection,
-    config: &crate::config::DynamicConfig,
-    row: rig_jobs::JobRow,
-) {
+/// under the id its record keeps). One that cannot be run as its record has
+/// it (the record cannot rebuild its run, this build cannot keep to what it
+/// started with, or the site's providers are not the ones its record names)
+/// ends before anything of it runs or is paid for: failed as not started
+/// when nothing of it ever ran (`not_started`), else for the platform's own
+/// reasons (`unresumable`, or its run ending on the providers' failure).
+async fn resume_one(db: &DatabaseConnection, settings: &live::Settings, row: rig_jobs::JobRow) {
     let id = row.id.clone();
     let run = rig_jobs::Run::here(row.attempts);
     let spec = row
@@ -265,11 +302,12 @@ async fn resume_one(
     let (Some(owner), Some(spec), Some(JobInput::Picture { make, .. })) =
         (row.owner(), spec, input)
     else {
-        tracing::error!(job = %id, "a rig job put back has no record to run it from; ended");
+        tracing::error!(job = %id, "a rig job taken up has no record to run it from; ended");
         unresumable(
             db,
             &id,
             &run,
+            "Nothing of the job had run, and its record cannot start it",
             "The job's process went away and its record cannot run it again",
         )
         .await;
@@ -279,18 +317,34 @@ async fn resume_one(
     // what its job started with.
     let Some(pinned) = pinned_of(&spec) else {
         let dropped = cache::CACHE_VERSIONS_DROPPED.contains(&spec.cache_version.as_str());
-        tracing::error!(job = %id, cache_version = %spec.cache_version, dropped, canvas = ?spec.canvas, decompose = ?spec.decompose, "a rig job put back started with what this build cannot keep to; ended");
+        tracing::error!(job = %id, cache_version = %spec.cache_version, dropped, canvas = ?spec.canvas, decompose = ?spec.decompose, "a rig job taken up started with what this build cannot keep to; ended");
         unresumable(
             db,
             &id,
             &run,
+            "Nothing of the job had run, and this version cannot start it as it was accepted",
             "The job's process went away and this version cannot run it again as it was started",
         )
         .await;
         return;
     };
     let (stage, total) = make.first_stage();
-    let providers = resumed_providers(config, &owner, &spec).await;
+    // The site's settings as they are now that it is taken up.
+    let config = settings.read().await.clone();
+    let providers = resumed_providers(&config, &owner, &spec).await;
+    // A job of which nothing ran is not started with other providers than
+    // it was accepted with: it ends here, not started.
+    if providers.is_err() {
+        let message = "Nothing of the job had run, and the site's providers are not the ones it was accepted with";
+        match not_started(db, &id, &run, message).await {
+            Unstarted::Ended => {
+                tracing::warn!(job = %id, "a rig job taken up was accepted with other providers than the site has now; ended not started");
+                return;
+            }
+            Unstarted::Unwritten => return,
+            Unstarted::Ran => {}
+        }
+    }
     let targets = match &providers {
         Ok(providers) => targets_of(providers),
         Err(_) => live::Targets::default(),
@@ -319,13 +373,14 @@ async fn resume_one(
         ending: Default::default(),
         lost: Default::default(),
         pinned: Some(std::sync::Arc::new(pinned)),
+        settings: Some(settings.clone()),
     };
     live::track(job);
     let deadline = row
         .deadline_at
         .and_then(|at| (at - crate::clock::now()).to_std().ok())
         .unwrap_or_default();
-    tracing::info!(job = %id, attempt = row.attempts, ?deadline, "turn keyforms taken up again");
+    tracing::info!(job = %id, attempt = row.attempts, ?deadline, "turn keyforms taken up");
     let db = db.clone();
     let meta = ArchiveMeta {
         id: archive::new_id(),
@@ -345,19 +400,63 @@ async fn resume_one(
     });
 }
 
-/// A job taken up again whose record cannot rebuild its run, or that this
-/// build cannot keep to as it started, ended at once as `run`'s, saying
-/// `message`: failed as interrupted, the platform's own failure, before
-/// anything of it runs again or is paid for.
-async fn unresumable(db: &DatabaseConnection, id: &str, run: &rig_jobs::Run, message: &str) {
+/// What became of ending a job taken up as not started (`not_started`).
+enum Unstarted {
+    /// Failed as not started, and given back.
+    Ended,
+    /// Something of it ran before, it is the site's, or it is not this
+    /// run's any more: it is ended otherwise.
+    Ran,
+    /// Not known: its record could not be written. It is left as it is: its
+    /// lease lapses unrenewed and the sweep lets it go, to be looked at
+    /// again when it is next taken up, or failed as interrupted when its
+    /// one run again after a lapsed lease is spent (`rig_jobs::interrupt`).
+    Unwritten,
+}
+
+/// Job `id`, taken up as `run` and found unable to start, failed as not
+/// started, saying `message`, and given back whatever its tenant's refunds,
+/// when its record has nothing of any run of it
+/// (`rig_jobs::fail_not_started`): what became of that.
+async fn not_started(
+    db: &DatabaseConnection,
+    id: &str,
+    run: &rig_jobs::Run,
+    message: &str,
+) -> Unstarted {
+    match rig_jobs::fail_not_started(db, id, run, message).await {
+        Ok(true) => Unstarted::Ended,
+        Ok(false) => Unstarted::Ran,
+        Err(error) => {
+            tracing::warn!(%error, job = %id, "a rig job that could not start could not be ended as not started; left for its lease to lapse");
+            Unstarted::Unwritten
+        }
+    }
+}
+
+/// A job taken up whose record cannot rebuild its run, or that this build
+/// cannot keep to as it started, ended at once as `run`'s, before anything
+/// of it runs or is paid for: one of which nothing ever ran failed as not
+/// started, saying `never_ran` (`not_started`); one that ran before failed
+/// as interrupted, the platform's own failure, saying `ran`.
+async fn unresumable(
+    db: &DatabaseConnection,
+    id: &str,
+    run: &rig_jobs::Run,
+    never_ran: &str,
+    ran: &str,
+) {
+    if !matches!(not_started(db, id, run, never_ran).await, Unstarted::Ran) {
+        return;
+    }
     let ending = rig_jobs::Ending::Failed {
         code: Some(rig_jobs::INTERRUPTED.to_owned()),
-        message: Some(message.to_owned()),
-        detail: json!({ "error": message, "code": rig_jobs::INTERRUPTED }),
+        message: Some(ran.to_owned()),
+        detail: json!({ "error": ran, "code": rig_jobs::INTERRUPTED }),
     };
     if let Err(error) = rig_jobs::finish(db, id, run, ending, &json!({})).await {
         // Its lease lapses unrenewed: the sweep lets it go again.
-        tracing::warn!(%error, job = %id, "a rig job put back that cannot run again could not be ended");
+        tracing::warn!(%error, job = %id, "a rig job taken up that cannot run could not be ended");
     }
 }
 

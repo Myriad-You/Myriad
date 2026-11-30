@@ -179,13 +179,63 @@ const UNRECORDED_GRACE: std::time::Duration = std::time::Duration::from_secs(24 
 
 /// Writes a job's run's archive whole in its owner's storage, as archive
 /// `meta.id` (into a temporary directory of that id's, then renamed), not
-/// yet recorded (`UNRECORDED`) and pruning nothing.
+/// yet recorded (`UNRECORDED`) and pruning nothing; `files` handed back. The
+/// write runs on a task of its own: a run dropped while it writes (aborted
+/// as lost) does not cut it short, so nothing is left half written; the
+/// whole archive it leaves is unrecorded and settled by the job records
+/// (`settle_unrecorded`).
 pub(super) async fn write(
     storage: &Storage,
     mut meta: ArchiveMeta,
-    files: &ArchiveFiles,
-) -> std::io::Result<String> {
-    save_in(&archive_root(storage), &mut meta, files, false).await
+    files: ArchiveFiles,
+) -> (std::io::Result<String>, ArchiveFiles) {
+    let root = archive_root(storage);
+    let writing = tokio::spawn(async move {
+        let written = save_in(&root, &mut meta, &files, false).await;
+        (written, files)
+    });
+    match writing.await {
+        Ok(done) => done,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// How long a temporary directory a write was filling may be left before
+/// the periodic sweep removes it (`prune_partials`): one only a process that
+/// died while writing leaves, far past any write.
+pub(super) const PARTIAL_STALE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Whether `name` is a temporary directory a write fills (`.<name>.partial`).
+pub(super) fn is_partial(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".partial")
+}
+
+/// The owner's archive directories left half written past `PARTIAL_STALE`
+/// (their writer died), removed through the owner's guarded removal.
+pub(super) async fn prune_partials(storage: &Storage) {
+    let root = archive_root(storage);
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_partial(&name)
+            && older_than(&entry.path(), PARTIAL_STALE).await
+            && let Err(error) = storage.remove_within(&[ARCHIVE_DIR, &name]).await
+        {
+            tracing::warn!(%error, partial = %name, "a half-written turn keys archive could not be removed");
+        }
+    }
+}
+
+/// Whether `path` was last changed longer than `age` ago.
+pub(super) async fn older_than(path: &Path, age: std::time::Duration) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|elapsed| elapsed > age)
 }
 
 /// Archive `id`, named by its job's record now, kept as any other.
@@ -299,25 +349,25 @@ async fn save_in(
     recorded: bool,
 ) -> std::io::Result<String> {
     meta.master = master_file(&meta.master_media_type).to_string();
-    let mut entries: Vec<(&str, &[u8])> = vec![(meta.master.as_str(), &files.master)];
+    let mut entries: Vec<(String, &[u8])> = vec![(meta.master.clone(), &files.master)];
     entries.extend(
         TURNED
             .iter()
-            .copied()
+            .map(|name| (*name).to_owned())
             .zip(files.turned.iter().map(Vec::as_slice)),
     );
     entries.extend(
         DECOMPOSITIONS
             .iter()
-            .copied()
+            .map(|name| (*name).to_owned())
             .zip(files.decompositions.iter().map(Vec::as_slice)),
     );
-    entries.push((KEYFORMS, &files.keyforms));
-    entries.push((BAKED, &files.baked));
+    entries.push((KEYFORMS.to_owned(), &files.keyforms));
+    entries.push((BAKED.to_owned(), &files.baked));
     if let (Some(figure), Some(kept)) = (meta.figure.as_mut(), files.figure.as_ref()) {
         figure.master = figure_file(&figure.master_media_type).to_string();
-        entries.push((figure.master.as_str(), &kept.master));
-        entries.push((FIGURE_DECOMPOSITION, &kept.decomposition));
+        entries.push((figure.master.clone(), &kept.master));
+        entries.push((FIGURE_DECOMPOSITION.to_owned(), &kept.decomposition));
     }
     meta.bytes = entries.iter().map(|(_, bytes)| bytes.len() as u64).sum();
     meta.canvas = psd_canvas(&files.baked);
@@ -327,31 +377,26 @@ async fn save_in(
     let partial = root.join(&partial_name);
     let _ = remove_within(root, &[&partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
-    let mut unfinished = Unfinished(Some(partial.clone()));
-    if !recorded {
-        tokio::fs::write(partial.join(UNRECORDED), b"").await?;
-    }
-    for (name, bytes) in &entries {
-        tokio::fs::write(partial.join(name), bytes).await?;
-    }
-    let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
-    tokio::fs::write(partial.join(META), json).await?;
-    tokio::fs::rename(&partial, root.join(&meta.id)).await?;
-    unfinished.0 = None;
-    Ok(meta.id.clone())
-}
-
-/// A temporary directory a write is filling, removed when the write stops
-/// before it is renamed into place (it failed, or the run writing it was
-/// dropped): nothing is left half written.
-pub(super) struct Unfinished(pub(super) Option<PathBuf>);
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if let Some(partial) = self.0.take() {
-            let _ = std::fs::remove_dir_all(partial);
+    let filled = async {
+        if !recorded {
+            tokio::fs::write(partial.join(UNRECORDED), b"").await?;
         }
+        for (name, bytes) in &entries {
+            tokio::fs::write(partial.join(name), bytes).await?;
+        }
+        #[cfg(test)]
+        tests::held_writing(&meta.id).await;
+        let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
+        tokio::fs::write(partial.join(META), json).await?;
+        tokio::fs::rename(&partial, root.join(&meta.id)).await
+    };
+    // One that fails leaves nothing half written: its directory goes, once
+    // nothing writes into it any more.
+    if let Err(error) = filled.await {
+        let _ = remove_within(root, &[&partial_name]).await;
+        return Err(error);
     }
+    Ok(meta.id.clone())
 }
 
 /// A PSD's canvas, width and height, from its header: `8BPS`, its version,
@@ -901,7 +946,7 @@ mod tests {
                 id: new_id(),
                 ..meta("supplied:one", n)
             };
-            recorded_ids.push(write(&tenant, made, &files(1)).await.unwrap());
+            recorded_ids.push(write(&tenant, made, files(1)).await.0.unwrap());
             recorded(&tenant, recorded_ids.last().unwrap())
                 .await
                 .unwrap();
@@ -913,7 +958,7 @@ mod tests {
                 id: new_id(),
                 ..meta("supplied:one", n)
             };
-            orphans.push(write(&tenant, made, &files(1)).await.unwrap());
+            orphans.push(write(&tenant, made, files(1)).await.0.unwrap());
         }
         pruned_after(&tenant, &meta("supplied:one", 2)).await;
         // Neither is listed, nor counted, nor chosen over the recorded ones.
@@ -978,21 +1023,109 @@ mod tests {
         schema.drop().await;
     }
 
-    #[test]
-    fn a_write_that_stops_before_its_rename_leaves_nothing_half_written() {
-        let partial = scratch().join(".half.partial");
-        std::fs::create_dir_all(&partial).unwrap();
-        std::fs::write(partial.join(BAKED), b"8BPS").unwrap();
-        drop(Unfinished(Some(partial.clone())));
-        assert!(!partial.exists());
-        // Renamed into place, it is no longer the writer's to remove.
-        let done = scratch().join("done");
-        std::fs::create_dir_all(&done).unwrap();
-        let mut unfinished = Unfinished(Some(done.clone()));
-        unfinished.0 = None;
-        drop(unfinished);
-        assert!(done.is_dir());
-        std::fs::remove_dir_all(done).unwrap();
+    /// Writes held after their files and before their record and rename,
+    /// by archive id, then let go (`held_writing`).
+    static HELD_WRITES: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                (
+                    std::sync::Arc<tokio::sync::Notify>,
+                    std::sync::Arc<tokio::sync::Notify>,
+                ),
+            >,
+        >,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// A write of archive `id` held once when a test asked so.
+    pub(super) async fn held_writing(id: &str) {
+        let held = HELD_WRITES.lock().unwrap().remove(id);
+        if let Some((held, go)) = held {
+            held.notify_one();
+            go.notified().await;
+        }
+    }
+
+    fn tenant_storage() -> Storage {
+        Storage::tenant(
+            &crate::services::rig_jobs::TenantId::parse(&format!(
+                "ten_{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_run_is_dropped_part_way_is_written_whole_and_left_unrecorded() {
+        let tenant = tenant_storage();
+        let root = archive_root(&tenant);
+        let made = ArchiveMeta {
+            id: new_id(),
+            ..meta("supplied:one", 1)
+        };
+        let id = made.id.clone();
+        let (held, go) = (
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        );
+        HELD_WRITES
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (held.clone(), go.clone()));
+        let run = tokio::spawn({
+            let tenant = tenant.clone();
+            async move { write(&tenant, made, files(1)).await.0 }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
+            .await
+            .expect("its files written, its rename not yet");
+        // Its run is dropped there, as one aborted as lost is.
+        run.abort();
+        let _ = run.await;
+        go.notify_one();
+        let mut whole = false;
+        for _ in 0..200 {
+            if root.join(&id).join(META).is_file() {
+                whole = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(whole, "written to its end");
+        assert!(!root.join(format!(".{id}.partial")).exists());
+        // Left for the job records to settle: neither listed nor counted.
+        assert!(root.join(&id).join(UNRECORDED).is_file());
+        assert!(list_in(&root).await.is_empty());
+        std::fs::remove_dir_all(tenant.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_half_written_archive_or_result_left_past_its_time_is_swept() {
+        let tenant = tenant_storage();
+        let archives = archive_root(&tenant);
+        let results = tenant.root().join("turn-results");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let mut made = Vec::new();
+        for dir in [&archives, &results] {
+            for (name, aged) in [(".stale.partial", true), (".fresh.partial", false)] {
+                let path = dir.join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                if aged {
+                    std::fs::File::open(&path)
+                        .unwrap()
+                        .set_modified(old)
+                        .unwrap();
+                }
+                made.push((path, aged));
+            }
+        }
+        prune_partials(&tenant).await;
+        super::super::results::prune(&tenant).await;
+        for (path, aged) in made {
+            assert_eq!(path.exists(), !aged, "{}", path.display());
+        }
+        std::fs::remove_dir_all(tenant.root()).unwrap();
     }
 
     fn kept_files() -> ArchiveFiles {

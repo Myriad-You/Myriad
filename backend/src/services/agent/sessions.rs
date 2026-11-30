@@ -48,6 +48,27 @@ pub(crate) async fn load_session_history(
     max_messages: u64,
     for_chat: bool,
 ) -> Result<Vec<crate::services::agent::ConversationMessage>, sea_orm::DbErr> {
+    Ok(load_session_lines(db, session_id, max_messages, for_chat)
+        .await?
+        .into_iter()
+        .map(|line| line.read)
+        .collect())
+}
+
+/// One line of a session: as a turn reads it, and as it is kept.
+pub(crate) struct SessionLine {
+    pub read: crate::services::agent::ConversationMessage,
+    pub content: String,
+    pub metadata: Option<Value>,
+}
+
+/// [`load_session_history`], each line with what is kept of it beside it.
+pub(crate) async fn load_session_lines(
+    db: &DatabaseConnection,
+    session_id: &str,
+    max_messages: u64,
+    for_chat: bool,
+) -> Result<Vec<SessionLine>, sea_orm::DbErr> {
     let messages = agent_messages::Entity::find()
         .filter(agent_messages::Column::SessionId.eq(session_id))
         .filter(not_said_in_the_past())
@@ -59,14 +80,16 @@ pub(crate) async fn load_session_history(
     Ok(messages
         .into_iter()
         .rev()
-        .map(|message| {
-            crate::services::agent::chat_prompt::reconstruct_conversation_message(
+        .map(|message| SessionLine {
+            read: crate::services::agent::chat_prompt::reconstruct_conversation_message(
                 message.role,
-                message.content,
+                message.content.clone(),
                 Some(message.created_at.to_rfc3339()),
                 message.metadata.as_ref(),
                 for_chat,
-            )
+            ),
+            content: message.content,
+            metadata: message.metadata,
         })
         .collect())
 }

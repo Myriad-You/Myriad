@@ -1003,9 +1003,10 @@ async fn tenants_share_a_pool_each_within_its_own_limit_and_never_take_the_sites
     db.execute_unprepared("UPDATE rig_api_tenants SET max_concurrent_jobs = 5")
         .await
         .unwrap();
+    // The pool full, a tenant's job within its own limits waits for a place.
     assert!(matches!(
-        claim(db, owned("b2", tenant("ten_b")), 1).await,
-        Err(ClaimError::Busy)
+        claim(db, owned("b2", tenant("ten_b")), 1).await.unwrap(),
+        Claimed::Queued(_)
     ));
     // With every tenant place taken, the site still has its own share.
     assert!(matches!(
@@ -1018,24 +1019,28 @@ async fn tenants_share_a_pool_each_within_its_own_limit_and_never_take_the_sites
         claim(db, owned("s2", Owner::Site { user_id: 7 }), 1).await,
         Err(ClaimError::Busy)
     ));
-    // The site's jobs take none of the tenants': one ending frees a tenant place.
+    // The site's jobs take none of the tenants': one ending frees a tenant
+    // place. A start then does not go ahead of the job waiting for it: it
+    // waits behind it, and the one that waited longer is taken up.
     ended(db, "a1", Ending::Cancelled).await;
     assert!(matches!(
         claim(db, owned("b3", tenant("ten_b")), 1).await.unwrap(),
-        Claimed::New(_)
+        Claimed::Queued(_)
     ));
-    // A disabled tenant, and one that is gone, have no room.
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b2");
+    // A disabled tenant, and one that is gone, have no room: refused as
+    // their admission refuses them, never told to wait.
     db.execute_unprepared("UPDATE rig_api_tenants SET disabled_at = NOW() WHERE id = 'ten_a'")
         .await
         .unwrap();
     ended(db, "b1", Ending::Cancelled).await;
     assert!(matches!(
         claim(db, owned("a3", tenant("ten_a")), 1).await,
-        Err(ClaimError::Busy)
+        Err(ClaimError::Refused(Refusal::TenantDisabled))
     ));
     assert!(matches!(
         claim(db, owned("x1", tenant("ten_missing")), 1).await,
-        Err(ClaimError::Busy)
+        Err(ClaimError::Refused(Refusal::TenantMissing))
     ));
     schema.drop().await;
 }
@@ -2292,5 +2297,782 @@ async fn pick_up_tries_each_owners_longest_waiting_so_an_owner_without_room_hold
     put_back(db, "t1").await;
     // The site has no room for any of its own: the tenant's is taken.
     assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "t1");
+    schema.drop().await;
+}
+
+/// Job `id` ended as its run would end it.
+async fn end_now(db: &DatabaseConnection, id: &str) {
+    ended(db, id, Ending::Cancelled).await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_with_no_place_waits_within_its_limits_and_the_queues_bound() {
+    let Some(schema) = schema("rig_jobs_queue_accept").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b", "ten_c"], 2, 1).await;
+    db.execute_unprepared(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_queued_max', '2')",
+    )
+    .await
+    .unwrap();
+    // The pool's one place is taken.
+    assert!(matches!(
+        claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap(),
+        Claimed::New(_)
+    ));
+    // Waiting, a job is admitted as any is: counted in its period, and
+    // counted among its tenant's jobs at once.
+    assert!(matches!(
+        claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap(),
+        Claimed::Queued(_)
+    ));
+    let a1 = get(db, "a1").await.unwrap().unwrap();
+    assert_eq!(
+        (a1.state(), a1.runner.clone(), a1.attempts),
+        (State::Queued, None, 0)
+    );
+    assert_eq!(count_of(db, "ten_a", "a1").await, (2, false));
+    assert!(matches!(
+        claim(db, owned("a2", tenant("ten_a")), 1).await,
+        Err(ClaimError::Refused(Refusal::Concurrency {
+            limit: 2,
+            running: 2
+        }))
+    ));
+    // Within the queue's bound, then no further.
+    assert!(matches!(
+        claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap(),
+        Claimed::Queued(_)
+    ));
+    assert!(matches!(
+        claim(db, owned("c1", tenant("ten_c")), 1).await,
+        Err(ClaimError::QueueFull)
+    ));
+    // One cancelled where it waits leaves the queue, and is given back.
+    assert_eq!(count_of(db, "ten_b", "b1").await, (1, false));
+    let cancelled = request_cancel(db, &Owner::tenant_caller("ten_b"), "b1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.state(), State::Cancelled);
+    assert_eq!(count_of(db, "ten_b", "b1").await, (0, true));
+    // The same key gives the job waiting.
+    let keyed = NewJob {
+        idempotency_key: Some("k-wait".into()),
+        ..owned("c2", tenant("ten_c"))
+    };
+    assert!(matches!(
+        claim(db, keyed.clone(), 1).await.unwrap(),
+        Claimed::Queued(id) if id == "c2"
+    ));
+    assert!(matches!(
+        claim(db, NewJob { id: "c3".into(), ..keyed }, 1).await.unwrap(),
+        Claimed::Existing(id) if id == "c2"
+    ));
+    // The site never waits: with its own share taken, it is refused.
+    claim(db, owned("s1", Owner::Site { user_id: 7 }), 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim(db, owned("s2", Owner::Site { user_id: 7 }), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    // No pool at all: refused, nothing waits.
+    db.execute_unprepared(
+        "UPDATE configurations SET value = '0' WHERE key = 'rig_api_jobs_at_once'",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        claim(db, owned("c4", tenant("ten_c")), 1).await,
+        Err(ClaimError::NotOffered)
+    ));
+    schema.drop().await;
+}
+
+/// Job `id`, waiting, as one put back after a run of it: it ran before.
+async fn ran_before(db: &DatabaseConnection, id: &str) {
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET attempts = 1, started_at = NOW() WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+}
+
+/// Job `id`'s state and error code as its row has them, with no sweep first.
+async fn as_it_stands(db: &DatabaseConnection, id: &str) -> (String, Option<String>) {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT state, error_code FROM rig_jobs WHERE id = $1",
+            [id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        row.try_get("", "state").unwrap(),
+        row.try_get("", "error_code").unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_place_freed_goes_to_what_ran_before_then_the_fewest_running_then_the_longest_waiting() {
+    let Some(schema) = schema("rig_jobs_queue_fair").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b", "ten_c"], 5, 2).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    claim(db, owned("c0", tenant("ten_c")), 1).await.unwrap();
+    // The pool full: two of A's wait, then B's one, then C's, the newest.
+    for (id, owner) in [
+        ("a1", "ten_a"),
+        ("a2", "ten_a"),
+        ("b1", "ten_b"),
+        ("c1", "ten_c"),
+    ] {
+        assert!(matches!(
+            claim(db, owned(id, tenant(owner)), 1).await.unwrap(),
+            Claimed::Queued(_)
+        ));
+    }
+    // A place frees. None waiting ran before: A, with one running, waits
+    // behind B and C, which have none; of those two, B's waited longer.
+    end_now(db, "c0").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b1");
+    assert!(pick_up(db, 1).await.unwrap().is_none(), "the pool is full");
+    // A's newer job ran before (it was put back): it goes ahead of every
+    // never-started one, C's too, though A has a job running and C none.
+    ran_before(db, "a2").await;
+    end_now(db, "b1").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "a2");
+    // Then the never-started ones again: C, with none running, before A.
+    end_now(db, "a0").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "c1");
+    end_now(db, "a2").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "a1");
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_start_never_goes_ahead_of_a_job_waiting_for_a_place() {
+    let Some(schema) = schema("rig_jobs_queue_no_jump").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 5, 1).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    assert!(matches!(
+        claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap(),
+        Claimed::Queued(_)
+    ));
+    // The pool grows by a place, and nothing has looked at the queue since:
+    // A's next start, with room of its own and a place free, waits behind B's.
+    tenants(db, &[], 5, 2).await;
+    assert!(matches!(
+        claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap(),
+        Claimed::Queued(_)
+    ));
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b1");
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    assert_eq!(as_it_stands(db, "a1").await.0, "queued");
+    // Nor ahead of one put back to be run again, which holds no place of
+    // the pool while it waits.
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET state = 'queued', runner = NULL, heartbeat_at = NULL WHERE id = 'a0'",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        claim(db, owned("b2", tenant("ten_b")), 1).await.unwrap(),
+        Claimed::Queued(_)
+    ));
+    let taken = pick_up(db, 1).await.unwrap().unwrap();
+    assert_eq!((taken.id.as_str(), taken.attempts), ("a0", 2));
+    // The queue's bound holds a start back even with a place free.
+    end_now(db, "b1").await;
+    db.execute_unprepared(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_queued_max', '2')",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        claim(db, owned("b3", tenant("ten_b")), 1).await,
+        Err(ClaimError::QueueFull)
+    ));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_taken_up_for_its_first_run_has_its_whole_time_and_keeps_that_deadline_after() {
+    let Some(schema) = schema("rig_jobs_queue_whole_time").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 5, 1).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap();
+    // It waited all but ten minutes of the three hours it may wait.
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET created_at = created_at - INTERVAL '170 minutes', \
+         deadline_at = deadline_at - INTERVAL '170 minutes' WHERE id = 'b1'",
+    )
+    .await
+    .unwrap();
+    end_now(db, "a0").await;
+    let taken = pick_up(db, 1).await.unwrap().unwrap();
+    assert_eq!((taken.id.as_str(), taken.attempts), ("b1", 1));
+    // From its first run it has the whole of its time, not what its wait left.
+    let (began, deadline) = (taken.started_at.unwrap(), taken.deadline_at.unwrap());
+    assert_eq!(deadline - began, chrono::Duration::hours(3));
+    // Put back and taken up again, it keeps that deadline: its time is over
+    // all its runs.
+    put_back(db, "b1").await;
+    let again = pick_up(db, 1).await.unwrap().unwrap();
+    assert_eq!((again.attempts, again.deadline_at), (2, Some(deadline)));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_that_never_started_is_not_started_never_interrupted() {
+    let Some(schema) = schema("rig_jobs_queue_not_interrupted").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 5, 1).await;
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 0")
+        .await
+        .unwrap();
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    for id in ["b1", "b2"] {
+        claim(db, owned(id, tenant("ten_b")), 1).await.unwrap();
+    }
+    // Past the latest it might start: the sweep of jobs whose process went
+    // away leaves it, since no process ever ran it.
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = 'b1'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(interrupt_gone(db).await.unwrap(), 0);
+    assert_eq!(as_it_stands(db, "b1").await, ("queued".to_owned(), None));
+    interrupt_lapsed(db).await.unwrap();
+    assert_eq!(
+        as_it_stands(db, "b1").await,
+        ("failed".to_owned(), Some(NOT_STARTED.to_owned()))
+    );
+    assert_eq!(count_of(db, "ten_b", "b1").await, (1, true));
+    // Its tenant disabled while it waits: failed where it waits as not
+    // started too, given back whatever its tenant's refunds.
+    db.execute_unprepared("UPDATE rig_api_tenants SET disabled_at = NOW() WHERE id = 'ten_b'")
+        .await
+        .unwrap();
+    end_now(db, "a0").await;
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    let b2 = get(db, "b2").await.unwrap().unwrap();
+    assert_eq!(
+        (b2.state(), b2.error_code.as_deref(), b2.attempts),
+        (State::Failed, Some(NOT_STARTED), 0)
+    );
+    assert_eq!(count_of(db, "ten_b", "b2").await, (0, true));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_first_run_that_cannot_start_ends_not_started_only_while_nothing_of_it_ran() {
+    let Some(schema) = schema("rig_jobs_queue_first_run").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 5, 1).await;
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 0")
+        .await
+        .unwrap();
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    for id in ["b1", "b2"] {
+        claim(db, owned(id, tenant("ten_b")), 1).await.unwrap();
+    }
+    end_now(db, "a0").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b1");
+    // Only the run that took it up ends it so.
+    let other = Run {
+        runner: "proc-other".into(),
+        epoch: 1,
+    };
+    assert!(!fail_not_started(db, "b1", &other, "m").await.unwrap());
+    assert!(
+        !fail_not_started(db, "b1", &Run::here(2), "m")
+            .await
+            .unwrap()
+    );
+    assert!(
+        fail_not_started(db, "b1", &Run::here(1), "could not start")
+            .await
+            .unwrap()
+    );
+    let b1 = get(db, "b1").await.unwrap().unwrap();
+    assert_eq!(
+        (b1.state(), b1.error_code.as_deref(), b1.started_at),
+        (State::Failed, Some(NOT_STARTED), None)
+    );
+    assert_eq!(b1.error_message.as_deref(), Some("could not start"));
+    // Given back with no refunds allowed; the one still waiting stays counted.
+    assert_eq!(count_of(db, "ten_b", "b1").await, (1, true));
+    // Once a paid call of it is recorded, something of it ran: not ended so.
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b2");
+    let run = Run::here(1);
+    sent_id(
+        call_sent(db, "b2", &run, "head-drawings", "turn-0", "p/m", (1, 1))
+            .await
+            .unwrap(),
+    );
+    assert!(!fail_not_started(db, "b2", &run, "m").await.unwrap());
+    assert_eq!(as_it_stands(db, "b2").await.0, "running");
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn jobs_given_back_unstarted_are_none_of_the_tenants_refunds() {
+    let Some(schema) = schema("rig_jobs_queue_refund_cap").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 50, 1).await;
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 2")
+        .await
+        .unwrap();
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    for id in ["b1", "b2", "b3"] {
+        claim(db, owned(id, tenant("ten_b")), 1).await.unwrap();
+    }
+    // Three of B's never start, each its own way: cancelled where it waits,
+    // past the latest it might start, unable to start at its first run.
+    request_cancel(db, &Owner::tenant_caller("ten_b"), "b1")
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = 'b2'",
+    )
+    .await
+    .unwrap();
+    interrupt_lapsed(db).await.unwrap();
+    end_now(db, "a0").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b3");
+    assert!(
+        fail_not_started(db, "b3", &Run::here(1), "m")
+            .await
+            .unwrap()
+    );
+    for id in ["b1", "b2", "b3"] {
+        assert!(count_of(db, "ten_b", id).await.1, "{id} is given back");
+    }
+    assert_eq!(count_of(db, "ten_b", "b1").await.0, 0);
+    // As many of its jobs that ran and failed for the platform as it has
+    // refunds are given back all the same, and no more.
+    for (id, given_back) in [("b4", true), ("b5", true), ("b6", false)] {
+        assert!(matches!(
+            claim(db, owned(id, tenant("ten_b")), 1).await.unwrap(),
+            Claimed::New(_)
+        ));
+        ended(db, id, outage()).await;
+        assert_eq!(count_of(db, "ten_b", id).await.1, given_back, "{id}");
+    }
+    assert!(CAPPED_REFUND.contains(NOT_STARTED));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_before_a_pick_up_ends_the_job_where_it_waits_and_one_after_is_left_to_its_run() {
+    let Some(schema) = schema("rig_jobs_queue_cancel_order").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 5, 1).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    for id in ["b1", "b2"] {
+        claim(db, owned(id, tenant("ten_b")), 1).await.unwrap();
+    }
+    end_now(db, "a0").await;
+    let caller = Owner::tenant_caller("ten_b");
+    // Cancelled first: ended where it waited, given back, and the pick-up
+    // takes the next one.
+    let b1 = request_cancel(db, &caller, "b1").await.unwrap().unwrap();
+    assert_eq!((b1.state(), b1.attempts), (State::Cancelled, 0));
+    assert_eq!(count_of(db, "ten_b", "b1").await, (1, true));
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b2");
+    // Taken up first: the cancel is left for its run to see, and nothing is
+    // given back.
+    let b2 = request_cancel(db, &caller, "b2").await.unwrap().unwrap();
+    assert_eq!((b2.state(), b2.attempts), (State::Running, 1));
+    assert!(b2.cancel_requested_at.is_some());
+    assert_eq!(count_of(db, "ten_b", "b2").await, (1, false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_pick_up_passes_by_a_row_held_elsewhere_and_a_cancel_waits_out_a_take_not_yet_committed()
+{
+    use sea_orm::TransactionTrait;
+    let Some(schema) = schema("rig_jobs_queue_row_locks").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 5, 1).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap();
+    end_now(db, "a0").await;
+    // The job's row is locked by another transaction, as an end or a cancel
+    // of it under way locks it: the pick-up does not wait for it, and takes
+    // nothing of it.
+    let holding = db.begin().await.unwrap();
+    holding
+        .execute_unprepared("SELECT 1 FROM rig_jobs WHERE id = 'b1' FOR UPDATE")
+        .await
+        .unwrap();
+    assert!(pick_up(db, 1).await.unwrap().is_none(), "its row is held");
+    holding.commit().await.unwrap();
+    assert_eq!(as_it_stands(db, "b1").await.0, "queued");
+    // A transaction here writes what a pick-up writes of the job and has not
+    // committed: a cancel waits for it, then finds the job running, and is
+    // left for its run to see; nothing is given back.
+    let taking = db.begin().await.unwrap();
+    taking
+        .execute_unprepared(
+            "UPDATE rig_jobs SET state = 'running', runner = 'proc-taking', \
+             attempts = attempts + 1, heartbeat_at = NOW() WHERE id = 'b1'",
+        )
+        .await
+        .unwrap();
+    let asked = {
+        let (db, caller) = (db.clone(), Owner::tenant_caller("ten_b"));
+        tokio::spawn(async move { request_cancel(&db, &caller, "b1").await.unwrap().unwrap() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!asked.is_finished(), "it waits for the row");
+    taking.commit().await.unwrap();
+    let b1 = asked.await.unwrap();
+    assert_eq!((b1.state(), b1.attempts), (State::Running, 1));
+    assert!(b1.cancel_requested_at.is_some());
+    assert_eq!(count_of(db, "ten_b", "b1").await, (1, false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_waiting_jobs_start_one_by_one_when_its_limit_is_lowered_under_them() {
+    let Some(schema) = schema("rig_jobs_queue_limit_lowered").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 2, 1).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    for id in ["b1", "b2"] {
+        assert!(matches!(
+            claim(db, owned(id, tenant("ten_b")), 1).await.unwrap(),
+            Claimed::Queued(_)
+        ));
+    }
+    // B's limit goes down to one, with two of its jobs waiting and none
+    // running. A start of its is refused by that limit, the waiting counted.
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_concurrent_jobs = 1 WHERE id = 'ten_b'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim(db, owned("b3", tenant("ten_b")), 1).await,
+        Err(ClaimError::Refused(Refusal::Concurrency {
+            limit: 1,
+            running: 2
+        }))
+    ));
+    // With places free, its waiting jobs are held only to those of its
+    // running: the first is taken up, the second once the first has ended.
+    tenants(db, &[], 2, 3).await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b1");
+    assert!(pick_up(db, 1).await.unwrap().is_none(), "one of B's runs");
+    end_now(db, "b1").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "b2");
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_given_back_this_period_is_of_its_refunds_whenever_it_was_started() {
+    let Some(schema) = schema("rig_jobs_refund_period_edge").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 5).await;
+    db.execute_unprepared(
+        "UPDATE rig_api_tenants SET max_refunds_per_period = 1; \
+         INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id, \
+           attempts, error_code, created_at, refunded_at) \
+         VALUES ('earlier', 'plain', 'tenant:ten_a', 'tenant:ten_a', '{}', 'failed', \
+           'rig-job:earlier', 1, 'job_interrupted', \
+           date_trunc('month', NOW()) - INTERVAL '1 day', NOW())",
+    )
+    .await
+    .unwrap();
+    // Started last period and given back in this one: it is this period's
+    // one refund, so the next platform failure is not given back.
+    let since = crate::services::rig_api::quota::period_use(
+        db,
+        "ten_a",
+        crate::services::rig_api::Period::Month,
+        crate::services::rig_api::quota::Clock::Database,
+    )
+    .await
+    .unwrap()
+    .start;
+    assert_eq!(
+        crate::services::rig_api::quota::refunds_used(db, "ten_a", since)
+            .await
+            .unwrap(),
+        1
+    );
+    claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
+    ended(db, "a1", outage()).await;
+    assert_eq!(count_of(db, "ten_a", "a1").await, (1, false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_full_queue_is_told_only_to_a_job_its_quotas_let_start_and_keeps_nothing_of_it() {
+    let Some(schema) = schema("rig_jobs_queue_full_order").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b", "ten_c", "ten_d"], 5, 1).await;
+    db.execute_unprepared(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_queued_max', '1'); \
+         UPDATE rig_api_tenants SET max_jobs_per_period = 0 WHERE id = 'ten_d'",
+    )
+    .await
+    .unwrap();
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap();
+    // The queue full: refused, with nothing counted and its key not kept.
+    let keyed = |id: &str| NewJob {
+        idempotency_key: Some("k-full".into()),
+        ..owned(id, tenant("ten_c"))
+    };
+    assert!(matches!(
+        claim(db, keyed("c1"), 1).await,
+        Err(ClaimError::QueueFull)
+    ));
+    assert_eq!(count_of(db, "ten_c", "c1").await, (0, false));
+    assert!(get(db, "c1").await.unwrap().is_none());
+    assert!(
+        by_key(db, &Owner::tenant_caller("ten_c"), "k-full")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A tenant with none left this period is told so, not to try again
+    // when the queue has room.
+    assert!(matches!(
+        claim(db, owned("d1", tenant("ten_d")), 1).await,
+        Err(ClaimError::Refused(Refusal::Period { .. }))
+    ));
+    // Room in the queue again: the key refused before asks anew, for
+    // whatever request.
+    request_cancel(db, &Owner::tenant_caller("ten_b"), "b1")
+        .await
+        .unwrap();
+    assert!(matches!(
+        claim(db, keyed("c2"), 1).await.unwrap(),
+        Claimed::Queued(id) if id == "c2"
+    ));
+    assert_eq!(count_of(db, "ten_c", "c2").await, (1, false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn the_queue_not_set_holds_four_times_the_pool() {
+    let Some(schema) = schema("rig_jobs_queue_default_bound").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 20, 1).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    let wait = |n: usize| claim(db, owned(&format!("b{n}"), tenant("ten_b")), 1);
+    // A pool of one: four wait, the fifth is refused.
+    for n in 1..=4 {
+        assert!(matches!(wait(n).await.unwrap(), Claimed::Queued(_)), "{n}");
+    }
+    assert!(matches!(wait(5).await, Err(ClaimError::QueueFull)));
+    // A pool of two: eight wait, the ninth is refused.
+    tenants(db, &[], 20, 2).await;
+    for n in 5..=8 {
+        assert!(matches!(wait(n).await.unwrap(), Claimed::Queued(_)), "{n}");
+    }
+    assert!(matches!(wait(9).await, Err(ClaimError::QueueFull)));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_process_stopping_lets_go_what_it_runs_and_leaves_a_job_that_never_started_waiting() {
+    let Some(schema) = schema("rig_jobs_queue_release").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 5, 1).await;
+    let mine = NewJob {
+        runner: this_process().to_owned(),
+        ..owned("a0", tenant("ten_a"))
+    };
+    claim(db, mine, 1).await.unwrap();
+    claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap();
+    release_once(db, &std::sync::atomic::AtomicBool::new(false)).await;
+    assert!(get(db, "a0").await.unwrap().unwrap().interrupted());
+    // No process ran the one waiting: it waits on, counted, with no attempt.
+    let b1 = get(db, "b1").await.unwrap().unwrap();
+    assert_eq!(
+        (b1.state(), b1.attempts, b1.runner),
+        (State::Queued, 0, None)
+    );
+    assert_eq!(count_of(db, "ten_b", "b1").await, (1, false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_put_back_with_nothing_of_it_run_is_not_started_whichever_attempt_finds_it_so() {
+    let Some(schema) = schema("rig_jobs_queue_nothing_ran").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 2).await;
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 0")
+        .await
+        .unwrap();
+    let mine = |id: &str| NewJob {
+        runner: this_process().to_owned(),
+        ..owned(id, tenant("ten_a"))
+    };
+    // Two run at their claim. The process running the first goes away before
+    // anything of it ran; the second had begun a step.
+    claim(db, mine("a1"), 1).await.unwrap();
+    claim(db, mine("a2"), 1).await.unwrap();
+    put_back(db, "a1").await;
+    save_steps(db, "a2", &Run::here(1), &[running_step("decomposition")])
+        .await
+        .unwrap();
+    put_back(db, "a2").await;
+    // Taken up again and unable to start: the first never started, and is
+    // given back with no refunds allowed; the second ran, and is not ended so.
+    let taken = pick_up(db, 1).await.unwrap().unwrap();
+    assert_eq!((taken.id.as_str(), taken.attempts), ("a1", 2));
+    assert!(
+        fail_not_started(db, "a1", &Run::here(2), "m")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        as_it_stands(db, "a1").await,
+        ("failed".to_owned(), Some(NOT_STARTED.to_owned()))
+    );
+    assert_eq!(count_of(db, "ten_a", "a1").await, (1, true));
+    let taken = pick_up(db, 1).await.unwrap().unwrap();
+    assert_eq!((taken.id.as_str(), taken.attempts), ("a2", 2));
+    assert!(
+        !fail_not_started(db, "a2", &Run::here(2), "m")
+            .await
+            .unwrap()
+    );
+    assert_eq!(as_it_stands(db, "a2").await.0, "running");
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn jobs_waiting_follow_the_pool_as_it_shrinks_and_never_start_once_it_is_none() {
+    let Some(schema) = schema("rig_jobs_queue_pool_shrinks").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b", "ten_c"], 5, 2).await;
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    claim(db, owned("b0", tenant("ten_b")), 1).await.unwrap();
+    for id in ["c1", "c2"] {
+        claim(db, owned(id, tenant("ten_c")), 1).await.unwrap();
+    }
+    // Shrunk to one place: the running ones run on, and one of them ending
+    // frees no place yet.
+    tenants(db, &[], 5, 1).await;
+    end_now(db, "a0").await;
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    assert_eq!(as_it_stands(db, "b0").await.0, "running");
+    // The other ended, the pool has its one place for a job waiting.
+    end_now(db, "b0").await;
+    assert_eq!(pick_up(db, 1).await.unwrap().unwrap().id, "c1");
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    // No pool at all: the running one runs on, a start is refused, and the
+    // one waiting never starts: not started at the latest it might, given back.
+    tenants(db, &[], 5, 0).await;
+    assert_eq!(as_it_stands(db, "c1").await.0, "running");
+    end_now(db, "c1").await;
+    assert!(pick_up(db, 1).await.unwrap().is_none());
+    assert!(matches!(
+        claim(db, owned("c3", tenant("ten_c")), 1).await,
+        Err(ClaimError::NotOffered)
+    ));
+    assert_eq!(as_it_stands(db, "c2").await.0, "queued");
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = 'c2'",
+    )
+    .await
+    .unwrap();
+    interrupt_lapsed(db).await.unwrap();
+    assert_eq!(
+        as_it_stands(db, "c2").await,
+        ("failed".to_owned(), Some(NOT_STARTED.to_owned()))
+    );
+    assert!(count_of(db, "ten_c", "c2").await.1);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_that_waited_and_never_started_is_given_back_apart_from_refunds() {
+    let Some(schema) = schema("rig_jobs_queue_give_back").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a", "ten_b"], 3, 1).await;
+    // No refunds at all this period: what never ran is given back regardless.
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 0")
+        .await
+        .unwrap();
+    claim(db, owned("a0", tenant("ten_a")), 1).await.unwrap();
+    claim(db, owned("b1", tenant("ten_b")), 1).await.unwrap();
+    claim(db, owned("b2", tenant("ten_b")), 1).await.unwrap();
+    assert_eq!(count_of(db, "ten_b", "b1").await.0, 2);
+    // Cancelled while it waits: ended at once, given back.
+    let cancelled = request_cancel(db, &Owner::tenant_caller("ten_b"), "b1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.state(), State::Cancelled);
+    assert_eq!(count_of(db, "ten_b", "b1").await, (1, true));
+    // Past its deadline, never started: failed as not started, given back.
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = 'b2'",
+    )
+    .await
+    .unwrap();
+    interrupt_lapsed(db).await.unwrap();
+    let b2 = get(db, "b2").await.unwrap().unwrap();
+    assert_eq!(
+        (b2.state(), b2.error_code.as_deref()),
+        (State::Failed, Some(NOT_STARTED))
+    );
+    assert!(platform_failure(b2.error_code.as_deref(), None));
+    assert_eq!(count_of(db, "ten_b", "b2").await, (0, true));
+    // No run of it ever began, so nothing of it could be sent or paid for.
+    assert_eq!((b2.attempts, b2.started_at), (0, None));
+    // A job that started keeps its count when it is cancelled.
+    end_now(db, "a0").await;
+    let taken = claim(db, owned("a1", tenant("ten_a")), 1).await.unwrap();
+    assert!(matches!(taken, Claimed::New(_)));
+    ended(db, "a1", Ending::Cancelled).await;
+    assert_eq!(count_of(db, "ten_a", "a1").await, (2, false));
     schema.drop().await;
 }

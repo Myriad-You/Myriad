@@ -252,9 +252,19 @@ pub(super) async fn let_said_go<C: ConnectionTrait>(
             .await?;
         }
         keep(db, user_id, SPEECH, &ledger).await?;
-        // In a group she keeps no transcript, and her log's rows of it stay
-        // with its audience there.
+        let objects: Vec<String> = ledger.iter().map(|id| format!("speech:{id}")).collect();
+        // In a group she keeps no transcript, and her line there is no row
+        // of her log of its own: her log forgets each piece in the group's
+        // audience (`her_log::talk::forget_said_on`), the same pieces the
+        // ledger let go.
         if venue.is_some() {
+            out.insert(
+                id,
+                Said {
+                    row: None,
+                    records: objects,
+                },
+            );
             continue;
         }
         let near = db
@@ -302,7 +312,6 @@ pub(super) async fn let_said_go<C: ConnectionTrait>(
                 .map(|line| format!("state:proactive_line:{line}"))
                 .collect(),
         };
-        let objects: Vec<String> = ledger.iter().map(|id| format!("speech:{id}")).collect();
         let rows = db
             .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,

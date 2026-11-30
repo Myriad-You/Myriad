@@ -58,6 +58,10 @@ mod offline_forget_tests;
 /// What of a line of theirs they passed on goes with its row, both ways.
 #[path = "passed_tests.rs"]
 mod passed_tests;
+/// Her words in a line forgotten here go from her log wherever she said
+/// them: a group's audience, someone else's private talk.
+#[path = "said_forget_tests.rs"]
+mod said_forget_tests;
 
 const OWNER: i32 = 41;
 /// The partner's private talk: `personal:<partner id>` ([`PARTNER`]).
@@ -3054,6 +3058,9 @@ async fn while_she_lives_on_a_device_only_a_move_moves_her() {
 
 /// Asking for her mind while the server is in the middle of a thought:
 /// nothing new starts, and the grant goes out only once that thought ends.
+/// The ask is driven until it has stopped anything new from starting (the
+/// pen away from here), however long what comes before that takes: what is
+/// looked at is that point, not a time.
 #[tokio::test]
 async fn asking_for_her_waits_for_the_servers_thought_in_hand() {
     let _minds = lease::minds_go_to_devices_in_test(true);
@@ -3081,12 +3088,15 @@ async fn asking_for_her_waits_for_the_servers_thought_in_hand() {
             T0,
         );
         tokio::pin!(asking);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), asking.as_mut())
-                .await
-                .is_err(),
-            "the grant waits"
-        );
+        std::future::poll_fn(|cx| {
+            assert!(asking.as_mut().poll(cx).is_pending(), "the grant waits");
+            if super::pen::here() {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
         assert!(super::pen::think().is_none(), "nothing new starts");
         assert_eq!(
             count(

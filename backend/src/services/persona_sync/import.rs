@@ -1904,9 +1904,28 @@ async fn land(
         count(Kind::FieldHistory);
     }
 
+    // What she was made to forget here stays forgotten, as with a merge
+    // (`merge::land_records`): a copy of it that she brings does not land
+    // (`memory::forgotten`), read under the lock a forgetting takes first.
+    use crate::services::agent::memory::forgotten::{self, among};
+    let ids = |kind: Kind| -> Vec<String> {
+        of(kind).iter().map(|entity| entity.id.clone()).collect()
+    };
+    let forgotten_memories = among(&txn, owner, forgotten::MEMORY, &ids(Kind::Memory)).await?;
+    let forgotten_notes = among(&txn, owner, forgotten::DIARY, &ids(Kind::Diary)).await?;
+    let unasked = ids(Kind::ProactiveLine);
+    let forgotten_unasked = among(&txn, owner, forgotten::PROACTIVE, &unasked).await?;
+    let said_ids: Vec<String> = (ids(Kind::SpeechSaid).into_iter())
+        .map(|id| id.strip_prefix("said_").unwrap_or(&id).to_string())
+        .collect();
+    let forgotten_said = among(&txn, owner, forgotten::SPEECH, &said_ids).await?;
+
     // Her memories, and their vectors when the site's model made them.
     let mut contents: BTreeMap<&str, String> = BTreeMap::new();
     for entity in of(Kind::Memory) {
+        if forgotten_memories.contains(&entity.id) {
+            continue;
+        }
         let memory: MemoryBody = entity
             .body_as()
             .map_err(|error| ImportError::Mismatch(error.to_string()))?;
@@ -1981,6 +2000,9 @@ async fn land(
     }
 
     for entity in of(Kind::Diary) {
+        if forgotten_notes.contains(&entity.id) {
+            continue;
+        }
         let note: DiaryBody = entity
             .body_as()
             .map_err(|error| ImportError::Mismatch(error.to_string()))?;
@@ -2290,14 +2312,49 @@ async fn land(
     }
 
     // Her private conversations with the owner, every line, with the
-    // pictures in them at their new addresses.
+    // pictures in them at their new addresses: a line forgotten here, as it
+    // came or as the site keeps it, stays forgotten, and so does her answer
+    // to a line of theirs forgotten here before it came (as with a merge).
+    use crate::services::agent::memory::manage;
+    let mark = forgotten::line_mark;
     for entity in of(Kind::Conversation) {
         let conversation: ConversationBody = entity
             .body_as()
             .map_err(|error| ImportError::Mismatch(error.to_string()))?;
+        let lines: Vec<(&_, String)> = (conversation.lines.iter())
+            .map(|line| {
+                let mut content = line.content.clone();
+                for picture in &line.pictures {
+                    if let Some(url) = picture_url(Some(&picture.image)) {
+                        content = content.replace(&picture.url, &url);
+                    }
+                }
+                (line, content)
+            })
+            .collect();
+        let marks: Vec<String> = (lines.iter())
+            .flat_map(|(line, content)| {
+                [
+                    mark(&line.role, line.at, content),
+                    mark(&line.role, line.at, &line.content),
+                ]
+            })
+            .collect();
+        let gone = among(&txn, owner, forgotten::LINE, &marks).await?;
+        let lines: Vec<_> = (lines.into_iter())
+            .filter(|(line, content)| {
+                !gone.contains(&mark(&line.role, line.at, content))
+                    && !gone.contains(&mark(&line.role, line.at, &line.content))
+            })
+            .collect();
+        // One whose every line was forgotten here does not come at all: its
+        // title may say what went.
+        if lines.is_empty() && !conversation.lines.is_empty() {
+            continue;
+        }
         txn.execute_raw(statement(
             "INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
-             created_at, last_active_at) VALUES ($1, $2, $3, $4, $5, false, $6, $7)",
+             created_at, last_active_at) VALUES ($1, $2, $3, $4, 0, false, $5, $6)",
             vec![
                 entity.id.clone().into(),
                 owner.into(),
@@ -2307,18 +2364,23 @@ async fn land(
                     .map(|title| title.chars().take(255).collect::<String>())
                     .into(),
                 json!({ "mode": "chat" }).into(),
-                (conversation.lines.len() as i32).into(),
                 at(conversation.created_at).into(),
                 at(conversation.last_active_at).into(),
             ],
         ))
         .await?;
-        for line in &conversation.lines {
-            let mut content = line.content.clone();
-            for picture in &line.pictures {
-                if let Some(url) = picture_url(Some(&picture.image)) {
-                    content = content.replace(&picture.url, &url);
-                }
+        let mut added = 0i32;
+        for (line, content) in lines {
+            if line.role == "assistant"
+                && let Some(due) = manage::answer_due_in(&txn, owner, &entity.id, line.at).await?
+            {
+                forgotten::let_go(&txn, owner, forgotten::ANSWER_DUE, &[due]).await?;
+                let marks = [
+                    mark(&line.role, line.at, &content),
+                    mark(&line.role, line.at, &line.content),
+                ];
+                forgotten::keep(&txn, owner, forgotten::LINE, &marks).await?;
+                continue;
             }
             let mut metadata = serde_json::Map::new();
             if let Some(cut) = &line.cut_off {
@@ -2341,10 +2403,19 @@ async fn land(
                 ],
             ))
             .await?;
+            added += 1;
         }
+        txn.execute_raw(statement(
+            "UPDATE agent_sessions SET message_count = $2 WHERE id = $1",
+            vec![entity.id.clone().into(), added.into()],
+        ))
+        .await?;
         count(Kind::Conversation);
     }
     for entity in of(Kind::ProactiveLine) {
+        if forgotten_unasked.contains(&entity.id) {
+            continue;
+        }
         let line: ProactiveLineBody = entity
             .body_as()
             .map_err(|error| ImportError::Mismatch(error.to_string()))?;
@@ -2375,6 +2446,9 @@ async fn land(
         count(Kind::ProactiveLine);
     }
     for entity in of(Kind::SpeechSaid) {
+        if forgotten_said.contains(entity.id.strip_prefix("said_").unwrap_or(&entity.id)) {
+            continue;
+        }
         let said: SpeechSaidBody = entity
             .body_as()
             .map_err(|error| ImportError::Mismatch(error.to_string()))?;

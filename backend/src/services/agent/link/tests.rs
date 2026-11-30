@@ -687,6 +687,10 @@ async fn serve_app(
     fixture: crate::federation::test_db::SchemaDb,
     app: axum::Router,
 ) -> Site {
+    // Her switch as the site's default settings have it, off, for this
+    // test's links: other tests turn her on in the process's settings, and a
+    // link welcomed meanwhile would be told her mood.
+    crate::services::agent::merope::switch_in_test(false);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -1165,6 +1169,54 @@ async fn the_welcome_gives_the_partner_id_only_to_an_end_that_knows_it() {
             .unwrap(),
         partner
     );
+    site.close().await;
+}
+
+/// The site's settings are the whole process's, and other tests turn her on
+/// there (`api::merope_rig`'s, in turns at `DYNAMIC_CONFIG_TURN`): a link of
+/// this test is welcomed as its own site has her, off, and told no mood, so
+/// what it asks next is what it hears next.
+#[tokio::test]
+async fn her_switch_another_test_turns_on_tells_this_tests_links_nothing() {
+    let Some(site) = site().await else {
+        return;
+    };
+    let (_, token) = device(&site.db, "MacBook").await;
+    let turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+    let saved = {
+        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+        let saved = config.clone();
+        config.merope_enabled = true;
+        config.pro_enabled = true;
+        saved
+    };
+    let mut mac = Child::open(&site, &token).await;
+    mac.hello_with(&["rig"]).await;
+    mac.ping_in_turn().await;
+    let next = mac.next().await;
+    *crate::GLOBAL_DYNAMIC_CONFIG.write().await = saved;
+    drop(turn);
+    assert_eq!(next["t"], "pong", "{next}");
+    drop(mac);
+    site.close().await;
+}
+
+/// Every link follows the notification manager's events for its owner, and
+/// every test's site has the same owner: the manager one test starts is
+/// that test's own, and none on another test's thread, so its moods and
+/// notices reach no link of another test.
+#[tokio::test]
+async fn the_notifications_one_test_starts_are_no_other_tests() {
+    use crate::services::agent::notifications;
+    let Some(site) = site().await else {
+        return;
+    };
+    notifications::init_notification_publisher(site.db.clone()).await;
+    assert!(notifications::get_notification_manager().is_some());
+    let elsewhere = std::thread::spawn(|| notifications::get_notification_manager().is_some())
+        .join()
+        .unwrap();
+    assert!(!elsewhere, "another test's thread has this test's manager");
     site.close().await;
 }
 

@@ -668,3 +668,25 @@ async fn an_answer_given_with_every_layer_in_is_not_taken_with_one_taken_out() {
     let taken = super::ablation::with(Default::default(), async { answers_in(&text) }).await;
     assert_eq!(taken.keys().collect::<Vec<_>>(), [&("a".to_string(), 0)]);
 }
+
+/// With any one layer taken out, the evidence gate too, an answer given
+/// with every layer in is not taken, nor one given with another taken out.
+#[tokio::test]
+async fn no_answer_is_taken_from_a_run_with_other_layers() {
+    let wide = json!({"recalled": ["x"], "correct": true, "response": "是的", "prompt": "p"});
+    let baseline = json!({"id": "a", "round": 0, "void": false, "wide": wide});
+    for set in super::ablation::each_alone() {
+        let others: Vec<String> = (super::ablation::each_alone().into_iter())
+            .filter(|other| *other != set)
+            .enumerate()
+            .map(|(nth, other)| {
+                json!({"id": format!("o{nth}"), "round": 0, "void": false, "wide": wide,
+                    "ablation": other.label()})
+                .to_string()
+            })
+            .collect();
+        let text = format!("{baseline}\n{}\n", others.join("\n"));
+        let taken = super::ablation::with(set, async { answers_in(&text) }).await;
+        assert!(taken.is_empty(), "{set:?}: {:?}", taken.keys());
+    }
+}
