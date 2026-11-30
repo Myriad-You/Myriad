@@ -181,36 +181,10 @@ async fn lend(
     let Ok(chat_session) = kept_chat(db, platform, session_key, user_id).await else {
         return false;
     };
-    let mut recent = Vec::new();
-    if let Some(chat_session) = &chat_session
-        && let Ok(lines) =
-            crate::services::agent::sessions::load_session_history(db, chat_session, RECENT, true)
-                .await
-    {
-        for (n, line) in lines.into_iter().enumerate() {
-            if !matches!(line.role.as_str(), "user" | "assistant") {
-                continue;
-            }
-            let at_ms = line
-                .created_at
-                .as_deref()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map_or(0, |at| at.timestamp_millis());
-            recent.push(her::Message {
-                id: format!("{chat_session}#{n}"),
-                from: None,
-                name: None,
-                text: line.content,
-                at_ms,
-                to_her: false,
-                mine: line.role == "assistant",
-                who: None,
-                passed: Vec::new(),
-                files: Vec::new(),
-                unread: Vec::new(),
-            });
-        }
-    }
+    let recent = match &chat_session {
+        Some(chat_session) => recent_lines(db, chat_session).await,
+        None => Vec::new(),
+    };
     // As a turn here reads it: what they said with each file named (no
     // file's text is their words), and where what they forwarded stands.
     let said = words.said();
@@ -257,6 +231,66 @@ async fn lend(
         &recent,
         Some(chat),
     )
+}
+
+/// The lines of `chat_session` before a new one, as a lend carries them:
+/// as a turn here reads each, and in a line of theirs that passed words on
+/// (`sessions::PASSED`), where those stand. Such a line goes as it was kept
+/// (space around it aside), so where they stand stays exact; a file in it
+/// is named, its text not lent.
+async fn recent_lines(
+    db: &DatabaseConnection,
+    chat_session: &str,
+) -> Vec<crate::services::her_log::lend::Message> {
+    use crate::services::agent::sessions::{self, PASSED, PassedOn};
+    let Ok(lines) = sessions::load_session_lines(db, chat_session, RECENT, true).await else {
+        return Vec::new();
+    };
+    let mut recent = Vec::new();
+    for (n, line) in lines.into_iter().enumerate() {
+        if !matches!(line.read.role.as_str(), "user" | "assistant") {
+            continue;
+        }
+        let at_ms = (line.read.created_at.as_deref())
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map_or(0, |at| at.timestamp_millis());
+        let mine = line.read.role == "assistant";
+        let noted = line.metadata.as_ref().and_then(|metadata| metadata.get(PASSED));
+        let stand = sessions::passed_in(&line.content, noted);
+        let (text, passed) = if mine || stand.is_empty() {
+            (line.read.content, Vec::new())
+        } else {
+            let kept: Vec<PassedOn> = noted
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+            let text = line.content.trim();
+            let lead = line.content.len() - line.content.trim_start().len();
+            let passed = (kept.into_iter())
+                .filter(|one| stand.contains(&(one.start..one.end)))
+                .filter_map(|one| {
+                    let start = one.start.max(lead) - lead;
+                    let end = one.end.min(lead + text.len()) - lead;
+                    (start < end).then_some(PassedOn { start, end, ..one })
+                })
+                .collect();
+            (text.to_string(), passed)
+        };
+        recent.push(crate::services::her_log::lend::Message {
+            id: format!("{chat_session}#{n}"),
+            from: None,
+            name: None,
+            text,
+            at_ms,
+            to_her: false,
+            mine,
+            who: None,
+            passed,
+            files: Vec::new(),
+            unread: Vec::new(),
+        });
+    }
+    recent
 }
 
 /// Her mind on a PC took a private message lent to it: their line is kept
@@ -679,6 +713,59 @@ mod tests {
         let again = take(db, "ob:1").await.unwrap();
         assert!(again.words.passes_on());
         assert_eq!(again.words.said().text, content);
+        fixture.close().await;
+    }
+
+    /// The lines before a new one, lent with it: a line of theirs that
+    /// passed words on says where they stand in the text lent (the line as
+    /// kept, space around it aside), and whom from; a line of theirs with
+    /// none, and hers, say nothing of it, as before.
+    #[tokio::test]
+    async fn the_lines_lent_before_a_new_one_say_what_in_them_was_passed_on() {
+        use sea_orm::ConnectionTrait;
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+            return;
+        };
+        let db = &fixture.db;
+        let forward = "明天不来了\n\n（发来文件「a.txt」）";
+        let kept = format!("  她说：{forward}\n");
+        let start = kept.find(forward).unwrap();
+        let end = start + forward.len();
+        let noted = json!({ "passed": [{ "start": start, "end": end, "from": "妈妈" }] });
+        db.execute_unprepared(
+            "INSERT INTO users (id, username) VALUES (41, 'owner41'); \
+             INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+             created_at, last_active_at) VALUES ('ses_tg', 41, 't', '{\"mode\":\"chat\"}', 3, \
+             false, NOW(), NOW())",
+        )
+        .await
+        .unwrap();
+        for (role, content, metadata, ago) in [
+            ("user", kept.as_str(), Some(noted), 3),
+            ("assistant", "好，我知道了", None, 2),
+            ("user", "  你怎么看 ", None, 1),
+        ] {
+            db.execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO agent_messages (session_id, role, content, metadata, created_at) \
+                 VALUES ('ses_tg', $1, $2, $3, NOW() - $4 * INTERVAL '1 minute')",
+                [role.into(), content.into(), metadata.into(), ago.into()],
+            ))
+            .await
+            .unwrap();
+        }
+        let recent = recent_lines(db, "ses_tg").await;
+        assert_eq!(recent.len(), 3);
+        let first = &recent[0];
+        assert_eq!(first.text, format!("她说：{forward}"));
+        assert_eq!(first.passed.len(), 1);
+        let one = &first.passed[0];
+        assert_eq!(&first.text[one.start..one.end], forward);
+        assert_eq!(one.from, "妈妈");
+        assert!(first.files.is_empty());
+        assert!(recent[1].mine && recent[1].passed.is_empty());
+        assert_eq!(recent[2].text, "你怎么看");
+        assert!(recent[2].passed.is_empty());
         fixture.close().await;
     }
 
