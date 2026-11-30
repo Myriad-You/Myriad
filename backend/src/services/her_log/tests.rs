@@ -55,6 +55,11 @@ mod holdings_tests;
 #[path = "offline_forget_tests.rs"]
 mod offline_forget_tests;
 
+/// Her words in a line forgotten here go from her log wherever she said
+/// them: a group's audience, someone else's private talk.
+#[path = "said_forget_tests.rs"]
+mod said_forget_tests;
+
 const OWNER: i32 = 41;
 /// The partner's private talk: `personal:<partner id>` ([`PARTNER`]).
 const PERSONAL: &str = "personal:partner_019b76daa80000112233445566778899";
