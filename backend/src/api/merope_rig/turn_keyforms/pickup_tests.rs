@@ -667,7 +667,8 @@ async fn a_sites_job_whose_process_went_away_mid_step_is_run_again_and_finishes(
         .await
         .expect("its run started");
     live::tests::its_process_gone(&db, &id).await;
-    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let shared = std::sync::Arc::new(tokio::sync::RwLock::new(config.clone()));
+    assert_eq!(super::super::resume(&db, &shared).await, 1);
     let mut ended = Value::Null;
     for _ in 0..200 {
         let Json(status) = super::super::get_turn_keyforms(
@@ -705,6 +706,127 @@ async fn a_sites_job_whose_process_went_away_mid_step_is_run_again_and_finishes(
         2
     );
 
+    settings.put_back().await;
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_sites_start_with_its_place_taken_is_refused_and_never_kept_waiting() {
+    use axum::{
+        Extension, Json,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+    };
+    use sea_orm::ConnectionTrait;
+
+    let _slot = JOB_TESTS.lock().await;
+    let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "rig_pickup_no_queue").await;
+    let db = schema.db.clone();
+    // A picture of the site's media as the test hands it in: its URL.
+    let in_media = || {
+        let mut picture = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 80, |x, y| {
+            image::Rgba([x as u8, y as u8, rand::random(), 255])
+        }))
+        .write_to(
+            &mut std::io::Cursor::new(&mut picture),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let super::super::PictureRef::SiteMedia { url } =
+            super::super::input::tests::in_site_media(&picture)
+        else {
+            unreachable!("a picture of the site's media");
+        };
+        (picture, url)
+    };
+    let (master, master_url) = in_media();
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_admin, is_owner) VALUES (7, 'owner', true, true); \
+         INSERT INTO agent_persona (id, name, updated_at, portrait_asset_id) \
+         VALUES ('site', 'Merope', NOW(), '{master_url}')"
+    ))
+    .await
+    .unwrap();
+    let config = site_config();
+    let settings = SiteSettings::set(config.clone()).await;
+    let mut leftovers = SiteLeftovers {
+        cache: super::super::TurnCache::for_master(
+            &crate::services::rig_jobs::Storage::site(),
+            &master,
+            &crate::services::image_generation::config_from_dynamic(&config).unwrap(),
+            crate::services::see_through::configured_space(&config).name(),
+            crate::services::see_through::DecomposeOptions::default(),
+        ),
+        master_url: master_url.clone(),
+        job: None,
+    };
+    let start = |master_url: &str| {
+        let payload: TurnKeyformsRequest =
+            serde_json::from_value(json!({ "sourceMasterAssetId": master_url, "plain": true }))
+                .unwrap();
+        super::super::start_turn_keyforms(
+            State(db.clone()),
+            Extension(owner_claims()),
+            Query(Beside::default()),
+            HeaderMap::new(),
+            Json(payload),
+        )
+    };
+    // The site's one place is taken by a job of her master, held as it starts.
+    let held = live::tests::hold_next_run_of(&master_url);
+    let Json(started) = start(&master_url).await.unwrap();
+    let id = started["jobId"].as_str().unwrap().to_owned();
+    leftovers.job = Some(id.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
+        .await
+        .expect("its run started");
+    // Her master is another picture now. A start of it is refused: the
+    // site's jobs never wait for a place.
+    let (_, other_url) = in_media();
+    db.execute_unprepared(&format!(
+        "UPDATE agent_persona SET portrait_asset_id = '{other_url}' WHERE id = 'site'"
+    ))
+    .await
+    .unwrap();
+    let refused = start(&other_url).await;
+    super::super::input::tests::out_of_site_media(&other_url);
+    let (status, Json(refused)) = refused.unwrap_err();
+    assert_eq!(
+        (status, refused["code"].clone()),
+        (StatusCode::CONFLICT, json!("turn_keyforms_in_progress")),
+        "{refused}"
+    );
+    let jobs = db
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SELECT id, state FROM rig_jobs",
+        ))
+        .await
+        .unwrap();
+    let jobs: Vec<(String, String)> = jobs
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "id").unwrap(),
+                row.try_get("", "state").unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(jobs, vec![(id.clone(), "running".to_owned())]);
+    // The held run is told to stop, and ends, before the test's schema goes.
+    live::tell_cancel(&id);
+    for _ in 0..100 {
+        let job = crate::services::rig_jobs::get(&db, &id).await.unwrap();
+        if job.is_some_and(|job| job.state().ended()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     settings.put_back().await;
     schema.drop().await;
 }

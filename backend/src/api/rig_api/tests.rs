@@ -491,6 +491,76 @@ async fn only_a_current_admin_manages_and_limits_are_checked() {
 }
 
 #[tokio::test]
+async fn the_queues_bound_is_told_as_set_and_in_effect_and_goes_back_to_its_default() {
+    let Some(schema) = schema("rig_api_http_queued_max").await else {
+        return;
+    };
+    let admin = admin_as(&schema.db, 1);
+    let defaults = |body: Value| {
+        let admin = admin.clone();
+        async move {
+            let method = if body.is_null() {
+                Method::GET
+            } else {
+                Method::PUT
+            };
+            let answer = call(&admin, method, "/api/admin/rig-api/defaults", None, body).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+            (
+                answer.body["tenantsJobsAtOnce"].clone(),
+                answer.body["tenantsJobsQueuedMax"].clone(),
+                answer.body["tenantsJobsQueuedMaxInEffect"].clone(),
+            )
+        }
+    };
+    // Not set, with no pool yet: null, and none in effect.
+    assert_eq!(
+        defaults(Value::Null).await,
+        (json!(0), Value::Null, json!(0))
+    );
+    // What was read, written back with the pool opened, pins nothing: the
+    // bound follows the pool.
+    assert_eq!(
+        defaults(json!({ "tenantsJobsAtOnce": 2, "tenantsJobsQueuedMax": null })).await,
+        (json!(2), Value::Null, json!(8))
+    );
+    // Set, it is told as set, none too; left out, it stays.
+    assert_eq!(
+        defaults(json!({ "tenantsJobsQueuedMax": 3 })).await,
+        (json!(2), json!(3), json!(3))
+    );
+    assert_eq!(
+        defaults(json!({ "tenantsJobsQueuedMax": 0, "tenantsJobsAtOnce": 4 })).await,
+        (json!(4), json!(0), json!(0))
+    );
+    assert_eq!(
+        defaults(json!({ "concurrentJobs": 6 })).await,
+        (json!(4), json!(0), json!(0))
+    );
+    // Null puts it back to its default.
+    assert_eq!(
+        defaults(json!({ "tenantsJobsQueuedMax": null })).await,
+        (json!(4), Value::Null, json!(16))
+    );
+    // The number it is kept as while not set is no caller's to give.
+    let refused = call(
+        &admin,
+        Method::PUT,
+        "/api/admin/rig-api/defaults",
+        None,
+        json!({ "tenantsJobsQueuedMax": -1 }),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.body["code"], "rig_api_invalid_limit");
+    assert_eq!(
+        crate::config::DynamicConfig::default().rig_api_jobs_queued_max,
+        crate::services::rig_api::quota::QUEUED_MAX_UNSET
+    );
+    schema.drop().await;
+}
+
+#[tokio::test]
 async fn a_job_over_a_quota_is_answered_429_with_its_code() {
     async fn read(
         response: axum::response::Response,
@@ -923,9 +993,16 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
     // Sent, and no answer came: an estimate, told apart.
     call_for(&tenant, "rig-job:a", None, "unsettled").await;
     call_for(&other, "rig-job:b", Some(9_000), "completed").await;
+    // One job that ran and was given back for the platform's failure; two
+    // that never started (it waited past its time; its first run could not
+    // start), given back apart from the tenant's refunds.
     db.execute_unprepared(&format!(
-        "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id, refunded_at) \
-         VALUES ('a', 'plain', 'tenant:{tenant}', 'tenant:{tenant}', '{{}}', 'failed', 'rig-job:a', NOW())"
+        "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id, \
+         refunded_at, attempts, error_code) VALUES \
+         ('a', 'plain', 'tenant:{tenant}', 'tenant:{tenant}', '{{}}', 'failed', 'rig-job:a', NOW(), 1, 'job_interrupted'), \
+         ('n1', 'plain', 'tenant:{tenant}', 'tenant:{tenant}', '{{}}', 'failed', 'rig-job:n1', NOW(), 0, 'job_not_started'), \
+         ('n2', 'plain', 'tenant:{tenant}', 'tenant:{tenant}', '{{}}', 'failed', 'rig-job:n2', NOW(), 1, 'job_not_started'), \
+         ('n3', 'plain', 'tenant:{tenant}', 'tenant:{tenant}', '{{}}', 'cancelled', 'rig-job:n3', NOW(), 0, NULL)"
     ))
     .await
     .unwrap();
@@ -948,6 +1025,7 @@ async fn a_tenants_spend_and_its_jobs_given_back_are_in_its_usage_for_it_and_the
         me.body
     );
     assert!(!me.body.to_string().contains("costMicroUsd"));
+    // Counted as the tenant's refunds a period are: only what ran.
     assert_eq!(me.body["usage"]["jobsRefundedThisPeriod"], json!(1));
     let detail = call(
         &admin,

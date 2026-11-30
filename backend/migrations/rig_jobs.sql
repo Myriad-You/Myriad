@@ -44,15 +44,19 @@ CREATE TABLE IF NOT EXISTS rig_jobs (
     runner VARCHAR(64),
     heartbeat_at TIMESTAMPTZ,
     cancel_requested_at TIMESTAMPTZ,
-    -- When a tenant's job that failed for the platform's own reasons was given
-    -- back to its period's count (`rig_api_job_usage`); given back once.
+    -- When a tenant's job was given back to its period's count
+    -- (`rig_api_job_usage`): it failed for the platform's own reasons, or
+    -- nothing of it ever ran (it waited for a place and never started);
+    -- given back once.
     refunded_at TIMESTAMPTZ,
     -- Which parts of its end the caller has had: `psd`, `keys`, `failure`.
     delivered JSONB NOT NULL DEFAULT '{}'::jsonb,
     -- What a run of the job needs besides its input, so that a job whose
     -- process went away is run again from its record; NULL for one that is not.
     run_spec JSONB,
-    -- When the job is past its time, over all its runs.
+    -- While no run of the job has begun (it waits for a place, `attempts` 0),
+    -- the latest it may start; from its first run, when it is past its time,
+    -- over all its runs.
     deadline_at TIMESTAMPTZ,
     -- The process whose run wrote the job's end (with `attempts`, that run);
     -- NULL for an end a sweep or a cancel of a job put back wrote.

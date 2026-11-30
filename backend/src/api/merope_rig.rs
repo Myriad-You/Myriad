@@ -43,34 +43,27 @@ mod style_source_tests;
 mod turn_keyforms;
 pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
 
-/// How often this process looks for rig jobs put back to be run again.
+/// How often this process looks for rig jobs waiting for a place.
 const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Rig jobs whose process went away, run again here from their records
+/// Rig jobs waiting for a place (never started, or put back when their
+/// process went away), run here from their records
 /// (`turn_keyforms::launch::resume`), every `RESUME_EVERY`, with the site's
-/// settings as they are then. Stopped with the process's job runner.
+/// settings as they are then. Stopped with the process's job runner. A run
+/// of this process that ends, and a job accepted waiting, have the waiting
+/// jobs looked for at once besides (`turn_keyforms::launch::take_up_soon`).
 pub(crate) fn start_rig_job_resumer() -> crate::services::jobs::JobHandle {
     crate::services::jobs::jobs().periodic(
         "rig job resume",
         crate::services::jobs::Every::new(RESUME_EVERY),
-        || resume_now(),
+        || async {
+            let Ok(db) = crate::services::process_db::database() else {
+                return;
+            };
+            let settings = crate::GLOBAL_DYNAMIC_CONFIG.clone();
+            turn_keyforms::resume(&db, &settings).await;
+        },
     )
-}
-
-/// Rig jobs waiting for a place taken up now, as at the resumer's tick,
-/// when a place may have freed here (a run of this process ended): at most
-/// one such pass under way at a time; the tick (`start_rig_job_resumer`)
-/// stays what takes every waiting job up in the end.
-pub(super) fn wake_rig_job_resumer() {
-    crate::services::jobs::jobs().try_once("rig job wake", 1, resume_now());
-}
-
-async fn resume_now() {
-    let Ok(db) = crate::services::process_db::database() else {
-        return;
-    };
-    let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
-    turn_keyforms::resume(&db, &config).await;
 }
 /// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
 pub(crate) use turn_keyforms::tenant as rig_api_jobs;

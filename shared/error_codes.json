@@ -1850,7 +1850,6 @@
     "rig_api_idempotency_key_invalid",
     "rig_api_picture_missing",
     "rig_api_jobs_unavailable",
-    "rig_api_jobs_busy",
     "rig_api_jobs_queue_full",
     "rig_api_idempotency_key_reused",
     "rig_api_job_other_running",

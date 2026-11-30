@@ -24,13 +24,13 @@ pub(super) enum Holds {
 /// what it `Holds` still does, else failed. What it made is written under
 /// this run's own names, and stays only when its end is written as given
 /// (`Ended`): then the owner's older results are pruned; otherwise this run
-/// removes what it wrote, and nothing else.
+/// removes what it wrote, and nothing else. What became of its end.
 pub(super) async fn finish(
     db: &DatabaseConnection,
     this: &live::ThisRun,
     result: ApiResult<Made>,
     meta: ArchiveMeta,
-) {
+) -> Ended {
     let task_id = this.id.as_str();
     let still_current = match this.holds {
         Holds::PersonaMaster => require_master_match(
@@ -138,6 +138,7 @@ pub(super) async fn finish(
                 // may name stays.
                 (Ended::Unknown, _) => {}
             }
+            ended
         }
         (Err((_, Json(error))), _) | (_, Err((_, Json(error)))) => {
             update(task_id, |job| {
@@ -150,19 +151,20 @@ pub(super) async fn finish(
                 message: error["error"].as_str().map(str::to_owned),
                 detail: error,
             };
-            end(db, this, ending).await;
+            end(db, this, ending).await
         }
     }
 }
 
 /// A cancelled run's end: what it was waiting on let go (`live::run_job`).
-pub(super) async fn cancelled(db: &DatabaseConnection, this: &live::ThisRun) {
+/// What became of it.
+pub(super) async fn cancelled(db: &DatabaseConnection, this: &live::ThisRun) -> Ended {
     update(&this.id, |job| {
         tracing::info!(job = %job.id, seconds = job.started.elapsed().as_secs(), "turn keyforms cancelled");
         job.stage = Stage::Failed;
         job.error = Some(pickup::cancelled_error());
     });
-    end(db, this, rig_jobs::Ending::Cancelled).await;
+    end(db, this, rig_jobs::Ending::Cancelled).await
 }
 
 /// What became of the end a run wrote (`end`).

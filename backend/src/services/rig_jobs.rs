@@ -12,7 +12,12 @@
 //! (`room`): the site its own share of `site_at_once` places, the tenants a
 //! pool they share (`rig_api_jobs_at_once`) with each tenant within its own
 //! limit of jobs at once, so that no tenant takes the site's places or all
-//! the tenants'. Keys last `KEY_TTL`; ended jobs are kept `RETENTION`.
+//! the tenants'. A tenant's job with no place in the pool, or with tenants'
+//! jobs waiting for one already, is claimed waiting (`Claimed::Queued`),
+//! within the queue's bound, and taken up in its turn (`pick_up`): until its
+//! first run its deadline is the latest it may start, and from then it has
+//! its whole time. One that never started is never held against its tenant
+//! (`NOT_STARTED`). Keys last `KEY_TTL`; ended jobs are kept `RETENTION`.
 //!
 //! The process running a job renews its lease (`heartbeat`); a running job
 //! whose lease has lapsed is one whose process went away (`interrupt_lapsed`:
@@ -313,7 +318,9 @@ pub struct NewJob {
     /// whose process went away is run again from its record (`resume`):
     /// None for a job that is not.
     pub run_spec: Option<Value>,
-    /// How long the job may take, from its claim, over all its runs.
+    /// How long the job may take, from its claim, over all its runs. One
+    /// claimed waiting (`Claimed::Queued`) may wait as long for its first
+    /// run, and has as long again from it (`pick_up_one`).
     pub deadline: Duration,
 }
 
@@ -344,14 +351,15 @@ pub enum Claimed {
     /// The job given for the same key, or the running job of the same subject.
     Existing(String),
     /// The job claimed is a new one, waiting for a place (the tenants' pool
-    /// is full): it is taken up when one frees (`pick_up`), not run by the
-    /// caller.
+    /// is full, or tenants' jobs wait for one already): it is taken up in
+    /// its turn (`pick_up`), not run by the caller.
     Queued(String),
 }
 
 #[derive(Debug)]
 pub enum ClaimError {
-    /// The owner has no room: its share of places is taken.
+    /// The site's share of places is taken. A tenant's job is never refused
+    /// so: it waits (`Claimed::Queued`), or its queue is full (`QueueFull`).
     Busy,
     /// A job of the same subject, asked another way, is running: its id.
     Running(String),
@@ -363,7 +371,7 @@ pub enum ClaimError {
     InputGone,
     /// No place is offered to the owner's jobs at all (the tenants' pool is 0).
     NotOffered,
-    /// The tenants' pool is full and so is its queue
+    /// As many tenants' jobs wait for a place as may
     /// (`quota::tenants_queued_max`).
     QueueFull,
     /// The tenant's quotas do not let the job start.
@@ -563,20 +571,27 @@ async fn claim_once(
             return Ok(Claimed::Existing(id));
         }
     }
-    // A tenant's job with no place in the pool waits for one, within the
-    // queue; the site's has its own share and is refused.
-    let queued = match room(&txn, &job.owner, None, site_at_once).await? {
-        Room::Free => false,
-        Room::Full if matches!(job.owner, Owner::Tenant { .. }) => {
+    // A tenant's job runs now only with a place free and no tenant's job
+    // waiting for one: with none free, or behind those waiting, it waits
+    // too, within the queue, and `pick_up` says whose turn it is. The site's
+    // has its own share and is refused.
+    let found = room(&txn, &job.owner, None, site_at_once).await?;
+    let queued = match found {
+        Room::Free | Room::Full if matches!(job.owner, Owner::Tenant { .. }) => {
             let waiting = tenants_waiting(&txn).await?;
-            if waiting
+            if found == Room::Free && waiting == 0 {
+                false
+            } else if waiting
                 >= i64::from(crate::services::rig_api::quota::tenants_queued_max(&txn).await?)
             {
                 return Err(ClaimError::QueueFull);
+            } else {
+                true
             }
-            true
         }
-        Room::Full | Room::Closed => return Err(ClaimError::Busy),
+        Room::Free => false,
+        Room::Full => return Err(ClaimError::Busy),
+        Room::Closed => return Err(closed(&txn, &job.owner).await),
         Room::NotOffered => return Err(ClaimError::NotOffered),
         // Told as its quota tells it.
         Room::AtOwnLimit { limit, running } => {
@@ -597,25 +612,18 @@ async fn claim_once(
             Err(AdmitError::Db(error)) => return Err(ClaimError::Db(error)),
         }
     }
-    // One waiting has no runner, no lease and no attempt yet: its first run
-    // is the attempt `pick_up` takes. Its deadline runs from now, its wait
-    // within it.
-    let insert = if queued {
-        "INSERT INTO rig_jobs (id, kind, caller, owner_user_id, owner_scope, subject, input, \
-         pipeline_input, state, progress, attempts, ledger_task_id, runner, heartbeat_at, \
-         started_at, run_spec, deadline_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, 0, $10, NULLIF($11, $11), NULL, \
-         NULL, $12, NOW() + $13::interval)"
-    } else {
-        "INSERT INTO rig_jobs (id, kind, caller, owner_user_id, owner_scope, subject, input, \
-         pipeline_input, state, progress, attempts, ledger_task_id, runner, heartbeat_at, \
-         started_at, run_spec, deadline_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'running', $9, 1, $10, $11, NOW(), NOW(), \
-         $12, NOW() + $13::interval)"
-    };
+    // One waiting (`$14`) has no runner, no lease and no attempt yet: its
+    // first run is the attempt `pick_up` takes, and until then its deadline
+    // is the latest it may start.
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        insert,
+        "INSERT INTO rig_jobs (id, kind, caller, owner_user_id, owner_scope, subject, input, \
+         pipeline_input, state, progress, attempts, ledger_task_id, runner, heartbeat_at, \
+         started_at, run_spec, deadline_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
+         CASE WHEN $14 THEN 'queued' ELSE 'running' END, $9, CASE WHEN $14 THEN 0 ELSE 1 END, \
+         $10, CASE WHEN $14 THEN NULL ELSE $11 END, CASE WHEN $14 THEN NULL ELSE NOW() END, \
+         CASE WHEN $14 THEN NULL ELSE NOW() END, $12, NOW() + $13::interval)",
         [
             job.id.clone().into(),
             job.kind.clone().into(),
@@ -630,6 +638,7 @@ async fn claim_once(
             job.runner.clone().into(),
             job.run_spec.clone().into(),
             format!("{} seconds", job.deadline.as_secs()).into(),
+            queued.into(),
         ],
     ))
     .await?;
@@ -643,18 +652,32 @@ async fn claim_once(
 }
 
 /// Tenants' jobs waiting for a place: never started, or put back to be run
-/// again.
+/// again, whether or not one could be taken up now.
 async fn tenants_waiting(txn: &impl ConnectionTrait) -> Result<i64, DbErr> {
     Ok(txn
         .query_one_raw(Statement::from_string(
             DbBackend::Postgres,
             "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
-             WHERE owner_scope LIKE 'tenant:%' AND state = 'queued'",
+             WHERE owner_scope LIKE 'tenant:%' AND state = 'queued' AND runner IS NULL",
         ))
         .await?
         .map(|row| row.try_get::<i64>("", "n"))
         .transpose()?
         .unwrap_or(0))
+}
+
+/// Why an owner with no room at all (`Room::Closed`) is refused: its tenant
+/// disabled, or gone, as its admission would tell it.
+async fn closed(txn: &impl ConnectionTrait, owner: &Owner) -> ClaimError {
+    use crate::services::rig_api::{admission::Refusal, tenants};
+    let Owner::Tenant { tenant_id } = owner else {
+        return ClaimError::Busy;
+    };
+    match tenants::get_locked(txn, tenant_id).await {
+        Ok(Some(_)) => ClaimError::Refused(Refusal::TenantDisabled),
+        Ok(None) => ClaimError::Refused(Refusal::TenantMissing),
+        Err(error) => ClaimError::Db(error),
+    }
 }
 
 /// A transaction holding `owner`'s pictures lock: what removes or counts
@@ -779,6 +802,7 @@ enum Room {
     /// The tenants have no place at all.
     NotOffered,
     /// The tenant is gone or disabled: it has none, and nothing of it waits.
+    /// Its claim is refused as its admission would refuse it (`closed`).
     Closed,
     /// A tenant has its own limit of jobs at once running.
     AtOwnLimit {
@@ -947,21 +971,31 @@ pub async fn by_key(
 }
 
 /// Running jobs whose lease lapsed, put back to be run again or failed as
-/// interrupted (`interrupt`), with their running steps; never those this
-/// process still runs itself (`hold`). Jobs put back whose cancel was asked
-/// end cancelled (`end_waiting_cancelled`); those not run again within their
-/// deadline are failed as interrupted. How many were put back or failed.
+/// interrupted (`interrupt_gone`), with their running steps; never those
+/// this process still runs itself (`hold`). Jobs waiting whose cancel was
+/// asked end cancelled (`end_waiting_cancelled`); those that never started
+/// by the latest they might fail as not started (`fail_unstarted`); those
+/// put back and not run again within their deadline are failed as
+/// interrupted. How many were put back or failed as interrupted.
 pub async fn interrupt_lapsed(
     db: &(impl ConnectionTrait + TransactionTrait),
 ) -> Result<u64, DbErr> {
     end_waiting_cancelled(db).await?;
     fail_unstarted(db).await?;
+    interrupt_gone(db).await
+}
+
+/// The jobs whose process went away let go (`interrupt`): running ones
+/// whose lease lapsed, and ones put back that were not run again within
+/// their deadline. One that never started (no attempt yet) is none of
+/// these, whatever its deadline: it is `fail_unstarted`'s.
+async fn interrupt_gone(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<u64, DbErr> {
     interrupt(
         db,
         "(state = 'running' \
           AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - $2::interval) \
           AND NOT (runner IS NOT DISTINCT FROM $3 AND id = ANY($4))) \
-         OR (state = 'queued' AND runner IS NULL AND deadline_at <= NOW())",
+         OR (state = 'queued' AND runner IS NULL AND attempts > 0 AND deadline_at <= NOW())",
         vec![
             format!("{} seconds", LEASE.as_secs()).into(),
             this_process().into(),
@@ -1139,36 +1173,36 @@ async fn interrupt(
 /// A job waiting for a place, taken by this process as the job's next
 /// attempt (`attempts` one more: the run before it, should it still be
 /// about, is fenced out): put back to be run again (`interrupt`), or never
-/// started (a tenant's, queued at its claim). Owners take turns: the one
-/// with the fewest jobs running first, then the one waiting longest; an
-/// owner's own job that ran before goes ahead of its never-started ones.
-/// Never one whose owner has no room for it (`room`, the job itself aside),
-/// nor one this process still
-/// holds a run of (`hold`): that run is the job's until it stops. Jobs
-/// waiting whose cancel was asked end cancelled first, never run again
-/// (`end_waiting_cancelled`). Each job found is tried in a transaction of
-/// its own (`pick_up_one`), so that no transaction here locks more than one
-/// tenant's row. The same job, not counted again; None when none waits or
-/// none has room.
+/// started (a tenant's, queued at its claim). Whose turn it is: a job that
+/// ran before (it has spent already) goes ahead of every never-started one,
+/// whoever's; then the owner with the fewest jobs running; then the job
+/// waiting longest. Never one whose owner has no room for it (`room`, the
+/// job itself aside), nor one this process still holds a run of (`hold`):
+/// that run is the job's until it stops. Jobs waiting whose cancel was
+/// asked end cancelled first, never run again (`end_waiting_cancelled`).
+/// Each job found is tried in a transaction of its own (`pick_up_one`), so
+/// that no transaction here locks more than one tenant's row. The same job,
+/// not counted again; None when none waits or none has room.
 pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Option<JobRow>, DbErr> {
     if stopping() {
         return Ok(None);
     }
     end_waiting_cancelled(db).await?;
     // One per owner (an owner without room has none for any of its jobs, so
-    // it holds up no other owner's, however many it has): its job that ran
-    // before, else its longest waiting; owners with fewer running first.
+    // it holds up no other owner's, however many it has): the one of its
+    // jobs whose turn comes first, by the order all are tried in.
     let waiting = db
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT id FROM (SELECT DISTINCT ON (owner_scope) id, owner_scope, created_at \
-               FROM rig_jobs \
+            "SELECT id FROM (SELECT DISTINCT ON (owner_scope) id, owner_scope, attempts, \
+               created_at FROM rig_jobs \
                WHERE state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
                AND (not_before IS NULL OR not_before <= NOW()) AND NOT (id = ANY($1)) \
-               ORDER BY owner_scope, (attempts > 0) DESC, created_at) next \
-             ORDER BY (SELECT COUNT(*) FROM rig_jobs r \
+               ORDER BY owner_scope, (attempts > 0) DESC, created_at, id) next \
+             ORDER BY (next.attempts > 0) DESC, \
+                      (SELECT COUNT(*) FROM rig_jobs r \
                        WHERE r.owner_scope = next.owner_scope AND r.state = 'running'), \
-                      created_at",
+                      next.created_at, next.id",
             [held().into()],
         ))
         .await?;
@@ -1184,9 +1218,13 @@ pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Optio
 /// Job `id` taken up as `pick_up` takes one, in one transaction under the
 /// claim lock: its row locked first (skipped when another transaction holds
 /// it), then at most its tenant's (the order every end takes them in), then
-/// taken and read in one statement. One whose tenant is gone or disabled is
-/// failed as interrupted where it waits (`fail_waiting`), so that it holds
-/// no place it will never run in. None when it is not to be taken.
+/// taken and read in one statement. Taken for its first run (no attempt
+/// yet), its deadline, the latest it might start until then, becomes the
+/// end of its whole time from now: as long as its claim gave it
+/// (`NewJob::deadline`, its `deadline_at - created_at`). Taken up again, it
+/// keeps the deadline it has. One whose tenant is gone or disabled is
+/// failed where it waits (`fail_waiting`), so that it holds no place it
+/// will never run in. None when it is not to be taken.
 async fn pick_up_one(
     db: &DatabaseConnection,
     id: &str,
@@ -1229,7 +1267,9 @@ async fn pick_up_one(
         DbBackend::Postgres,
         format!(
             "UPDATE rig_jobs SET state = 'running', runner = $2, attempts = attempts + 1, \
-             heartbeat_at = NOW(), updated_at = NOW(), started_at = COALESCE(started_at, NOW()) \
+             heartbeat_at = NOW(), updated_at = NOW(), started_at = COALESCE(started_at, NOW()), \
+             deadline_at = CASE WHEN attempts = 0 THEN NOW() + (deadline_at - created_at) \
+               ELSE deadline_at END \
              WHERE id = $1 AND state = 'queued' AND runner IS NULL \
              AND cancel_requested_at IS NULL AND deadline_at > NOW() \
              RETURNING {JOB_COLUMNS}"
@@ -1242,33 +1282,46 @@ async fn pick_up_one(
     Ok(taken)
 }
 
-/// Tenant `tenant_id`'s job `id`, put back to be run again, failed as
-/// interrupted where it waits, in `txn` (its row locked already): given
-/// back as any interrupted job is (`give_back`, nothing for a tenant gone).
+/// Tenant `tenant_id`'s job `id`, waiting for a place while its tenant is
+/// gone or disabled, failed where it waits, in `txn` (its row locked
+/// already). One put back to be run again fails as interrupted, given back
+/// as any interrupted job is (`give_back`, nothing for a tenant gone); one
+/// that never started fails as not started (`NOT_STARTED`), given back
+/// whatever its tenant's refunds (`give_back_unstarted`).
 async fn fail_waiting(txn: &impl ConnectionTrait, id: &str, tenant_id: &str) -> Result<(), DbErr> {
     let failed = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE rig_jobs SET state = 'failed', error_code = $2, \
-             error_message = 'The job stopped when the process running it went away', \
+            "UPDATE rig_jobs SET state = 'failed', \
+             error_code = CASE WHEN attempts = 0 THEN $3 ELSE $2 END, \
+             error_message = CASE WHEN attempts = 0 \
+               THEN 'The job waited for a place and its tenant was disabled before it started' \
+               ELSE 'The job stopped when the process running it went away' END, \
              ended_at = NOW(), updated_at = NOW() \
              WHERE id = $1 AND state = 'queued' AND runner IS NULL \
-             RETURNING (created_at AT TIME ZONE 'UTC')::date AS counted_on",
-            [id.into(), INTERRUPTED.into()],
+             RETURNING attempts, (created_at AT TIME ZONE 'UTC')::date AS counted_on",
+            [id.into(), INTERRUPTED.into(), NOT_STARTED.into()],
         ))
         .await?;
     if let Some(failed) = failed {
-        tracing::warn!(job = %id, tenant = %tenant_id, "rig job put back failed as interrupted: its tenant is gone or disabled");
         let day: chrono::NaiveDate = failed.try_get("", "counted_on")?;
-        give_back(txn, id, tenant_id, day, Some(INTERRUPTED), None).await?;
+        if failed.try_get::<i32>("", "attempts")? == 0 {
+            tracing::warn!(job = %id, tenant = %tenant_id, "rig job waiting failed as not started: its tenant is gone or disabled");
+            give_back_unstarted(txn, id, tenant_id, day).await?;
+        } else {
+            tracing::warn!(job = %id, tenant = %tenant_id, "rig job put back failed as interrupted: its tenant is gone or disabled");
+            give_back(txn, id, tenant_id, day, Some(INTERRUPTED), None).await?;
+        }
     }
     Ok(())
 }
 
-/// Jobs put back to be run again (`interrupt`) whose cancel was asked,
-/// ended cancelled where they wait: no run of them starts again, and nothing
-/// more is paid for them. Their steps and calls were ended with the run they
-/// were taken from. How many.
+/// Jobs waiting for a place (put back to be run again, or never started)
+/// whose cancel was asked, ended cancelled where they wait, in one
+/// transaction: no run of them starts, and nothing more is paid for them.
+/// The steps and calls of one that ran were ended with the run it was taken
+/// from; one that never started is given back (`give_back_if_unstarted`).
+/// How many.
 async fn end_waiting_cancelled(
     db: &(impl ConnectionTrait + TransactionTrait),
 ) -> Result<u64, DbErr> {
@@ -1282,21 +1335,24 @@ async fn end_waiting_cancelled(
              RETURNING id, owner_scope, attempts, (created_at AT TIME ZONE 'UTC')::date AS counted_on",
         ))
         .await?;
-    for row in &ended {
+    for row in by_owner(&ended) {
         give_back_if_unstarted(&txn, row).await?;
     }
     txn.commit().await?;
     Ok(ended.len() as u64)
 }
 
-/// The failure of a job that was never run: it waited for a place past its
-/// deadline. The platform's own; given back without counting against the
-/// tenant's refunds (`give_back_if_unstarted`).
+/// The failure of a job that never ran anything: it waited for a place past
+/// the latest it might start (`fail_unstarted`), its tenant was disabled
+/// while it waited (`fail_waiting`), or it could not be started as it was
+/// accepted when its turn came (`fail_not_started`). The platform's own;
+/// given back whatever the tenant's refunds (`give_back_unstarted`).
 pub const NOT_STARTED: &str = "job_not_started";
 
-/// Jobs that waited for a place and never started, past their deadline,
-/// failed as not started (`NOT_STARTED`) and given back, in one transaction.
-/// Nothing of them was run, nor paid for. How many.
+/// Jobs that waited for a place and never started, past the latest they
+/// might (their deadline while no run of them began), failed as not started
+/// (`NOT_STARTED`) and given back, in one transaction. Nothing of them was
+/// run, nor paid for. How many.
 async fn fail_unstarted(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<u64, DbErr> {
     use sea_orm::TransactionSession;
     let txn = db.begin().await?;
@@ -1311,18 +1367,24 @@ async fn fail_unstarted(db: &(impl ConnectionTrait + TransactionTrait)) -> Resul
             [NOT_STARTED.into()],
         ))
         .await?;
-    for row in &failed {
+    for row in by_owner(&failed) {
         give_back_if_unstarted(&txn, row).await?;
     }
     txn.commit().await?;
     Ok(failed.len() as u64)
 }
 
+/// `rows` (each with its `owner_scope`) in the order of their owners, as
+/// every transaction that touches more than one tenant's counts takes them.
+fn by_owner(rows: &[sea_orm::QueryResult]) -> Vec<&sea_orm::QueryResult> {
+    let mut rows: Vec<_> = rows.iter().collect();
+    rows.sort_by_cached_key(|row| row.try_get::<String>("", "owner_scope").unwrap_or_default());
+    rows
+}
+
 /// A tenant's job, ended as `row` has it (`id`, `owner_scope`, `attempts`,
-/// `counted_on`), given back to its period's count when it never started:
-/// nothing of it ran, so it is not one of the tenant's refunds
-/// (`refunds_per_period`) either. The requests that asked for it still
-/// count against its per-minute limit, which is not of jobs.
+/// `counted_on`), given back when no run of it ever began (no attempt):
+/// `give_back_unstarted`. One that ran, and the site's, are left as they are.
 async fn give_back_if_unstarted(
     txn: &impl ConnectionTrait,
     row: &sea_orm::QueryResult,
@@ -1337,7 +1399,21 @@ async fn give_back_if_unstarted(
     };
     let id: String = row.try_get("", "id")?;
     let day: chrono::NaiveDate = row.try_get("", "counted_on")?;
-    crate::services::rig_api::admission::refund_job_in(txn, &tenant_id, day).await?;
+    give_back_unstarted(txn, &id, &tenant_id, day).await
+}
+
+/// Job `id` of `tenant_id`'s, counted on `day`, of which nothing ever ran,
+/// given back to its period's count and marked (`refunded_at`), in `txn`:
+/// whatever the tenant's refunds (`refunds_per_period`), of which it is not
+/// one (`CAPPED_REFUND`). The requests that asked for it still count
+/// against its per-minute limit, which is not of jobs.
+async fn give_back_unstarted(
+    txn: &impl ConnectionTrait,
+    id: &str,
+    tenant_id: &str,
+    day: chrono::NaiveDate,
+) -> Result<(), DbErr> {
+    crate::services::rig_api::admission::refund_job_in(txn, tenant_id, day).await?;
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "UPDATE rig_jobs SET refunded_at = NOW() WHERE id = $1",
@@ -1345,6 +1421,51 @@ async fn give_back_if_unstarted(
     ))
     .await?;
     Ok(())
+}
+
+/// Job `id`, taken up for its first run (`run`) and found unable to start
+/// as it was accepted, failed as not started (`NOT_STARTED`), saying
+/// `message`, and given back whatever its tenant's refunds
+/// (`give_back_unstarted`), in one transaction: only while it is `run`'s
+/// running job and no paid call of it was ever recorded, so that nothing
+/// of it ran. It is as if it had not begun (`started_at` none). False: it
+/// is left as it is.
+pub async fn fail_not_started(
+    db: &DatabaseConnection,
+    id: &str,
+    run: &Run,
+    message: &str,
+) -> Result<bool, DbErr> {
+    let txn = db.begin().await?;
+    let failed = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE rig_jobs SET state = 'failed', error_code = $4, error_message = $5, \
+             ended_at = NOW(), updated_at = NOW(), started_at = NULL, runner = NULL, \
+             ended_by = $2 \
+             WHERE id = $1 AND state = 'running' AND runner = $2 AND attempts = $3 \
+             AND NOT EXISTS (SELECT 1 FROM rig_job_calls c WHERE c.job_id = rig_jobs.id) \
+             RETURNING owner_scope, (created_at AT TIME ZONE 'UTC')::date AS counted_on",
+            [
+                id.into(),
+                run.runner.clone().into(),
+                run.epoch.into(),
+                NOT_STARTED.into(),
+                message.into(),
+            ],
+        ))
+        .await?;
+    let Some(failed) = failed else {
+        return Ok(false);
+    };
+    if let Some(Owner::Tenant { tenant_id }) =
+        Owner::of_record(&failed.try_get::<String>("", "owner_scope")?, None)
+    {
+        let day: chrono::NaiveDate = failed.try_get("", "counted_on")?;
+        give_back_unstarted(&txn, id, &tenant_id, day).await?;
+    }
+    txn.commit().await?;
+    Ok(true)
 }
 
 /// How many times a job whose process went away is run again (`pick_up`)
@@ -1673,7 +1794,9 @@ pub struct JobRow {
     pub ledger_task_id: String,
     pub runner: Option<String>,
     pub cancel_requested_at: Option<DateTime<Utc>>,
-    /// A tenant's job given back to its period's count (`settle_count`).
+    /// When a tenant's job was given back to its period's count: it failed
+    /// for the platform's own reasons (`give_back`), or nothing of it ever
+    /// ran (`give_back_unstarted`).
     pub refunded_at: Option<DateTime<Utc>>,
     pub delivered: Value,
     pub created_at: DateTime<Utc>,
@@ -1681,7 +1804,8 @@ pub struct JobRow {
     pub ended_at: Option<DateTime<Utc>>,
     /// What a run of it needs besides its input (`NewJob::run_spec`).
     pub run_spec: Option<Value>,
-    /// When it is past its time, over all its runs.
+    /// While no run of it has begun, the latest it may start; from its
+    /// first run, when it is past its time, over all its runs.
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
@@ -2202,7 +2326,8 @@ fn answer_lost(id: &str) -> bool {
 }
 
 /// The failures that are the platform's own, the only ones a tenant's job
-/// is given back to its period's count for: its process went away; the
+/// is given back to its period's count for: its process went away; it never
+/// started (`NOT_STARTED`, given back apart from the tenant's refunds); the
 /// image provider out of credits, refusing the site's key, not set up,
 /// limiting the site's rate or failing on its side; the See-through Space
 /// down, waking, out of quota, refusing the site's token or failing on its
@@ -2262,10 +2387,18 @@ pub fn platform_failure(code: Option<&str>, detail: Option<&Value>) -> bool {
     PLATFORM_FAILURES.contains(&code)
 }
 
+/// Which of a tenant's jobs given back (`refunded_at`) are of its refunds a
+/// period (`refunds_per_period`), as a condition on `rig_jobs`: those of
+/// which something ran. One that never started (no attempt, or failed as
+/// `NOT_STARTED`) is given back apart from them (`give_back_unstarted`).
+pub const CAPPED_REFUND: &str =
+    "refunded_at IS NOT NULL AND attempts > 0 AND error_code IS DISTINCT FROM 'job_not_started'";
+
 /// Job `id` of `tenant_id`'s, counted on `day`, that failed with `code`,
 /// given back to the count when the failure is the platform's own and the
-/// tenant has not had `refunds_per_period` given back this period; marked
-/// (`refunded_at`) in `db`'s transaction. Whether it was.
+/// tenant has not had `refunds_per_period` given back this period
+/// (`CAPPED_REFUND`); marked (`refunded_at`) in `db`'s transaction. Whether
+/// it was.
 async fn give_back(
     db: &impl ConnectionTrait,
     id: &str,
@@ -2289,8 +2422,10 @@ async fn give_back(
     let given: i64 = db
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
-             WHERE caller = $1 AND refunded_at IS NOT NULL AND refunded_at >= $2 AND attempts > 0",
+            format!(
+                "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
+                 WHERE caller = $1 AND {CAPPED_REFUND} AND refunded_at >= $2"
+            ),
             [Owner::tenant_caller(tenant_id).into(), period.start.into()],
         ))
         .await?

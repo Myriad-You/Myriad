@@ -1805,6 +1805,7 @@ pub(in crate::api::merope_rig::turn_keyforms) fn this_run(id: &str) -> ThisRun {
         ending: Default::default(),
         lost: Default::default(),
         pinned: None,
+        settings: None,
     })
 }
 

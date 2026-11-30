@@ -172,6 +172,7 @@ pub async fn create_job(
         picture,
         make,
         providers,
+        config,
     )
     .await
     {
@@ -217,18 +218,8 @@ async fn site_providers(
 fn claim_refused(error: rig_jobs::ClaimError) -> Response {
     match error {
         rig_jobs::ClaimError::Refused(refusal) => crate::api::rig_api::job_refused(&refusal),
-        rig_jobs::ClaimError::Busy => {
-            let mut response = refused(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Jobs busy",
-                "rig_api_jobs_busy",
-                "Every place for jobs is taken; try again when one ends.",
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
-            response
-        }
+        // Only the site's own share refuses so: a tenant's job waits.
+        rig_jobs::ClaimError::Busy => internal("could not claim a job", "refused as the site's"),
         rig_jobs::ClaimError::QueueFull => {
             let mut response = refused(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -342,7 +333,8 @@ async fn job_json(job: &JobRow) -> Value {
         "stage": job.progress["stage"],
         "progress": { "done": job.progress["done"], "total": job.progress["total"] },
         "cancelRequested": job.cancel_requested_at.is_some(),
-        // Given back to the period's count: it failed for the platform's own reasons.
+        // Given back to the period's count: it failed for the platform's own
+        // reasons, or nothing of it ever ran (it waited and never started).
         "refunded": job.refunded_at.is_some(),
         // Every step taken from what this tenant's earlier jobs made: nothing
         // was asked of a provider; counted all the same.
@@ -441,7 +433,7 @@ pub(super) fn failure_of(job: &JobRow) -> (&'static str, &'static str) {
     match job.error_code.as_deref() {
         Some(rig_jobs::NOT_STARTED) => (
             "rig_api_job_not_started",
-            "The job waited for a place and could not start before its deadline. Nothing of it ran; it is not counted. Start another.",
+            "The job waited for a place and could not be started. Nothing of it ran; it is not counted. Start another.",
         ),
         Some("see_through_invalid_input") => (
             "rig_api_job_picture_unusable",

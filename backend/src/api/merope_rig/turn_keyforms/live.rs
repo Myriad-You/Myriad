@@ -35,6 +35,7 @@ use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use super::ending::Ended;
 pub(super) use super::holding::Holding;
 pub(super) use super::keeper::write_steps;
 use super::{ApiResult, ArchiveMeta, Holds, Job, Made, finish};
@@ -103,6 +104,10 @@ tokio::task_local! {
     static LEDGER: JobLedger;
 }
 
+/// The site's settings as their keeper has them, read anew by whatever
+/// takes up jobs waiting for a place (`launch::take_up_waiting`).
+pub(crate) type Settings = Arc<tokio::sync::RwLock<crate::config::DynamicConfig>>;
+
 /// One run of a job by this process, as it was when the run started: the
 /// job, the run (`rig_jobs::Run`: what it writes is fenced by), whose the
 /// job is, what its result must hold, and how it is told to stop. Passed
@@ -118,15 +123,21 @@ pub(super) struct ThisRun {
     pub ending: Arc<std::sync::atomic::AtomicBool>,
     /// Told when the run has lost its job for good (`abort_lost_runs`).
     pub lost: Arc<super::lost::Lost>,
-    /// What a run taken up again keeps to as its job started (`pinned`):
-    /// None for a job's first run, which is this build's.
+    /// What a run taken up from its job's record keeps to, as the job was
+    /// claimed (`pinned`): None for a run begun at its claim, which is this
+    /// build's.
     pub pinned: Option<Arc<Pinned>>,
+    /// The site's settings the run was started under: at its end, when its
+    /// place is free, the jobs waiting for one are taken up with them
+    /// (`launch::take_up_soon`). None: that is left to the resumer's tick.
+    pub settings: Option<Settings>,
 }
 
-/// What a job's first run made its cache keys and drawings with, kept in
-/// its record (`launch::RunSpec`) and kept to by a run taken up again, so
-/// that a deploy changing them between the two neither misses the cache nor
-/// draws again what was paid for under the old ones.
+/// What a job was claimed to make its cache keys and drawings with, kept in
+/// its record (`launch::RunSpec`) and kept to by every run taken up from it
+/// (after it waited for a place, or again after a run of it), so that a
+/// deploy changing them meanwhile neither misses the cache nor draws again
+/// what was paid for under the old ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Pinned {
     pub cache_version: String,
@@ -160,6 +171,7 @@ impl ThisRun {
             ending: Default::default(),
             lost: Default::default(),
             pinned: None,
+            settings: None,
         })
     }
 }
@@ -639,10 +651,13 @@ enum Ran {
 /// all of it in the run's scope (`RUN`), its record kept up meanwhile by a
 /// keeper on its own task (`keeper::keep`); then ends it (`finish`) with the
 /// lease still kept. Cancelled, the work is dropped where it stands: what it
-/// was waiting on is let go. Past `deadline` it fails as timed out; a run
-/// taken up again (`launch::resume`), whose time is what its interruption
-/// and the wait for it left, fails as interrupted instead, the platform's
-/// own failure, and one left no time at all does not start its work.
+/// was waiting on is let go. Past `deadline` it fails as timed out: a job's
+/// first run has its whole time, whether or not it waited for a place
+/// first; a run taken up again (`launch::resume`), whose time is what its
+/// interruption and the wait for it left, fails as interrupted instead, the
+/// platform's own failure, and one left no time at all does not start its
+/// work. Its end written, the jobs waiting for a place are looked for
+/// (`launch::take_up_soon`, when the run has the site's settings).
 pub(super) async fn run_job_within(
     db: DatabaseConnection,
     this: ThisRun,
@@ -706,7 +721,7 @@ async fn run_within(
     this.ending
         .store(true, std::sync::atomic::Ordering::Release);
     super::update_quietly(&id, |job| job.ending = true);
-    match ran {
+    let ended = match ran {
         Ran::Made(result) => finish(&db, &this, *result, meta).await,
         Ran::Stopped => super::cancelled(&db, &this).await,
         Ran::TimedOut if resumed => {
@@ -717,10 +732,13 @@ async fn run_within(
             tracing::warn!(job = %id, ?deadline, "turn keyforms job ran past its deadline");
             finish(&db, &this, Err(timed_out()), meta).await
         }
-    }
+    };
     holding.end_reached();
-    // Its place is free: one waiting for it is taken up now.
-    super::super::wake_rig_job_resumer();
+    // Its end written, its place is free: the jobs waiting for one are
+    // looked for now. A run whose job was taken from it freed none.
+    if let (Some(settings), Ended::AsGiven | Ended::Otherwise) = (&this.settings, ended) {
+        super::launch::take_up_soon(&db, settings);
+    }
     let _ = done.send(true);
     let _ = (&mut keeper.0).await;
 }

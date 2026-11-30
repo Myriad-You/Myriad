@@ -235,8 +235,8 @@ pub(super) async fn claim_as(
             live::track(job);
             (id, true)
         }
-        // Waiting for a place: not run here now, taken up when one frees
-        // (`launch::resume`), by whichever process.
+        // Waiting for a place: not run here now, taken up in its turn
+        // (`launch::take_up_waiting`), by whichever process.
         rig_jobs::Claimed::Queued(id) => (id, true),
         rig_jobs::Claimed::Existing(id) => (id, false),
     })
