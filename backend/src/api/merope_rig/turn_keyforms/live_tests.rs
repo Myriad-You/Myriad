@@ -2028,6 +2028,22 @@ async fn taken_up_again(db: &DatabaseConnection, id: &str) -> ThisRun {
     this_run(id)
 }
 
+/// The record's state and error code as they stand, read with no sweep first.
+async fn state_unswept(db: &DatabaseConnection, id: &str) -> (String, Option<String>) {
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            format!("SELECT state, error_code FROM rig_jobs WHERE id = '{id}'"),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        row.try_get("", "state").unwrap(),
+        row.try_get("", "error_code").unwrap(),
+    )
+}
+
 /// The record's lease and progress as they stand, to tell they did not move.
 async fn lease_and_progress(db: &DatabaseConnection, id: &str) -> (String, String) {
     let row = db
@@ -2514,9 +2530,13 @@ async fn a_run_that_lost_its_job_for_good_is_aborted_and_lets_it_go_writing_noth
         .unwrap();
     assert!(!rig_jobs::held_here(&id));
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // Read as it stands, with no sweep: `rig_jobs::get` sweeps first when
+    // the last sweep was long enough ago, and the job, let go with its lease
+    // long lapsed, is one a sweep rightly takes as interrupted.
+    let (state, code) = state_unswept(&db, &id).await;
     assert_eq!(
-        rig_jobs::get(&db, &id).await.unwrap().unwrap().state(),
-        rig_jobs::State::Running,
+        (state.as_str(), code),
+        ("running", None),
         "not failed by its holding"
     );
     // Let go, this process's own sweep takes it as interrupted.
