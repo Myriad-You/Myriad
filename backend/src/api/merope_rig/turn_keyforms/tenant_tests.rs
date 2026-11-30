@@ -1896,6 +1896,55 @@ async fn tenants_jobs_waiting_follow_the_pool_as_the_site_shrinks_it() {
 }
 
 #[tokio::test]
+async fn two_looks_at_once_take_a_waiting_job_once() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_two_looks").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let state = crate::state::AppState::new(
+        db.clone(),
+        crate::config::AppConfig::default(),
+        config.clone(),
+    );
+    let answering = state.rig.clone();
+    let app = crate::router::test_api_router(state);
+    // The pool's one place is held by a running job; another waits.
+    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (first, held) = post_plain_held(&app, &config, &a, &a_key).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+    started(&held).await;
+    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
+    let id = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    // The look its claim asked of the answering process is over: it found
+    // no place.
+    for _ in 0..500 {
+        if answering.ask().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(job_now(&app, &id, &b_key).await["status"], json!("queued"));
+    // The pool grows by a place, and two looks, each a `RigSite` of its own, tick at
+    // once. Both are this test's one process (one runner), so what this
+    // shows is that a job is taken by one conditional update, which only
+    // one of the looks can make, and is run once.
+    pool_of(&db, 2).await;
+    let (one, other) = (shared(&db, &config), shared(&db, &config));
+    let (by_one, by_other) = tokio::join!(super::super::resume(&one), super::super::resume(&other));
+    assert_eq!(by_one + by_other, 1, "taken up by one of them");
+    let ended = until_ended(&app, &id, &b_key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    assert_eq!(rig_jobs::get(&db, &id).await.unwrap().unwrap().attempts, 1);
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
 async fn a_square_results_canvas_places_the_picture_padded_to_a_square() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_api_jobs_square").await else {

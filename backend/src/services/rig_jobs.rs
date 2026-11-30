@@ -15,9 +15,10 @@
 //! the tenants'. A tenant's job with no place in the pool, or with tenants'
 //! jobs waiting for one already, is claimed waiting (`Claimed::Queued`),
 //! within the queue's bound (on those waiting with no place free for them),
-//! and taken up in its turn (`pick_up`): until its first run its deadline is the latest it may start, and from then it has
-//! its whole time. One that never started is never held against its tenant
-//! (`NOT_STARTED`). Keys last `KEY_TTL`; ended jobs are kept `RETENTION`.
+//! and taken up in its turn (`pick_up`): until its first run its deadline is
+//! the latest it may start, and from then it has its whole time. One that
+//! never started is never held against its tenant (`NOT_STARTED`). Keys last
+//! `KEY_TTL`; ended jobs are kept `RETENTION`.
 //!
 //! The process running a job renews its lease (`heartbeat`); a running job
 //! whose lease has lapsed is one whose process went away (`interrupt_lapsed`:
