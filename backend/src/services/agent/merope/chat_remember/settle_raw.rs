@@ -57,6 +57,28 @@ fn voice() -> super::super::call::Voice {
     super::super::call::Voice::Keeping
 }
 
+/// An answer read as production reads it (`parse_raw_settle`). The memory
+/// bench can read it without the evidence gate, to see what the gate buys
+/// (`MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE=1`, test builds only: the core's
+/// reading without it is there only with `test-ablation`, which only the
+/// site's tests turn on).
+fn parse(
+    answer: &str,
+    lines: &[raw::Line],
+    known: &[String],
+    asked: &[String],
+    offered: usize,
+    only: Option<&[usize]>,
+) -> Option<raw::RawSettled> {
+    #[cfg(test)]
+    if super::super::memory_bench::without_evidence_gate() {
+        return raw::parse_raw_settle_without_evidence_gate(
+            answer, lines, known, asked, offered, only,
+        );
+    }
+    raw::parse_raw_settle(answer, lines, known, asked, offered, only)
+}
+
 /// What going over one pass gives: what to keep, and how many of their
 /// lines were still accounted for nowhere after asking again about them
 /// (none is lost: the line itself stays).
@@ -493,7 +515,7 @@ pub(in crate::services::agent::merope) async fn go_over(
                 .await?;
             let read = |asked: &[String]| {
                 let only = only.as_deref();
-                raw::parse_raw_settle(&answer, shown_lines, known, asked, offered, only)
+                parse(&answer, shown_lines, known, asked, offered, only)
             };
             let mut got =
                 read(&asked).ok_or(Failure::Model(super::super::call::Failure::InvalidOutput))?;
