@@ -35,6 +35,7 @@ fn job(id: &str, subject: &str, key: Option<&str>) -> NewJob {
         progress: json!({ "stage": "generating" }),
         ledger_task_id: ledger_task_id(id),
         runner: "proc-a".into(),
+        run_here: true,
         requires: None,
         run_spec: None,
         deadline: std::time::Duration::from_secs(3 * 60 * 60),
@@ -3074,5 +3075,87 @@ async fn a_job_that_waited_and_never_started_is_given_back_apart_from_refunds() 
     assert!(matches!(taken, Claimed::New(_)));
     ended(db, "a1", Ending::Cancelled).await;
     assert_eq!(count_of(db, "ten_a", "a1").await, (2, false));
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_its_claimant_does_not_run_waits_wherever_it_would_have_run() {
+    let Some(schema) = schema("rig_jobs_run_elsewhere").await else {
+        return;
+    };
+    let db = &schema.db;
+    tenants(db, &["ten_a"], 5, 2).await;
+    db.execute_unprepared(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_queued_max', '0')",
+    )
+    .await
+    .unwrap();
+    let elsewhere = |id: &str, owner: Owner| NewJob {
+        run_here: false,
+        ..owned(id, owner)
+    };
+    // A tenant's, with a place free and none waiting: claimed waiting, with
+    // no attempt, counted as any start; not held to the queue's bound, since
+    // it waits for no place.
+    assert!(matches!(
+        claim(db, elsewhere("a1", tenant("ten_a")), 1)
+            .await
+            .unwrap(),
+        Claimed::Queued(_)
+    ));
+    let a1 = get(db, "a1").await.unwrap().unwrap();
+    assert_eq!(
+        (a1.state(), a1.attempts, a1.runner.clone(), a1.started_at),
+        (State::Queued, 0, None, None)
+    );
+    assert_eq!(count_of(db, "ten_a", "a1").await, (1, false));
+    // One more while it waits is behind it, and so within the bound.
+    assert!(matches!(
+        claim(db, elsewhere("a2", tenant("ten_a")), 1).await,
+        Err(ClaimError::QueueFull)
+    ));
+    // The site's, with its place free: claimed waiting too, holding that
+    // place; with it taken, refused as busy.
+    assert!(matches!(
+        claim(db, elsewhere("s1", Owner::Site { user_id: 7 }), 1)
+            .await
+            .unwrap(),
+        Claimed::Queued(_)
+    ));
+    assert!(matches!(
+        claim(db, elsewhere("s2", Owner::Site { user_id: 7 }), 1).await,
+        Err(ClaimError::Busy)
+    ));
+    // A process that runs jobs takes them up as any waiting job, each for
+    // its first run with its whole time.
+    for id in ["a1", "s1"] {
+        let taken = pick_up(db, 1).await.unwrap().unwrap();
+        assert_eq!((taken.id.as_str(), taken.attempts), (id, 1));
+        assert_eq!(
+            taken.deadline_at.unwrap() - taken.started_at.unwrap(),
+            chrono::Duration::hours(3)
+        );
+    }
+    // No process takes one up in time: a tenant's is not started and given
+    // back; the site's is interrupted, as its pages tell it.
+    end_now(db, "s1").await;
+    for (id, owner) in [("a3", tenant("ten_a")), ("s3", Owner::Site { user_id: 7 })] {
+        assert!(matches!(
+            claim(db, elsewhere(id, owner), 1).await.unwrap(),
+            Claimed::Queued(_)
+        ));
+    }
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id IN ('a3', 's3')",
+    )
+    .await
+    .unwrap();
+    interrupt_lapsed(db).await.unwrap();
+    assert_eq!(
+        as_it_stands(db, "a3").await,
+        ("failed".to_owned(), Some(NOT_STARTED.to_owned()))
+    );
+    assert!(count_of(db, "ten_a", "a3").await.1, "given back");
+    assert!(get(db, "s3").await.unwrap().unwrap().interrupted());
     schema.drop().await;
 }

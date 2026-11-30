@@ -36,7 +36,9 @@ fn connection_options(url: &str) -> ConnectOptions {
     options
 }
 
-pub async fn run() -> anyhow::Result<()> {
+/// `rig`: where this process stands to the rig jobs its routes claim
+/// (`/api/merope/rig`): run here, or left waiting for a rig worker.
+pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     crate::services::data_key::init_existing()?;
     let config = AppConfig::from_env()?;
@@ -75,7 +77,8 @@ pub async fn run() -> anyhow::Result<()> {
         db.clone(),
         crate::GLOBAL_CONFIG.clone(),
         crate::GLOBAL_DYNAMIC_CONFIG.clone(),
-    );
+    )
+    .with_rig(rig);
     let domain = crate::router::build_persona_router(app_state.clone())
         .with_state(app_state)
         .layer(axum::middleware::from_fn(

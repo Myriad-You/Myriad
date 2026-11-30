@@ -202,7 +202,7 @@ async fn a_job_for_an_owner_with_no_persona_runs_from_its_record_into_its_own_st
             supplied.clone(),
             Make::Plain,
             providers(),
-            Default::default(),
+            crate::services::rig_site::RigSite::alone(&db, Default::default(), true),
         )
     };
     let (id, new) = start().await.unwrap();
@@ -582,8 +582,14 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
 
     let payload: TurnKeyformsRequest =
         serde_json::from_value(json!({ "sourceMasterAssetId": url, "plain": true })).unwrap();
+    let here = crate::services::rig_site::RigSite::alone(
+        &db,
+        crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone(),
+        true,
+    );
     let started = start_turn_keyforms(
         State(db.clone()),
+        State(here),
         Extension(claims()),
         Query(Beside::default()),
         HeaderMap::new(),
@@ -1120,7 +1126,7 @@ async fn only_the_sites_own_jobs_read_the_sites_media() {
         claim,
         providers(),
         Default::default(),
-        Default::default(),
+        crate::services::rig_site::RigSite::alone(&db, Default::default(), true),
     )
     .await
     .unwrap();

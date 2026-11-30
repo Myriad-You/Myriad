@@ -5,8 +5,6 @@
 //! 时已经发出去的付费调用照常计费。结果是拆层后的 PSD 和关键形 JSON（`result`），存在租户
 //! 自己的存档里。
 
-use std::sync::Arc;
-
 use axum::{
     body::Body,
     extract::{Path, Query, Request, State},
@@ -26,6 +24,7 @@ use super::*;
 use crate::config::DynamicConfig;
 use crate::middleware::rig_api_key::ApiTenant;
 use crate::services::rig_jobs::{JobRow, Owner, State as JobState};
+use crate::services::rig_site::RigSite;
 
 /// The largest JSON body a job route takes.
 pub const JSON_MAX_BYTES: usize = 4 * 1024;
@@ -119,7 +118,7 @@ pub struct CreateJob {
 /// one its key or the same picture asked the same way gave before.
 pub async fn create_job(
     crate::extract::Db(db): crate::extract::Db,
-    State(config): State<Arc<RwLock<DynamicConfig>>>,
+    State(site): State<RigSite>,
     caller: ApiTenant,
     headers: HeaderMap,
     body: Result<Json<CreateJob>, axum::extract::rejection::JsonRejection>,
@@ -153,7 +152,7 @@ pub async fn create_job(
     let Some(picture) = SuppliedPicture::kept(&owner.storage(), &body.picture).await else {
         return picture_missing();
     };
-    let providers = match site_providers(&config, &owner.storage()).await {
+    let providers = match site_providers(site.settings(), &owner.storage()).await {
         Ok(providers) => providers,
         Err(message) => {
             return refused(
@@ -172,7 +171,7 @@ pub async fn create_job(
         picture,
         make,
         providers,
-        config,
+        site,
     )
     .await
     {

@@ -107,6 +107,7 @@ async fn installation_claimed(db: &sea_orm::DatabaseConnection) -> anyhow::Resul
 pub(crate) async fn start_unified_server(
     config: AppConfig,
     role: crate::runtime_role::RuntimeRole,
+    rig: crate::services::rig_site::RigSite,
 ) -> anyhow::Result<()> {
     // Proxy peer allowlist hygiene (TRUST_PROXY_PEERS) — warn when too broad.
     crate::middleware::client_ip::log_proxy_trust_hygiene();
@@ -175,7 +176,8 @@ pub(crate) async fn start_unified_server(
             db,
             GLOBAL_CONFIG.clone(),
             GLOBAL_DYNAMIC_CONFIG.clone(),
-        );
+        )
+        .with_rig(rig);
         let routes = base::build_base_api_router(app_state.clone())
             .merge(authenticated::build_authenticated_router(app_state.clone()))
             .merge(crate::api::blog::router(app_state.clone()))

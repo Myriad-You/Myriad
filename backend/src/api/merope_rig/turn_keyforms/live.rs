@@ -39,7 +39,7 @@ use super::ending::Ended;
 pub(super) use super::holding::Holding;
 pub(super) use super::keeper::write_steps;
 use super::{ApiResult, ArchiveMeta, Holds, Job, Made, finish};
-use crate::services::{ai_cost_ledger::AiLedgerAttribution, rig_jobs};
+use crate::services::{ai_cost_ledger::AiLedgerAttribution, rig_jobs, rig_site::RigSite};
 
 /// The process running the jobs it claims.
 pub(super) fn runner() -> String {
@@ -104,10 +104,6 @@ tokio::task_local! {
     static LEDGER: JobLedger;
 }
 
-/// The site's settings as their keeper has them, read anew by whatever
-/// takes up jobs waiting for a place (`launch::take_up_waiting`).
-pub(crate) type Settings = Arc<tokio::sync::RwLock<crate::config::DynamicConfig>>;
-
 /// One run of a job by this process, as it was when the run started: the
 /// job, the run (`rig_jobs::Run`: what it writes is fenced by), whose the
 /// job is, what its result must hold, and how it is told to stop. Passed
@@ -127,10 +123,11 @@ pub(super) struct ThisRun {
     /// claimed (`pinned`): None for a run begun at its claim, which is this
     /// build's.
     pub pinned: Option<Arc<Pinned>>,
-    /// The site's settings the run was started under: at its end, when its
-    /// place is free, the jobs waiting for one are taken up with them
-    /// (`launch::take_up_soon`). None: that is left to the resumer's tick.
-    pub settings: Option<Settings>,
+    /// Where the process the run was started in stands to the rig jobs: at
+    /// its end, when its place is free, a look at the jobs waiting for one
+    /// is asked of it (`launch::take_up_soon`). None: that is left to the
+    /// resumer's tick.
+    pub site: Option<RigSite>,
 }
 
 /// What a job was claimed to make its cache keys and drawings with, kept in
@@ -171,7 +168,7 @@ impl ThisRun {
             ending: Default::default(),
             lost: Default::default(),
             pinned: None,
-            settings: None,
+            site: None,
         })
     }
 }
@@ -657,7 +654,7 @@ enum Ran {
 /// interruption and the wait for it left, fails as interrupted instead, the
 /// platform's own failure, and one left no time at all does not start its
 /// work. Its end written, the jobs waiting for a place are looked for
-/// (`launch::take_up_soon`, when the run has the site's settings).
+/// (`launch::take_up_soon`, when the run has its process's `RigSite`).
 pub(super) async fn run_job_within(
     db: DatabaseConnection,
     this: ThisRun,
@@ -736,8 +733,8 @@ async fn run_within(
     holding.end_reached();
     // Its end written, its place is free: the jobs waiting for one are
     // looked for now. A run whose job was taken from it freed none.
-    if let (Some(settings), Ended::AsGiven | Ended::Otherwise) = (&this.settings, ended) {
-        super::launch::take_up_soon(&db, settings);
+    if let (Some(site), Ended::AsGiven | Ended::Otherwise) = (&this.site, ended) {
+        super::launch::take_up_soon(site);
     }
     let _ = done.send(true);
     let _ = (&mut keeper.0).await;

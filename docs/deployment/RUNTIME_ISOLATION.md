@@ -16,6 +16,7 @@ cleanup; see [MCP gateway](MCP_GATEWAY.md) and its optional
 | `MYRIAD_PROCESS_ROLE=web` | Web bootstrap, platform/Phantasi/TAPP schedulers; no persona or federation domain | Production web |
 | `/app/myriad-federation-worker` or `MYRIAD_PROCESS_ROLE=federation-worker` | Existing-schema check, configuration refresh, federation HTTP/WS, delivery and health | Trusted first-party federation process |
 | `/app/myriad-persona-worker` or `MYRIAD_PROCESS_ROLE=persona-worker` | Existing-schema check, persona HTTP/state, notifications, supervised drivers and MCP | Trusted first-party persona process |
+| `/app/myriad-rig-worker` or `MYRIAD_PROCESS_ROLE=rig-worker` | Existing-schema check, configuration refresh, rig jobs taken up from their records and health | Optional trusted first-party rig job process; not in the official Compose files |
 | `MYRIAD_PROCESS_ROLE=all` | Combined runtime | Development only; rejected with `ENVIRONMENT=production` |
 | Role unset | Startup error before web bootstrap in every environment | Migrate host topology; local dev explicitly selects `all` |
 
@@ -195,6 +196,76 @@ An unexpected driver exit or configuration-refresh failure stops the worker;
 web remains a separate process. Persona health requires DB readiness, current
 configuration and running drivers. This status does not supervise every detached
 Agent task or certify availability of a configured external model/MCP server.
+
+## Rig worker boundary and lifecycle
+
+Rig jobs (the site pages' `/api/merope/rig` turn-key jobs and the rig API's
+`/rig-api/v1` jobs) are rows in PostgreSQL that any process can run from their
+record. `MYRIAD_RIG_JOBS` declares where a deployment runs them. It is a statement
+of topology like the proxy upstreams: an environment value read once at startup,
+not a site setting and not stored in the database.
+
+| `MYRIAD_RIG_JOBS` | Web and persona-worker |
+| --- | --- |
+| unset or `here` | Each runs the rig jobs it claims: web the rig API's, persona-worker the site pages'. Web's 15-second tick takes up jobs that were put back or queued. |
+| `worker` | Each claims jobs waiting and runs none. Web's tick still fails jobs whose process went away, cancels waiting jobs whose cancel was asked and fails jobs that waited past their time, but takes none up. |
+
+Any other value is a startup error. `rig-worker` and the development-only `all`
+role ignore the variable and always run jobs; `federation-worker` has none.
+Set the same value on web and persona-worker.
+
+With `worker` declared, a start is always answered as waiting: a tenant's job
+is `queued` (its quotas, its own limit and the queue bound apply as without a
+worker), and a site page's job holds the site's place and shows its first stage
+until a worker takes it up; a site start with the site's place taken is still
+refused. **A missing worker is never replaced by web or persona-worker.** Jobs
+wait for it; a tenant's job that waits three hours fails as
+`rig_api_job_not_started` and its count is given back, and a site job fails as
+interrupted. Declaring `worker` without running a rig worker therefore stops rig
+jobs. Two kinds of site job do not run from their record and stay in
+persona-worker under either value: handing a kept archive to the importer again
+and fitting a kept archive again.
+
+**The official Compose files, updater and Guard do not include a rig worker
+service.** Before declaring `worker`, add the service yourself, from the same
+backend image and version as web, with command `/app/myriad-rig-worker`. It needs:
+
+- the same PostgreSQL database as web, with the current schema (web owns
+  migrations; the worker refuses schema drift and exits);
+- the same installation key (`MYRIAD_DATA_KEY` or the key file under the data
+  root) and the same data and cache directories as web and persona-worker,
+  mounted writable: results, archives, supplied pictures and the drawing cache
+  are files there, and the processes answering for a job read them from storage;
+- outbound access to the configured image provider and the See-through Space;
+- the same `MYRIAD_RIG_JOBS_AT_ONCE` as persona-worker, when it is set: each
+  process reads the site's share of places from its own environment.
+
+It starts no route but `GET /health`, no scheduler, no persona or federation
+domain and no MCP client, and performs no schema change. It refreshes site
+configuration every 15 seconds; a failed refresh stops the process so its
+supervisor restarts it instead of running jobs on stale settings. Its DB pool
+has at most eight connections, with the persona worker's connection, statement
+and lock deadlines. It uses the `DATABASE_URL` it is given; no dedicated
+database login is provisioned for it.
+
+The worker looks at waiting jobs every two seconds and whenever one of its own
+runs ends, and every 15 seconds also sweeps jobs whose process went away. One
+process never runs two looks at once: a look asked for while one is under way
+is folded into it. An idle two-second look is one empty `UPDATE` in its own
+transaction and one `SELECT`. The worker has no job limit of its own: the
+site's share (`MYRIAD_RIG_JOBS_AT_ONCE`) and the tenants' pool
+(`rig_api_jobs_at_once`) in the database bound how many run, across however
+many workers. Several workers may run side by side; a job is taken under one
+database lock with its row locked, by exactly one of them.
+
+`GET /health` reports the role, DB readiness, whether the worker is taking jobs
+up, and version/commit; it is 503 until all three hold. SIGTERM stops claiming
+and taking up, drains health for up to five seconds, then puts the worker's
+running jobs back so another worker, or this one restarted, runs them again
+within the usual limits (three resumed runs, one paid call re-sent at most).
+Cancellation crosses processes: the process answering the cancel writes it to
+the job's row and the worker running it stops at its next lease renewal, within
+about ten seconds.
 
 ## Calls to web-owned schedulers
 

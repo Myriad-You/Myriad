@@ -26,6 +26,7 @@ use tokio::sync::RwLock as TokioRwLock;
 
 use crate::config::{AppConfig, DynamicConfig};
 use crate::services::process_db;
+use crate::services::rig_site::RigSite;
 
 /// Shared application state for the Axum router.
 #[derive(Clone)]
@@ -34,16 +35,30 @@ pub struct AppState {
     pub db_slot: Arc<RwLock<Option<DatabaseConnection>>>,
     pub config: Arc<TokioRwLock<AppConfig>>,
     pub dynamic_config: Arc<TokioRwLock<DynamicConfig>>,
+    /// Where this process stands to the site's rig jobs: over the same
+    /// database slot and settings as the two above. Rig jobs run here
+    /// unless its process says otherwise (`with_rig`).
+    pub rig: RigSite,
 }
 
 impl AppState {
     pub fn new(db: DatabaseConnection, config: AppConfig, dynamic_config: DynamicConfig) -> Self {
         // Private slot; production uses `from_shared` (process registry Arc).
+        let db_slot = Arc::new(RwLock::new(Some(db)));
+        let dynamic_config = Arc::new(TokioRwLock::new(dynamic_config));
         Self {
-            db_slot: Arc::new(RwLock::new(Some(db))),
+            rig: RigSite::new(db_slot.clone(), dynamic_config.clone(), true),
+            db_slot,
             config: Arc::new(TokioRwLock::new(config)),
-            dynamic_config: Arc::new(TokioRwLock::new(dynamic_config)),
+            dynamic_config,
         }
+    }
+
+    /// The same state, standing to the rig jobs as `rig` does: the one its
+    /// process built for its role and deployment, or a test's own.
+    pub fn with_rig(mut self, rig: RigSite) -> Self {
+        self.rig = rig;
+        self
     }
 
     /// Share process config Arcs and the **process DB slot** (reconnect-safe).
@@ -57,6 +72,7 @@ impl AppState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(db);
         Self {
+            rig: RigSite::new(db_slot.clone(), dynamic_config.clone(), true),
             db_slot,
             config,
             dynamic_config,
@@ -83,6 +99,12 @@ impl FromRef<AppState> for DatabaseConnection {
 impl FromRef<AppState> for Arc<TokioRwLock<DynamicConfig>> {
     fn from_ref(state: &AppState) -> Self {
         state.dynamic_config.clone()
+    }
+}
+
+impl FromRef<AppState> for RigSite {
+    fn from_ref(state: &AppState) -> Self {
+        state.rig.clone()
     }
 }
 
