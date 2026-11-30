@@ -2352,23 +2352,46 @@ async fn land(
         if lines.is_empty() && !conversation.lines.is_empty() {
             continue;
         }
-        txn.execute_raw(statement(
-            "INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
-             created_at, last_active_at) VALUES ($1, $2, $3, $4, 0, false, $5, $6)",
-            vec![
-                entity.id.clone().into(),
-                owner.into(),
-                conversation
-                    .title
-                    .clone()
-                    .map(|title| title.chars().take(255).collect::<String>())
-                    .into(),
-                json!({ "mode": "chat" }).into(),
-                at(conversation.created_at).into(),
-                at(conversation.last_active_at).into(),
-            ],
-        ))
-        .await?;
+        // One the site emptied by forgetting every line of it keeps its row:
+        // the lines that come go into it, as with a merge
+        // (`merge::land_records`), rather than fail the import on its id.
+        let emptied = txn
+            .query_one_raw(statement(
+                "SELECT 1 FROM agent_sessions s WHERE s.id = $1 AND s.user_id = $2 \
+                 AND NOT EXISTS (SELECT 1 FROM agent_messages m WHERE m.session_id = s.id)",
+                vec![entity.id.clone().into(), owner.into()],
+            ))
+            .await?
+            .is_some();
+        if emptied {
+            txn.execute_raw(statement(
+                "UPDATE agent_sessions SET last_active_at = GREATEST(last_active_at, $2) \
+                 WHERE id = $1",
+                vec![
+                    entity.id.clone().into(),
+                    at(conversation.last_active_at).into(),
+                ],
+            ))
+            .await?;
+        } else {
+            txn.execute_raw(statement(
+                "INSERT INTO agent_sessions (id, user_id, title, context, message_count, \
+                 archived, created_at, last_active_at) VALUES ($1, $2, $3, $4, 0, false, $5, $6)",
+                vec![
+                    entity.id.clone().into(),
+                    owner.into(),
+                    conversation
+                        .title
+                        .clone()
+                        .map(|title| title.chars().take(255).collect::<String>())
+                        .into(),
+                    json!({ "mode": "chat" }).into(),
+                    at(conversation.created_at).into(),
+                    at(conversation.last_active_at).into(),
+                ],
+            ))
+            .await?;
+        }
         let mut added = 0i32;
         for (line, content) in lines {
             if line.role == "assistant"

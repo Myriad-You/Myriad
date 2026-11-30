@@ -61,6 +61,7 @@ const READ_ALL: &[(&str, &[&str], &str)] = &[
     // Her whole, moved as she is; she is the same her there.
     ("services/persona_sync/snapshot.rs", &["conversations"], "her moving"),
     ("services/persona_sync/merge.rs", &["land"], "her moving"),
+    ("services/persona_sync/import.rs", &["land"], "her moving: whether a conversation the site emptied is there"),
     // Writing, and what a message shows.
     ("services/agent/sessions.rs", &["persist_message_at", "mark_spoken_reply_cut_off_at"], "writing"),
     ("services/media/maintenance.rs", &["prune_references"], "pictures"),
