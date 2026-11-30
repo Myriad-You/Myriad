@@ -1804,6 +1804,7 @@ pub(in crate::api::merope_rig::turn_keyforms) fn this_run(id: &str) -> ThisRun {
         cancel: cancel_notifier(),
         ending: Default::default(),
         lost: Default::default(),
+        pinned: None,
     })
 }
 

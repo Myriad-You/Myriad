@@ -118,6 +118,25 @@ pub(super) struct ThisRun {
     pub ending: Arc<std::sync::atomic::AtomicBool>,
     /// Told when the run has lost its job for good (`abort_lost_runs`).
     pub lost: Arc<super::lost::Lost>,
+    /// What a run taken up again keeps to as its job started (`pinned`):
+    /// None for a job's first run, which is this build's.
+    pub pinned: Option<Arc<Pinned>>,
+}
+
+/// What a job's first run made its cache keys and drawings with, kept in
+/// its record (`launch::RunSpec`) and kept to by a run taken up again, so
+/// that a deploy changing them between the two neither misses the cache nor
+/// draws again what was paid for under the old ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Pinned {
+    pub cache_version: String,
+    pub prompts: [String; 4],
+    pub body: super::body_turn::BodyPins,
+}
+
+/// What the run this future works for keeps to (`ThisRun::pinned`).
+pub(super) fn pinned() -> Option<Arc<Pinned>> {
+    RUN.try_with(|this| this.pinned.clone()).ok().flatten()
 }
 
 /// A task aborted when this is dropped: a run's keeper, gone with its run.
@@ -140,6 +159,7 @@ impl ThisRun {
             cancel: job.cancel.clone(),
             ending: Default::default(),
             lost: Default::default(),
+            pinned: None,
         })
     }
 }

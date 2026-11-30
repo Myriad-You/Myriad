@@ -107,6 +107,10 @@ pub(super) async fn start_claimed(
         provider: providers.generation.provider.clone(),
         model: providers.generation.model.clone(),
         space: providers.space_name.clone(),
+        cache_version: cache::CACHE_VERSION.to_owned(),
+        body: Some(body_turn::BodyPins::current()),
+        canvas: Some(cache::decompose_key().0),
+        decompose: Some(cache::decompose_key().1),
     };
     let claim = Claim {
         run_spec: Some(
@@ -144,9 +148,15 @@ fn targets_of(providers: &Providers) -> live::Targets {
 
 /// What a run of a job of a picture needs besides its input
 /// (`rig_jobs::NewJob::run_spec`), kept at its start: what its result must
-/// hold, the archive it is to be kept as, and the providers it was started
-/// with (named only: their credentials are the site's settings, read again
-/// by the run that resumes it).
+/// hold, the archive it is to be kept as (with the prompts its drawings were
+/// made with), the providers it was started with (named only: their
+/// credentials are the site's settings, read again by the run that resumes
+/// it), the version its cache keys were made under, its body drawings'
+/// prompts and cache tags, and the canvas and decomposition options its
+/// cache keys and splits were made with. A run taken up again keeps to these
+/// (`pinned_of`). A spec from before a field was kept is read as the only
+/// value there was then: the first cache version, and this build's body
+/// prompts, canvas and options.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RunSpec {
@@ -155,6 +165,49 @@ pub(super) struct RunSpec {
     provider: String,
     model: String,
     space: String,
+    #[serde(default = "first_cache_version")]
+    cache_version: String,
+    #[serde(default)]
+    body: Option<body_turn::BodyPins>,
+    #[serde(default)]
+    canvas: Option<String>,
+    #[serde(default)]
+    decompose: Option<String>,
+}
+
+fn first_cache_version() -> String {
+    cache::FIRST_CACHE_VERSION.to_owned()
+}
+
+/// What a run taken up again keeps to, from its job's spec: its cache
+/// version, when this build reads it (`cache::CACHE_VERSIONS_READ`), its
+/// four prompts and its body drawings' (`body_turn::BodyPins`). The canvas
+/// and decomposition options are not kept to but checked: a Space asked for
+/// another canvas, or splits at other options, would not fit what the run
+/// before made, and this build bakes and fits for its own; a job started
+/// with others is not run again. None when this build cannot keep to the spec.
+fn pinned_of(spec: &RunSpec) -> Option<live::Pinned> {
+    if !cache::CACHE_VERSIONS_READ.contains(&spec.cache_version.as_str()) {
+        return None;
+    }
+    let (canvas, decompose) = cache::decompose_key();
+    if spec.canvas.as_ref().is_some_and(|kept| *kept != canvas)
+        || spec
+            .decompose
+            .as_ref()
+            .is_some_and(|kept| *kept != decompose)
+    {
+        return None;
+    }
+    let prompts: [String; 4] = spec.archive.prompts.clone().try_into().ok()?;
+    Some(live::Pinned {
+        cache_version: spec.cache_version.clone(),
+        prompts,
+        body: spec
+            .body
+            .clone()
+            .unwrap_or_else(body_turn::BodyPins::current),
+    })
 }
 
 /// The jobs put back to be run again (their process went away while they
@@ -213,7 +266,27 @@ async fn resume_one(
         (row.owner(), spec, input)
     else {
         tracing::error!(job = %id, "a rig job put back has no record to run it from; ended");
-        unresumable(db, &id, &run).await;
+        unresumable(
+            db,
+            &id,
+            &run,
+            "The job's process went away and its record cannot run it again",
+        )
+        .await;
+        return;
+    };
+    // Nothing of it runs, nor is paid for, unless this build can keep to
+    // what its job started with.
+    let Some(pinned) = pinned_of(&spec) else {
+        let dropped = cache::CACHE_VERSIONS_DROPPED.contains(&spec.cache_version.as_str());
+        tracing::error!(job = %id, cache_version = %spec.cache_version, dropped, canvas = ?spec.canvas, decompose = ?spec.decompose, "a rig job put back started with what this build cannot keep to; ended");
+        unresumable(
+            db,
+            &id,
+            &run,
+            "The job's process went away and this version cannot run it again as it was started",
+        )
+        .await;
         return;
     };
     let (stage, total) = make.first_stage();
@@ -245,6 +318,7 @@ async fn resume_one(
         cancel: job.cancel.clone(),
         ending: Default::default(),
         lost: Default::default(),
+        pinned: Some(std::sync::Arc::new(pinned)),
     };
     live::track(job);
     let deadline = row
@@ -271,11 +345,11 @@ async fn resume_one(
     });
 }
 
-/// A job taken up again whose record cannot rebuild its run, ended at once
-/// as `run`'s: failed as interrupted, the platform's own failure, before
-/// anything of it runs again.
-async fn unresumable(db: &DatabaseConnection, id: &str, run: &rig_jobs::Run) {
-    let message = "The job's process went away and its record cannot run it again";
+/// A job taken up again whose record cannot rebuild its run, or that this
+/// build cannot keep to as it started, ended at once as `run`'s, saying
+/// `message`: failed as interrupted, the platform's own failure, before
+/// anything of it runs again or is paid for.
+async fn unresumable(db: &DatabaseConnection, id: &str, run: &rig_jobs::Run, message: &str) {
     let ending = rig_jobs::Ending::Failed {
         code: Some(rig_jobs::INTERRUPTED.to_owned()),
         message: Some(message.to_owned()),

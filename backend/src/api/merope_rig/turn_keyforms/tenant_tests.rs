@@ -874,6 +874,155 @@ async fn a_tenants_job_put_back_whose_record_cannot_run_it_again_ends_at_once_an
     schema.drop().await;
 }
 
+/// A tenant's plain job of a newly supplied picture, its split cached as
+/// `cached` puts it, its run held as it starts and then gone with its
+/// process: its id and the split.
+async fn job_gone_mid_run<F: Future<Output = ()>>(
+    db: &DatabaseConnection,
+    app: &Router,
+    key: &str,
+    cached: impl FnOnce(Vec<u8>, Vec<u8>) -> F,
+) -> (String, Vec<u8>) {
+    let whole = portrait();
+    let picture = supply(app, key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    cached(whole, split.clone()).await;
+    let held = live::tests::hold_next_run_of(&format!("supplied:{picture}"));
+    let created = post_json(
+        app,
+        "/rig-api/v1/jobs",
+        key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), held.notified())
+        .await
+        .expect("its run started");
+    live::tests::its_process_gone(db, &id).await;
+    (id, split)
+}
+
+#[tokio::test]
+async fn a_tenants_job_taken_up_again_keeps_to_the_prompts_and_cache_version_it_started_with() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_pinned").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    // Its drawings' prompts as it started, which this build no longer writes:
+    // its split is cached under them alone.
+    let started_with: [String; 4] = std::array::from_fn(|i| format!("an earlier prompt {i}"));
+    let pinned = live::ThisRun {
+        pinned: Some(std::sync::Arc::new(live::Pinned {
+            cache_version: super::super::cache::CACHE_VERSION.to_owned(),
+            prompts: started_with.clone(),
+            body: super::super::body_turn::BodyPins::current(),
+        })),
+        ..live::tests::this_run("pinned-cache")
+    };
+    let (id, split) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage, pinned) = (config.clone(), storage.clone(), pinned.clone());
+        async move {
+            live::tests::as_run(&pinned, front_cached(&config, &storage, &whole, &split)).await;
+        }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{archive,prompts}}', '{}'::jsonb) \
+         WHERE id = '{id}'",
+        json!(started_with)
+    ))
+    .await
+    .unwrap();
+    // Taken up again, it finds its split where its first run would have:
+    // nothing is asked of the Space (none answers here).
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    // Started under a cache version this build does not read: ended as it
+    // is taken up, before anything of it runs, given back.
+    let (id, _) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{cacheVersion}}', '\"turn-keyforms-cache-v0\"') \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    assert!(!live::JOBS.lock().unwrap().contains_key(&id), "not run");
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (
+            &ended["status"],
+            &ended["error"]["code"],
+            &ended["refunded"]
+        ),
+        (
+            &json!("failed"),
+            &json!("rig_api_job_interrupted"),
+            &json!(true)
+        ),
+        "{ended}"
+    );
+    // Started with another canvas: ended the same way, before anything runs.
+    let (id, _) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{canvas}}', '\"640x640\"') \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["status"], &ended["error"]["code"]),
+        (&json!("failed"), &json!("rig_api_job_interrupted")),
+        "{ended}"
+    );
+    // A spec from before it kept its cache version, body prompts, canvas or
+    // options (a job in flight as this deploys, or one an older process
+    // started): read as the first version and this build's, and run again.
+    let (id, split) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = run_spec - 'cacheVersion' - 'body' - 'canvas' - 'decompose' \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
 #[tokio::test]
 async fn a_square_results_canvas_places_the_picture_padded_to_a_square() {
     let _slot = JOB_TESTS.lock().await;
