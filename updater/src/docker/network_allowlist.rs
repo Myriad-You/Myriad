@@ -12,8 +12,8 @@ use crate::error::UpdaterError;
 
 /// Default name of the operator-owned network shared with an external PostgreSQL
 /// container. Override with `MYRIAD_BACKEND_EXTRA_NETWORK`. Only
-/// backend / federation-worker / persona-worker may attach to it, and it must
-/// differ from the three managed networks (business/admin/guard).
+/// backend / federation-worker / persona-worker / rig-worker may attach to it,
+/// and it must differ from the three managed networks (business/admin/guard).
 pub const DEFAULT_EXTERNAL_DATABASE_NETWORK: &str = "myriad-backend-ext";
 
 /// Built-in extra networks that the database clients may join even when the
@@ -35,10 +35,15 @@ pub(crate) fn service_network_allowed(
     let network = network.trim_start_matches('/');
     let managed = network == business || network == admin || network == guard;
     if !managed && (network == external || FALLBACK_EXTRA_NETWORKS.contains(&network)) {
-        return matches!(service, "backend" | "federation-worker" | "persona-worker");
+        return matches!(
+            service,
+            "backend" | "federation-worker" | "persona-worker" | "rig-worker"
+        );
     }
     match service {
-        "postgres" | "frontend" | "federation-worker" | "persona-worker" => network == business,
+        "postgres" | "frontend" | "federation-worker" | "persona-worker" | "rig-worker" => {
+            network == business
+        }
         "backend" | "proxy" => network == business || network == admin,
         "updater" => network == admin || network == guard,
         _ => false,
@@ -119,7 +124,7 @@ impl NetworkAllowlist {
 
     pub fn describe(&self) -> String {
         format!(
-            "{}, {}, {}, {} (backend/federation-worker/persona-worker only), {} (built-in extra network, same services)",
+            "{}, {}, {}, {} (backend/federation-worker/persona-worker/rig-worker only), {} (built-in extra network, same services)",
             self.compose_network,
             self.admin_network,
             self.guard_network,
@@ -153,6 +158,7 @@ pub const UPDATE_RECREATE_SERVICES: &[&str] = &[
     "backend",
     "federation-worker",
     "persona-worker",
+    "rig-worker",
     "frontend",
     "postgres",
     "proxy",
@@ -250,12 +256,13 @@ mod tests {
     }
 
     #[test]
-    fn external_database_network_accepts_all_three_database_clients() {
+    fn external_database_network_accepts_every_database_client() {
         let cfg = json!({
             "services": {
                 "backend": {"networks": ["business", "db"]},
                 "federation-worker": {"networks": ["business", "db"]},
-                "persona-worker": {"networks": ["business", "db"]}
+                "persona-worker": {"networks": ["business", "db"]},
+                "rig-worker": {"networks": ["business", "db"]}
             },
             "networks": {
                 "business": {"name": "myriad-net"},
@@ -282,9 +289,14 @@ mod tests {
         .into_iter()
         .map(|service| (service.to_string(), "myriad-backend-ext".to_string()))
         .chain(
-            ["backend", "federation-worker", "persona-worker"]
-                .into_iter()
-                .map(|service| (service.to_string(), "foreign-db-net".to_string())),
+            [
+                "backend",
+                "federation-worker",
+                "persona-worker",
+                "rig-worker",
+            ]
+            .into_iter()
+            .map(|service| (service.to_string(), "foreign-db-net".to_string())),
         )
         .collect();
         assert_eq!(find_disallowed_attachments(&allow(), &entries), entries);
@@ -293,7 +305,12 @@ mod tests {
     #[test]
     fn custom_external_database_network_is_honored() {
         let custom = allow_with_external("my-custom-db-net");
-        for service in ["backend", "federation-worker", "persona-worker"] {
+        for service in [
+            "backend",
+            "federation-worker",
+            "persona-worker",
+            "rig-worker",
+        ] {
             assert!(custom.allows_service(service, "my-custom-db-net"));
             assert!(!custom.allows_service(service, "myriad-backend-ext"));
         }
@@ -305,7 +322,12 @@ mod tests {
     #[test]
     fn builtin_fallback_network_allows_only_database_clients() {
         let a = allow();
-        for service in ["backend", "federation-worker", "persona-worker"] {
+        for service in [
+            "backend",
+            "federation-worker",
+            "persona-worker",
+            "rig-worker",
+        ] {
             assert!(a.allows_service(service, "1panel-network"), "{service}");
         }
         for service in [
@@ -334,7 +356,7 @@ mod tests {
         // access to the admin/guard networks.
         for managed in ["myriad-admin-net", "myriad-docker-guard-net"] {
             let cfg = allow_with_external(managed);
-            for worker in ["federation-worker", "persona-worker"] {
+            for worker in ["federation-worker", "persona-worker", "rig-worker"] {
                 assert!(!cfg.allows_service(worker, managed));
             }
         }
@@ -411,6 +433,8 @@ mod tests {
             ("backend".into(), "myriad-admin-net".into()),
             ("persona-worker".into(), "myriad-admin-net".into()),
             ("federation-worker".into(), "myriad-admin-net".into()),
+            ("rig-worker".into(), "myriad-admin-net".into()),
+            ("rig-worker".into(), "myriad-docker-guard-net".into()),
         ];
         assert_eq!(
             find_disallowed_attachments(&allow(), &entries),

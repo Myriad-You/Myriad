@@ -3,7 +3,7 @@
 //! Replaces known env values (`UPDATE_TOKEN`, `DOCKER_GUARD_SELF_UPDATE_TOKEN`,
 //! `UPDATER_GATEWAY_SECRET`, `JWT_SECRET`,
 //! `POSTGRES_PASSWORD`, `PERSONA_DB_PASSWORD`, `FEDERATION_DB_PASSWORD`,
-//! `GITHUB_TOKEN`) and a few common header/URL patterns so
+//! `RIG_DB_PASSWORD`, `GITHUB_TOKEN`) and a few common header/URL patterns so
 //! accidental echo of secrets does not leak into operator-facing output.
 
 use once_cell::sync::Lazy;
@@ -23,14 +23,20 @@ const SECRET_ENV_KEYS: &[&str] = &[
     "POSTGRES_PASSWORD",
     "PERSONA_DB_PASSWORD",
     "FEDERATION_DB_PASSWORD",
+    "RIG_DB_PASSWORD",
     "GITHUB_TOKEN",
 ];
 
 /// Redact known secrets from `input`. Safe to call on every error path.
 pub fn redact_secrets(input: &str) -> String {
+    redact_with(input, |key| std::env::var(key).ok())
+}
+
+/// `secret` gives the value a secret key has in this process, when it has one.
+fn redact_with(input: &str, secret: impl Fn(&str) -> Option<String>) -> String {
     let mut out = input.to_string();
     for key in SECRET_ENV_KEYS {
-        if let Ok(val) = std::env::var(key) {
+        if let Some(val) = secret(key) {
             let val = val.trim();
             if val.len() >= 8 && out.contains(val) {
                 out = out.replace(val, &format!("[{key}_REDACTED]"));
@@ -138,6 +144,24 @@ mod tests {
         assert!(!r.contains("abcdefghijklmnop"));
         assert!(!r.contains("guardcapabilitysecret123"));
         assert!(r.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_each_worker_database_password_known_to_the_process() {
+        for key in [
+            "PERSONA_DB_PASSWORD",
+            "FEDERATION_DB_PASSWORD",
+            "RIG_DB_PASSWORD",
+        ] {
+            let value = uuid::Uuid::new_v4().simple().to_string();
+            let line = format!("connect postgres://worker:{value}@postgres:5432/myriad failed");
+            let redacted = redact_with(&line, |asked| (asked == key).then(|| value.clone()));
+            assert!(!redacted.contains(&value), "{key} leaked");
+            assert!(
+                redacted.contains(&format!("[{key}_REDACTED]")),
+                "{redacted}"
+            );
+        }
     }
 
     #[test]

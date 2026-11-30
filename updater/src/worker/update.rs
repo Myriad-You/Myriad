@@ -20,7 +20,7 @@ use std::time::Duration;
 use chrono::Utc;
 use tracing::{error, info, warn};
 
-use crate::docker::{ComposeRunner, ROLLBACK_IMAGE_TAG};
+use crate::docker::{ComposeRunner, DeclaredWorkers, ROLLBACK_IMAGE_TAG};
 use crate::env_file::EnvFile;
 use crate::error::{Result, UpdaterError};
 use crate::probe::compose::ComposeBinary;
@@ -437,8 +437,17 @@ async fn start_and_finish(
             ));
         }
     }
+    // What the installed Compose declares decides whether a rig worker has to
+    // be up. A declared worker that has no container yet is not ready, so the
+    // shortcut below never skips creating it.
+    let declared = DeclaredWorkers::from_compose(&model);
     let already_ready = matches!(
-        probe_one_tick(worker, [&pre.backend_image_id, &pre.frontend_image_id]).await,
+        probe_one_tick(
+            worker,
+            declared,
+            [&pre.backend_image_id, &pre.frontend_image_id]
+        )
+        .await,
         ProbeTick::HardOk { .. }
     );
     if !already_ready {
@@ -477,6 +486,7 @@ async fn start_and_finish(
     health_probe(
         worker,
         target,
+        declared,
         [&pre.backend_image_id, &pre.frontend_image_id],
         deadline,
     )
@@ -1138,6 +1148,7 @@ fn swap_proxy_tag(worker: &Arc<Worker>, new_tag: &str) -> Result<()> {
 async fn health_probe(
     worker: &Arc<Worker>,
     target: &DeployTag,
+    declared: DeclaredWorkers,
     images: [&str; 2],
     deadline: Duration,
 ) -> Result<()> {
@@ -1154,7 +1165,7 @@ async fn health_probe(
         attempts += 1;
         let elapsed = start.elapsed();
 
-        let tick = probe_one_tick(worker, images).await;
+        let tick = probe_one_tick(worker, declared, images).await;
         let diag = match &tick {
             ProbeTick::HardOk { detail, pass_kind } => {
                 ok_streak += 1;
@@ -1211,8 +1222,12 @@ enum ProbeTick {
     },
 }
 
-async fn probe_one_tick(worker: &Arc<Worker>, images: [&str; 2]) -> ProbeTick {
-    match worker.docker().workers_healthy().await {
+async fn probe_one_tick(
+    worker: &Arc<Worker>,
+    declared: DeclaredWorkers,
+    images: [&str; 2],
+) -> ProbeTick {
+    match worker.docker().workers_healthy(declared).await {
         Ok(true) => {}
         Ok(false) => {
             return ProbeTick::NotReady {

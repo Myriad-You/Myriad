@@ -6,9 +6,52 @@ use std::io::Write;
 const TARGET: &str = "dev-bbbbbbb";
 
 impl Mock {
-    pub(super) fn business_response(&self, request: &str) -> Option<String> {
+    /// One line per container stop, in the order the stops arrived: `api stop
+    /// <container>` from the Docker API here, `compose stop <services>` from
+    /// the Compose command.
+    fn record(&self, event: &str) {
+        let mut events = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("events"))
+            .unwrap();
+        writeln!(events, "{event}").unwrap();
+    }
+
+    /// The rig worker is a container of its own: absent until Compose creates
+    /// it (`rig-created` holds the tag it was created from), running while
+    /// `rig-running` exists.
+    fn rig_worker_response(&self, request: &str) -> (&'static str, String) {
+        if self.root.join("rig-inspect-refused").exists() {
+            let refusal = json!({"message":"container authorization failed"});
+            return ("403 Forbidden", refusal.to_string());
+        }
+        let Ok(created) = fs::read_to_string(self.root.join("rig-created")) else {
+            let missing = json!({"message":"container does not exist"});
+            return ("404 Not Found", missing.to_string());
+        };
+        if request.starts_with("POST ") {
+            self.record("api stop myriad-rig-worker");
+            let _ = fs::remove_file(self.root.join("rig-running"));
+            return ("200 OK", String::new());
+        }
+        let image = if created.trim() == TARGET { NEW } else { OLD };
+        let running = self.root.join("rig-running").exists();
+        let health = if self.root.join("rig-unhealthy").exists() {
+            "starting"
+        } else {
+            "healthy"
+        };
+        let container = json!({"Image":image,"Config":{"Labels":{"com.docker.compose.project":"myriad"}},"State":{"Running":running,"Health":{"Status":health}}});
+        ("200 OK", container.to_string())
+    }
+
+    pub(super) fn business_response(&self, request: &str) -> Option<(&'static str, String)> {
         if !self.root.join("business").exists() {
             return None;
+        }
+        if request.contains("/containers/myriad-rig-worker/") {
+            return Some(self.rig_worker_response(request));
         }
         let version = fs::read_to_string(self.root.join("app-version")).unwrap();
         let version = version.trim();
@@ -21,12 +64,18 @@ impl Mock {
             } else {
                 "app-running"
             };
+            if let Some(container) = request
+                .split_once("/containers/")
+                .and_then(|(_, rest)| rest.split('/').next())
+            {
+                self.record(&format!("api stop {container}"));
+            }
             let _ = fs::remove_file(self.root.join(file));
-            return Some(String::new());
+            return Some(("200 OK", String::new()));
         }
         let value = if request.contains("/images/") && !request.contains("/images/create") {
             if request.starts_with("POST ") {
-                return Some(String::new());
+                return Some(("200 OK", String::new()));
             }
             let old = request.contains("v0.5.3")
                 || request.contains("myriad-rollback")
@@ -36,6 +85,9 @@ impl Mock {
             if self.root.join("split-worker").exists() {
                 labels["io.myriad.runtime.federation-worker"] = "1".into();
                 labels["io.myriad.proxy.federation-routing"] = "1".into();
+            }
+            if self.root.join("rig-capable").exists() {
+                labels["io.myriad.runtime.rig-worker"] = "1".into();
             }
             if !self.root.join("legacy-template").exists() {
                 for variant in ["bundled", "external"] {
@@ -52,11 +104,14 @@ impl Mock {
             }
             json!({"Id":image,"RepoDigests":[format!("docker.io/example/backend@{image}")],"Config":{"Labels":labels}})
         } else if request.contains("/containers/json") {
+            let mut containers = Vec::new();
             if self.root.join("split-worker").exists() {
-                json!([{"Id":"worker", "Names":["/myriad-federation-worker"]}])
-            } else {
-                json!([])
+                containers.push(json!({"Id":"worker", "Names":["/myriad-federation-worker"]}));
             }
+            if self.root.join("rig-created").exists() {
+                containers.push(json!({"Id":"rig", "Names":["/myriad-rig-worker"]}));
+            }
+            json!(containers)
         } else if request.contains("/containers/myriad-proxy/") {
             json!({"Image":OLD,"Config":{"Env":["PROXY_FEDERATION_UPSTREAM=http://federation-worker:1103"],"Labels":{"com.docker.compose.project":"myriad"}},"State":{"Running":true,"Health":{"Status":"healthy"}}})
         } else if request.contains("/containers/postgres/")
@@ -79,7 +134,7 @@ impl Mock {
         } else {
             return None;
         };
-        Some(value.to_string())
+        Some(("200 OK", value.to_string()))
     }
 }
 
@@ -142,6 +197,8 @@ case "$1" in
       *' config '*) exec "$(cat "$TEST_ROOT/real-docker")" "$@" ;;
       *' stop '*)
         case " $* " in *' postgres '*) rm -f "$TEST_ROOT/pg-running"; exit 0 ;; esac
+        all="$*"
+        echo "compose stop ${all##* -t 30 }" >> "$TEST_ROOT/events"
         rm -f "$TEST_ROOT/app-running"
         barrier stopped ;;
       *' up '*|*' start '*)
@@ -159,7 +216,12 @@ case "$1" in
             echo "$tag" > "$TEST_ROOT/app-version"
             touch "$TEST_ROOT/app-running"
             echo "$tag" >> "$TEST_ROOT/app-starts"
-            barrier started ;;
+            barrier started
+            # A cut at `started` leaves web up and the rig worker not yet created.
+            case " $* " in *' rig-worker '*)
+              echo "$tag" > "$TEST_ROOT/rig-created"
+              touch "$TEST_ROOT/rig-running" ;;
+            esac ;;
         esac ;;
       *) echo "unexpected compose call: $*" >&2; exit 8 ;;
     esac ;;
@@ -620,4 +682,353 @@ async fn business_upgrade_keeps_direct_binds_when_target_still_uses_named_volume
         }
     }
     assert!(after["volumes"].get("backend_data").is_none());
+}
+
+/// What Compose resolves into a rig worker inside its contract.
+fn rig_worker_service() -> Value {
+    json!({
+        "image":"docker.io/example/backend:${MYRIAD_TAG}",
+        "container_name":"myriad-rig-worker",
+        "command":["/app/myriad-rig-worker"],
+        "user":"1000:1000",
+        "read_only":true,
+        "cap_drop":["ALL"],
+        "security_opt":["no-new-privileges:true"],
+        "tmpfs":["/tmp:size=32m,mode=1777"],
+        "pids_limit":64,
+        "deploy":{"resources":{"limits":{"cpus":"2.0","memory":"2G","pids":64}}},
+        "healthcheck":{"test":["CMD","/usr/bin/wget","--spider","-q","http://localhost:1103/health"]},
+        "environment":{"MYRIAD_PROCESS_ROLE":"rig-worker","DATABASE_URL":"${DATABASE_URL}","SERVER_HOST":"0.0.0.0","SERVER_PORT":1103,"DATA_DIR":"/app/data","CACHE_DIR":"/app/cache"},
+        "volumes":["backend_data:/app/data","backend_cache:/app/cache"],
+        "networks":{"default":{}}
+    })
+}
+
+impl Daemon {
+    /// A split installation (web and a federation worker) whose images may
+    /// carry the rig worker capability. Returns the installed Compose model.
+    async fn split(cut: &str, rig_capable: bool) -> (Self, Value) {
+        let daemon = Self::business(cut).await;
+        let root = &daemon.mock.root;
+        fs::write(root.join("split-worker"), "").unwrap();
+        if rig_capable {
+            fs::write(root.join("rig-capable"), "").unwrap();
+        }
+        let mut model: Value =
+            serde_json::from_slice(&fs::read(root.join("compose.yaml")).unwrap()).unwrap();
+        model["services"]["backend"]["environment"] = json!({"MYRIAD_PROCESS_ROLE":"web"});
+        model["services"]["federation-worker"] = json!({"image":"docker.io/example/backend:${MYRIAD_TAG}","container_name":"myriad-federation-worker","networks":{"default":{}},"volumes":[{"type":"volume","source":"backend_data","target":"/app/data","read_only":true}]});
+        daemon.install(&model);
+        daemon.target(&model);
+        (daemon, model)
+    }
+
+    fn install(&self, model: &Value) {
+        fs::write(self.mock.root.join("compose.yaml"), model.to_string()).unwrap();
+    }
+
+    /// The Compose template the target version brings.
+    fn target(&self, model: &Value) {
+        for variant in ["external", "bundled"] {
+            fs::write(
+                self.mock
+                    .root
+                    .join(format!("state/cache/compose-bbbbbbb-{variant}.yaml")),
+                model.to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A rig worker container left by an earlier `up` of the installed version.
+    fn running_rig_worker(&self) {
+        fs::write(self.mock.root.join("rig-created"), "v0.5.3\n").unwrap();
+        fs::write(self.mock.root.join("rig-running"), "").unwrap();
+    }
+
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.mock.root.join(file)).unwrap_or_default()
+    }
+
+    fn installed_compose(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.mock.root.join("compose.yaml")).unwrap()).unwrap()
+    }
+}
+
+fn declaring_rig_worker(mut model: Value) -> Value {
+    model["services"]["rig-worker"] = rig_worker_service();
+    model["services"]["backend"]["environment"]["MYRIAD_RIG_JOBS"] = json!("worker");
+    model
+}
+
+#[tokio::test]
+async fn update_without_a_rig_worker_is_the_same_whether_or_not_the_image_can_run_one() {
+    let mut runs = Vec::new();
+    for rig_capable in [false, true] {
+        let (mut daemon, _) = Daemon::split("", rig_capable).await;
+        daemon.start().await;
+        let id = daemon.business_update().await;
+        daemon.completed_job(&id, "succeeded").await;
+        assert_eq!(daemon.status().await["current_version"], TARGET);
+        // Nothing is asked of a rig worker, and none is started.
+        assert!(!daemon.read("app-commands").contains("rig-worker"));
+        assert!(!daemon.mock.root.join("rig-created").exists());
+        assert!(
+            daemon.installed_compose()["services"]
+                .get("rig-worker")
+                .is_none()
+        );
+        runs.push((
+            daemon.read("events"),
+            daemon
+                .read("app-commands")
+                .replace(daemon.mock.root.to_str().unwrap(), "<root>"),
+            daemon.installed_compose(),
+        ));
+    }
+    assert_eq!(
+        runs[0].0,
+        "api stop myriad-federation-worker\ncompose stop frontend backend\n"
+    );
+    assert!(
+        runs[0]
+            .1
+            .contains("federation-worker backend frontend proxy")
+    );
+    assert_eq!(runs[0], runs[1]);
+}
+
+#[tokio::test]
+async fn update_to_a_compose_declaring_the_rig_worker_starts_it_and_waits_for_its_health() {
+    let (mut daemon, installed) = Daemon::split("", true).await;
+    daemon.target(&declaring_rig_worker(installed));
+    let root = daemon.mock.root.clone();
+    fs::write(root.join("rig-unhealthy"), "").unwrap();
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    for _ in 0..400 {
+        if root.join("rig-created").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        root.join("rig-created").exists(),
+        "{}",
+        daemon.job(&id).await
+    );
+    // Web and the frontend are healthy on the target image. The update is not
+    // done while the declared worker is not: several probe rounds go by.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(daemon.job(&id).await["status"], "running");
+    assert_eq!(daemon.status().await["maintenance_active"], true);
+    fs::remove_file(root.join("rig-unhealthy")).unwrap();
+    daemon.completed_job(&id, "succeeded").await;
+    assert_eq!(daemon.status().await["current_version"], TARGET);
+    assert!(
+        daemon
+            .read("app-commands")
+            .contains("rig-worker federation-worker backend frontend proxy"),
+        "{}",
+        daemon.read("app-commands")
+    );
+    assert_eq!(daemon.read("rig-created").trim(), TARGET);
+    assert!(daemon.mock.root.join("rig-running").exists());
+    let after = daemon.installed_compose();
+    assert_eq!(
+        after["services"]["rig-worker"]["container_name"],
+        "myriad-rig-worker"
+    );
+    assert_eq!(
+        after["services"]["backend"]["environment"]["MYRIAD_RIG_JOBS"],
+        "worker"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_start_still_creates_the_declared_rig_worker() {
+    // The power is cut after Compose started web and before it created the
+    // rig worker. Web and the frontend are then already on the target image.
+    let (mut daemon, installed) = Daemon::split("started", true).await;
+    daemon.target(&declaring_rig_worker(installed));
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.wait_at_cut(&id).await;
+    assert_eq!(daemon.read("app-version").trim(), TARGET);
+    assert!(!daemon.mock.root.join("rig-created").exists());
+    daemon.power_cut();
+    fs::write(daemon.mock.root.join("cut-point"), "").unwrap();
+    daemon.start().await;
+    daemon.completed_job(&id, "succeeded").await;
+    assert_eq!(daemon.read("rig-created").trim(), TARGET);
+    assert!(daemon.mock.root.join("rig-running").exists());
+}
+
+#[tokio::test]
+async fn update_stops_the_rig_worker_before_every_other_service_and_recreates_it() {
+    let (mut daemon, installed) = Daemon::split("", true).await;
+    let installed = declaring_rig_worker(installed);
+    daemon.install(&installed);
+    daemon.target(&installed);
+    daemon.running_rig_worker();
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.completed_job(&id, "succeeded").await;
+    assert_eq!(
+        daemon.read("events"),
+        "api stop myriad-rig-worker\napi stop myriad-federation-worker\ncompose stop frontend backend\n"
+    );
+    assert_eq!(daemon.read("rig-created").trim(), TARGET);
+    assert!(daemon.mock.root.join("rig-running").exists());
+}
+
+#[tokio::test]
+async fn update_stops_a_rig_worker_compose_no_longer_declares_and_leaves_it_stopped() {
+    let (mut daemon, _) = Daemon::split("", true).await;
+    daemon.running_rig_worker();
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.completed_job(&id, "succeeded").await;
+    assert_eq!(
+        daemon.read("events"),
+        "api stop myriad-rig-worker\napi stop myriad-federation-worker\ncompose stop frontend backend\n"
+    );
+    assert!(!daemon.read("app-commands").contains("rig-worker"));
+    assert!(!daemon.mock.root.join("rig-running").exists());
+    assert_eq!(daemon.read("rig-created").trim(), "v0.5.3");
+}
+
+#[tokio::test]
+async fn declaring_worker_without_the_service_is_refused_before_anything_stops() {
+    let (mut daemon, installed) = Daemon::split("", true).await;
+    let mut target = installed;
+    target["services"]["backend"]["environment"]["MYRIAD_RIG_JOBS"] = json!("worker");
+    daemon.target(&target);
+    let before = fs::read(daemon.mock.root.join("compose.yaml")).unwrap();
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.completed_job(&id, "failed").await;
+    let job = daemon.job(&id).await.to_string();
+    assert!(
+        job.contains("would wait for a worker that does not exist"),
+        "{job}"
+    );
+    assert_eq!(daemon.read("events"), "");
+    assert_eq!(daemon.read("app-starts"), "");
+    assert!(daemon.mock.root.join("app-running").exists());
+    assert_eq!(
+        fs::read(daemon.mock.root.join("compose.yaml")).unwrap(),
+        before
+    );
+    assert_eq!(daemon.status().await["current_version"], "v0.5.3");
+}
+
+#[tokio::test]
+async fn rig_worker_outside_its_contract_is_refused_before_anything_stops() {
+    let (mut daemon, installed) = Daemon::split("", true).await;
+    let mut target = declaring_rig_worker(installed);
+    target["services"]["rig-worker"]["environment"]["MYRIAD_MCP_GATEWAY_URL"] =
+        json!("http://mcp-gateway:8080/mcp");
+    daemon.target(&target);
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.completed_job(&id, "failed").await;
+    let job = daemon.job(&id).await.to_string();
+    assert!(job.contains("outside the Guard contract"), "{job}");
+    assert_eq!(daemon.read("events"), "");
+    assert!(daemon.mock.root.join("app-running").exists());
+}
+
+#[tokio::test]
+async fn rollback_stops_the_rig_worker_first_and_brings_back_the_old_one() {
+    let (mut daemon, installed) = Daemon::split("", true).await;
+    daemon.bundled_database();
+    let mut installed = declaring_rig_worker(installed);
+    installed["services"]["postgres"] = daemon.installed_compose()["services"]["postgres"].clone();
+    daemon.install(&installed);
+    daemon.target(&installed);
+    daemon.running_rig_worker();
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.completed_job(&id, "succeeded").await;
+    assert_eq!(daemon.read("rig-created").trim(), TARGET);
+    let snapshot = daemon.job(&id).await["snapshot_id"].clone();
+    let root = daemon.mock.root.clone();
+    fs::write(root.join("pgdata/record"), "after upgrade").unwrap();
+    fs::remove_file(root.join("events")).unwrap();
+
+    let response = daemon
+        .post("/rollback", json!({"snapshot_id":snapshot}))
+        .await;
+    assert!(response.status().is_success());
+    let job: Value = response.json().await.unwrap();
+    daemon
+        .completed_job(job["job_id"].as_str().unwrap(), "succeeded")
+        .await;
+    assert_eq!(
+        daemon.read("events"),
+        "api stop myriad-rig-worker\napi stop myriad-federation-worker\ncompose stop frontend backend\n"
+    );
+    assert_eq!(daemon.read("pgdata/record"), "original");
+    assert_eq!(daemon.status().await["current_version"], "v0.5.3");
+    assert_eq!(daemon.read("rig-created").trim(), "v0.5.3");
+    assert!(root.join("rig-running").exists());
+}
+
+#[tokio::test]
+async fn rollback_does_not_restore_the_database_while_the_rig_worker_cannot_be_inspected() {
+    let (mut daemon, installed) = Daemon::split("", true).await;
+    daemon.bundled_database();
+    let mut installed = declaring_rig_worker(installed);
+    installed["services"]["postgres"] = daemon.installed_compose()["services"]["postgres"].clone();
+    daemon.install(&installed);
+    daemon.target(&installed);
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.completed_job(&id, "succeeded").await;
+    let snapshot = daemon.job(&id).await["snapshot_id"].clone();
+    let root = daemon.mock.root.clone();
+    fs::write(root.join("pgdata/record"), "after upgrade").unwrap();
+    fs::write(root.join("rig-inspect-refused"), "").unwrap();
+
+    let response = daemon
+        .post("/rollback", json!({"snapshot_id":snapshot}))
+        .await;
+    assert!(response.status().is_success());
+    let job: Value = response.json().await.unwrap();
+    let job = job["job_id"].as_str().unwrap();
+    for _ in 0..400 {
+        if daemon.job(job).await["status"] == "needs_manual" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(daemon.job(job).await["status"], "needs_manual");
+    assert_eq!(daemon.status().await["maintenance_active"], true);
+    // The database is as the new version left it, and the rig worker was never
+    // taken for stopped.
+    assert_eq!(daemon.read("pgdata/record"), "after upgrade");
+    assert!(root.join("pg-running").exists());
+    assert!(root.join("rig-running").exists());
+    assert_eq!(daemon.status().await["current_version"], TARGET);
+}
+
+#[tokio::test]
+async fn image_without_the_capability_updates_past_a_rig_worker_it_will_not_start() {
+    // Nothing of the service is checked for an image that cannot run it, and
+    // the declaration is one such an image does not read.
+    let (mut daemon, installed) = Daemon::split("", false).await;
+    let mut target = declaring_rig_worker(installed);
+    let rig_worker = &mut target["services"]["rig-worker"];
+    rig_worker["image"] = json!("docker.io/example/other:${MYRIAD_TAG}");
+    rig_worker["user"] = json!("0:0");
+    rig_worker["networks"] = json!({"foreign":{}});
+    target["networks"]["foreign"] = json!({"name":"foreign-net"});
+    daemon.target(&target);
+    daemon.start().await;
+    let id = daemon.business_update().await;
+    daemon.completed_job(&id, "succeeded").await;
+    assert_eq!(daemon.status().await["current_version"], TARGET);
+    assert!(!daemon.read("app-commands").contains("rig-worker"));
+    assert!(!daemon.mock.root.join("rig-created").exists());
 }

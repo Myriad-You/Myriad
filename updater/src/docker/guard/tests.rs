@@ -12,8 +12,8 @@ use crate::config::SecretString;
 
 use super::classify::{Decision, classify_request};
 use super::config::{
-    canonicalize_trusted_digest_ref, digest_reference_matches, ensure_host_policy_file,
-    validate_guard_image_ref, validate_host_policy_path,
+    canonicalize_trusted_digest_ref, compiled_service_images, digest_reference_matches,
+    ensure_host_policy_file, validate_guard_image_ref, validate_host_policy_path,
 };
 use super::forward::GenericMutationLease;
 use super::self_update::{
@@ -62,6 +62,7 @@ fn state_with_visible_root(visible_root: PathBuf) -> GuardState {
             service_images: [
                 ("backend".into(), "docker.io/example/backend".into()),
                 ("persona-worker".into(), "docker.io/example/backend".into()),
+                ("rig-worker".into(), "docker.io/example/backend".into()),
                 (
                     "federation-worker".into(),
                     "docker.io/example/backend".into(),
@@ -321,6 +322,8 @@ fn direct_storage_binds_require_exact_paths_destinations_and_modes() {
         ("backend", "data", "/app/data", false),
         ("backend-volume-init", "cache", "/app/cache", false),
         ("persona-worker", "data", "/app/data", false),
+        ("rig-worker", "data", "/app/data", false),
+        ("rig-worker", "cache", "/app/cache", false),
         ("federation-worker", "data", "/app/data", true),
         ("federation-worker", "data/media", "/app/data/media", false),
         (
@@ -982,6 +985,10 @@ fn compose_recreate_rename_is_narrowly_allowed() {
         // on every update; `init_backend_volumes` depends on this.
         "myriad-backend-volume-init",
         "0fea459923c4_myriad-backend-volume-init",
+        "myriad-rig-worker",
+        "myriad-rig-worker-1",
+        "myriad_rig-worker_1",
+        "0fea459923c4_myriad-rig-worker",
     ] {
         let uri: Uri = format!("/v1.51/containers/abc123/rename?name={name}")
             .parse()
@@ -989,7 +996,14 @@ fn compose_recreate_rename_is_narrowly_allowed() {
         assert!(validate_container_rename(&state(), &uri).is_ok(), "{name}");
     }
 
-    for name in ["docker-guard", "other-backend-1", "abc_myriad-backend-1"] {
+    for name in [
+        "docker-guard",
+        "other-backend-1",
+        "abc_myriad-backend-1",
+        "other-rig-worker",
+        "abc_myriad-rig-worker",
+        "myriad-rig-worker-2",
+    ] {
         let uri: Uri = format!("/v1.51/containers/abc123/rename?name={name}")
             .parse()
             .unwrap();
@@ -1079,7 +1093,12 @@ fn external_database_network_create_and_connect_are_service_scoped() {
     let s = state();
     let inspected = json!({"Name": "myriad-backend-ext"});
     let network = allowlisted_network_name(&inspected, &s.config).unwrap();
-    for service in ["backend", "federation-worker", "persona-worker"] {
+    for service in [
+        "backend",
+        "federation-worker",
+        "persona-worker",
+        "rig-worker",
+    ] {
         assert!(authorize_guard_network_attachment(service, &network, &s.config).is_ok());
         assert!(authorize_guard_network_attachment(service, "foreign-db-net", &s.config).is_err());
     }
@@ -1115,7 +1134,12 @@ fn external_database_network_create_and_connect_are_service_scoped() {
 fn custom_external_database_network_name_is_accepted() {
     let mut s = state();
     Arc::make_mut(&mut s.config).external_database_network = "my-custom-db-net".into();
-    for service in ["backend", "federation-worker", "persona-worker"] {
+    for service in [
+        "backend",
+        "federation-worker",
+        "persona-worker",
+        "rig-worker",
+    ] {
         assert!(authorize_guard_network_attachment(service, "my-custom-db-net", &s.config).is_ok());
         assert!(
             authorize_guard_network_attachment(service, "myriad-backend-ext", &s.config).is_err()
@@ -1130,7 +1154,12 @@ fn builtin_fallback_network_name_is_accepted() {
     let s = state();
     // 1Panel attaches this network on its own; it is allowed for the database
     // clients without an explicit MYRIAD_BACKEND_EXTRA_NETWORK selector.
-    for service in ["backend", "federation-worker", "persona-worker"] {
+    for service in [
+        "backend",
+        "federation-worker",
+        "persona-worker",
+        "rig-worker",
+    ] {
         assert!(authorize_guard_network_attachment(service, "1panel-network", &s.config).is_ok());
     }
     for service in [
@@ -1448,6 +1477,32 @@ fn managed_project_service_and_network_helpers() {
     let other_net = json!({"Name": "bridge"});
     assert!(allowlisted_network_name(&other_net, &s.config).is_none());
 
+    // The rig worker is a managed service: the updater may inspect, stop and
+    // start it and read its logs. In another project it is as foreign as any.
+    for (project, managed) in [("myriad", true), ("other", false)] {
+        let rig_worker = json!({
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": project,
+                    "com.docker.compose.service": "rig-worker",
+                }
+            }
+        });
+        let expected = managed.then_some("rig-worker");
+        assert_eq!(
+            managed_project_service(&rig_worker, &s.config).as_deref(),
+            expected
+        );
+        assert_eq!(
+            managed_project_service_for_logs(&rig_worker, &s.config).as_deref(),
+            expected
+        );
+    }
+    for network in ["myriad-admin-net", "myriad-docker-guard-net"] {
+        assert!(authorize_guard_network_attachment("rig-worker", network, &s.config).is_err());
+    }
+    assert!(authorize_guard_network_attachment("rig-worker", "myriad-net", &s.config).is_ok());
+
     // Connect path: non-updater + guard-net is denied once labels/name are resolved.
     let service = managed_project_service(&backend, &s.config).unwrap();
     let network = allowlisted_network_name(&guard_net, &s.config).unwrap();
@@ -1633,6 +1688,414 @@ fn persona_worker_has_fixed_command_resources_and_first_party_mounts() {
         *invalid.pointer_mut(path).unwrap() = value;
         assert!(validate(&invalid).is_err(), "accepted {path}");
     }
+
+    // Where rig jobs run may be declared, with the two values the backend
+    // starts on and no other.
+    let declaring = |values: &[&str]| {
+        let mut declared = request.clone();
+        let env = declared["Env"].as_array_mut().unwrap();
+        env.extend(
+            values
+                .iter()
+                .map(|value| json!(format!("MYRIAD_RIG_JOBS={value}"))),
+        );
+        declared
+    };
+    for value in ["here", "worker"] {
+        assert!(validate(&declaring(&[value])).is_ok(), "refused {value:?}");
+    }
+    for value in [
+        "",
+        "Worker",
+        "HERE",
+        "worker ",
+        " here",
+        "true",
+        "worker,here",
+    ] {
+        assert!(
+            validate(&declaring(&[value])).is_err(),
+            "accepted {value:?}"
+        );
+    }
+    assert!(validate(&declaring(&["worker", "worker"])).is_err());
+    assert!(validate(&declaring(&["worker", "here"])).is_err());
+    let mut bare = request.clone();
+    bare["Env"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("MYRIAD_RIG_JOBS"));
+    assert!(validate(&bare).is_err());
+}
+
+/// A rig worker create request inside its contract.
+fn rig_worker_request() -> Value {
+    json!({
+        "Image":"docker.io/example/backend:v1.2.3", "User":"1000:1000",
+        "Cmd":["/app/myriad-rig-worker"],
+        "Env":["MYRIAD_PROCESS_ROLE=rig-worker","DATA_DIR=/app/data","CACHE_DIR=/app/cache",
+            "SERVER_PORT=1103","SERVER_HOST=0.0.0.0","DATABASE_URL=postgres://db/myriad"],
+        "Labels":{"com.docker.compose.project":"myriad","com.docker.compose.service":"rig-worker"},
+        "Healthcheck":{"Test":["CMD","/usr/bin/wget","--spider","-q","http://localhost:1103/health"]},
+        "HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"Memory":2147483648i64,
+            "NanoCpus":2000000000i64,"PidsLimit":64,"SecurityOpt":["no-new-privileges:true"],
+            "Tmpfs":{"/tmp":"size=32m,mode=1777"},"NetworkMode":"myriad-net",
+            "Binds":["myriad_backend_data:/app/data:rw","myriad_backend_cache:/app/cache:rw"]}
+    })
+}
+
+/// `request` with the member at `pointer` set, added when it is not there yet.
+fn with_member(request: &Value, pointer: &str, value: Value) -> Value {
+    let mut altered = request.clone();
+    let (parent, key) = pointer.rsplit_once('/').unwrap();
+    altered
+        .pointer_mut(parent)
+        .and_then(Value::as_object_mut)
+        .unwrap()
+        .insert(key.into(), value);
+    altered
+}
+
+#[test]
+fn rig_worker_inside_its_contract_is_accepted() {
+    let state = state();
+    let request = rig_worker_request();
+    let validate =
+        |v: &Value| validate_container_create(&state, &Bytes::from(serde_json::to_vec(v).unwrap()));
+    assert!(validate(&request).is_ok());
+
+    // Below the ceilings is inside the contract.
+    let mut smaller = request.clone();
+    smaller["HostConfig"]["Memory"] = json!(1073741824);
+    smaller["HostConfig"]["NanoCpus"] = json!(500000000);
+    smaller["HostConfig"]["PidsLimit"] = json!(32);
+    assert!(validate(&smaller).is_ok());
+
+    // An external PostgreSQL network beside the business network.
+    for mode in ["myriad-net", "myriad-backend-ext"] {
+        let mut external = request.clone();
+        external["HostConfig"]["NetworkMode"] = json!(mode);
+        external["NetworkingConfig"] = json!({"EndpointsConfig": {
+            "myriad-net": {"Aliases": ["rig-worker", "myriad-rig-worker"]},
+            "myriad-backend-ext": {}
+        }});
+        assert!(
+            validate(&external).is_ok(),
+            "external DB rejected with mode {mode}"
+        );
+    }
+
+    // Every key the worker may carry, with values made up for this run.
+    let secret = || uuid::Uuid::new_v4().simple().to_string();
+    let mut full = request.clone();
+    full["Env"].as_array_mut().unwrap().extend(
+        [
+            format!("JWT_SECRET={}{}", secret(), secret()),
+            format!("MYRIAD_DATA_KEY={}", secret()),
+            "CORS_ORIGINS=https://site.example".into(),
+            "ENVIRONMENT=production".into(),
+            "FRONTEND_URL=https://site.example".into(),
+            "BASE_URL=https://site.example".into(),
+            "RUST_LOG=info".into(),
+            "TZ=Asia/Singapore".into(),
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            "MYRIAD_VERSION=v1.2.3".into(),
+            "MYRIAD_COMMIT_SHA=0123456789abcdef".into(),
+        ]
+        .map(Value::String),
+    );
+    assert!(validate(&full).is_ok());
+
+    // The same two mounts as structured named volumes.
+    let mut structured = request.clone();
+    structured["HostConfig"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Binds");
+    structured["HostConfig"]["Mounts"] = json!([
+        {"Type":"volume","Source":"myriad_backend_data","Target":"/app/data"},
+        {"Type":"volume","Source":"myriad_backend_cache","Target":"/app/cache"}
+    ]);
+    assert!(validate(&structured).is_ok());
+
+    // And as the deployment root's real data and cache directories.
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ["data", "cache"] {
+        fs::create_dir(dir.path().join(kind)).unwrap();
+    }
+    let direct_state = state_with_visible_root(dir.path().to_owned());
+    let mut direct = request.clone();
+    direct["HostConfig"]["Binds"] = json!([
+        "/srv/myriad/data:/app/data:rw",
+        "/srv/myriad/cache:/app/cache:rw"
+    ]);
+    assert!(
+        validate_container_create(
+            &direct_state,
+            &Bytes::from(serde_json::to_vec(&direct).unwrap())
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn rig_worker_outside_its_contract_is_refused() {
+    let state = state();
+    let request = rig_worker_request();
+    let validate =
+        |v: &Value| validate_container_create(&state, &Bytes::from(serde_json::to_vec(v).unwrap()));
+    assert!(validate(&request).is_ok());
+
+    for (pointer, value) in [
+        // Command and entrypoint.
+        ("/Cmd", json!(["/app/myriad-backend"])),
+        ("/Cmd", json!(["/app/myriad-persona-worker"])),
+        ("/Cmd", json!(["/app/myriad-rig-worker", "--serve"])),
+        ("/Cmd", json!(["/bin/sh", "-c", "/app/myriad-rig-worker"])),
+        ("/Cmd", Value::Null),
+        ("/Entrypoint", json!(["/bin/sh"])),
+        ("/Entrypoint", json!(["/app/myriad-rig-worker"])),
+        // Identity and root filesystem.
+        ("/User", json!("0:0")),
+        ("/User", json!("root")),
+        ("/User", json!("1000:0")),
+        ("/User", Value::Null),
+        ("/HostConfig/ReadonlyRootfs", json!(false)),
+        ("/HostConfig/ReadonlyRootfs", Value::Null),
+        // Capabilities and privilege.
+        ("/HostConfig/CapDrop", json!([])),
+        ("/HostConfig/CapDrop", json!(["NET_RAW"])),
+        ("/HostConfig/CapAdd", json!(["NET_ADMIN"])),
+        ("/HostConfig/Privileged", json!(true)),
+        ("/HostConfig/SecurityOpt", json!([])),
+        ("/HostConfig/SecurityOpt", json!(["seccomp=unconfined"])),
+        (
+            "/HostConfig/SecurityOpt",
+            json!(["no-new-privileges:true", "apparmor=unconfined"]),
+        ),
+        // Resources: over the ceiling, zero, negative, absent.
+        ("/HostConfig/Memory", json!(2147483649i64)),
+        ("/HostConfig/Memory", json!(0)),
+        ("/HostConfig/Memory", json!(-1)),
+        ("/HostConfig/Memory", Value::Null),
+        ("/HostConfig/NanoCpus", json!(2000000001i64)),
+        ("/HostConfig/NanoCpus", json!(0)),
+        ("/HostConfig/NanoCpus", Value::Null),
+        ("/HostConfig/PidsLimit", json!(65)),
+        ("/HostConfig/PidsLimit", json!(0)),
+        ("/HostConfig/PidsLimit", json!(-1)),
+        ("/HostConfig/PidsLimit", Value::Null),
+        // Temporary storage and health command.
+        ("/HostConfig/Tmpfs", json!({"/tmp": "size=1g,mode=1777"})),
+        (
+            "/HostConfig/Tmpfs",
+            json!({"/tmp": "size=32m,mode=1777,exec"}),
+        ),
+        (
+            "/HostConfig/Tmpfs",
+            json!({"/tmp": "size=32m,mode=1777", "/app": "size=32m"}),
+        ),
+        ("/HostConfig/Tmpfs", Value::Null),
+        (
+            "/Healthcheck/Test",
+            json!(["CMD-SHELL", "touch /tmp/escape"]),
+        ),
+        (
+            "/Healthcheck/Test",
+            json!([
+                "CMD",
+                "/usr/bin/wget",
+                "--spider",
+                "-q",
+                "http://localhost:1103/"
+            ]),
+        ),
+        ("/Healthcheck", Value::Null),
+        // Mounts beyond the two first-party volumes.
+        (
+            "/HostConfig/Binds",
+            json!([
+                "myriad_backend_data:/app/data:rw",
+                "myriad_backend_cache:/app/cache:rw",
+                "myriad_backend_data:/app/extra:rw"
+            ]),
+        ),
+        ("/HostConfig/Binds", json!(["other_data:/app/data:rw"])),
+        (
+            "/HostConfig/Binds",
+            json!(["myriad_backend_data:/app/cache:rw"]),
+        ),
+        ("/HostConfig/Binds", json!(["/etc:/app/data:rw"])),
+        (
+            "/HostConfig/Binds",
+            json!(["/var/run/docker.sock:/var/run/docker.sock:rw"]),
+        ),
+        (
+            "/HostConfig/Binds",
+            json!(["/var/run/docker.sock:/app/data:ro"]),
+        ),
+        (
+            "/HostConfig/Mounts",
+            json!([{"Type":"volume","Source":"myriad_backend_data","Target":"/app/data/media",
+                "VolumeOptions":{"Subpath":"media","NoCopy":true}}]),
+        ),
+        (
+            "/HostConfig/Mounts",
+            json!([{"Type":"volume","Source":"myriad_backend_data","Target":"/app/data",
+                "VolumeOptions":{"Subpath":"merope"}}]),
+        ),
+        (
+            "/HostConfig/Mounts",
+            json!([{"Type":"tmpfs","Target":"/app/data"}]),
+        ),
+        (
+            "/HostConfig/Mounts",
+            json!([{"Type":"bind","Source":"/var/run/docker.sock","Target":"/var/run/docker.sock"}]),
+        ),
+        // Networks other than the business one (and the database's).
+        ("/HostConfig/NetworkMode", json!("myriad-admin-net")),
+        ("/HostConfig/NetworkMode", json!("myriad-docker-guard-net")),
+        ("/HostConfig/NetworkMode", json!("host")),
+        (
+            "/NetworkingConfig",
+            json!({"EndpointsConfig": {"myriad-net": {}, "myriad-admin-net": {}}}),
+        ),
+        (
+            "/NetworkingConfig",
+            json!({"EndpointsConfig": {"myriad-docker-guard-net": {}}}),
+        ),
+        (
+            "/NetworkingConfig",
+            json!({"EndpointsConfig": {"myriad-net": {"Aliases": ["backend"]}}}),
+        ),
+        (
+            "/HostConfig/PortBindings",
+            json!({"1103/tcp": [{"HostPort": "1103"}]}),
+        ),
+        // The image is the backend's repository and no other.
+        ("/Image", json!("docker.io/example/frontend:v1.2.3")),
+        ("/Image", json!("docker.io/attacker/backend:v1.2.3")),
+        ("/Image", json!("postgres:18")),
+    ] {
+        let altered = with_member(&request, pointer, value.clone());
+        assert!(validate(&altered).is_err(), "accepted {pointer}={value}");
+    }
+}
+
+#[test]
+fn rig_worker_environment_is_an_allowlist_with_fixed_runtime_values() {
+    let state = state();
+    let request = rig_worker_request();
+    let validate =
+        |v: &Value| validate_container_create(&state, &Bytes::from(serde_json::to_vec(v).unwrap()));
+    let with_env = |edit: &dyn Fn(&mut Vec<Value>)| {
+        let mut altered = request.clone();
+        edit(altered["Env"].as_array_mut().unwrap());
+        altered
+    };
+    let made_up = uuid::Uuid::new_v4().simple().to_string();
+
+    // A key outside the list, the rig-job declaration included: the worker
+    // runs jobs whatever it says, so it is not a key it may carry.
+    for entry in [
+        "MYRIAD_RIG_JOBS=worker".to_owned(),
+        "MYRIAD_RIG_JOBS=here".to_owned(),
+        "MYRIAD_RIG_JOBS_AT_ONCE=4".to_owned(),
+        "MYRIAD_MCP_GATEWAY_URL=http://mcp-gateway:8080/mcp".to_owned(),
+        format!("MYRIAD_MCP_GATEWAY_TOKEN={made_up}"),
+        "PERSONA_WEB_UPSTREAM=http://backend:1103".to_owned(),
+        "TRUST_PROXY_HEADERS=true".to_owned(),
+        "TRUST_PROXY_PEERS=172.28.0.0/16".to_owned(),
+        format!("UPDATER_GATEWAY_SECRET={made_up}"),
+        format!("UPDATE_TOKEN={made_up}"),
+        "LD_PRELOAD=/app/data/payload.so".to_owned(),
+        "HTTP_PROXY=http://proxy.example:3128".to_owned(),
+        "PATH=/app/data/bin:/usr/bin".to_owned(),
+        "NOT_AN_ASSIGNMENT".to_owned(),
+    ] {
+        let altered = with_env(&|env| env.push(json!(entry)));
+        assert!(validate(&altered).is_err(), "accepted {entry}");
+    }
+
+    // A key twice, with the same value or another.
+    for entry in [
+        "DATABASE_URL=postgres://db/myriad",
+        "DATABASE_URL=postgres://other/myriad",
+        "DATA_DIR=/app/data",
+        "MYRIAD_PROCESS_ROLE=web",
+    ] {
+        let altered = with_env(&|env| env.push(json!(entry)));
+        assert!(validate(&altered).is_err(), "accepted a second {entry}");
+    }
+
+    // A fixed value changed, emptied or left out.
+    for (index, fixed) in [
+        "MYRIAD_PROCESS_ROLE=rig-worker",
+        "DATA_DIR=/app/data",
+        "CACHE_DIR=/app/cache",
+        "SERVER_PORT=1103",
+        "SERVER_HOST=0.0.0.0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(request["Env"][index], fixed);
+        let (key, _) = fixed.split_once('=').unwrap();
+        for value in [
+            "",
+            "persona-worker",
+            "web",
+            "/app/other",
+            "/tmp/cache",
+            "8080",
+            "127.0.0.1",
+        ] {
+            let altered = with_env(&|env| env[index] = json!(format!("{key}={value}")));
+            assert!(validate(&altered).is_err(), "accepted {key}={value}");
+        }
+        let altered = with_env(&|env| {
+            env.remove(index);
+        });
+        assert!(validate(&altered).is_err(), "accepted missing {key}");
+    }
+
+    let mut absent = request.clone();
+    absent.as_object_mut().unwrap().remove("Env");
+    assert!(validate(&absent).is_err());
+}
+
+#[test]
+fn compiled_policy_creates_the_rig_worker_from_the_backend_repository_only() {
+    let mut state = state();
+    let policy = compiled_service_images();
+    assert_eq!(policy["rig-worker"], policy["backend"]);
+    Arc::make_mut(&mut state.config).service_images = policy;
+    let validate =
+        |v: &Value| validate_container_create(&state, &Bytes::from(serde_json::to_vec(v).unwrap()));
+    let mut request = rig_worker_request();
+    assert!(validate(&request).is_err());
+    request["Image"] = json!("docker.io/somekawahitomi/myriad-backend:v1.2.3");
+    assert!(validate(&request).is_ok());
+    request["Image"] = json!("docker.io/somekawahitomi/myriad-frontend:v1.2.3");
+    assert!(validate(&request).is_err());
+}
+
+#[test]
+fn only_the_rig_worker_service_may_run_the_rig_worker_command() {
+    let state = state();
+    let validate =
+        |v: &Value| validate_container_create(&state, &Bytes::from(serde_json::to_vec(v).unwrap()));
+    for service in ["backend", "persona-worker", "federation-worker", "frontend"] {
+        let mut request = rig_worker_request();
+        request["Labels"]["com.docker.compose.service"] = json!(service);
+        if service == "frontend" {
+            request["Image"] = json!("docker.io/example/frontend:v1.2.3");
+        }
+        assert!(validate(&request).is_err(), "{service} ran the rig worker");
+    }
+    let mut foreign = rig_worker_request();
+    foreign["Labels"]["com.docker.compose.project"] = json!("other");
+    assert!(validate(&foreign).is_err());
 }
 
 #[tokio::test]

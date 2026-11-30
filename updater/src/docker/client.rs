@@ -10,9 +10,8 @@ use bollard::query_parameters::CreateImageOptions;
 use futures::StreamExt;
 use tracing::{debug, warn};
 
+use super::app_workers::{AppWorker, DeclaredWorkers, WorkerSupport, stop_grace_secs};
 use crate::error::{Result, UpdaterError};
-
-pub(crate) const APP_WORKERS: [&str; 2] = ["federation-worker", "persona-worker"];
 
 pub struct DockerClient {
     inner: Docker,
@@ -175,11 +174,7 @@ impl DockerClient {
             InspectRunState::Running => {}
         }
         let stop_opts = StopContainerOptionsBuilder::default()
-            .t(if name == "myriad-persona-worker" {
-                45
-            } else {
-                15
-            })
+            .t(stop_grace_secs(name))
             .build();
         if let Err(e) = self.inner.stop_container(name, Some(stop_opts)).await {
             warn!(%name, err = %e, "docker stop failed; trying kill");
@@ -216,14 +211,14 @@ impl DockerClient {
         Ok(())
     }
 
-    /// Prove every known database writer is stopped before snapshot restore.
+    /// Prove every known database writer is stopped before snapshot restore:
+    /// the workers in their stop order, then web.
     pub async fn stop_app_writers_for_restore(&self) -> Result<()> {
-        for name in [
-            "myriad-federation-worker",
-            "myriad-persona-worker",
-            "myriad-backend",
-            "backend",
-        ] {
+        for name in AppWorker::STOP_ORDER
+            .map(AppWorker::container)
+            .into_iter()
+            .chain(["myriad-backend", "backend"])
+        {
             self.force_stop_container(name).await?;
         }
         Ok(())
@@ -321,16 +316,16 @@ impl DockerClient {
     }
 
     /// Also stops a writer removed from the host Compose file.
-    pub async fn stop_worker(&self, role: &str) -> Result<()> {
-        let name = format!("myriad-{role}");
-        if !self.worker_names().await?.contains(&name) {
+    pub(crate) async fn stop_worker(&self, worker: AppWorker) -> Result<()> {
+        let name = worker.container();
+        if !self.worker_names().await?.iter().any(|found| found == name) {
             return Ok(());
         }
         // force_stop_container already verifies the terminal state after stop/kill.
-        self.force_stop_container(&name).await
+        self.force_stop_container(name).await
     }
 
-    pub async fn worker_support(&self, image: &str) -> Result<[bool; 2]> {
+    pub async fn worker_support(&self, image: &str) -> Result<WorkerSupport> {
         let info =
             self.inner.inspect_image(image).await.map_err(|error| {
                 UpdaterError::Docker(format!("inspect worker capability: {error}"))
@@ -339,14 +334,19 @@ impl DockerClient {
             .config
             .and_then(|config| config.labels)
             .unwrap_or_default();
-        Ok(APP_WORKERS.map(|role| {
-            labels
-                .get(&format!("io.myriad.runtime.{role}"))
-                .is_some_and(|value| value == "1")
-        }))
+        Ok(WorkerSupport::from_labels(&labels))
     }
 
-    pub async fn workers_healthy(&self) -> Result<bool> {
+    /// Whether every worker that has to run beside the running web backend is
+    /// on its image and healthy, and no other worker is running.
+    ///
+    /// Federation and persona have to run wherever the backend image supports
+    /// them. The rig worker has to run only where `declared` says the Compose
+    /// in force has its service and the image supports it: a capability label
+    /// alone does not require it, and a declared worker with no container yet
+    /// is not healthy. A worker that does not have to run must not be running,
+    /// which is what keeps it stopped beside an image that cannot run it.
+    pub async fn workers_healthy(&self, declared: DeclaredWorkers) -> Result<bool> {
         let backend = self
             .inner
             .inspect_container("myriad-backend", None)
@@ -363,25 +363,27 @@ impl DockerClient {
         let support = if web {
             self.worker_support(&image).await?
         } else {
-            [false, false]
+            WorkerSupport::default()
         };
         let names = self.worker_names().await?;
-        for (role, supported) in APP_WORKERS.into_iter().zip(support) {
-            let split = web && supported;
-            let name = format!("myriad-{role}");
-            if !names.contains(&name) {
-                if split {
+        for role in AppWorker::ALL {
+            let expected = support.expects(role, declared);
+            let name = role.container();
+            if !names.iter().any(|found| found == name) {
+                if expected {
                     return Ok(false);
                 }
                 continue;
             }
             let worker = self
                 .inner
-                .inspect_container(&name, None)
+                .inspect_container(name, None)
                 .await
-                .map_err(|error| UpdaterError::Docker(format!("inspect {role}: {error}")))?;
+                .map_err(|error| {
+                    UpdaterError::Docker(format!("inspect {}: {error}", role.service()))
+                })?;
             let state = worker.state;
-            if !split {
+            if !expected {
                 if state.and_then(|state| state.running) == Some(true) {
                     return Ok(false);
                 }
@@ -401,7 +403,7 @@ impl DockerClient {
                     .is_some_and(|status| status.to_string().eq_ignore_ascii_case("healthy"))
             } else {
                 // Federation can exit normally when its application gate is closed.
-                role == "federation-worker" && state.exit_code == Some(0)
+                role == AppWorker::Federation && state.exit_code == Some(0)
             };
             if !healthy {
                 return Ok(false);
@@ -506,6 +508,8 @@ mod tests {
 #[cfg(test)]
 mod worker_presence_tests {
     use super::*;
+    /// A Compose that declares no optional worker.
+    const NO_OPTIONAL: DeclaredWorkers = DeclaredWorkers { rig: false };
     #[tokio::test]
     async fn readiness_uses_actual_image_and_local_health_not_config_tag() {
         use std::future::IntoFuture;
@@ -597,9 +601,9 @@ mod worker_presence_tests {
         let client = DockerClient {
             inner: Docker::connect_with_http(&address, 2, bollard::API_DEFAULT_VERSION).unwrap(),
         };
-        assert!(client.stop_worker("federation-worker").await.is_ok());
+        assert!(client.stop_worker(AppWorker::Federation).await.is_ok());
         present.store(true, Ordering::Release);
-        assert!(client.stop_worker("federation-worker").await.is_err());
+        assert!(client.stop_worker(AppWorker::Federation).await.is_err());
         server.abort();
     }
     #[tokio::test]
@@ -658,28 +662,28 @@ mod worker_presence_tests {
         let client = DockerClient {
             inner: Docker::connect_with_http(&address, 2, bollard::API_DEFAULT_VERSION).unwrap(),
         };
-        assert!(client.workers_healthy().await.unwrap());
+        assert!(client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().running = false;
-        assert!(client.workers_healthy().await.unwrap());
+        assert!(client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().exit_code = 1;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().running = true;
         state.lock().unwrap().exit_code = 0;
         state.lock().unwrap().matching = false;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().matching = true;
         state.lock().unwrap().healthy = false;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().present = false;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().capable = false;
-        assert!(client.workers_healthy().await.unwrap());
+        assert!(client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().present = true;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().web = false;
         state.lock().unwrap().capable = true;
         state.lock().unwrap().present = false;
-        assert!(client.workers_healthy().await.unwrap());
+        assert!(client.workers_healthy(NO_OPTIONAL).await.unwrap());
         server.abort();
     }
     #[tokio::test]
@@ -714,9 +718,9 @@ mod worker_presence_tests {
         let client = DockerClient {
             inner: Docker::connect_with_http(&address, 2, bollard::API_DEFAULT_VERSION).unwrap(),
         };
-        assert!(client.stop_worker("persona-worker").await.is_ok());
+        assert!(client.stop_worker(AppWorker::Persona).await.is_ok());
         present.store(true, Ordering::Release);
-        assert!(client.stop_worker("persona-worker").await.is_err());
+        assert!(client.stop_worker(AppWorker::Persona).await.is_err());
         server.abort();
     }
     #[tokio::test]
@@ -771,22 +775,22 @@ mod worker_presence_tests {
         let client = DockerClient {
             inner: Docker::connect_with_http(&address, 2, bollard::API_DEFAULT_VERSION).unwrap(),
         };
-        assert!(client.workers_healthy().await.unwrap());
+        assert!(client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().matching = false;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().matching = true;
         state.lock().unwrap().healthy = false;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().present = false;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().capable = false;
-        assert!(client.workers_healthy().await.unwrap());
+        assert!(client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().present = true;
-        assert!(!client.workers_healthy().await.unwrap());
+        assert!(!client.workers_healthy(NO_OPTIONAL).await.unwrap());
         state.lock().unwrap().web = false;
         state.lock().unwrap().capable = true;
         state.lock().unwrap().present = false;
-        assert!(client.workers_healthy().await.unwrap());
+        assert!(client.workers_healthy(NO_OPTIONAL).await.unwrap());
         server.abort();
     }
 
@@ -873,5 +877,362 @@ mod worker_presence_tests {
             "403 inspect must not continue as already-stopped"
         );
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod rig_worker_lifecycle_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::{Method, StatusCode, Uri},
+        response::{IntoResponse, Response},
+    };
+    use std::collections::BTreeMap;
+    use std::future::IntoFuture;
+    use std::sync::{Arc, Mutex};
+
+    const BACKEND_IMAGE: &str = "sha256:backend";
+    const DECLARED: DeclaredWorkers = DeclaredWorkers { rig: true };
+    const UNDECLARED: DeclaredWorkers = DeclaredWorkers { rig: false };
+
+    #[derive(Clone)]
+    struct Container {
+        image: &'static str,
+        running: bool,
+        healthy: bool,
+        /// What the Guard answers an inspect with, when it is not the container.
+        inspect_refused: Option<StatusCode>,
+    }
+
+    impl Container {
+        fn healthy() -> Self {
+            Self {
+                image: BACKEND_IMAGE,
+                running: true,
+                healthy: true,
+                inspect_refused: None,
+            }
+        }
+    }
+
+    /// The Guard as the updater sees it: an inventory, inspects that are 404
+    /// for a missing container, and stops that take effect and are recorded.
+    #[derive(Default)]
+    struct Fleet {
+        backend_is_web: bool,
+        capabilities: Vec<&'static str>,
+        containers: BTreeMap<&'static str, Container>,
+        stops: Vec<String>,
+    }
+
+    impl Fleet {
+        /// Web on an image that can run every worker, with the two workers the
+        /// split topology requires up and healthy.
+        fn split(rig_capability: bool) -> Self {
+            let mut capabilities = vec!["federation-worker", "persona-worker"];
+            if rig_capability {
+                capabilities.push("rig-worker");
+            }
+            Self {
+                backend_is_web: true,
+                capabilities,
+                containers: [
+                    ("myriad-backend", Container::healthy()),
+                    ("myriad-federation-worker", Container::healthy()),
+                    ("myriad-persona-worker", Container::healthy()),
+                ]
+                .into(),
+                stops: Vec::new(),
+            }
+        }
+    }
+
+    type Shared = Arc<Mutex<Fleet>>;
+
+    async fn guard(State(fleet): State<Shared>, method: Method, uri: Uri) -> Response {
+        let mut fleet = fleet.lock().unwrap();
+        let segments: Vec<&str> = uri.path().split('/').filter(|s| !s.is_empty()).collect();
+        let missing = || {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"message": "container does not exist"})),
+            )
+                .into_response()
+        };
+        match segments.as_slice() {
+            [.., "containers", "json"] => {
+                let listed: Vec<_> = fleet
+                    .containers
+                    .keys()
+                    .map(|name| serde_json::json!({"Id": name, "Names": [format!("/{name}")]}))
+                    .collect();
+                Json(listed).into_response()
+            }
+            [.., "containers", name, "json"] => {
+                let Some(container) = fleet.containers.get(name) else {
+                    return missing();
+                };
+                if let Some(status) = container.inspect_refused {
+                    return (
+                        status,
+                        Json(serde_json::json!({"message": "container authorization failed"})),
+                    )
+                        .into_response();
+                }
+                let env: &[&str] = if *name == "myriad-backend" && fleet.backend_is_web {
+                    &["MYRIAD_PROCESS_ROLE=web"]
+                } else {
+                    &[]
+                };
+                Json(serde_json::json!({
+                    "Image": container.image,
+                    "Config": {"Env": env},
+                    "State": {"Running": container.running, "ExitCode": 0, "Health": {
+                        "Status": if container.healthy { "healthy" } else { "unhealthy" }
+                    }}
+                }))
+                .into_response()
+            }
+            [.., "containers", name, "stop" | "kill"] if method == Method::POST => {
+                let call = format!("{name} {}", uri.query().unwrap_or_default());
+                fleet.stops.push(call);
+                let Some((_, container)) = fleet
+                    .containers
+                    .iter_mut()
+                    .find(|(found, _)| **found == *name)
+                else {
+                    return missing();
+                };
+                container.running = false;
+                StatusCode::NO_CONTENT.into_response()
+            }
+            [.., "images", _, "json"] => {
+                let labels: serde_json::Map<_, _> = fleet
+                    .capabilities
+                    .iter()
+                    .map(|role| (format!("io.myriad.runtime.{role}"), "1".into()))
+                    .collect();
+                Json(serde_json::json!({"Config": {"Labels": labels}})).into_response()
+            }
+            _ => (StatusCode::FORBIDDEN, format!("unexpected {method} {uri}")).into_response(),
+        }
+    }
+
+    async fn connect(fleet: Fleet) -> (DockerClient, Shared) {
+        let fleet = Arc::new(Mutex::new(fleet));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(
+            axum::serve(
+                listener,
+                Router::new().fallback(guard).with_state(fleet.clone()),
+            )
+            .into_future(),
+        );
+        let client = DockerClient {
+            inner: Docker::connect_with_http(&address, 2, bollard::API_DEFAULT_VERSION).unwrap(),
+        };
+        (client, fleet)
+    }
+
+    fn set_rig_worker(fleet: &Shared, container: Option<Container>) {
+        let mut fleet = fleet.lock().unwrap();
+        match container {
+            Some(container) => fleet.containers.insert("myriad-rig-worker", container),
+            None => fleet.containers.remove("myriad-rig-worker"),
+        };
+    }
+
+    #[tokio::test]
+    async fn rig_worker_must_run_where_compose_declares_it_and_nowhere_else() {
+        let (client, fleet) = connect(Fleet::split(true)).await;
+
+        // No container. Fine where nothing declares the service, although the
+        // image carries the capability; not ready where the Compose declares it.
+        assert!(client.workers_healthy(UNDECLARED).await.unwrap());
+        assert!(!client.workers_healthy(DECLARED).await.unwrap());
+
+        // A healthy container on the backend's image.
+        set_rig_worker(&fleet, Some(Container::healthy()));
+        assert!(client.workers_healthy(DECLARED).await.unwrap());
+        // Undeclared, it must not be running: nothing manages what it runs.
+        assert!(!client.workers_healthy(UNDECLARED).await.unwrap());
+
+        // Stopped: what an update leaves of a worker Compose no longer declares.
+        set_rig_worker(
+            &fleet,
+            Some(Container {
+                running: false,
+                ..Container::healthy()
+            }),
+        );
+        assert!(client.workers_healthy(UNDECLARED).await.unwrap());
+        assert!(!client.workers_healthy(DECLARED).await.unwrap());
+
+        // Declared, it has to be the backend's image, and healthy.
+        set_rig_worker(
+            &fleet,
+            Some(Container {
+                image: "sha256:previous",
+                ..Container::healthy()
+            }),
+        );
+        assert!(!client.workers_healthy(DECLARED).await.unwrap());
+        set_rig_worker(
+            &fleet,
+            Some(Container {
+                healthy: false,
+                ..Container::healthy()
+            }),
+        );
+        assert!(!client.workers_healthy(DECLARED).await.unwrap());
+
+        // An inspect the Guard refuses is an error, not an answer.
+        set_rig_worker(
+            &fleet,
+            Some(Container {
+                inspect_refused: Some(StatusCode::FORBIDDEN),
+                ..Container::healthy()
+            }),
+        );
+        assert!(client.workers_healthy(DECLARED).await.is_err());
+        assert!(client.workers_healthy(UNDECLARED).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn declaring_the_rig_worker_leaves_the_other_workers_as_required_as_before() {
+        for declared in [DECLARED, UNDECLARED] {
+            let (client, fleet) = connect(Fleet::split(true)).await;
+            if declared.rig {
+                set_rig_worker(&fleet, Some(Container::healthy()));
+            }
+            assert!(client.workers_healthy(declared).await.unwrap());
+            fleet
+                .lock()
+                .unwrap()
+                .containers
+                .remove("myriad-persona-worker");
+            assert!(!client.workers_healthy(declared).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rig_worker_running_beside_an_image_that_cannot_run_it_is_unhealthy() {
+        let (client, fleet) = connect(Fleet::split(false)).await;
+        // Absent or stopped is what such an image wants, declared or not.
+        for declared in [DECLARED, UNDECLARED] {
+            set_rig_worker(&fleet, None);
+            assert!(client.workers_healthy(declared).await.unwrap());
+            set_rig_worker(
+                &fleet,
+                Some(Container {
+                    running: false,
+                    ..Container::healthy()
+                }),
+            );
+            assert!(client.workers_healthy(declared).await.unwrap());
+            set_rig_worker(&fleet, Some(Container::healthy()));
+            assert!(!client.workers_healthy(declared).await.unwrap());
+        }
+
+        // The same beside a backend that is not a web role at all.
+        let (client, fleet) = connect(Fleet {
+            containers: [("myriad-backend", Container::healthy())].into(),
+            capabilities: vec!["federation-worker", "persona-worker", "rig-worker"],
+            ..Fleet::default()
+        })
+        .await;
+        assert!(client.workers_healthy(DECLARED).await.unwrap());
+        set_rig_worker(&fleet, Some(Container::healthy()));
+        assert!(!client.workers_healthy(DECLARED).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stopping_the_rig_worker_reaches_a_container_compose_no_longer_declares() {
+        // The stop goes by container name and reads no Compose.
+        let (client, fleet) = connect(Fleet::split(true)).await;
+        client.stop_worker(AppWorker::Rig).await.unwrap();
+        assert!(fleet.lock().unwrap().stops.is_empty());
+
+        set_rig_worker(&fleet, Some(Container::healthy()));
+        client.stop_worker(AppWorker::Rig).await.unwrap();
+        {
+            let fleet = fleet.lock().unwrap();
+            assert_eq!(fleet.stops, ["myriad-rig-worker t=30"]);
+            assert!(!fleet.containers["myriad-rig-worker"].running);
+        }
+
+        set_rig_worker(
+            &fleet,
+            Some(Container {
+                inspect_refused: Some(StatusCode::FORBIDDEN),
+                ..Container::healthy()
+            }),
+        );
+        assert!(client.stop_worker(AppWorker::Rig).await.is_err());
+        assert_eq!(fleet.lock().unwrap().stops.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restore_proves_the_rig_worker_stopped_before_every_other_writer() {
+        let (client, fleet) = connect(Fleet::split(true)).await;
+        set_rig_worker(&fleet, Some(Container::healthy()));
+        client.stop_app_writers_for_restore().await.unwrap();
+        {
+            let fleet = fleet.lock().unwrap();
+            assert_eq!(
+                fleet.stops,
+                [
+                    "myriad-rig-worker t=30",
+                    "myriad-federation-worker t=15",
+                    "myriad-persona-worker t=45",
+                    "myriad-backend t=15",
+                ]
+            );
+            assert!(
+                fleet
+                    .containers
+                    .values()
+                    .all(|container| !container.running)
+            );
+        }
+
+        // Without a rig worker the proof is the same as for the other writers.
+        let (client, fleet) = connect(Fleet::split(true)).await;
+        client.stop_app_writers_for_restore().await.unwrap();
+        assert_eq!(
+            fleet.lock().unwrap().stops,
+            [
+                "myriad-federation-worker t=15",
+                "myriad-persona-worker t=45",
+                "myriad-backend t=15",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_is_blocked_when_the_rig_worker_cannot_be_inspected() {
+        for status in [StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR] {
+            let (client, fleet) = connect(Fleet::split(true)).await;
+            set_rig_worker(
+                &fleet,
+                Some(Container {
+                    inspect_refused: Some(status),
+                    ..Container::healthy()
+                }),
+            );
+            let error = client
+                .stop_app_writers_for_restore()
+                .await
+                .expect_err("an unreadable rig worker is not a stopped one");
+            assert!(
+                error.to_string().contains("inspect myriad-rig-worker"),
+                "{error}"
+            );
+            // It is first in line, so nothing else was touched.
+            assert!(fleet.lock().unwrap().stops.is_empty());
+        }
     }
 }

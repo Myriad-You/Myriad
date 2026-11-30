@@ -37,6 +37,31 @@ pub struct GuardConfig {
     pub service_images: HashMap<String, String>,
 }
 
+/// The services the generic API may create, each with its one image
+/// repository. This policy is compiled into the Guard TCB. It must never come
+/// from updater-writable `.env` or runtime configuration.
+pub(super) fn compiled_service_images() -> HashMap<String, String> {
+    [
+        ("backend", "docker.io/somekawahitomi/myriad-backend"),
+        ("persona-worker", "docker.io/somekawahitomi/myriad-backend"),
+        ("rig-worker", "docker.io/somekawahitomi/myriad-backend"),
+        (
+            "federation-worker",
+            "docker.io/somekawahitomi/myriad-backend",
+        ),
+        (
+            "backend-volume-init",
+            "docker.io/somekawahitomi/myriad-backend",
+        ),
+        ("frontend", "docker.io/somekawahitomi/myriad-frontend"),
+        ("proxy", "docker.io/somekawahitomi/myriad-proxy"),
+        ("postgres", "postgres"),
+    ]
+    .into_iter()
+    .map(|(service, repository)| (service.to_string(), repository.to_string()))
+    .collect()
+}
+
 impl GuardConfig {
     pub fn load_from_env() -> Result<Self> {
         let listen = std::env::var("DOCKER_GUARD_LISTEN")
@@ -90,26 +115,7 @@ impl GuardConfig {
             ));
         }
         super::startup::validate_startup_reference(&expected_guard_image, allow_unpinned_dev)?;
-        // This policy is compiled into the Guard TCB. It must never come from
-        // updater-writable `.env` or runtime configuration.
-        let service_images = [
-            ("backend", "docker.io/somekawahitomi/myriad-backend"),
-            ("persona-worker", "docker.io/somekawahitomi/myriad-backend"),
-            (
-                "federation-worker",
-                "docker.io/somekawahitomi/myriad-backend",
-            ),
-            (
-                "backend-volume-init",
-                "docker.io/somekawahitomi/myriad-backend",
-            ),
-            ("frontend", "docker.io/somekawahitomi/myriad-frontend"),
-            ("proxy", "docker.io/somekawahitomi/myriad-proxy"),
-            ("postgres", "postgres"),
-        ]
-        .into_iter()
-        .map(|(service, repository)| (service.to_string(), repository.to_string()))
-        .collect::<HashMap<_, _>>();
+        let service_images = compiled_service_images();
         let allowed_images = service_images.values().cloned().collect::<HashSet<_>>();
 
         Ok(Self {

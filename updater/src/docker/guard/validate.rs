@@ -7,6 +7,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use crate::docker::network_allowlist::{FALLBACK_EXTRA_NETWORKS, service_network_allowed};
+use crate::docker::rig_worker;
 
 use super::{
     GuardConfig, GuardState, SELF_UPDATE_EXHAUSTED_NAME, SELF_UPDATE_HELPER_NAME,
@@ -58,6 +59,7 @@ pub(crate) fn validate_container_rename(
         "backend-volume-init",
         "federation-worker",
         "persona-worker",
+        "rig-worker",
         "frontend",
         "postgres",
         "proxy",
@@ -114,6 +116,9 @@ pub(crate) fn validate_container_create(
     let worker_command = worker_command
         || (service == "persona-worker"
             && value.get("Cmd") == Some(&json!(["/app/myriad-persona-worker"])));
+    let worker_command = worker_command
+        || (service == rig_worker::SERVICE
+            && value.get("Cmd") == Some(&json!([rig_worker::COMMAND])));
     if nonempty(value.get("Entrypoint")) || (nonempty(value.get("Cmd")) && !worker_command) {
         return Err("command or entrypoint overrides are not allowed".into());
     }
@@ -127,6 +132,9 @@ pub(crate) fn validate_container_create(
     }
     if service == "persona-worker" {
         validate_persona_worker(&value, &host)?;
+    }
+    if service == rig_worker::SERVICE {
+        validate_rig_worker(&value, &host)?;
     }
     let narrow_volume_init = is_narrow_backend_volume_init(&value, &host, service);
     if service == "backend-volume-init" && !narrow_volume_init {
@@ -587,6 +595,7 @@ fn validate_persona_worker(value: &Value, host: &Value) -> std::result::Result<(
                     | "PERSONA_WEB_UPSTREAM"
                     | "MYRIAD_MCP_GATEWAY_URL"
                     | "MYRIAD_MCP_GATEWAY_TOKEN"
+                    | rig_worker::RIG_JOBS_KEY
                     | "DATABASE_URL"
                     | "SERVER_HOST"
                     | "SERVER_PORT"
@@ -625,6 +634,91 @@ fn validate_persona_worker(value: &Value, host: &Value) -> std::result::Result<(
         "SERVER_HOST=0.0.0.0",
     ] {
         if !env.iter().any(|value| value.as_str() == Some(required)) {
+            return Err("worker role and runtime paths are fixed".into());
+        }
+    }
+    // Where the deployment's rig jobs run is optional to declare, and the
+    // backend starts on no value but these two.
+    if env
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|entry| entry.split_once('='))
+        .any(|(key, value)| {
+            key == rig_worker::RIG_JOBS_KEY && !rig_worker::rig_jobs_value_is_valid(value)
+        })
+    {
+        return Err("persona worker MYRIAD_RIG_JOBS must be here or worker".into());
+    }
+    Ok(())
+}
+
+/// The rig worker runs paid jobs from database records and serves only its
+/// health route. Same hardening as the persona worker, with its own resource
+/// ceilings and an environment that names no upstream, MCP gateway or
+/// proxy-trust setting.
+fn validate_rig_worker(value: &Value, host: &Value) -> std::result::Result<(), String> {
+    if value.get("Cmd") != Some(&json!([rig_worker::COMMAND]))
+        || value.get("User").and_then(Value::as_str) != Some(rig_worker::USER)
+        || host.get("ReadonlyRootfs").and_then(Value::as_bool) != Some(true)
+        || host.get("CapDrop") != Some(&json!(["ALL"]))
+    {
+        return Err("rig worker requires its fixed command, uid 1000, read-only root and dropped capabilities".into());
+    }
+    for (key, ceiling) in [
+        ("Memory", rig_worker::MEMORY_CEILING_BYTES),
+        ("NanoCpus", rig_worker::NANO_CPUS_CEILING),
+        ("PidsLimit", rig_worker::PIDS_CEILING),
+    ] {
+        if host
+            .get(key)
+            .and_then(Value::as_i64)
+            .is_none_or(|v| v <= 0 || v > ceiling)
+        {
+            return Err(format!("rig worker requires a bounded {key}"));
+        }
+    }
+    if value.pointer("/Healthcheck/Test") != Some(&json!(rig_worker::HEALTH_TEST)) {
+        return Err("rig worker health command is fixed".into());
+    }
+    if host.get("Tmpfs") != Some(&json!({(rig_worker::TMPFS_TARGET): rig_worker::TMPFS_OPTIONS})) {
+        return Err("rig worker tmpfs is fixed to a bounded /tmp".into());
+    }
+    if !host
+        .get("SecurityOpt")
+        .and_then(Value::as_array)
+        .is_some_and(|values| {
+            values.iter().any(|v| {
+                matches!(
+                    v.as_str(),
+                    Some("no-new-privileges" | "no-new-privileges:true")
+                )
+            })
+        })
+    {
+        return Err("rig worker requires no-new-privileges".into());
+    }
+    let env = value
+        .get("Env")
+        .and_then(Value::as_array)
+        .ok_or("worker environment missing")?;
+    let mut seen = std::collections::HashMap::new();
+    for item in env {
+        let (key, value) = item
+            .as_str()
+            .and_then(|v| v.split_once('='))
+            .ok_or("invalid worker environment")?;
+        if !rig_worker::ENV_KEYS.contains(&key) || seen.insert(key, value).is_some() {
+            return Err("worker environment contains an unsupported or duplicate key".into());
+        }
+    }
+    if seen
+        .get("PATH")
+        .is_some_and(|path| *path != rig_worker::IMAGE_PATH)
+    {
+        return Err("worker PATH must be the image default".into());
+    }
+    for (key, required) in rig_worker::FIXED_ENV {
+        if seen.get(key) != Some(&required) {
             return Err("worker role and runtime paths are fixed".into());
         }
     }
@@ -736,7 +830,11 @@ fn validate_mount_pair(
     if host_bind
         && matches!(
             service,
-            "backend" | "backend-volume-init" | "persona-worker" | "federation-worker"
+            "backend"
+                | "backend-volume-init"
+                | "persona-worker"
+                | "federation-worker"
+                | "rig-worker"
         )
     {
         let paths: &[(&str, &str, bool)] = if service == "federation-worker" {
@@ -771,16 +869,17 @@ fn validate_mount_pair(
             }
             Ok(())
         }
-        "persona-worker" => {
+        "persona-worker" | "rig-worker" => {
             let allowed = !host_bind
                 && ((source == format!("{}_backend_data", state.config.project)
                     && target == "/app/data")
                     || (source == format!("{}_backend_cache", state.config.project)
                         && target == "/app/cache"));
             if !allowed {
-                return Err(
-                    "persona worker may only mount its fixed first-party data/cache volumes".into(),
-                );
+                let worker = service.replace('-', " ");
+                return Err(format!(
+                    "{worker} may only mount its fixed first-party data/cache volumes"
+                ));
             }
             Ok(())
         }
@@ -1053,6 +1152,7 @@ pub(crate) fn managed_project_service(inspect: &Value, config: &GuardConfig) -> 
             "backend-volume-init",
             "federation-worker",
             "persona-worker",
+            "rig-worker",
             "frontend",
             "postgres",
             "proxy",
@@ -1074,6 +1174,7 @@ pub(crate) fn managed_project_service_for_logs(
             "backend-volume-init",
             "federation-worker",
             "persona-worker",
+            "rig-worker",
             "frontend",
             "postgres",
             "proxy",

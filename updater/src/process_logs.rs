@@ -28,6 +28,9 @@ const CORE_SERVICES: &[&str] = &[
     "updater",
     "updater-gateway",
 ];
+/// Services a deployment may run without. Their logs are exported when a
+/// container exists; a deployment without one is not missing a source.
+const OPTIONAL_SERVICES: &[&str] = &[crate::docker::rig_worker::SERVICE];
 const MAX_SCANNED_LINES_PER_SOURCE: usize = MAX_CONTAINER_LOG_TAIL as usize;
 const MAX_ENTRIES_PER_SOURCE: usize = 200;
 const MAX_INPUT_LINE_BYTES: usize = 16 * 1_024;
@@ -182,7 +185,10 @@ pub async fn export(docker: Arc<DockerClient>) -> ProcessLogExport {
         }
         let Some(service) = labels
             .get("com.docker.compose.service")
-            .filter(|service| CORE_SERVICES.contains(&service.as_str()))
+            .filter(|service| {
+                CORE_SERVICES.contains(&service.as_str())
+                    || OPTIONAL_SERVICES.contains(&service.as_str())
+            })
             .cloned()
         else {
             continue;
@@ -546,6 +552,70 @@ mod tests {
             running: true,
             created: 0,
         }
+    }
+
+    /// A daemon whose inventory is `containers` and whose every log is one warning.
+    async fn inventory_daemon(containers: serde_json::Value) -> Arc<DockerClient> {
+        use axum::response::IntoResponse;
+        use std::future::IntoFuture;
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let containers = containers.clone();
+            async move {
+                if uri.path().ends_with("/containers/json") {
+                    return axum::Json(containers).into_response();
+                }
+                let payload = "2026-09-24T00:00:00Z WARN from the worker\n";
+                let mut body = vec![1, 0, 0, 0];
+                body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                body.extend_from_slice(payload.as_bytes());
+                body.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, app).into_future());
+        let docker =
+            bollard::Docker::connect_with_http(&address, 5, bollard::API_DEFAULT_VERSION).unwrap();
+        Arc::new(DockerClient::from_raw(docker))
+    }
+
+    #[tokio::test]
+    async fn rig_worker_logs_are_exported_when_present_and_not_missed_when_absent() {
+        let container = |service: &str| {
+            serde_json::json!({
+                "Id": format!("{service}-id"), "Names": [format!("/myriad-{service}")],
+                "State": "running", "Created": 1,
+                "Labels": {"com.docker.compose.project": "myriad",
+                    "com.docker.compose.service": service}
+            })
+        };
+        let listed = |report: &serde_json::Value, field: &str| -> Vec<String> {
+            report[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["service"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let with_worker = serde_json::json!([container("backend"), container("rig-worker")]);
+        let report =
+            serde_json::to_value(export(inventory_daemon(with_worker).await).await).unwrap();
+        assert_eq!(listed(&report, "sources"), ["backend", "rig-worker"]);
+        assert_eq!(
+            report["sources"][1]["entries"][0]["message"],
+            "WARN from the worker"
+        );
+
+        let without = serde_json::json!([container("backend")]);
+        let report = serde_json::to_value(export(inventory_daemon(without).await).await).unwrap();
+        assert_eq!(listed(&report, "sources"), ["backend"]);
+        let omitted = listed(&report, "omitted_sources");
+        assert!(
+            omitted.contains(&"persona-worker".to_owned()),
+            "{omitted:?}"
+        );
+        assert!(!omitted.contains(&"rig-worker".to_owned()), "{omitted:?}");
     }
 
     #[tokio::test]

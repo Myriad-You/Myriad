@@ -12,6 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tracing::{debug, info};
 
+use super::app_workers::{AppWorker, WorkerSupport};
 use crate::error::{Result, UpdaterError};
 use crate::probe::compose::ComposeBinary;
 
@@ -268,6 +269,10 @@ impl ComposeRunner {
         })
     }
 
+    /// The requested services plus the workers that start with the backend:
+    /// those the Compose declares and the backend image can run. A worker the
+    /// Compose does not declare is never started, whatever the image's labels
+    /// say.
     async fn application_services<'a>(&self, requested: &[&'a str]) -> Result<Vec<&'a str>> {
         let mut services = requested.to_vec();
         if !requested.contains(&"backend") {
@@ -280,28 +285,18 @@ impl ComposeRunner {
             .ok_or_else(|| UpdaterError::Precondition("backend image missing".into()))?;
         let docker = super::DockerClient::connect().await?;
         let supported = docker.worker_support(backend).await?;
-        for (role, supported) in super::client::APP_WORKERS.into_iter().zip(supported) {
-            let Some(worker) = config["services"].get(role) else {
-                continue;
-            };
-            if worker["image"].as_str() != Some(backend) {
-                return Err(UpdaterError::Precondition(format!(
-                    "{role} must use the backend image"
-                )));
-            }
-            if supported && !services.contains(&role) {
-                services.insert(0, role);
-            }
-        }
+        add_declared_workers(&mut services, &config, backend, supported)?;
         Ok(services)
     }
 
+    /// Stopping the backend stops every worker first, by container name, so a
+    /// worker the Compose no longer declares is stopped as well.
     pub async fn stop(&self, services: &[&str], timeout_secs: u32) -> Result<ComposeOutput> {
         let stop_workers = services.contains(&"backend");
         if stop_workers {
             let docker = super::DockerClient::connect().await?;
-            for role in super::client::APP_WORKERS {
-                docker.stop_worker(role).await?;
+            for worker in AppWorker::STOP_ORDER {
+                docker.stop_worker(worker).await?;
             }
         }
         let timeout_str = timeout_secs.to_string();
@@ -310,7 +305,7 @@ impl ComposeRunner {
             services
                 .iter()
                 .copied()
-                .filter(|service| !stop_workers || !super::client::APP_WORKERS.contains(service)),
+                .filter(|service| !stop_workers || AppWorker::from_service(service).is_none()),
         );
         self.run(&args, Duration::from_secs(u64::from(timeout_secs) + 60))
             .await
@@ -559,6 +554,37 @@ impl ComposeRunner {
     }
 }
 
+/// Put in front of `services` each worker the Compose declares and the backend
+/// image can run.
+fn add_declared_workers(
+    services: &mut Vec<&str>,
+    config: &serde_json::Value,
+    backend: &str,
+    supported: WorkerSupport,
+) -> Result<()> {
+    for worker in AppWorker::ALL {
+        let role = worker.service();
+        let Some(definition) = config["services"].get(role) else {
+            continue;
+        };
+        let supported = supported.supports(worker);
+        // An optional worker the image cannot run stays stopped; its
+        // definition is not held to this image.
+        if !supported && !worker.follows_image() {
+            continue;
+        }
+        if definition["image"].as_str() != Some(backend) {
+            return Err(UpdaterError::Precondition(format!(
+                "{role} must use the backend image"
+            )));
+        }
+        if supported && !services.contains(&role) {
+            services.insert(0, role);
+        }
+    }
+    Ok(())
+}
+
 fn first_container_id(ps_output: &str) -> Option<String> {
     ps_output
         .lines()
@@ -593,5 +619,86 @@ mod first_container_id_tests {
     fn empty_ps_output_is_none() {
         assert_eq!(first_container_id(""), None);
         assert_eq!(first_container_id("\n  \n"), None);
+    }
+}
+
+#[cfg(test)]
+mod declared_worker_tests {
+    use super::*;
+    use serde_json::json;
+
+    const BACKEND: &str = "docker.io/example/backend:v1";
+    const EVERY_WORKER: WorkerSupport = WorkerSupport {
+        federation: true,
+        persona: true,
+        rig: true,
+    };
+    const NO_RIG: WorkerSupport = WorkerSupport {
+        rig: false,
+        ..EVERY_WORKER
+    };
+
+    fn started(config: &serde_json::Value, supported: WorkerSupport) -> Result<Vec<&'static str>> {
+        let mut services = vec!["backend", "frontend", "proxy"];
+        add_declared_workers(&mut services, config, BACKEND, supported)?;
+        Ok(services)
+    }
+
+    fn split() -> serde_json::Value {
+        json!({"services": {
+            "backend": {"image": BACKEND},
+            "federation-worker": {"image": BACKEND},
+            "persona-worker": {"image": BACKEND}
+        }})
+    }
+
+    #[test]
+    fn a_compose_without_the_rig_worker_starts_none_whatever_the_image_can_run() {
+        let expected = [
+            "persona-worker",
+            "federation-worker",
+            "backend",
+            "frontend",
+            "proxy",
+        ];
+        assert_eq!(started(&split(), EVERY_WORKER).unwrap(), expected);
+        assert_eq!(started(&split(), NO_RIG).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_declared_rig_worker_starts_only_beside_an_image_that_can_run_it() {
+        let mut config = split();
+        config["services"]["rig-worker"] = json!({"image": BACKEND});
+        assert_eq!(
+            started(&config, EVERY_WORKER).unwrap(),
+            [
+                "rig-worker",
+                "persona-worker",
+                "federation-worker",
+                "backend",
+                "frontend",
+                "proxy"
+            ]
+        );
+        assert!(!started(&config, NO_RIG).unwrap().contains(&"rig-worker"));
+
+        // Where it starts it has to be the backend's image. Where it does not,
+        // its definition is left alone, as an image that cannot run it reads
+        // nothing of it.
+        config["services"]["rig-worker"]["image"] = json!("docker.io/example/backend:v0");
+        assert!(started(&config, EVERY_WORKER).is_err());
+        assert!(!started(&config, NO_RIG).unwrap().contains(&"rig-worker"));
+    }
+
+    #[test]
+    fn the_split_workers_are_held_to_the_backend_image_whatever_it_can_run() {
+        let mut config = split();
+        config["services"]["persona-worker"]["image"] = json!("docker.io/example/backend:v0");
+        assert!(started(&config, EVERY_WORKER).is_err());
+        assert!(started(&config, WorkerSupport::default()).is_err());
+        assert_eq!(
+            started(&split(), WorkerSupport::default()).unwrap(),
+            ["backend", "frontend", "proxy"]
+        );
     }
 }

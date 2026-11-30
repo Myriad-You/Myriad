@@ -854,6 +854,10 @@ async fn check_compose_networks(
     if worker.cli().db_mode.is_external() {
         services.retain(|s| *s != "postgres");
     }
+    // A rig worker is created only beside an image that can run it.
+    if !workers.rig {
+        services.retain(|s| *s != crate::docker::rig_worker::SERVICE);
+    }
 
     let attachments = networks_for_services(&config, compose.project(), &services);
     if attachments.is_empty() {

@@ -67,7 +67,8 @@ impl Mock {
         let request = String::from_utf8_lossy(&input);
         let first = request.lines().next().unwrap();
         let mut code = "200 OK";
-        let body = if let Some(body) = self.business_response(first) {
+        let body = if let Some((status, body)) = self.business_response(first) {
+            code = status;
             body
         } else if first.starts_with("CONNECT ") {
             if first.contains("hub.docker.com") {
