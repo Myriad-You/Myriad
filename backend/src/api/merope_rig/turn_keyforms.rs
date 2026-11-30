@@ -115,10 +115,10 @@ use figure::{fit, plain, put_back, run_figure};
 pub use figure_picture::get_full_body_figure_picture;
 use head_first::{HeadSplit, TileSteps, Way, head_first, in_tiles};
 use input::{JobInput, Make, PictureRef, Providers, SuppliedPicture, load_picture};
+pub(super) use launch::resume;
 use launch::{Lineage, StartError, start_claimed, start_supplied};
 #[cfg(test)]
 use launch::{recorded, run_recorded};
-pub(super) use launch::{resume, take_up_soon};
 use pickup::{Asked, Beside};
 pub use served::{
     cancel_turn_keyforms, delete_turn_archive, dismiss_turn_keyforms, download_turn_archive,
@@ -477,8 +477,7 @@ async fn start(
 }
 
 /// A start asked by the owner `user_id`: its key, its master, and the job
-/// claimed from the master's picture, set running here or left waiting for
-/// a rig worker as `rig` has rig jobs run.
+/// claimed and set running from the master's picture.
 async fn start_as(
     db: DatabaseConnection,
     user_id: i32,

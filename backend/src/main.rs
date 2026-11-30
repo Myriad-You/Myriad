@@ -72,7 +72,6 @@ mod middleware;
 mod models;
 mod oauth_url_builder;
 mod persona;
-mod rig_worker;
 mod router;
 mod runtime_role;
 #[cfg(test)]
@@ -233,20 +232,15 @@ async fn run() -> anyhow::Result<()> {
         role == runtime_role::RuntimeRole::PersonaWorker,
         Ordering::Release,
     );
-    // Where this process stands to the rig jobs: by its role and where its
-    // deployment declares they run.
-    let rig = services::rig_site::RigSite::of_process(
-        role.runs_rig_jobs(runtime_role::RigJobs::from_env()?),
-    );
+    // This process's one look at the rig jobs waiting for a place, shared
+    // by its routes and its timer.
+    let rig = services::rig_site::RigSite::of_process();
     let _memory_cleanup = memory_cleanup::start();
     if role == runtime_role::RuntimeRole::PersonaWorker {
         return persona::worker::run(rig).await;
     }
     if role == runtime_role::RuntimeRole::FederationWorker {
         return federation::worker::run(rig).await;
-    }
-    if role == runtime_role::RuntimeRole::RigWorker {
-        return rig_worker::run(rig).await;
     }
     let _rig_job_resumer = api::merope_rig::start_rig_job_resumer(rig.clone());
 

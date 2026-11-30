@@ -63,10 +63,10 @@ fn app(db: &DatabaseConnection) -> Router {
     app_with(db, crate::config::DynamicConfig::default())
 }
 
-/// A process running rig jobs over `db` with `config` for its settings, as
-/// the resumer's tick is given it: a test's own, never the process's.
+/// A look at the waiting jobs over `db` with `config` for its settings, as
+/// the resumer's tick is given one: a test's own, never the process's.
 fn shared(db: &DatabaseConnection, config: &crate::config::DynamicConfig) -> RigSite {
-    RigSite::alone(db, config.clone(), true)
+    RigSite::alone(db, config.clone())
 }
 
 struct Answer {
@@ -1443,7 +1443,6 @@ async fn a_claim_tells_itself_whether_its_job_runs_here_waits_or_was_given_befor
                 Stage::Decomposing,
                 1,
                 live::Targets::default(),
-                true,
             )
             .await
             .unwrap()
@@ -1896,215 +1895,6 @@ async fn tenants_jobs_waiting_follow_the_pool_as_the_site_shrinks_it() {
     schema.drop().await;
 }
 
-/// The site's router as a process that claims rig jobs and runs none has it
-/// (its deployment has a rig worker), and that process's standing to them.
-fn app_claiming(
-    db: &DatabaseConnection,
-    config: &crate::config::DynamicConfig,
-) -> (Router, RigSite) {
-    let state = crate::state::AppState::new(
-        db.clone(),
-        crate::config::AppConfig::default(),
-        config.clone(),
-    );
-    let claiming = RigSite::new(state.db_slot.clone(), state.dynamic_config.clone(), false);
-    (
-        crate::router::test_api_router(state.with_rig(claiming.clone())),
-        claiming,
-    )
-}
-
-#[tokio::test]
-async fn a_tenants_job_claimed_where_none_run_waits_for_a_worker_that_runs_it_to_its_end() {
-    let _slot = JOB_TESTS.lock().await;
-    let Some(schema) = schema("rig_api_jobs_worker").await else {
-        return;
-    };
-    let db = schema.db.clone();
-    let config = configured("http://127.0.0.1:9");
-    let (app, claiming) = app_claiming(&db, &config);
-    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
-    // A place free and none waiting: accepted waiting all the same, and
-    // nothing of it runs in this process.
-    let created = post_plain(&app, &config, &tenant_id, &key, None).await;
-    let id = queued(&created);
-    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
-    assert_eq!(
-        (row.attempts, row.runner.clone(), row.started_at),
-        (0, None, None)
-    );
-    assert!(
-        !live::JOBS.lock().unwrap().contains_key(&id),
-        "no run of it here"
-    );
-    // This process's own tick sweeps, and takes nothing up.
-    assert_eq!(super::super::resume(&claiming).await, 0);
-    assert_eq!(job_now(&app, &id, &key).await["status"], json!("queued"));
-    assert!(rig_jobs::steps(&db, &id).await.unwrap().is_empty());
-    // A worker over the same database takes it up and runs it to its end.
-    // The process that claimed it reads it done and serves its result.
-    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
-    let ended = until_ended(&app, &id, &key).await;
-    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
-    let result = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
-    assert_eq!(
-        (result.status, result.bytes),
-        (StatusCode::OK, psd(1088, 1664))
-    );
-    assert_eq!(
-        rig_jobs::get(&db, &id).await.unwrap().unwrap().attempts,
-        1,
-        "run once"
-    );
-    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
-    let_go_jobs();
-    schema.drop().await;
-}
-
-#[tokio::test]
-async fn where_none_run_a_tenants_start_is_refused_as_anywhere_and_its_wait_ends_as_anywhere() {
-    let _slot = JOB_TESTS.lock().await;
-    let Some(schema) = schema("rig_api_jobs_worker_refusals").await else {
-        return;
-    };
-    let db = schema.db.clone();
-    db.execute_unprepared(
-        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_queued_max', '1')",
-    )
-    .await
-    .unwrap();
-    let config = configured("http://127.0.0.1:9");
-    let (app, claiming) = app_claiming(&db, &config);
-    let worker = shared(&db, &config);
-    let refused = |answer: Answer| (answer.status, answer.body["code"].clone());
-    // Its quotas refuse as they do where jobs run: none left this period,
-    // none at once.
-    let (spent, spent_key) = tenant(
-        &db,
-        tenants::Overrides {
-            jobs_per_period: Some(0),
-            ..tenants::Overrides::default()
-        },
-    )
-    .await;
-    assert_eq!(
-        refused(post_plain(&app, &config, &spent, &spent_key, None).await),
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            json!("rig_api_job_quota_exhausted")
-        )
-    );
-    let (limited, limited_key) = tenant(
-        &db,
-        tenants::Overrides {
-            concurrent_jobs: Some(0),
-            ..tenants::Overrides::default()
-        },
-    )
-    .await;
-    assert_eq!(
-        refused(post_plain(&app, &config, &limited, &limited_key, None).await),
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            json!("rig_api_concurrency_limited")
-        )
-    );
-    // The worker runs one job, which fills the pool: the next waits for a
-    // place, within the queue's bound of one; the one after is refused.
-    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
-    let (first, held) = post_plain_held(&app, &config, &a, &a_key).await;
-    let first = queued(&first);
-    assert_eq!(super::super::resume(&worker).await, 1);
-    started(&held).await;
-    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
-    let waiting = queued(&post_plain(&app, &config, &b, &b_key, None).await);
-    let (c, c_key) = tenant(&db, tenants::Overrides::default()).await;
-    assert_eq!(
-        refused(post_plain(&app, &config, &c, &c_key, None).await),
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            json!("rig_api_jobs_queue_full")
-        )
-    );
-    // The one waiting is past the latest it might start. The tick of the
-    // process that runs none ends it not started and gives it back, though
-    // it takes nothing up.
-    db.execute_unprepared(&format!(
-        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{waiting}'"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(super::super::resume(&claiming).await, 0);
-    ended_not_started(&db, &app, &waiting, &b_key).await;
-    // A cancel asked through the router of the process that runs none ends
-    // the job cancelled. Both sides are this test's one process, so the run
-    // is told at once; a cancel that only the record carries to the process
-    // running the job is read at its next write
-    // (`live::tests::a_cancel_asked_of_another_process_is_seen_at_its_next_write`).
-    cancel(&app, &first, &a_key).await;
-    let ended = until_ended(&app, &first, &a_key).await;
-    assert_eq!(ended["status"], json!("cancelled"), "{ended}");
-    for tenant_id in [spent, limited, a, b, c] {
-        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
-    }
-    let_go_jobs();
-    schema.drop().await;
-}
-
-#[tokio::test]
-async fn a_worker_whose_settings_went_unread_runs_on_and_takes_no_job_up_until_they_are_read() {
-    let _slot = JOB_TESTS.lock().await;
-    let Some(schema) = schema("rig_api_jobs_worker_unread").await else {
-        return;
-    };
-    let db = schema.db.clone();
-    pool_of(&db, 2).await;
-    let config = configured("http://127.0.0.1:9");
-    let (app, _) = app_claiming(&db, &config);
-    let worker = shared(&db, &config);
-    // The worker runs one job, held as it starts; another is claimed.
-    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
-    let (first, held) = post_plain_held(&app, &config, &a, &a_key).await;
-    let first = queued(&first);
-    assert_eq!(super::super::resume(&worker).await, 1);
-    started(&held).await;
-    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
-    let second = queued(&post_plain(&app, &config, &b, &b_key, None).await);
-    // Its settings could not be read: with a place free, its tick takes
-    // nothing up, and a look asked of it begins none.
-    worker.settings_read(false);
-    assert_eq!(super::super::resume(&worker).await, 0);
-    super::super::take_up_soon(&worker);
-    assert!(worker.ask().is_some(), "no look was begun");
-    let waiting = rig_jobs::get(&db, &second).await.unwrap().unwrap();
-    assert_eq!(
-        (waiting.state(), waiting.attempts, waiting.runner),
-        (rig_jobs::State::Queued, 0, None)
-    );
-    // The job it runs is its own all the while: running, in the run that
-    // took it up.
-    let running = rig_jobs::get(&db, &first).await.unwrap().unwrap();
-    assert_eq!(
-        (running.state(), running.attempts),
-        (rig_jobs::State::Running, 1)
-    );
-    assert_eq!(
-        job_now(&app, &first, &a_key).await["status"],
-        json!("running")
-    );
-    // Read again: its next tick takes the waiting one up, and it runs to
-    // its end.
-    worker.settings_read(true);
-    assert_eq!(super::super::resume(&worker).await, 1);
-    let ended = until_ended(&app, &second, &b_key).await;
-    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
-    for tenant_id in [a, b] {
-        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
-    }
-    let_go_jobs();
-    schema.drop().await;
-}
-
 #[tokio::test]
 async fn two_looks_at_once_take_a_waiting_job_once() {
     let _slot = JOB_TESTS.lock().await;
@@ -2113,20 +1903,43 @@ async fn two_looks_at_once_take_a_waiting_job_once() {
     };
     let db = schema.db.clone();
     let config = configured("http://127.0.0.1:9");
-    let (app, _) = app_claiming(&db, &config);
-    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
-    let id = queued(&post_plain(&app, &config, &tenant_id, &key, None).await);
-    // Two standings to the rig jobs, each with its own look, tick at once.
-    // Both are this test's one process (one runner), so what this shows is
-    // that a job is taken by one conditional update, which only one of the
-    // looks can make, and is run once.
+    let state = crate::state::AppState::new(
+        db.clone(),
+        crate::config::AppConfig::default(),
+        config.clone(),
+    );
+    let answering = state.rig.clone();
+    let app = crate::router::test_api_router(state);
+    // The pool's one place is held by a running job; another waits.
+    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (first, held) = post_plain_held(&app, &config, &a, &a_key).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+    started(&held).await;
+    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
+    let id = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    // The look its claim asked of the answering process is over: it found
+    // no place.
+    for _ in 0..500 {
+        if answering.ask().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(job_now(&app, &id, &b_key).await["status"], json!("queued"));
+    // The pool grows by a place, and two looks, each a `RigSite` of its own, tick at
+    // once. Both are this test's one process (one runner), so what this
+    // shows is that a job is taken by one conditional update, which only
+    // one of the looks can make, and is run once.
+    pool_of(&db, 2).await;
     let (one, other) = (shared(&db, &config), shared(&db, &config));
     let (by_one, by_other) = tokio::join!(super::super::resume(&one), super::super::resume(&other));
     assert_eq!(by_one + by_other, 1, "taken up by one of them");
-    let ended = until_ended(&app, &id, &key).await;
+    let ended = until_ended(&app, &id, &b_key).await;
     assert_eq!(ended["status"], json!("succeeded"), "{ended}");
     assert_eq!(rig_jobs::get(&db, &id).await.unwrap().unwrap().attempts, 1);
-    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
     let_go_jobs();
     schema.drop().await;
 }

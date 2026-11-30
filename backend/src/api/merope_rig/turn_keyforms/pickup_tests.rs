@@ -521,7 +521,6 @@ async fn a_sites_finished_split_is_served_from_its_record_after_a_restart() {
         State(crate::services::rig_site::RigSite::alone(
             &db,
             config.clone(),
-            true,
         )),
         Extension(owner_claims()),
         Query(Beside::default()),
@@ -662,7 +661,6 @@ async fn a_sites_job_whose_process_went_away_mid_step_is_run_again_and_finishes(
         State(crate::services::rig_site::RigSite::alone(
             &db,
             config.clone(),
-            true,
         )),
         Extension(owner_claims()),
         Query(Beside::default()),
@@ -677,7 +675,7 @@ async fn a_sites_job_whose_process_went_away_mid_step_is_run_again_and_finishes(
         .await
         .expect("its run started");
     live::tests::its_process_gone(&db, &id).await;
-    let running = crate::services::rig_site::RigSite::alone(&db, config.clone(), true);
+    let running = crate::services::rig_site::RigSite::alone(&db, config.clone());
     assert_eq!(super::super::resume(&running).await, 1);
     let mut ended = Value::Null;
     for _ in 0..200 {
@@ -784,7 +782,6 @@ async fn a_sites_start_with_its_place_taken_is_refused_and_never_kept_waiting() 
             State(crate::services::rig_site::RigSite::alone(
                 &db,
                 config.clone(),
-                true,
             )),
             Extension(owner_claims()),
             Query(Beside::default()),
@@ -847,178 +844,7 @@ async fn a_sites_start_with_its_place_taken_is_refused_and_never_kept_waiting() 
 }
 
 #[tokio::test]
-async fn a_sites_job_claimed_where_none_run_waits_for_a_worker_and_is_read_done_from_its_record() {
-    use axum::{
-        Extension, Json,
-        extract::{Path, State},
-        http::{HeaderMap, StatusCode},
-    };
-    use sea_orm::ConnectionTrait;
-
-    use crate::services::rig_site::RigSite;
-
-    let _slot = JOB_TESTS.lock().await;
-    let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
-    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
-        return;
-    };
-    let schema = crate::db::IsolatedSchema::migrated(&url, "rig_pickup_worker").await;
-    let db = schema.db.clone();
-    // A picture of the site's media as the test hands it in: its URL.
-    let in_media = || {
-        let mut picture = Vec::new();
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 80, |x, y| {
-            image::Rgba([x as u8, y as u8, rand::random(), 255])
-        }))
-        .write_to(
-            &mut std::io::Cursor::new(&mut picture),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        let super::super::PictureRef::SiteMedia { url } =
-            super::super::input::tests::in_site_media(&picture)
-        else {
-            unreachable!("a picture of the site's media");
-        };
-        (picture, url)
-    };
-    let (master, master_url) = in_media();
-    db.execute_unprepared(&format!(
-        "INSERT INTO users (id, username, is_admin, is_owner) VALUES (7, 'owner', true, true); \
-         INSERT INTO agent_persona (id, name, updated_at, portrait_asset_id) \
-         VALUES ('site', 'Merope', NOW(), '{master_url}')"
-    ))
-    .await
-    .unwrap();
-    let config = site_config();
-    let settings = SiteSettings::set(config.clone()).await;
-    let cache = super::super::TurnCache::for_master(
-        &crate::services::rig_jobs::Storage::site(),
-        &master,
-        &crate::services::image_generation::config_from_dynamic(&config).unwrap(),
-        crate::services::see_through::configured_space(&config).name(),
-        crate::services::see_through::DecomposeOptions::default(),
-    );
-    let split = format!("8BPS worker {}", uuid::Uuid::new_v4()).into_bytes();
-    cache.write("decomposition-0.psd", &split).await;
-    cache.write("decomposition-0.checked", b"checked").await;
-    let mut leftovers = SiteLeftovers {
-        cache,
-        master_url: master_url.clone(),
-        job: None,
-    };
-    // The process answering the site's pages runs no rig jobs: its
-    // deployment has a rig worker.
-    let claiming = RigSite::alone(&db, config.clone(), false);
-    let start = |master_url: &str| {
-        let payload: TurnKeyformsRequest =
-            serde_json::from_value(json!({ "sourceMasterAssetId": master_url, "plain": true }))
-                .unwrap();
-        super::super::start_turn_keyforms(
-            State(db.clone()),
-            State(claiming.clone()),
-            Extension(owner_claims()),
-            Query(Beside::default()),
-            HeaderMap::new(),
-            Json(payload),
-        )
-    };
-    let status = |id: &str| {
-        super::super::get_turn_keyforms(
-            State(db.clone()),
-            Extension(owner_claims()),
-            Path(id.to_owned()),
-        )
-    };
-    // The site's place free: the job is claimed, waiting, and nothing of it
-    // runs here. Its page reads it under way, at no stage past its first,
-    // not as an error.
-    let Json(started) = start(&master_url).await.unwrap();
-    let id = started["jobId"].as_str().unwrap().to_owned();
-    leftovers.job = Some(id.clone());
-    let row = crate::services::rig_jobs::get(&db, &id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (row.state(), row.attempts, row.runner.clone()),
-        (crate::services::rig_jobs::State::Queued, 0, None)
-    );
-    assert!(live::with_job(&id, |_| ()).is_none(), "no run of it here");
-    let Json(waiting) = status(&id).await.unwrap();
-    assert_eq!(
-        (&waiting["error"], &waiting["done"]),
-        (&Value::Null, &json!(0)),
-        "{waiting}"
-    );
-    assert!(
-        waiting["stage"] != json!("failed") && waiting["stage"] != json!("done"),
-        "{waiting}"
-    );
-    // Waiting, it holds the site's place: a start of another picture is
-    // refused as busy.
-    let (_, other_url) = in_media();
-    db.execute_unprepared(&format!(
-        "UPDATE agent_persona SET portrait_asset_id = '{other_url}' WHERE id = 'site'"
-    ))
-    .await
-    .unwrap();
-    let refused = start(&other_url).await;
-    super::super::input::tests::out_of_site_media(&other_url);
-    db.execute_unprepared(&format!(
-        "UPDATE agent_persona SET portrait_asset_id = '{master_url}' WHERE id = 'site'"
-    ))
-    .await
-    .unwrap();
-    let (refusal, Json(refused)) = refused.unwrap_err();
-    assert_eq!(
-        (refusal, refused["code"].clone()),
-        (StatusCode::CONFLICT, json!("turn_keyforms_in_progress")),
-        "{refused}"
-    );
-    // The tick of the process that runs none takes nothing up.
-    assert_eq!(super::super::resume(&claiming).await, 0);
-    // A worker over the same database takes it up and runs it to its end;
-    // the process that claimed it reads it done and serves its result.
-    let worker = RigSite::alone(&db, config.clone(), true);
-    assert_eq!(super::super::resume(&worker).await, 1);
-    let mut ended = Value::Null;
-    for _ in 0..200 {
-        let Json(now) = status(&id).await.unwrap();
-        if now["stage"] == json!("done") || now["stage"] == json!("failed") {
-            ended = now;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(ended["stage"], json!("done"), "{ended}");
-    let psd = super::super::get_turn_keyforms_psd(
-        State(db.clone()),
-        Extension(owner_claims()),
-        Path(id.clone()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(psd.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(psd.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(bytes.as_ref(), split.as_slice());
-    assert_eq!(
-        crate::services::rig_jobs::get(&db, &id)
-            .await
-            .unwrap()
-            .unwrap()
-            .attempts,
-        1,
-        "run once"
-    );
-    settings.put_back().await;
-    schema.drop().await;
-}
-
-#[tokio::test]
-async fn a_kept_job_handed_over_again_ends_in_the_process_that_claims_it_with_no_worker_up() {
+async fn a_kept_job_handed_over_again_is_claimed_and_ends_in_the_process_that_answers() {
     use axum::{
         Extension, Json,
         extract::{Path, State},
@@ -1034,7 +860,7 @@ async fn a_kept_job_handed_over_again_ends_in_the_process_that_claims_it_with_no
     let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
         return;
     };
-    let schema = crate::db::IsolatedSchema::migrated(&url, "rig_pickup_kept_no_worker").await;
+    let schema = crate::db::IsolatedSchema::migrated(&url, "rig_pickup_kept_loaded").await;
     let db = schema.db.clone();
     let master_url = format!("/media/assets/{}/portrait.png", uuid::Uuid::new_v4());
     db.execute_unprepared(&format!(
@@ -1080,10 +906,8 @@ async fn a_kept_job_handed_over_again_ends_in_the_process_that_claims_it_with_no
     .await
     .unwrap();
     let _gone = ResultDirGone(archive::site_root().join(&kept));
-    // Handed to the importer again. Its handler is given no standing to the
-    // rig jobs: a kept job runs from what its request holds, in the process
-    // that claims it, whatever that process does with the others. No
-    // process takes jobs up in this test, and it ends all the same.
+    // Handed to the importer again: a kept job runs from what its request
+    // holds, so it is claimed running and ended by the process answering.
     let Json(loaded) = super::super::load_turn_archive(
         State(db.clone()),
         Extension(owner_claims()),

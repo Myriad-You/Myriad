@@ -69,7 +69,7 @@ pub mod report_styles; // Owner's report writing styles: presets, checks, stored
 pub mod retired_configuration; // Backup denylist for retired configuration keys
 pub mod rig_jobs; // Rig generation jobs: one row per job and per step, leases, cancel, spend
 pub mod rig_api; // The rig API's tenants, their keys and quotas
-pub mod rig_site; // Where one process stands to the rig jobs: runs them or not, and its one look at those waiting
+pub mod rig_site; // One process's look at the rig jobs waiting for a place: one pass at a time, none asked for lost
 pub mod runtime_registry; // Platform runtime registry/mailbox shared by replicas (workspace crate)
 pub mod persona_style; // Where portrait style recipes come from: builtin or a recipe service
 pub mod see_through; // Remote See-through layered-PSD decomposition

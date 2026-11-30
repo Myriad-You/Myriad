@@ -15,13 +15,10 @@
 //! the tenants'. A tenant's job with no place in the pool, or with tenants'
 //! jobs waiting for one already, is claimed waiting (`Claimed::Queued`),
 //! within the queue's bound (on those waiting with no place free for them),
-//! and taken up in its turn (`pick_up`): until its
-//! first run its deadline is the latest it may start, and from then it has
-//! its whole time. One that never started is never held against its tenant
-//! (`NOT_STARTED`). A job whose claimant does not run it (`NewJob::run_here`:
-//! its deployment has rig jobs run in a rig worker) is claimed waiting
-//! whenever it is claimed, the site's too, and taken up by whichever process
-//! takes jobs up. Keys last `KEY_TTL`; ended jobs are kept `RETENTION`.
+//! and taken up in its turn (`pick_up`): until its first run its deadline is
+//! the latest it may start, and from then it has its whole time. One that
+//! never started is never held against its tenant (`NOT_STARTED`). Keys last
+//! `KEY_TTL`; ended jobs are kept `RETENTION`.
 //!
 //! The process running a job renews its lease (`heartbeat`); a running job
 //! whose lease has lapsed is one whose process went away (`interrupt_lapsed`:
@@ -323,13 +320,8 @@ pub struct NewJob {
     pub pipeline_input: Value,
     pub progress: Value,
     pub ledger_task_id: String,
-    /// The process that will run it, when it is claimed running.
+    /// The process that will run it.
     pub runner: String,
-    /// Whether the claiming process runs it. False: its deployment has rig
-    /// jobs run in a rig worker, so it is claimed waiting whenever it is
-    /// claimed at all, a place free or not, for a worker to take up
-    /// (`pick_up`).
-    pub run_here: bool,
     /// A file the job runs from (a picture its owner supplied): the claim is
     /// refused (`ClaimError::InputGone`) when it is not there under the claim
     /// lock, which is the lock what removes such files holds.
@@ -370,10 +362,9 @@ pub enum Claimed {
     New(String),
     /// The job given for the same key, or the running job of the same subject.
     Existing(String),
-    /// The job claimed is a new one, waiting: for a place (the tenants' pool
-    /// is full, or tenants' jobs wait for one already), or for a rig worker
-    /// (its claimant does not run it: `NewJob::run_here`). It is taken up
-    /// in its turn (`pick_up`), not run by the caller.
+    /// The job claimed is a new one, waiting for a place (the tenants' pool
+    /// is full, or tenants' jobs wait for one already): it is taken up in
+    /// its turn (`pick_up`), not run by the caller.
     Queued(String),
 }
 
@@ -600,8 +591,7 @@ async fn claim_once(
     // A tenant's job runs now only with a place free and no tenant's job
     // waiting for one: with none free, or behind those waiting, it waits
     // too, and `pick_up` says whose turn it is. The site's has its own
-    // share and is refused. One its claimant does not run (`run_here`)
-    // waits wherever it would have run.
+    // share and is refused.
     let found = room(&txn, &job.owner, None, site_at_once).await?;
     let tenants = matches!(job.owner, Owner::Tenant { .. });
     let (waiting, free) = match found {
@@ -610,10 +600,8 @@ async fn claim_once(
         _ => (0, 0),
     };
     let queued = match found {
-        Room::Free(_) | Room::Full if tenants => {
-            found == Room::Full || waiting > 0 || !job.run_here
-        }
-        Room::Free(_) => !job.run_here,
+        Room::Free(_) | Room::Full if tenants => found == Room::Full || waiting > 0,
+        Room::Free(_) => false,
         Room::Full => return Err(ClaimError::Busy),
         Room::Closed => return Err(closed(&txn, &job.owner).await),
         Room::NotOffered => return Err(ClaimError::NotOffered),
@@ -644,8 +632,7 @@ async fn claim_once(
     // bound. Told only to a job its tenant's quotas let start: one they
     // refuse is told so, since no wait would change it. Refused here, the
     // transaction is dropped uncommitted: its count and its key are not kept.
-    if tenants
-        && queued
+    if queued
         && waiting + 1 - free
             > i64::from(crate::services::rig_api::quota::tenants_queued_max(&txn).await?)
     {
@@ -779,8 +766,8 @@ async fn advisory_lock(db: &impl ConnectionTrait, name: &str) -> Result<(), DbEr
 /// other from it. The site's share is held likewise: at a claim by its jobs
 /// waiting and running, so that no more are claimed than its share; for a
 /// job taken up or taken back by its jobs running only, so that its jobs
-/// waiting (for a rig worker, or put back) never keep each other from a
-/// place, whatever share the process taking them up reads.
+/// waiting (put back) never keep each other from a place, whatever share
+/// the process taking them up reads.
 async fn room(
     txn: &impl ConnectionTrait,
     owner: &Owner,
@@ -1469,24 +1456,22 @@ async fn end_waiting_cancelled(
 /// tenant's refunds (`give_back_unstarted`).
 pub const NOT_STARTED: &str = "job_not_started";
 
-/// Jobs that waited and never started, past the latest they might (their
-/// deadline while no run of them began), failed in one transaction: a
-/// tenant's as not started (`NOT_STARTED`), and given back; the site's as
-/// interrupted, as its pages tell a job no process ran to its end. Nothing
-/// of them was run, nor paid for. How many.
+/// Jobs that waited for a place and never started, past the latest they
+/// might (their deadline while no run of them began), failed as not started
+/// (`NOT_STARTED`) and given back, in one transaction. Nothing of them was
+/// run, nor paid for. How many.
 async fn fail_unstarted(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<u64, DbErr> {
     use sea_orm::TransactionSession;
     let txn = db.begin().await?;
     let failed = txn
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE rig_jobs SET state = 'failed', \
-             error_code = CASE WHEN owner_scope LIKE 'tenant:%' THEN $1 ELSE $2 END, \
-             error_message = 'The job waited and no process started it in time', \
+            "UPDATE rig_jobs SET state = 'failed', error_code = $1, \
+             error_message = 'The job waited for a place and could not start in time', \
              ended_at = NOW(), updated_at = NOW() \
              WHERE state = 'queued' AND runner IS NULL AND attempts = 0 AND deadline_at <= NOW() \
              RETURNING id, owner_scope, attempts, (created_at AT TIME ZONE 'UTC')::date AS counted_on",
-            [NOT_STARTED.into(), INTERRUPTED.into()],
+            [NOT_STARTED.into()],
         ))
         .await?;
     for row in by_owner(&failed) {
