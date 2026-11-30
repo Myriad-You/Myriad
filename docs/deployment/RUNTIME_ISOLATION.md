@@ -229,10 +229,13 @@ value: handing a kept archive to the importer again and fitting a kept archive
 again.
 
 The value is read by each process for itself, so a deployment may declare
-`worker` on web only. Then tenants' jobs wait for the rig worker, and
-persona-worker runs the site pages' jobs it claims as without a worker; a site
-job put back (persona-worker stopped while running it) is taken up by the rig
-worker, since web takes none up.
+`worker` on web only. Then web claims tenants' jobs waiting and takes none up,
+and persona-worker runs the site pages' jobs it claims as without a worker. The
+waiting jobs (tenants', and a site job put back when persona-worker stopped
+while running it) are as a rule taken up by the rig worker, at its look every
+two seconds. Persona-worker still takes jobs up as without a worker, whoever's
+they are, each time a job of its own ends: with the rig worker down, that is
+the only way a waiting job starts.
 
 **A deployment run by the official Compose files with the updater and Guard
 cannot declare `worker` at present.** The Guard creates only the services it
