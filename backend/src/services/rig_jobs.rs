@@ -721,8 +721,10 @@ enum Room {
 /// (failed as interrupted, or put back to be run again and not run again
 /// yet), taken back as running by it: only while no later attempt has run
 /// it, no other job has taken the place of it (none active for its subject)
-/// and its owner has room for it again (`room`), under the claim lock.
-/// False: it stays as the sweep left it.
+/// and its owner has room for it again (`room`), under the claim lock. A
+/// job put back that is taken back was not run again: its put-back is not
+/// counted against its resumes after a lapse (`LAPSE_RESUMES`), and it waits
+/// no back-off. False: it stays as the sweep left it.
 pub async fn retake(
     db: &DatabaseConnection,
     id: &str,
@@ -775,7 +777,9 @@ async fn retake_unless(
             DbBackend::Postgres,
             "UPDATE rig_jobs SET state = 'running', error_code = NULL, error_message = NULL, \
              ended_at = NULL, runner = $2, heartbeat_at = NOW(), updated_at = NOW(), \
-             refunded_at = NULL, ended_by = NULL \
+             refunded_at = NULL, ended_by = NULL, not_before = NULL, \
+             lapse_resumes = CASE WHEN state = 'queued' THEN GREATEST(lapse_resumes - 1, 0) \
+               ELSE lapse_resumes END \
              WHERE id = $1 AND attempts = $4 AND ((state = 'failed' AND error_code = $3) \
              OR (state = 'queued' AND runner IS NULL))",
             [
@@ -892,6 +896,7 @@ pub async fn interrupt_lapsed(
             this_process().into(),
             held().into(),
         ],
+        Gone::Lapsed,
     )
     .await
 }
@@ -917,6 +922,7 @@ pub(crate) async fn release_once(
             db,
             "state IN ('queued', 'running') AND runner = $2",
             vec![this_process().into()],
+            Gone::Stopped,
         )
         .await?;
         // The calls still out of jobs that ended here already.
@@ -936,28 +942,60 @@ pub(crate) async fn release_once(
     }
 }
 
+/// How the process running a job went away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gone {
+    /// It let the job go as it stopped (`release_at_exit`).
+    Stopped,
+    /// Its lease lapsed: it may have died of the job itself.
+    Lapsed,
+}
+
+/// How many times a job whose run's lease lapsed (its process may have died
+/// of it) is put back to be run again; a job let go by a process stopping
+/// is put back up to `RESUMES` times.
+pub const LAPSE_RESUMES: i32 = 1;
+
+/// The wait before a job put back after its run's lease lapsed may be taken
+/// up again, so that a job that takes its process down does not take the
+/// next one down at once. A job let go by a process stopping (a deploy) is
+/// taken up again at once. With one resume after a lapse
+/// (`LAPSE_RESUMES`), this is the only wait a job ever has.
+pub const LAPSE_BACKOFF: Duration = Duration::from_secs(60);
+
 async fn interrupt(
     db: &(impl ConnectionTrait + TransactionTrait),
     which: &str,
     values: Vec<SeaValue>,
+    gone: Gone,
 ) -> Result<u64, DbErr> {
     use sea_orm::TransactionSession;
     // In a transaction of its own (a savepoint in a claim's): a tenant's job
     // interrupted is given back with its failure, or not at all.
     let txn = db.begin().await?;
-    // A job its record can run again, within its deadline and its runs, is
-    // put back to be run again (`pick_up`): the same job, counted once, its
-    // step under way and its calls still out ended as its run's. Any other
-    // is failed as interrupted.
+    // A job its record can run again, within its runs (and, when its lease
+    // lapsed, within `LAPSE_RESUMES` such), and within its deadline once its
+    // back-off is waited out (`LAPSE_BACKOFF`, after a lapse only), is put
+    // back to be run again (`pick_up`): the same job, counted once, its step
+    // under way and its calls still out ended as its run's. Any other is
+    // failed as interrupted at once, rather than holding its owner's place
+    // until a deadline it can no longer make.
+    let lapsed = i32::from(gone == Gone::Lapsed);
+    let wait = match gone {
+        Gone::Lapsed => LAPSE_BACKOFF.as_secs(),
+        Gone::Stopped => 0,
+    };
     let rows = txn
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             format!(
                 "WITH requeued AS ( \
                    UPDATE rig_jobs SET state = 'queued', runner = NULL, heartbeat_at = NULL, \
-                   updated_at = NOW() \
+                   updated_at = NOW(), lapse_resumes = lapse_resumes + {lapsed}, \
+                   not_before = CASE WHEN {wait} > 0 THEN NOW() + make_interval(secs => {wait}) END \
                    WHERE ({which}) AND run_spec IS NOT NULL \
-                   AND deadline_at > NOW() AND attempts <= {RESUMES} \
+                   AND deadline_at > NOW() + make_interval(secs => {wait}) AND attempts <= {RESUMES} \
+                   AND lapse_resumes + {lapsed} <= {LAPSE_RESUMES} \
                    RETURNING id), \
                  failed AS ( \
                    UPDATE rig_jobs SET state = 'failed', error_code = $1, \
@@ -1042,12 +1080,16 @@ pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Optio
         return Ok(None);
     }
     end_waiting_cancelled(db).await?;
+    // One per owner, its longest waiting: an owner without room has none for
+    // any of its jobs, so it holds up no other owner's, however many it has.
     let waiting = db
         .query_all_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "SELECT id FROM rig_jobs \
-             WHERE state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
-             AND NOT (id = ANY($1)) ORDER BY created_at LIMIT 20",
+            "SELECT id FROM (SELECT DISTINCT ON (owner_scope) id, created_at FROM rig_jobs \
+               WHERE state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
+               AND (not_before IS NULL OR not_before <= NOW()) AND NOT (id = ANY($1)) \
+               ORDER BY owner_scope, created_at) oldest \
+             ORDER BY created_at",
             [held().into()],
         ))
         .await?;
@@ -1078,6 +1120,7 @@ async fn pick_up_one(
             DbBackend::Postgres,
             "SELECT owner_scope, owner_user_id FROM rig_jobs \
              WHERE id = $1 AND state = 'queued' AND runner IS NULL AND deadline_at > NOW() \
+             AND (not_before IS NULL OR not_before <= NOW()) \
              AND cancel_requested_at IS NULL AND NOT (id = ANY($2)) FOR UPDATE SKIP LOCKED",
             [id.into(), held().into()],
         ))

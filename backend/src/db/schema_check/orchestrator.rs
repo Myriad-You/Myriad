@@ -168,7 +168,10 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 2026.12.1.1：`rig_jobs` 加 `run_spec`（重跑一个任务除了输入还要的东西：进程没了的任务据此从记录接着跑）和
 /// `deadline_at`（任务所有尝试合起来的时限）、`ended_by`（写下结束的那次跑的进程：丢了回执再写一次时认得出是它自己写的）（`rig_jobs.sql`，旧库走同一份文件里的 ADD COLUMN IF NOT EXISTS
 /// 和通用 ADD）。旧二进制不认识它们也照常启动，但会把进程没了的任务直接记成中断、不接着跑。
-pub const SCHEMA_VERSION: &str = "2026.12.1.1";
+/// 2026.12.1.2：`rig_jobs` 加 `not_before`（放回去的任务在这之前不接手：退避）和 `lapse_resumes`（因租约过期放回去的次数）
+/// （`rig_jobs.sql`，旧库走同一份文件里的 ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动，
+/// 但接手时不等退避、也不限租约过期后的重跑次数。
+pub const SCHEMA_VERSION: &str = "2026.12.1.2";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);

@@ -1172,6 +1172,10 @@ pub(crate) fn tables() -> Vec<TableDef> {
                 ColumnDef::new("run_spec", "jsonb"),
                 ColumnDef::new("deadline_at", "timestamp with time zone"),
                 ColumnDef::new("ended_by", "character varying"),
+                ColumnDef::new("not_before", "timestamp with time zone"),
+                ColumnDef::new("lapse_resumes", "integer")
+                    .not_null()
+                    .default_value("0"),
                 ColumnDef::new("created_at", "timestamp with time zone")
                     .not_null()
                     .default_value("now()"),

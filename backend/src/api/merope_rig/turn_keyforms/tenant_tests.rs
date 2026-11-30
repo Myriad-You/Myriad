@@ -767,6 +767,40 @@ async fn a_tenants_job_whose_process_went_away_mid_step_is_run_again_and_finishe
 }
 
 #[tokio::test]
+async fn a_tenants_job_whose_process_died_is_taken_up_again_only_after_its_wait() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_backoff").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, split) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_went_away(&db, &id).await;
+    // Put back by the sweep, it is not taken up before its wait is over.
+    assert_eq!(super::super::resume(&db, &config).await, 0);
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_ne!(job.body["job"]["status"], json!("failed"), "{}", job.body);
+    assert_eq!(
+        rig_jobs::get(&db, &id).await.unwrap().unwrap().state(),
+        rig_jobs::State::Queued
+    );
+    // Once it is, it is.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET not_before = NOW() - INTERVAL '1 second' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&db, &config).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
 async fn a_tenants_job_whose_deadline_passed_while_it_was_down_fails_and_is_given_back() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_api_jobs_deadline_down").await else {

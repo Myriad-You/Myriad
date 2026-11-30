@@ -1845,8 +1845,24 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn held_at_start(name: &str)
 
 /// The process running job `id` gone, as the record has it then: another
 /// runner's, its lease long lapsed, a step it was at left running. This
-/// process lets its own run of it go, as a process that stopped would.
+/// process lets its own run of it go, as a process that stopped would; then
+/// a sweep lets the job go (put back, its back-off waited out, or failed).
 pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone(
+    db: &DatabaseConnection,
+    id: &str,
+) {
+    its_process_went_away(db, id).await;
+    // Another process's sweep puts it back, and its back-off is waited out.
+    rig_jobs::interrupt_lapsed(db).await.unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET not_before = NULL WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+}
+
+/// `its_process_gone`, with no sweep yet.
+pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_went_away(
     db: &DatabaseConnection,
     id: &str,
 ) {
