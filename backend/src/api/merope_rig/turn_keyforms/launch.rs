@@ -5,14 +5,15 @@
 //! 一个等着的任务时立刻看一遍（`take_up_soon`）。
 
 use super::*;
+use crate::services::rig_site::RigSite;
 
 /// A job of `make` of a picture the owner supplied (`supplied::supply_within`),
 /// claimed for `owner` and set running: nothing outside the job is checked
 /// at its end. The picture's file is checked to be there under the claim
 /// lock, the lock its removal holds (`supplied`). The job's id, and whether
 /// this call claimed it (false: the one its key gave before, or the one
-/// running already for the same picture). `settings` are the site's, for
-/// the jobs taken up when a place frees (`take_up_soon`).
+/// running already for the same picture). `site`: where this process
+/// stands to the rig jobs (`start_claimed`).
 pub(super) async fn start_supplied(
     db: DatabaseConnection,
     owner: rig_jobs::Owner,
@@ -20,7 +21,7 @@ pub(super) async fn start_supplied(
     picture: SuppliedPicture,
     make: Make,
     providers: Providers,
-    settings: live::Settings,
+    site: RigSite,
 ) -> Result<(String, bool), StartError> {
     let requires = picture.path(&owner.storage());
     let picture = PictureRef::from(picture);
@@ -38,7 +39,7 @@ pub(super) async fn start_supplied(
         requires,
         run_spec: None,
     };
-    start_claimed(db, claim, providers, Lineage::default(), settings).await
+    start_claimed(db, claim, providers, Lineage::default(), site).await
 }
 
 /// Why a start did not set a job running: its claim refused
@@ -70,18 +71,19 @@ pub(super) struct Lineage {
 
 /// A job of a picture claimed as `claim` has it and, when it is claimed
 /// running (`claim::Taken::Run`), set running on its own task from what its
-/// record keeps (`run_recorded`). A tenant's claimed waiting for a place
-/// (`Taken::Waiting`) is never run from here, whatever this process tracks
-/// of it by now: it is taken up in its turn, looked for at once
-/// (`take_up_soon`, with the site's `settings`). The job's id, and whether
-/// this call claimed it. Its caller has read the picture the input names
-/// before, so that a picture that cannot be had refuses the start.
+/// record keeps (`run_recorded`). One claimed waiting (`Taken::Waiting`: a
+/// tenant's with no place, or any job where this process runs none,
+/// `RigSite::runs_jobs`) is never run from here, whatever this process
+/// tracks of it by now: it is taken up in its turn, looked for at once
+/// where jobs run here (`take_up_soon`). The job's id, and whether this
+/// call claimed it. Its caller has read the picture the input names before,
+/// so that a picture that cannot be had refuses the start.
 pub(super) async fn start_claimed(
     db: DatabaseConnection,
     claim: Claim,
     providers: Providers,
     lineage: Lineage,
-    settings: live::Settings,
+    site: RigSite,
 ) -> Result<(String, bool), StartError> {
     let JobInput::Picture { picture, make } = claim.input.clone() else {
         return Err(StartError::Api(internal_error(
@@ -127,7 +129,8 @@ pub(super) async fn start_claimed(
         ),
         ..claim
     };
-    let id = match claim_as(&db, claim, make.phase(), stage, total, targets)
+    let run_here = site.runs_jobs();
+    let id = match claim_as(&db, claim, make.phase(), stage, total, targets, run_here)
         .await
         .map_err(StartError::Claim)?
     {
@@ -136,7 +139,7 @@ pub(super) async fn start_claimed(
         // ahead of it.
         claim::Taken::Waiting(id) => {
             tracing::info!(job = %id, "turn keyforms queued for a place");
-            take_up_soon(&db, &settings);
+            take_up_soon(&site);
             return Ok((id, true));
         }
         claim::Taken::Run(id) => id,
@@ -145,7 +148,7 @@ pub(super) async fn start_claimed(
         return Ok((id, true));
     };
     let this = live::ThisRun {
-        settings: Some(settings),
+        site: Some(site),
         ..this
     };
     tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
@@ -231,29 +234,46 @@ fn pinned_of(spec: &RunSpec) -> Option<live::Pinned> {
     })
 }
 
-/// The jobs waiting for a place taken up by this process and run from their
-/// records (`take_up_waiting`), at the resumer's tick: first this process's
-/// runs that lost their jobs for good are aborted (`lost::abort_lost_runs`)
-/// and the jobs whose process went away, or whose time to start is over,
-/// are let go (`rig_jobs::interrupt_lapsed`). How many were taken up.
-pub(crate) async fn resume(db: &DatabaseConnection, settings: &live::Settings) -> usize {
+/// The resumer's tick, in a process standing to the rig jobs as `site`:
+/// this process's runs that lost their jobs for good are aborted
+/// (`lost::abort_lost_runs`), and the jobs whose process went away, or
+/// whose time to start is over, are let go (`rig_jobs::interrupt_lapsed`),
+/// wherever rig jobs run and whatever this process's settings; then, where
+/// this process takes jobs up (`RigSite::takes_up`: they run here, and its
+/// settings were read at their last refresh), the jobs waiting are taken up
+/// (`take_up_waiting`) unless a look at them is under way already, which is
+/// then asked to look once more. How many this call took up.
+pub(crate) async fn resume(site: &RigSite) -> usize {
+    let Some(db) = site.database() else {
+        return 0;
+    };
     // This process's runs that lost their jobs for good let them go first,
     // so that a run that never stops does not hold its job here forever.
-    lost::abort_lost_runs(db).await;
-    if let Err(error) = rig_jobs::interrupt_lapsed(db).await {
+    lost::abort_lost_runs(&db).await;
+    if let Err(error) = rig_jobs::interrupt_lapsed(&db).await {
         tracing::warn!(%error, "rig jobs whose process went away could not be swept");
     }
-    take_up_waiting(db, settings).await
+    if !site.takes_up() {
+        return 0;
+    }
+    match site.ask() {
+        Some(looking) => looks(site, looking).await,
+        None => 0,
+    }
 }
 
-/// The jobs waiting for a place (never started, or put back to be run
-/// again) taken up by this process one by one, in their turn
-/// (`rig_jobs::pick_up`), and run from their records, each with the site's
-/// providers as `settings` has them when it is taken up, within its
-/// deadline, until none is left that has room. How many.
-pub(super) async fn take_up_waiting(db: &DatabaseConnection, settings: &live::Settings) -> usize {
+/// The jobs waiting (never started, or put back to be run again) taken up
+/// by this process one by one, in their turn (`rig_jobs::pick_up`), and run
+/// from their records, each with the site's providers as `site`'s settings
+/// have them when it is taken up, within its deadline, until none is left
+/// that has room, or this process takes none up any more
+/// (`RigSite::takes_up`). How many.
+pub(super) async fn take_up_waiting(db: &DatabaseConnection, site: &RigSite) -> usize {
     let mut taken = 0;
     loop {
+        if !site.takes_up() {
+            return taken;
+        }
         let row = match rig_jobs::pick_up(db, live::at_once()).await {
             Ok(Some(row)) => row,
             Ok(None) => return taken,
@@ -263,19 +283,40 @@ pub(super) async fn take_up_waiting(db: &DatabaseConnection, settings: &live::Se
             }
         };
         taken += 1;
-        resume_one(db, settings, row).await;
+        resume_one(db, site, row).await;
     }
 }
 
-/// `take_up_waiting` on a task of its own, when a job may be due a place
-/// now: a run of this process ended (its place is free), or a job was
-/// claimed waiting. Every such moment has a pass of its own, begun after
-/// it, so none is missed by a pass already under way; the resumer's tick
-/// (`resume`) is what takes up a job whose place freed any other way.
-pub(super) fn take_up_soon(db: &DatabaseConnection, settings: &live::Settings) {
-    let (db, settings) = (db.clone(), settings.clone());
+/// `site`'s look at the waiting jobs, run as `looking` for as long as one
+/// is asked for (`RigSite::looks`): each pass takes up what waits
+/// (`take_up_waiting`) with the database as its slot has it then.
+async fn looks(site: &RigSite, looking: crate::services::rig_site::Looking) -> usize {
+    site.looks(looking, move || async move {
+        match site.database() {
+            Some(db) => take_up_waiting(&db, site).await,
+            None => 0,
+        }
+    })
+    .await
+}
+
+/// A look at the waiting jobs asked of `site`, when one may be due a place
+/// now: a run of this process ended (its place is free), a job was claimed
+/// waiting, a worker's timer came round. Where this process takes none up
+/// (`RigSite::takes_up`) it is nothing: the next look asked once it does
+/// finds what waits. One look runs at a time for a `RigSite`, on a task of its
+/// own: asked while it runs, it looks once more before it stops, so however
+/// many ask, none is missed and no two passes run at once.
+pub(crate) fn take_up_soon(site: &RigSite) {
+    if !site.takes_up() {
+        return;
+    }
+    let Some(looking) = site.ask() else {
+        return;
+    };
+    let site = site.clone();
     tokio::spawn(async move {
-        take_up_waiting(&db, &settings).await;
+        looks(&site, looking).await;
     });
 }
 
@@ -288,7 +329,7 @@ pub(super) fn take_up_soon(db: &DatabaseConnection, settings: &live::Settings) {
 /// ends before anything of it runs or is paid for: failed as not started
 /// when nothing of it ever ran (`not_started`), else for the platform's own
 /// reasons (`unresumable`, or its run ending on the providers' failure).
-async fn resume_one(db: &DatabaseConnection, settings: &live::Settings, row: rig_jobs::JobRow) {
+async fn resume_one(db: &DatabaseConnection, site: &RigSite, row: rig_jobs::JobRow) {
     let id = row.id.clone();
     let run = rig_jobs::Run::here(row.attempts);
     let spec = row
@@ -330,7 +371,7 @@ async fn resume_one(db: &DatabaseConnection, settings: &live::Settings, row: rig
     };
     let (stage, total) = make.first_stage();
     // The site's settings as they are now that it is taken up.
-    let config = settings.read().await.clone();
+    let config = site.settings().read().await.clone();
     let providers = resumed_providers(&config, &owner, &spec).await;
     // A job of which nothing ran is not started with other providers than
     // it was accepted with: it ends here, not started.
@@ -373,7 +414,7 @@ async fn resume_one(db: &DatabaseConnection, settings: &live::Settings, row: rig
         ending: Default::default(),
         lost: Default::default(),
         pinned: Some(std::sync::Arc::new(pinned)),
-        settings: Some(settings.clone()),
+        site: Some(site.clone()),
     };
     live::track(job);
     let deadline = row

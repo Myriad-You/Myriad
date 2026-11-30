@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     middleware::auth::Claims,
-    services::{image_generation, site_owner::site_owner_user_id},
+    services::{image_generation, rig_site::RigSite, site_owner::site_owner_user_id},
     state::AppState,
 };
 
@@ -46,24 +46,40 @@ pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
 /// How often this process looks for rig jobs waiting for a place.
 const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Rig jobs waiting for a place (never started, or put back when their
-/// process went away), run here from their records
-/// (`turn_keyforms::launch::resume`), every `RESUME_EVERY`, with the site's
-/// settings as they are then. Stopped with the process's job runner. A run
-/// of this process that ends, and a job accepted waiting, have the waiting
-/// jobs looked for at once besides (`turn_keyforms::launch::take_up_soon`).
-pub(crate) fn start_rig_job_resumer() -> crate::services::jobs::JobHandle {
+/// The rig jobs' tick in a process standing to them as `site`
+/// (`sweep_rig_jobs`), every `RESUME_EVERY`. Stopped with the process's job
+/// runner.
+pub(crate) fn start_rig_job_resumer(site: RigSite) -> crate::services::jobs::JobHandle {
     crate::services::jobs::jobs().periodic(
         "rig job resume",
         crate::services::jobs::Every::new(RESUME_EVERY),
-        || async {
-            let Ok(db) = crate::services::process_db::database() else {
-                return;
-            };
-            let settings = crate::GLOBAL_DYNAMIC_CONFIG.clone();
-            turn_keyforms::resume(&db, &settings).await;
+        move || {
+            let site = site.clone();
+            async move {
+                sweep_rig_jobs(&site).await;
+            }
         },
     )
+}
+
+/// One tick of the rig jobs in a process standing to them as `site`
+/// (`turn_keyforms::launch::resume`): jobs whose process went away, whose
+/// cancel was asked while they waited or whose time to start is over are
+/// let go, wherever rig jobs run; where this process takes jobs up
+/// (`RigSite::takes_up`), the jobs waiting (never started, or put back) are
+/// then taken up and run from their records, with the site's settings as
+/// they are then. How many it took up.
+pub(crate) async fn sweep_rig_jobs(site: &RigSite) -> usize {
+    turn_keyforms::resume(site).await
+}
+
+/// A look at the rig jobs waiting asked of `site`
+/// (`turn_keyforms::launch::take_up_soon`): at most one runs at a time for
+/// it, and one asked for while it runs is looked for before it stops; none
+/// while it takes no job up. A run of this process that ends, and a job
+/// claimed waiting, ask one themselves.
+pub(crate) fn look_at_waiting_rig_jobs(site: &RigSite) {
+    turn_keyforms::take_up_soon(site);
 }
 /// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
 pub(crate) use turn_keyforms::tenant as rig_api_jobs;

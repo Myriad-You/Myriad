@@ -16,6 +16,7 @@ cleanup; see [MCP gateway](MCP_GATEWAY.md) and its optional
 | `MYRIAD_PROCESS_ROLE=web` | Web bootstrap, platform/Phantasi/TAPP schedulers; no persona or federation domain | Production web |
 | `/app/myriad-federation-worker` or `MYRIAD_PROCESS_ROLE=federation-worker` | Existing-schema check, configuration refresh, federation HTTP/WS, delivery and health | Trusted first-party federation process |
 | `/app/myriad-persona-worker` or `MYRIAD_PROCESS_ROLE=persona-worker` | Existing-schema check, persona HTTP/state, notifications, supervised drivers and MCP | Trusted first-party persona process |
+| `/app/myriad-rig-worker` or `MYRIAD_PROCESS_ROLE=rig-worker` | Existing-schema check, configuration refresh, rig jobs taken up from their records and health | Optional trusted first-party rig job process; not in the official Compose files |
 | `MYRIAD_PROCESS_ROLE=all` | Combined runtime | Development only; rejected with `ENVIRONMENT=production` |
 | Role unset | Startup error before web bootstrap in every environment | Migrate host topology; local dev explicitly selects `all` |
 
@@ -195,6 +196,122 @@ An unexpected driver exit or configuration-refresh failure stops the worker;
 web remains a separate process. Persona health requires DB readiness, current
 configuration and running drivers. This status does not supervise every detached
 Agent task or certify availability of a configured external model/MCP server.
+
+## Rig worker boundary and lifecycle
+
+Rig jobs (the site pages' `/api/merope/rig` turn-key jobs and the rig API's
+`/rig-api/v1` jobs) are rows in PostgreSQL that any process can run from their
+record. `MYRIAD_RIG_JOBS` declares where a deployment runs them. It is a statement
+of topology like the proxy upstreams: an environment value read once at startup,
+not a site setting and not stored in the database.
+
+| `MYRIAD_RIG_JOBS` | Web and persona-worker |
+| --- | --- |
+| unset or `here` | Each runs the rig jobs it claims: web the rig API's, persona-worker the site pages'. Web's 15-second tick takes up jobs that were put back or queued. |
+| `worker` | Each claims jobs waiting and runs none. Web's tick still fails jobs whose process went away, cancels waiting jobs whose cancel was asked and fails jobs that waited past their time, but takes none up. |
+
+Any other value, the empty string included, is a startup error in every role,
+also in the roles that do not act on it: `rig-worker` and the development-only
+`all` role always run jobs, and `federation-worker` neither claims nor runs any.
+
+With `worker` declared, a start is always answered as waiting: a tenant's job
+is `queued` (its quotas and its own limit apply as without a worker, and the
+queue bound counts only jobs waiting with no free place, so a job that merely
+waits for the worker to take it into a free place is not held to it), and a
+site page's job holds the site's place and shows its first stage until a worker
+takes it up; a site start with the site's place taken is still refused. **A
+missing worker is never replaced by web or persona-worker.** Jobs wait for it;
+a tenant's job that waits three hours fails as `rig_api_job_not_started` and
+its count is given back, and a site job fails as interrupted. Declaring
+`worker` without running a rig worker therefore stops rig jobs. Two kinds of
+site job do not run from their record and stay in persona-worker under either
+value: handing a kept archive to the importer again and fitting a kept archive
+again.
+
+The value is read by each process for itself, so a deployment may declare
+`worker` on web only. Then web claims tenants' jobs waiting and takes none up,
+and persona-worker runs the site pages' jobs it claims as without a worker. The
+waiting jobs (tenants', and a site job put back when persona-worker stopped
+while running it) are as a rule taken up by the rig worker, at its look every
+two seconds. Persona-worker still takes jobs up as without a worker, whoever's
+they are, each time a job of its own ends: with the rig worker down, that is
+the only way a waiting job starts.
+
+**A deployment run by the official Compose files with the updater and Guard
+cannot declare `worker` at present.** The Guard creates only the services it
+manages, of which a rig worker is not one, and refuses a persona-worker whose
+environment carries a key outside its list, which `MYRIAD_RIG_JOBS` is not on.
+Only a deployment its operator runs by hand (their own Compose file, or a
+native deployment) can add the service: from the same backend image and version
+as web, with command `/app/myriad-rig-worker`. It needs:
+
+- the same PostgreSQL database as web, with the current schema (web owns
+  migrations; the worker checks the schema once, as it starts, and refuses to
+  start on drift);
+- the same installation key (`MYRIAD_DATA_KEY` or the key file under the data
+  root) and the same data and cache directories as web and persona-worker,
+  mounted writable: results, archives, supplied pictures and the drawing cache
+  are files there, and the processes answering for a job read them from storage;
+- outbound access to the configured image provider and the See-through Space.
+  Like every role it also makes one public-address location lookup as it starts,
+  and checks the host clock as it starts and every 15 minutes (SNTP on UDP 123
+  and the `Date` of an HTTPS answer; `CLOCK_CHECK_ENABLED=false` turns the clock
+  check off);
+- the same `MYRIAD_RIG_JOBS_AT_ONCE` as persona-worker, when it is set. Each
+  process reads the site's share of places from its own environment: a start
+  is refused once the site's waiting and running jobs reach the claiming
+  process's value, and the worker takes a waiting site job up while fewer than
+  its own value are running. With different values the worker's decides how
+  many run at once: site jobs claimed beyond it wait and run one after another.
+
+The updater does not manage a rig worker. Before an update, a rollback or a
+database restore, stop it by hand, and start it again afterwards from the same
+version as web: it does not look at the schema again while it runs.
+
+It serves no route but `GET /health`, runs none of web's schedulers, starts no
+persona or federation domain and no MCP client, and performs no schema change.
+What every role runs, it runs too: the one-minute process cleanup (in-memory
+caches, pruning of supplied pictures and staged part searches, media
+maintenance) and the clock check.
+
+It reads site configuration again every 15 seconds. A read that fails does not
+stop it, since stopping would put its running jobs back and lose their calls
+under way: it retries after one second, doubling up to 15, and until a read
+succeeds `/health` is 503 and it takes no job up, so none starts on settings
+that may be stale. The jobs it is running go on, and its 15-second tick still
+sweeps jobs whose process went away.
+
+Its DB pool has at most eight connections, with the persona worker's
+connection, statement and lock deadlines. It uses the `DATABASE_URL` it is
+given; no database login is provisioned or checked for it. Do not give it
+persona-worker's restricted login: that login's server-side limit of eight
+connections is sized for one pool, and the rig worker's pool is as large.
+
+The worker looks at waiting jobs every two seconds and whenever one of its own
+runs ends, and every 15 seconds also sweeps jobs whose process went away. One
+process never runs two looks at once: a look asked for while one is under way
+is folded into it. An idle two-second look is one empty `UPDATE` in its own
+transaction and one `SELECT`. The worker has no job limit of its own: the
+site's share (`MYRIAD_RIG_JOBS_AT_ONCE`) and the tenants' pool
+(`rig_api_jobs_at_once`) in the database bound how many run, across however
+many workers. Several workers may run side by side; a job is taken under one
+database lock with its row locked, by exactly one of them.
+
+`GET /health` reports the role, DB readiness, whether the worker is taking jobs
+up, and version/commit; it is 503 unless the database answers, the last
+configuration read succeeded and the loop taking jobs up runs. SIGTERM stops
+claiming and taking up, drains health for up to five seconds, puts the worker's
+running jobs back within five more (so another worker, or this one restarted,
+runs them again within the usual limits: three resumed runs, one paid call
+re-sent at most), then drains the process's background tasks for up to eight.
+Give its supervisor a stop grace period of no less than those 18 seconds
+(Docker's default is 10). A worker killed before it put its jobs back leaves
+them to their leases: once those lapse, 45 seconds after their last renewal,
+the jobs are swept, wait one minute, and are resumed once only.
+
+Cancellation crosses processes: the process answering the cancel writes it to
+the job's row and the worker running it stops at its next lease renewal, within
+about ten seconds.
 
 ## Calls to web-owned schedulers
 

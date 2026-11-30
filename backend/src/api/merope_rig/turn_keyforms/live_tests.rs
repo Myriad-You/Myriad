@@ -737,6 +737,7 @@ async fn a_job_whose_lease_was_lost_and_place_taken_stops() {
         progress: json!({}),
         ledger_task_id: rig_jobs::ledger_task_id("again"),
         runner: "proc-next".into(),
+        run_here: true,
         requires: None,
         run_spec: None,
         deadline: std::time::Duration::from_secs(3 * 60 * 60),
@@ -898,6 +899,7 @@ async fn a_page_reads_a_stopping_processs_job_running_until_the_process_lets_it_
             progress: json!({}),
             ledger_task_id: rig_jobs::ledger_task_id("late"),
             runner: rig_jobs::this_process().into(),
+            run_here: true,
             requires: None,
             run_spec: None,
             deadline: std::time::Duration::from_secs(3 * 60 * 60),
@@ -1568,7 +1570,8 @@ async fn a_start_under_a_key_let_go_is_not_refused_for_another_request() {
             let payload: TurnKeyformsRequest =
                 serde_json::from_value(json!({ "sourceMasterAssetId": MASTER, "plain": plain }))
                     .unwrap();
-            super::super::start_as(db, 7, None, payload, Beside::default(), &headers).await
+            let here = crate::services::rig_site::RigSite::alone(&db, Default::default(), true);
+            super::super::start_as(db, 7, None, payload, Beside::default(), &headers, here).await
         }
     };
     // A key whose job runs gives it to the same request and refuses another.
@@ -1805,7 +1808,7 @@ pub(in crate::api::merope_rig::turn_keyforms) fn this_run(id: &str) -> ThisRun {
         ending: Default::default(),
         lost: Default::default(),
         pinned: None,
-        settings: None,
+        site: None,
     })
 }
 

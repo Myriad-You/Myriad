@@ -64,7 +64,7 @@ use super::{
 };
 use crate::{
     middleware::auth::Claims,
-    services::{image_generation, rig_jobs, see_through},
+    services::{image_generation, rig_jobs, rig_site::RigSite, see_through},
 };
 
 mod archive;
@@ -115,10 +115,10 @@ use figure::{fit, plain, put_back, run_figure};
 pub use figure_picture::get_full_body_figure_picture;
 use head_first::{HeadSplit, TileSteps, Way, head_first, in_tiles};
 use input::{JobInput, Make, PictureRef, Providers, SuppliedPicture, load_picture};
-pub(super) use launch::resume;
 use launch::{Lineage, StartError, start_claimed, start_supplied};
 #[cfg(test)]
 use launch::{recorded, run_recorded};
+pub(super) use launch::{resume, take_up_soon};
 use pickup::{Asked, Beside};
 pub use served::{
     cancel_turn_keyforms, delete_turn_archive, dismiss_turn_keyforms, download_turn_archive,
@@ -423,6 +423,7 @@ struct FigureKeys {
 
 pub async fn start_turn_keyforms(
     State(db): State<DatabaseConnection>,
+    State(site): State<RigSite>,
     Extension(claims): Extension<Claims>,
     Query(beside): Query<Beside>,
     headers: HeaderMap,
@@ -431,11 +432,12 @@ pub async fn start_turn_keyforms(
     if !payload.head && !payload.plain {
         return Err(bad_request("A bust's enhancement keys its head"));
     }
-    start(db, &claims, None, payload, beside, &headers).await
+    start(db, &claims, None, payload, beside, &headers, site).await
 }
 
 pub async fn start_full_body_turn_keyforms(
     State(db): State<DatabaseConnection>,
+    State(site): State<RigSite>,
     Extension(claims): Extension<Claims>,
     Path(outfit_id): Path<String>,
     Query(beside): Query<Beside>,
@@ -448,7 +450,16 @@ pub async fn start_full_body_turn_keyforms(
     if payload.plain {
         return Err(bad_request("A set is split plain by keying neither part"));
     }
-    start(db, &claims, Some(outfit_id), payload, beside, &headers).await
+    start(
+        db,
+        &claims,
+        Some(outfit_id),
+        payload,
+        beside,
+        &headers,
+        site,
+    )
+    .await
 }
 
 async fn start(
@@ -458,14 +469,16 @@ async fn start(
     payload: TurnKeyformsRequest,
     beside: Beside,
     headers: &HeaderMap,
+    rig: RigSite,
 ) -> ApiResult<Json<Value>> {
     require_merope_enabled().await?;
     let user_id = require_owner(claims, &db).await?;
-    start_as(db, user_id, outfit_id, payload, beside, headers).await
+    start_as(db, user_id, outfit_id, payload, beside, headers, rig).await
 }
 
 /// A start asked by the owner `user_id`: its key, its master, and the job
-/// claimed and set running from the master's picture.
+/// claimed from the master's picture, set running here or left waiting for
+/// a rig worker as `rig` has rig jobs run.
 async fn start_as(
     db: DatabaseConnection,
     user_id: i32,
@@ -473,6 +486,7 @@ async fn start_as(
     payload: TurnKeyformsRequest,
     beside: Beside,
     headers: &HeaderMap,
+    rig: RigSite,
 ) -> ApiResult<Json<Value>> {
     let idempotency_key = idempotency_key(headers)?;
     let fingerprint = payload
@@ -531,9 +545,7 @@ async fn start_as(
         outfit_id,
         fingerprint,
     };
-    // The site's settings as this page read them: the process's.
-    let settings = crate::GLOBAL_DYNAMIC_CONFIG.clone();
-    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage, settings)
+    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage, rig)
         .await
         .map_err(StartError::for_site)?;
     Ok(Json(json!({ "jobId": id })))

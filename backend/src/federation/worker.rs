@@ -37,7 +37,9 @@ fn connection_options(url: &str) -> ConnectOptions {
     options
 }
 
-pub async fn run() -> anyhow::Result<()> {
+/// `rig`: where this process stands to the rig jobs, which it neither
+/// claims nor runs; its state carries it as every process's does.
+pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     crate::services::federation_gate::wait_until_resolved(Duration::from_secs(30)).await;
     if crate::services::federation_gate::should_exit_process() {
@@ -79,6 +81,7 @@ pub async fn run() -> anyhow::Result<()> {
         db.clone(),
         crate::GLOBAL_CONFIG.clone(),
         crate::GLOBAL_DYNAMIC_CONFIG.clone(),
+        rig,
     );
     let domain = crate::router::build_federation_router(app_state.clone())
         .with_state(app_state)
