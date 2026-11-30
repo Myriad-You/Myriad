@@ -229,6 +229,18 @@ fn claim_refused(error: rig_jobs::ClaimError) -> Response {
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             response
         }
+        rig_jobs::ClaimError::QueueFull => {
+            let mut response = refused(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Job queue full",
+                "rig_api_jobs_queue_full",
+                "Every place for jobs is taken and as many jobs wait for one as may; try again later.",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            response
+        }
         // No place is offered to tenants' jobs: not a wait, a setting.
         rig_jobs::ClaimError::NotOffered => refused(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -427,6 +439,10 @@ pub(super) fn failure_of(job: &JobRow) -> (&'static str, &'static str) {
         );
     }
     match job.error_code.as_deref() {
+        Some(rig_jobs::NOT_STARTED) => (
+            "rig_api_job_not_started",
+            "The job waited for a place and could not start before its deadline. Nothing of it ran; it is not counted. Start another.",
+        ),
         Some("see_through_invalid_input") => (
             "rig_api_job_picture_unusable",
             "The picture could not be made into a rig.",

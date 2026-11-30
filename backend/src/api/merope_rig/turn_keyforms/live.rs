@@ -719,6 +719,8 @@ async fn run_within(
         }
     }
     holding.end_reached();
+    // Its place is free: one waiting for it is taken up now.
+    super::super::wake_rig_job_resumer();
     let _ = done.send(true);
     let _ = (&mut keeper.0).await;
 }

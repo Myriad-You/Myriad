@@ -1023,6 +1023,178 @@ async fn a_tenants_job_taken_up_again_keeps_to_the_prompts_and_cache_version_it_
     schema.drop().await;
 }
 
+/// A plain job of a picture `key`'s tenant supplies now (its split cached),
+/// posted under `idempotency`: the answer.
+async fn post_plain(
+    app: &Router,
+    config: &crate::config::DynamicConfig,
+    tenant_id: &str,
+    key: &str,
+    idempotency: Option<&str>,
+) -> Answer {
+    let whole = portrait();
+    let picture = supply(app, key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(config, &tenant_storage(tenant_id), &whole, &psd(1088, 1664)).await;
+    post_json(
+        app,
+        "/rig-api/v1/jobs",
+        key,
+        idempotency,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_tenants_job_with_no_place_is_accepted_queued_and_runs_when_one_frees() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    db.execute_unprepared(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_queued_max', '1')",
+    )
+    .await
+    .unwrap();
+    let config = configured("http://127.0.0.1:9");
+    // The pool's one place is held by another tenant's job.
+    let (app, first_key, first, running, _) = held_tenant_job(&db, &config).await;
+    // Accepted, waiting: only `queued` is told.
+    let (second, key) = tenant(&db, tenants::Overrides::default()).await;
+    let created = post_plain(&app, &config, &second, &key, Some("wait-1")).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    assert_eq!(created.body["job"]["status"], json!("queued"));
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    // Its key gives it again.
+    let again = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        Some("wait-1"),
+        json!({ "picture": created.body["job"]["picture"], "make": "plain" }),
+    )
+    .await;
+    assert_eq!(again.body["job"]["id"], json!(id), "{}", again.body);
+    // The queue full, a third tenant is refused, told when to try again.
+    let (third, third_key) = tenant(&db, tenants::Overrides::default()).await;
+    let refused = post_plain(&app, &config, &third, &third_key, None).await;
+    assert_eq!(
+        (refused.status, refused.body["code"].clone()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!("rig_api_jobs_queue_full")
+        ),
+        "{}",
+        refused.body
+    );
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    // No place yet: nothing takes it up.
+    assert_eq!(super::super::resume(&db, &config).await, 0);
+    // The place frees; it is taken up and runs to its end.
+    let cancel = post_json(
+        &app,
+        &format!("/rig-api/v1/jobs/{running}/cancel"),
+        &first_key,
+        None,
+        json!({}),
+    )
+    .await;
+    assert!(cancel.status.is_success(), "{}", cancel.body);
+    until_ended(&app, &running, &first_key).await;
+    super::super::resume(&db, &config).await;
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    assert!(ended["startedAt"].is_string(), "{ended}");
+    for tenant_id in [first, second, third] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_that_never_starts_is_given_back_apart_from_its_refunds() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_back").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, _, first, _, _) = held_tenant_job(&db, &config).await;
+    // A tenant given back nothing this period: what never ran is all the same.
+    let (second, key) = tenant(
+        &db,
+        tenants::Overrides {
+            refunds_per_period: Some(0),
+            ..tenants::Overrides::default()
+        },
+    )
+    .await;
+    let waiting = |answer: Answer| {
+        assert_eq!(
+            answer.body["job"]["status"],
+            json!("queued"),
+            "{}",
+            answer.body
+        );
+        answer.body["job"]["id"].as_str().unwrap().to_owned()
+    };
+    let cancelled = waiting(post_plain(&app, &config, &second, &key, None).await);
+    let late = waiting(post_plain(&app, &config, &second, &key, None).await);
+    assert_eq!(counted(&db).await, 3);
+    // Cancelled while it waits: at once, and given back.
+    let cancel = post_json(
+        &app,
+        &format!("/rig-api/v1/jobs/{cancelled}/cancel"),
+        &key,
+        None,
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        cancel.body["job"]["status"],
+        json!("cancelled"),
+        "{}",
+        cancel.body
+    );
+    assert_eq!(cancel.body["job"]["refunded"], json!(true));
+    // Its deadline passed while it waited: failed as not started, given back.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{late}'"
+    ))
+    .await
+    .unwrap();
+    rig_jobs::interrupt_lapsed(&db).await.unwrap();
+    let ended = until_ended(&app, &late, &key).await;
+    assert_eq!(
+        (
+            &ended["status"],
+            &ended["error"]["code"],
+            &ended["refunded"]
+        ),
+        (
+            &json!("failed"),
+            &json!("rig_api_job_not_started"),
+            &json!(true)
+        ),
+        "{ended}"
+    );
+    assert!(
+        rig_jobs::calls(&db, &late).await.unwrap().is_empty(),
+        "nothing was paid for"
+    );
+    assert_eq!(counted(&db).await, 1, "only the job that runs is counted");
+    for tenant_id in [first, second] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
 #[tokio::test]
 async fn a_square_results_canvas_places_the_picture_padded_to_a_square() {
     let _slot = JOB_TESTS.lock().await;

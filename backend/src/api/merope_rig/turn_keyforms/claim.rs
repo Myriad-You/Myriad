@@ -235,6 +235,9 @@ pub(super) async fn claim_as(
             live::track(job);
             (id, true)
         }
+        // Waiting for a place: not run here now, taken up when one frees
+        // (`launch::resume`), by whichever process.
+        rig_jobs::Claimed::Queued(id) => (id, true),
         rig_jobs::Claimed::Existing(id) => (id, false),
     })
 }
@@ -279,9 +282,9 @@ pub(super) fn site_claim_error(error: rig_jobs::ClaimError) -> ApiError {
         rig_jobs::ClaimError::Refused(refusal) => {
             internal_error(format!("a site job refused by a tenant quota: {refusal:?}"))
         }
-        rig_jobs::ClaimError::InputGone | rig_jobs::ClaimError::NotOffered => {
-            internal_error("a site job refused as a tenant's")
-        }
+        rig_jobs::ClaimError::InputGone
+        | rig_jobs::ClaimError::NotOffered
+        | rig_jobs::ClaimError::QueueFull => internal_error("a site job refused as a tenant's"),
         rig_jobs::ClaimError::Db(error) => internal_error(error),
     }
 }

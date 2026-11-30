@@ -142,6 +142,22 @@ pub async fn tenants_at_once<C: ConnectionTrait>(db: &C) -> Result<i32, DbErr> {
         .max(0))
 }
 
+/// How many tenants' jobs may wait for a place in their pool at once, as the
+/// database has it now (`rig_api_jobs_queued_max`; below zero, the default:
+/// four times the pool, `tenants_at_once`). Beyond it a start is refused.
+pub async fn tenants_queued_max<C: ConnectionTrait>(db: &C) -> Result<i32, DbErr> {
+    let stored =
+        ConfigService::load_values_on(db, &["rig_api_jobs_at_once", "rig_api_jobs_queued_max"])
+            .await
+            .map_err(config_error)?;
+    let config = ConfigService::parse_config(stored);
+    Ok(if config.rig_api_jobs_queued_max < 0 {
+        config.rig_api_jobs_at_once.max(0).saturating_mul(4)
+    } else {
+        config.rig_api_jobs_queued_max
+    })
+}
+
 /// A tenant's limit of jobs at once, read under its row lock
 /// (`FOR NO KEY UPDATE`, held until `db`'s transaction ends): None for a
 /// tenant that is gone or disabled.

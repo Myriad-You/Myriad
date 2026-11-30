@@ -279,7 +279,8 @@ pub async fn revoke_key(
 }
 
 /// `GET /api/admin/rig-api/defaults`: the limits a tenant without its own
-/// has, and the jobs all tenants together may have at once.
+/// has, the jobs all tenants together may have at once, and how many may
+/// wait for a place.
 pub async fn get_defaults(Db(db): Db, _admin: AdminClaims) -> ApiResult {
     defaults_json(&db).await
 }
@@ -293,9 +294,14 @@ async fn defaults_json(db: &sea_orm::DatabaseConnection) -> ApiResult {
     let tenants_at_once = quota::tenants_at_once(db)
         .await
         .map_err(database_error("could not read the default limits"))?;
-    Ok(Json(
-        json!({ "defaults": defaults, "tenantsJobsAtOnce": tenants_at_once }),
-    ))
+    let tenants_queued_max = quota::tenants_queued_max(db)
+        .await
+        .map_err(database_error("could not read the default limits"))?;
+    Ok(Json(json!({
+        "defaults": defaults,
+        "tenantsJobsAtOnce": tenants_at_once,
+        "tenantsJobsQueuedMax": tenants_queued_max
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,6 +316,9 @@ pub struct SetDefaults {
     pub refunds_per_period: Option<i32>,
     /// The jobs all tenants together may have at once (`rig_api_jobs_at_once`).
     pub tenants_jobs_at_once: Option<i32>,
+    /// The tenants' jobs that may wait for a place at once
+    /// (`rig_api_jobs_queued_max`).
+    pub tenants_jobs_queued_max: Option<i32>,
 }
 
 /// `PUT /api/admin/rig-api/defaults`: the site's default limits; one left
@@ -332,6 +341,7 @@ pub async fn set_defaults(
         ),
         ("rig_api_refunds_per_period", body.refunds_per_period),
         ("rig_api_jobs_at_once", body.tenants_jobs_at_once),
+        ("rig_api_jobs_queued_max", body.tenants_jobs_queued_max),
     ] {
         if let Some(value) = value {
             if !(0..=MAX_LIMIT).contains(&value) {

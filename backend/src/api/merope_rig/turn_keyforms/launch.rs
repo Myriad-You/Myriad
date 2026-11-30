@@ -124,10 +124,13 @@ pub(super) async fn start_claimed(
     if !new {
         return Ok((id, false));
     }
-    tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
+    // A tenant's job claimed while its pool has no place waits for one: it
+    // is taken up from its record (`resume`), not run here now.
     let Some(this) = live::ThisRun::of(&id) else {
+        tracing::info!(job = %id, "turn keyforms queued for a place");
         return Ok((id, true));
     };
+    tracing::info!(job = %id, outfit = ?meta.outfit_id, "turn keyforms started");
     tokio::spawn(async move {
         let work = run_recorded(db.clone(), this.id.clone(), providers);
         live::run_job_within(db, this, work, meta, live::JOB_DEADLINE).await;

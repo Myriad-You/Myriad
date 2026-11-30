@@ -53,14 +53,24 @@ pub(crate) fn start_rig_job_resumer() -> crate::services::jobs::JobHandle {
     crate::services::jobs::jobs().periodic(
         "rig job resume",
         crate::services::jobs::Every::new(RESUME_EVERY),
-        || async {
-            let Ok(db) = crate::services::process_db::database() else {
-                return;
-            };
-            let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
-            turn_keyforms::resume(&db, &config).await;
-        },
+        || resume_now(),
     )
+}
+
+/// Rig jobs waiting for a place taken up now, as at the resumer's tick,
+/// when a place may have freed here (a run of this process ended): at most
+/// one such pass under way at a time; the tick (`start_rig_job_resumer`)
+/// stays what takes every waiting job up in the end.
+pub(super) fn wake_rig_job_resumer() {
+    crate::services::jobs::jobs().try_once("rig job wake", 1, resume_now());
+}
+
+async fn resume_now() {
+    let Ok(db) = crate::services::process_db::database() else {
+        return;
+    };
+    let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
+    turn_keyforms::resume(&db, &config).await;
 }
 /// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
 pub(crate) use turn_keyforms::tenant as rig_api_jobs;
