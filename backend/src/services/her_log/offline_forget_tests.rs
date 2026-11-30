@@ -85,10 +85,11 @@ async fn an_end_offline_while_the_site_forgot_brings_nothing_back() {
     .await
     .unwrap();
     let at = crate::clock::now() - chrono::Duration::minutes(10);
-    let line_row = super::super::talk::keep(db, &root, OWNER, "ses_p11", 9101, &said, at, "web")
-        .await
-        .unwrap()
-        .expect("their line goes into her log");
+    let line_row =
+        super::super::talk::keep(db, &root, OWNER, "ses_p11", 9101, &said, &[], at, "web")
+            .await
+            .unwrap()
+            .expect("their line goes into her log");
     db.execute_raw(sea_orm::Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,
         "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \

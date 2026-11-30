@@ -224,7 +224,7 @@ pub(crate) struct PassedOn {
 
 /// Of `passed`, those that stand in `content`: on its characters, not
 /// empty, each after the one before.
-fn standing<'a>(content: &str, passed: &'a [PassedOn]) -> Vec<&'a PassedOn> {
+pub(crate) fn standing<'a>(content: &str, passed: &'a [PassedOn]) -> Vec<&'a PassedOn> {
     let mut at = 0;
     passed
         .iter()
@@ -248,6 +248,17 @@ fn standing<'a>(content: &str, passed: &'a [PassedOn]) -> Vec<&'a PassedOn> {
 fn passed_metadata(content: &str, passed: &[PassedOn]) -> Option<Value> {
     let kept = standing(content, passed);
     (!kept.is_empty()).then(|| json!({ PASSED: kept }))
+}
+
+/// Of `content`, the words passed on that `metadata` (the message's) keeps
+/// ([`PASSED`]): only those that stand in it.
+pub(crate) fn passed_kept(content: &str, metadata: Option<&Value>) -> Vec<PassedOn> {
+    let kept: Vec<PassedOn> = metadata
+        .and_then(|metadata| metadata.get(PASSED))
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    standing(content, &kept).into_iter().cloned().collect()
 }
 
 /// Of `content`, where the words passed on that `passed` (the message's
@@ -329,6 +340,8 @@ async fn persist_user_message_as(
 ) -> Result<(), String> {
     let now = crate::clock::now().fixed_offset();
     let metadata = with_her_or_not(metadata).await;
+    // Her log's row of the line says the same of it.
+    let passed = passed_kept(content, metadata.as_ref());
     let msg = agent_messages::ActiveModel {
         id: sea_orm::ActiveValue::NotSet,
         session_id: Set(session_id.to_string()),
@@ -350,6 +363,7 @@ async fn persist_user_message_as(
         session_id,
         inserted.last_insert_id,
         content,
+        &passed,
         now.to_utc(),
         place,
     )
