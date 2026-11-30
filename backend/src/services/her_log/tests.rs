@@ -55,6 +55,9 @@ mod holdings_tests;
 #[path = "offline_forget_tests.rs"]
 mod offline_forget_tests;
 
+/// What of a line of theirs they passed on goes with its row, both ways.
+#[path = "passed_tests.rs"]
+mod passed_tests;
 /// Her words in a line forgotten here go from her log wherever she said
 /// them: a group's audience, someone else's private talk.
 #[path = "said_forget_tests.rs"]
@@ -1218,7 +1221,7 @@ async fn the_partners_private_lines_are_theirs_in_her_log_wherever_her_mind_is()
     let at = crate::clock::now();
     let root = root();
     let keep = |session: &'static str, message: i32, text: &'static str| {
-        super::talk::keep(db, &root, OWNER, session, message, text, at, "web")
+        super::talk::keep(db, &root, OWNER, session, message, text, &[], at, "web")
     };
     assert!(
         keep("ses_a", 1, "早 ![猫](/api/media/1)")
@@ -1692,7 +1695,7 @@ async fn forgetting_a_line_forgets_it_on_every_end_with_what_it_taught_her() {
     let root = root();
     let mut rows = Vec::new();
     for (message, text) in [(901, "我养了一只猫叫团子"), (903, "下周去看海")] {
-        let row = super::talk::keep(db, &root, OWNER, "ses_a", message, text, at, "web")
+        let row = super::talk::keep(db, &root, OWNER, "ses_a", message, text, &[], at, "web")
             .await
             .unwrap()
             .unwrap();

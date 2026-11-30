@@ -10,6 +10,11 @@
 //!   with the message's id as its `line`.
 //! - The site's picture links are taken out of the text and counted
 //!   (`pictures`): the pictures stay here.
+//! - Words in it someone else wrote, that they passed on (a forward,
+//!   `sessions::PASSED`), are said by where they stand in the row's text
+//!   (`passed`), once every side of theirs reads them ([`READS_PASSED`]):
+//!   another end reads that part as passed on, never as theirs. A file
+//!   they sent is named in the text, never its words.
 //!
 //! What another end heard and what she said there come back the other way
 //! ([`fold`], D6-e): copies in the site's own conversations, which every
@@ -29,21 +34,29 @@ use serde_json::{Value, json};
 
 use myriad_persona_log::{
     Author, Row,
-    payloads::{SegmentLine, SegmentOpen, SpeechSaid},
+    payloads::{self, SegmentLine, SegmentOpen, SpeechSaid},
 };
 
 use super::{Error, NODE, keys, store};
 use crate::services::agent::memory::origins::Gone;
+use crate::services::agent::sessions::{self, PassedOn};
+
+/// The core ABI that reads a `segment.line` saying what in it was passed on
+/// (`passed`): a side below it would hold the line's body back, and get no
+/// rows of the audience while one is to go.
+pub(crate) const READS_PASSED: u32 = 7;
 
 /// The partner said `text` (message `message` of session `session`) at
 /// `at`, where `place` names (`web`, `app`, a chat app): kept in her log
-/// when it is on and the owner syncs it. Never fails the message: a line
-/// the log does not take stays on the site only.
+/// when it is on and the owner syncs it. `passed` is what of `text` they
+/// passed on (the message's `metadata.passed`). Never fails the message: a
+/// line the log does not take stays on the site only.
 pub async fn partner_said(
     db: &DatabaseConnection,
     session: &str,
     message: i32,
     text: &str,
+    passed: &[PassedOn],
     at: DateTime<Utc>,
     place: &str,
 ) {
@@ -60,6 +73,7 @@ pub async fn partner_said(
         session,
         message,
         text,
+        passed,
         at,
         place,
     )
@@ -79,6 +93,7 @@ pub(crate) async fn keep(
     session: &str,
     message: i32,
     text: &str,
+    passed: &[PassedOn],
     at: DateTime<Utc>,
     place: &str,
 ) -> Result<Option<Row>, Error> {
@@ -91,9 +106,14 @@ pub(crate) async fn keep(
     {
         return Ok(None);
     }
-    let (text, pictures) = without_pictures(text);
+    let (text, pictures, mut passed) = without_pictures_keeping(text, passed);
     if text.is_empty() && pictures == 0 {
         return Ok(None);
+    }
+    if !passed.is_empty()
+        && !super::relay::every_side_reads(db, site_owner, READS_PASSED).await?
+    {
+        passed.clear();
     }
     let owner = super::owner(db, site_owner).await?;
     let audience = owner.personal();
@@ -123,6 +143,13 @@ pub(crate) async fn keep(
         reply_to: None,
         pictures: (pictures > 0).then_some(pictures),
         card: None,
+        passed: (passed.into_iter())
+            .map(|one| payloads::PassedOn {
+                start: one.start,
+                end: one.end,
+                from: one.from,
+            })
+            .collect(),
     };
     let row = store::write_owners(
         db,
@@ -243,14 +270,27 @@ pub async fn fold(
                 };
                 let place = place_of(db, root, site_owner, &audience, &row.object).await?;
                 let session = segment_session(db, site_owner, &row.object, at).await?;
+                let mut metadata = json!({
+                    "said": { "on": row.origin, "name": name, "place": place },
+                    "pictures": line.pictures,
+                });
+                // What in it they passed on is kept as a line here keeps it.
+                let passed: Vec<PassedOn> = (line.passed.iter())
+                    .map(|one| PassedOn {
+                        from: one.from.clone(),
+                        start: one.start,
+                        end: one.end,
+                    })
+                    .collect();
+                let passed = sessions::standing(&line.text, &passed);
+                if !passed.is_empty() {
+                    metadata[sessions::PASSED] = json!(passed);
+                }
                 Copy {
                     session,
                     role: "user",
                     text: line.text,
-                    metadata: json!({
-                        "said": { "on": row.origin, "name": name, "place": place },
-                        "pictures": line.pictures,
-                    }),
+                    metadata,
                 }
             }
             _ => {
@@ -842,18 +882,104 @@ async fn new_private_chat(db: &DatabaseConnection, user: i32) -> Result<String, 
     .map_err(Error::Refused)
 }
 
+static PICTURE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"!\[[^\]]*\]\([^)]*\)").unwrap());
+
 /// `text` without the pictures in it (`![…](…)`), trimmed, and how many
 /// there were.
+#[cfg(test)]
 fn without_pictures(text: &str) -> (String, u32) {
-    static PICTURE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"!\[[^\]]*\]\([^)]*\)").unwrap());
-    let pictures = PICTURE.find_iter(text).count() as u32;
-    (PICTURE.replace_all(text, "").trim().to_string(), pictures)
+    let (text, pictures, _) = without_pictures_keeping(text, &[]);
+    (text, pictures)
+}
+
+/// [`without_pictures`], with where each of `passed` (byte offsets of
+/// `text`) stands in what is left: what of it is left, or none when nothing
+/// of it is (only those that stand, `sessions::standing`).
+fn without_pictures_keeping(text: &str, passed: &[PassedOn]) -> (String, u32, Vec<PassedOn>) {
+    // Where each part of `text` left between pictures goes in what is left.
+    let mut parts: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+    let mut left = String::new();
+    let mut pictures = 0;
+    let mut at = 0;
+    for picture in PICTURE.find_iter(text) {
+        parts.push((at..picture.start(), left.len()));
+        left.push_str(&text[at..picture.start()]);
+        at = picture.end();
+        pictures += 1;
+    }
+    parts.push((at..text.len(), left.len()));
+    left.push_str(&text[at..]);
+    let lead = left.len() - left.trim_start().len();
+    let trimmed = left.trim().to_string();
+    // A place of `text` in `trimmed`: the first byte left at or after it
+    // (`after`), or the last before it.
+    let place = |offset: usize, after: bool| -> usize {
+        let mut found = if after { trimmed.len() + lead } else { 0 };
+        for (part, to) in &parts {
+            if offset >= part.start && offset <= part.end {
+                found = to + (offset - part.start);
+                break;
+            }
+            if after && part.start > offset {
+                found = *to;
+                break;
+            }
+            if !after && part.end < offset {
+                found = to + part.len();
+            }
+        }
+        found.saturating_sub(lead).min(trimmed.len())
+    };
+    let kept = (passed.iter())
+        .filter(|one| one.start < one.end && one.end <= text.len())
+        .map(|one| PassedOn {
+            from: one.from.clone(),
+            start: place(one.start, true),
+            end: place(one.end, false),
+        })
+        .collect::<Vec<_>>();
+    let kept = sessions::standing(&trimmed, &kept).into_iter().cloned().collect();
+    (trimmed, pictures, kept)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::without_pictures;
+    use super::{PassedOn, without_pictures, without_pictures_keeping};
+
+    fn passed(text: &str, part: &str) -> PassedOn {
+        let start = text.find(part).unwrap();
+        PassedOn {
+            from: "妈妈".into(),
+            start,
+            end: start + part.len(),
+        }
+    }
+
+    /// What they passed on stands where it is left once the pictures are
+    /// out: a picture inside it goes from it, one before it moves it, and
+    /// one that was all of it leaves nothing of it.
+    #[test]
+    fn what_they_passed_on_keeps_its_place_once_the_pictures_are_out() {
+        let text = " ![a](/api/media/1) 看：明天 ![b](/api/media/2)三点见。";
+        let (left, pictures, kept) =
+            without_pictures_keeping(text, &[passed(text, "明天 ![b](/api/media/2)三点见。")]);
+        assert_eq!((left.as_str(), pictures), ("看：明天 三点见。", 2));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(&left[kept[0].start..kept[0].end], "明天 三点见。");
+        assert_eq!(kept[0].from, "妈妈");
+
+        let text = "早 ![a](/api/media/1)";
+        let picture = passed(text, "![a](/api/media/1)");
+        let (left, _, kept) = without_pictures_keeping(text, &[picture]);
+        assert_eq!((left.as_str(), kept), ("早", Vec::new()));
+
+        let text = "![a](/api/media/1)明天见";
+        let whole = passed(text, "![a](/api/media/1)明天见");
+        let (left, _, kept) = without_pictures_keeping(text, &[whole]);
+        assert_eq!(&left[kept[0].start..kept[0].end], "明天见");
+        assert_eq!(without_pictures_keeping("明天见", &[]).2, Vec::new());
+    }
 
     #[test]
     fn pictures_are_counted_and_taken_out() {

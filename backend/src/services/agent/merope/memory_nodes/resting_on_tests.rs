@@ -1249,6 +1249,7 @@ async fn her_log_has_what_is_forgotten_before_what_rested_on_it() {
         "s_one",
         501,
         "the fern is dry",
+        &[],
         crate::clock::now(),
         "web",
     )

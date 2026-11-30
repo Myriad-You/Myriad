@@ -664,6 +664,7 @@ async fn a_forgotten_line_leaves_no_byte_of_itself_anywhere_nor_in_her_log() {
         &seeded.session,
         seeded.line,
         &seeded.words[0],
+        &[],
         at,
         "web",
     )
