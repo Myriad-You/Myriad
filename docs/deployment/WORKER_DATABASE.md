@@ -52,10 +52,15 @@ from every other password. The variable stands alone. Unset, `myriad_rig` is not
 created or altered and the other two roles are provisioned exactly as without
 it; set, it is validated and provisioned whether or not the other two are. An
 invalid value stops web's startup like an invalid persona or federation
-password. The deployment script does not generate it and the official Compose
+password, and so does a provisioning statement the migration login may not run.
+The deployment script does not generate it and the official Compose
 files do not pass it: an operator who runs a rig worker by hand sets it on web,
 restarts web so the role exists, and gives the worker
 `postgres://myriad_rig:<that secret>@<host>/<database>` as its `DATABASE_URL`.
+Changing the secret takes effect when web next starts: stop the rig worker
+first and start it with the new URL after, or its connections fail to
+authenticate and its running jobs are put back when their leases lapse. Removing
+the variable leaves the role as it is, able to log in with its grants.
 
 In production the rig worker verifies its login at startup as the other workers
 do, before it looks at the schema, and refuses to start on a login that fails
@@ -65,17 +70,20 @@ run on web's `DATABASE_URL`. Outside production the check is skipped.
 The role's connection limit of 8 is one rig worker's pool. Two rig workers on
 `myriad_rig` would compete for those eight connections, so each further rig
 worker needs a login of its own with the same budgets; the check is of the
-login's attributes, not its name. Do not give a rig worker persona's login for
-the same reason.
+login's attributes, not its name. Do not give a rig worker persona's or
+federation's login for the same reason: either passes the check, and the two
+workers would then starve each other of connections.
 
 The role has the same shape as the other two: bounded connections and
 deadlines, no DDL, TEMP or administrative attribute, and runtime DML on every
 table with sequence access, including default privileges for tables that later
 migrations create. It is not narrowed to the tables rig jobs use. What the job
-path's statements touch is: written, `rig_jobs`, `rig_job_steps`,
+path's statements touch is at least: written, `rig_jobs`, `rig_job_steps`,
 `rig_job_calls`, `rig_job_keys`, `rig_api_job_usage` and `ai_cost_ledger`; read
-or row-locked, `rig_api_tenants`, `configurations` and the `users` rows those
-tables reference. Narrowing the grant to such a list needs two things first: the
+or row-locked, `rig_api_tenants`, `configurations`, `agent_persona` (a site
+job's end checks the persona's master picture) and the `users` rows those
+tables reference. The list is from reading the statements and is not proven
+complete. Narrowing the grant to such a list needs two things first: the
 one-minute process cleanup, which every role runs and which maintains media
 tables, must stop running the parts a rig worker has no grant for, and a
 database test must run a whole job under the narrowed role, since the test
@@ -114,8 +122,11 @@ migration/DDL rights and grant access to tables and sequences created later.
 A rig worker run against an external database needs a third such account. With
 role-administration rights on the migration login, `RIG_DB_PASSWORD` on web
 provisions `myriad_rig` as above, independently of the other two variables.
+Those rights must include setting `temp_file_limit` on a role, which PostgreSQL
+reserves to a superuser or a login granted SET on that parameter; without it
+provisioning fails and web does not start.
 Otherwise the database administrator creates it: a login with a connection
-limit of at most 8, the Rig column's budgets set on the role (`temp_file_limit`
+limit of 8 (fewer leaves the worker's pool waiting for connections), the Rig column's budgets set on the role (`temp_file_limit`
 and `transaction_timeout` are checked at the worker's startup), no
 administrative attribute or membership, no TEMP on the database and no CREATE
 on the schema, and the same runtime grants as the other two accounts. The

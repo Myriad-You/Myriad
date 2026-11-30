@@ -76,9 +76,10 @@ fn roles_to_provision<'a>(
     Ok(roles)
 }
 
-/// Official bundled deployment provisions after migrations, before web is ready
-/// (`roles_to_provision`: `PERSONA_DB_PASSWORD` with `FEDERATION_DB_PASSWORD`,
-/// and `RIG_DB_PASSWORD` on its own).
+/// Web provisions the worker roles whose passwords its environment sets
+/// (`roles_to_provision`), after migrations, before it is ready: the official
+/// bundled deployment sets `PERSONA_DB_PASSWORD` and `FEDERATION_DB_PASSWORD`;
+/// `RIG_DB_PASSWORD` is set by an operator who runs a rig worker.
 /// An external managed DB may instead pre-provision roles and omit their passwords.
 /// Application errors are redacted; DBA statement logging must protect role DDL.
 pub async fn provision(db: &DatabaseConnection) -> anyhow::Result<()> {

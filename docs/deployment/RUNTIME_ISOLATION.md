@@ -247,7 +247,8 @@ as web, with command `/app/myriad-rig-worker`. It needs:
 
 - the same PostgreSQL database as web, with the current schema (web owns
   migrations; the worker checks the schema once, as it starts, and refuses to
-  start on drift);
+  start on drift), on a bounded login of its own, not web's (see the database
+  login paragraph below);
 - the same installation key (`MYRIAD_DATA_KEY` or the key file under the data
   root) and the same data and cache directories as web and persona-worker,
   mounted writable: results, archives, supplied pictures and the drawing cache

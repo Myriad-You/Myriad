@@ -119,7 +119,15 @@ pub async fn run(rig: RigSite) -> anyhow::Result<()> {
     let db = Database::connect(connection_options(&config.database_url)).await?;
     // In production its login is the rig worker's own bounded one, or one
     // held to the same policy: web's login is refused.
-    worker_policy::verify(&db, WorkerKind::Rig).await?;
+    worker_policy::verify(&db, WorkerKind::Rig)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "rig-worker's database login is refused: {error}. Give it the \
+                 myriad_rig role (set RIG_DB_PASSWORD on web and restart web) or a \
+                 login of the same budgets: docs/deployment/WORKER_DATABASE.md"
+            )
+        })?;
     // The web process owns migrations. Starting a worker against an incomplete
     // deployment fails before the first job is taken up; the supervisor can
     // retry later.
