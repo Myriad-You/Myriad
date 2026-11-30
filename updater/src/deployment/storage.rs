@@ -71,10 +71,13 @@ pub(super) fn preserve_storage(
         }
     }
     let legacy = legacy.ok_or_else(fail)?;
+    // The layout is read from the installed backend alone, so a service the
+    // target brings for the first time gets it too.
     for service in [
         "backend",
         "backend-volume-init",
         "persona-worker",
+        crate::docker::rig_worker::SERVICE,
         "federation-worker",
     ] {
         let Some(config) = target.get_mut("services").and_then(|v| v.get_mut(service)) else {
@@ -157,6 +160,73 @@ mod tests {
                 assert_eq!(mounts[3]["bind"]["create_host_path"], false);
                 assert!(target["volumes"].as_object().unwrap().is_empty());
             }
+        }
+    }
+
+    /// The two whole, writable mounts a service gets in each layout.
+    fn data_and_cache(legacy: bool) -> Value {
+        if legacy {
+            json!([
+                {"type":"volume","source":"backend_data","target":"/app/data","read_only":false},
+                {"type":"volume","source":"backend_cache","target":"/app/cache","read_only":false}
+            ])
+        } else {
+            json!([
+                {"type":"bind","source":"./data","target":"/app/data","read_only":false,
+                    "bind":{"create_host_path":false}},
+                {"type":"bind","source":"./cache","target":"/app/cache","read_only":false,
+                    "bind":{"create_host_path":false}}
+            ])
+        }
+    }
+
+    #[test]
+    fn rig_worker_gets_the_installed_layout_whatever_the_template_brings() {
+        for legacy in [true, false] {
+            // Installed with or without the service: the layout is the
+            // installed backend's either way.
+            for installed_has_it in [true, false] {
+                let mut installed = config(legacy);
+                if installed_has_it {
+                    installed["services"]["rig-worker"] =
+                        json!({"volumes": data_and_cache(legacy)});
+                }
+                let mut target = config(!legacy);
+                target["services"]["rig-worker"] =
+                    json!({"image":"kept", "volumes": data_and_cache(!legacy)});
+                preserve_storage(
+                    &installed,
+                    &installed,
+                    &mut target,
+                    Path::new("/srv/myriad"),
+                )
+                .unwrap();
+                let rig_worker = &target["services"]["rig-worker"];
+                assert_eq!(rig_worker["volumes"], data_and_cache(legacy));
+                assert_eq!(
+                    rig_worker["volumes"],
+                    target["services"]["persona-worker"]["volumes"]
+                );
+                // Only its mounts are the installation's; the rest is the target's.
+                assert_eq!(rig_worker["image"], "kept");
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_without_the_rig_worker_is_not_given_one() {
+        for legacy in [true, false] {
+            let mut installed = config(legacy);
+            installed["services"]["rig-worker"] = json!({"volumes": data_and_cache(legacy)});
+            let mut target = config(!legacy);
+            preserve_storage(
+                &installed,
+                &installed,
+                &mut target,
+                Path::new("/srv/myriad"),
+            )
+            .unwrap();
+            assert!(target["services"].get("rig-worker").is_none());
         }
     }
 

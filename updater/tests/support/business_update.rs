@@ -1032,3 +1032,74 @@ async fn image_without_the_capability_updates_past_a_rig_worker_it_will_not_star
     assert!(!daemon.read("app-commands").contains("rig-worker"));
     assert!(!daemon.mock.root.join("rig-created").exists());
 }
+
+#[tokio::test]
+async fn rig_worker_a_template_brings_gets_the_installed_storage_layout() {
+    let binds = json!([
+        {"type":"bind","source":"./data","target":"/app/data","bind":{"create_host_path":false}},
+        {"type":"bind","source":"./cache","target":"/app/cache","bind":{"create_host_path":false}}
+    ]);
+    let named = json!(["backend_data:/app/data", "backend_cache:/app/cache"]);
+    // The installation has no rig worker and one storage layout; the template
+    // that first declares the service is written for the other one.
+    for installed_named in [true, false] {
+        let (mut daemon, mut installed) = Daemon::split("", true).await;
+        let root = daemon.mock.root.clone();
+        let mut target = declaring_rig_worker(installed.clone());
+        let (installed_mounts, target_mounts) = if installed_named {
+            (&named, &binds)
+        } else {
+            (&binds, &named)
+        };
+        for service in ["backend", "backend-volume-init"] {
+            installed["services"][service]["volumes"] = installed_mounts.clone();
+        }
+        for service in ["backend", "backend-volume-init", "rig-worker"] {
+            target["services"][service]["volumes"] = target_mounts.clone();
+        }
+        if installed_named {
+            target.as_object_mut().unwrap().remove("volumes");
+        } else {
+            installed.as_object_mut().unwrap().remove("volumes");
+            installed["services"]["federation-worker"]["volumes"] = json!([
+                {"type":"bind","source":"./data","target":"/app/data","read_only":true,"bind":{"create_host_path":false}}
+            ]);
+            for kind in ["data", "cache"] {
+                fs::create_dir(root.join(kind)).unwrap();
+            }
+        }
+        daemon.install(&installed);
+        daemon.target(&target);
+        daemon.start().await;
+        let id = daemon.business_update().await;
+        daemon.completed_job(&id, "succeeded").await;
+        assert_eq!(
+            daemon.status().await["current_version"],
+            TARGET,
+            "installed_named={installed_named}"
+        );
+
+        let after = daemon.installed_compose();
+        let rig_worker = &after["services"]["rig-worker"]["volumes"];
+        for (index, kind) in ["data", "cache"].iter().enumerate() {
+            let mount = &rig_worker[index];
+            assert_eq!(mount["target"], format!("/app/{kind}"));
+            if installed_named {
+                assert_eq!(mount["type"], "volume");
+                assert_eq!(mount["source"], format!("backend_{kind}"));
+            } else {
+                assert_eq!(mount["type"], "bind");
+                assert_eq!(mount["source"], format!("./{kind}"));
+                assert_eq!(mount["bind"]["create_host_path"], false);
+            }
+        }
+        assert_eq!(*rig_worker, after["services"]["backend"]["volumes"]);
+        assert_eq!(
+            after["volumes"].get("backend_data").is_some(),
+            installed_named
+        );
+        assert!(daemon.read("app-commands").contains("rig-worker"));
+        assert_eq!(daemon.read("rig-created").trim(), TARGET);
+        assert!(root.join("rig-running").exists());
+    }
+}
