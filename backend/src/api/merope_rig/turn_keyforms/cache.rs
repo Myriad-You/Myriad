@@ -28,13 +28,17 @@ pub(super) const FIRST_CACHE_VERSION: &str = "turn-keyforms-cache-v1";
 /// build makes them: kept in a job's spec, and a job started with others is
 /// not taken up again by it.
 pub(super) fn decompose_key() -> (String, String) {
-    let options = see_through::DecomposeOptions::default();
     (
         see_through::CANVAS.to_owned(),
-        format!(
-            "{}/{}/{}",
-            options.resolution, options.seed, options.split_arms_and_legs
-        ),
+        options_key(&see_through::DecomposeOptions::default()),
+    )
+}
+
+/// The part of a cache key, and of a job's spec, that `options` make.
+fn options_key(options: &see_through::DecomposeOptions) -> String {
+    format!(
+        "{}/{}/{}",
+        options.resolution, options.seed, options.split_arms_and_legs
     )
 }
 
@@ -83,10 +87,7 @@ impl TurnCache {
             &generation.model,
             space,
             see_through::CANVAS,
-            &format!(
-                "{}/{}/{}",
-                options.resolution, options.seed, options.split_arms_and_legs
-            ),
+            &options_key(&options),
         ]
         .into_iter()
         .chain(turn_prompts().iter().map(String::as_str))
