@@ -450,13 +450,14 @@ pub async fn forget_lines_on(txn: &DatabaseTransaction, site_owner: Option<i32>,
     }
 }
 
-/// Her log's records of what she said in lines of the site owner's private
-/// talk forgotten here, beside each line's own row (`Gone::records`: a
-/// row of the ledger of what she said that is not the line's,
-/// `speech:<id>`; her transcript's copy of a line said unasked,
-/// `state:proactive_line:<id>`): each still held in that talk forgotten
-/// there too, an owner's `forget` of it, so every end lets its words go,
-/// and comparing no longer knows it. Only while her log is on and the site
+/// Her log's records of what she said in lines forgotten here, beside each
+/// line's own row (`Gone::records`: a row of the ledger of what she said
+/// that is not the line's, `speech:<id>`; her transcript's copy of a line
+/// said unasked, `state:proactive_line:<id>`): each still held in her log
+/// forgotten there too, in the audience it is in (the site owner's private
+/// talk; a group's; someone else's private talk, which only the server
+/// holds), an owner's `forget` of it, so every end lets its words go, and
+/// comparing no longer knows it. Only while her log is on and the site
 /// owner syncs it; in the forgetting's transaction, once the node locks are
 /// taken (`memory::manage::finish`): a node's lock goes before the log's.
 /// As [`forget_lines_on`], it never fails the forgetting here: not taken by
@@ -493,8 +494,11 @@ pub async fn forget_said_on(
     }
 }
 
-/// [`forget_said_on`] in `user`'s log, on `db`: the records still held in
-/// the owner's talk and not forgotten yet (a second time, none).
+/// [`forget_said_on`] in `user`'s log, on `db`: the records still held and
+/// not forgotten yet (a second time, none: a forget names its record too,
+/// and is never one), each in its own audience. A
+/// record is one row of what she said (`speech:<id>`, by the ledger's own
+/// id) or of her transcript, so it is in one audience only.
 async fn forget_said<C: ConnectionTrait>(
     txn: &C,
     user: i32,
@@ -508,23 +512,24 @@ async fn forget_said<C: ConnectionTrait>(
         return Ok(());
     }
     let owner = super::owner(txn, user).await?;
-    let audience = owner.personal();
     let held = txn
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT DISTINCT object FROM agent_log_rows \
-             WHERE user_id = $1 AND audience = $2 AND object = ANY($3) AND NOT forgotten \
-             ORDER BY object",
-            [user.into(), audience.clone().into(), records.to_vec().into()],
+            "SELECT DISTINCT audience, object FROM agent_log_rows \
+             WHERE user_id = $1 AND object = ANY($2) AND NOT forgotten AND kind <> 'forget' \
+             ORDER BY audience, object",
+            [user.into(), records.to_vec().into()],
         ))
         .await?;
-    let mut objects = Vec::new();
+    let mut by_audience: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for row in &held {
         let object: String = row.try_get("", "object")?;
         super::state::drop_known(txn, user, &object).await?;
-        objects.push(object);
+        (by_audience.entry(row.try_get("", "audience")?).or_default()).push(object);
     }
-    store::forget_all_on(txn, &owner, &audience, &objects).await?;
+    for (audience, objects) in &by_audience {
+        store::forget_all_on(txn, &owner, audience, objects).await?;
+    }
     Ok(())
 }
 
