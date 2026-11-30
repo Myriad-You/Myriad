@@ -404,12 +404,13 @@ async fn resume_one(db: &DatabaseConnection, settings: &live::Settings, row: rig
 enum Unstarted {
     /// Failed as not started, and given back.
     Ended,
-    /// Something of it ran before, or it is not this run's any more: it is
-    /// ended otherwise.
+    /// Something of it ran before, it is the site's, or it is not this
+    /// run's any more: it is ended otherwise.
     Ran,
     /// Not known: its record could not be written. It is left as it is: its
-    /// lease lapses unrenewed, the sweep lets it go, and it is looked at
-    /// again when it is next taken up.
+    /// lease lapses unrenewed and the sweep lets it go, to be looked at
+    /// again when it is next taken up, or failed as interrupted when its
+    /// one run again after a lapsed lease is spent (`rig_jobs::interrupt`).
     Unwritten,
 }
 

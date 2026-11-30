@@ -1452,7 +1452,9 @@ async fn give_back_unstarted(
 /// by its run's keeper within about a second of beginning (`save_steps`),
 /// so a run that went away sooner after its first step began, or while the
 /// database was out of its reach, leaves none, though it may have asked
-/// the Space. It is as if the job had not begun (`started_at` none).
+/// the Space. It is as if the job had not begun (`started_at` none). Only
+/// a tenant's job ends so: it is what its count is given back for. The
+/// site's is left to end as interrupted, as its pages tell it.
 /// False: it is left as it is.
 pub async fn fail_not_started(
     db: &DatabaseConnection,
@@ -1468,6 +1470,7 @@ pub async fn fail_not_started(
              ended_at = NOW(), updated_at = NOW(), started_at = NULL, runner = NULL, \
              ended_by = $2 \
              WHERE id = $1 AND state = 'running' AND runner = $2 AND attempts = $3 \
+             AND owner_scope LIKE 'tenant:%' \
              AND NOT EXISTS (SELECT 1 FROM rig_job_calls c WHERE c.job_id = rig_jobs.id) \
              AND NOT EXISTS (SELECT 1 FROM rig_job_steps s WHERE s.job_id = rig_jobs.id) \
              RETURNING owner_scope, (created_at AT TIME ZONE 'UTC')::date AS counted_on",
