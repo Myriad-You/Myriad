@@ -14,7 +14,8 @@
 //! limit of jobs at once, so that no tenant takes the site's places or all
 //! the tenants'. A tenant's job with no place in the pool, or with tenants'
 //! jobs waiting for one already, is claimed waiting (`Claimed::Queued`),
-//! within the queue's bound, and taken up in its turn (`pick_up`): until its
+//! within the queue's bound (on those waiting with no place free for them),
+//! and taken up in its turn (`pick_up`): until its
 //! first run its deadline is the latest it may start, and from then it has
 //! its whole time. One that never started is never held against its tenant
 //! (`NOT_STARTED`). A job whose claimant does not run it (`NewJob::run_here`:
@@ -141,7 +142,18 @@ pub const INTERRUPTED: &str = "job_interrupted";
 /// How long letting this process's jobs go may hold up its exit.
 const RELEASE_WITHIN: Duration = Duration::from_secs(5);
 
-/// This process was told to stop: it claims nothing more.
+/// How long letting this process's jobs go waits for the claim lock, and
+/// for any other lock while it holds it: short of `RELEASE_WITHIN`, so that
+/// time is left to let them go without the lock.
+const RELEASE_LOCK_WITHIN: Duration = Duration::from_secs(2);
+
+/// This process was told to stop: it claims nothing more. What makes a job
+/// this process's (`claim`, `retake`, `pick_up`) reads it at its start and
+/// again once it holds the claim lock; what lets this process's jobs go at
+/// its exit (`release_once`) takes that lock first. So nothing becomes this
+/// process's after its jobs were let go: a claim or a take that held the
+/// lock before is seen by the letting go, and one that gets it after reads
+/// that the process is stopping.
 static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// This process's jobs were let go at its exit.
@@ -491,10 +503,10 @@ pub(crate) async fn claim_unless(
     if stopping.load(std::sync::atomic::Ordering::Acquire) {
         return Err(ClaimError::Stopping);
     }
-    match claim_once(db, &job, site_at_once).await {
+    match claim_once(db, &job, site_at_once, stopping).await {
         Err(ClaimError::Db(error)) if deadlocked(&error) => {
             tracing::warn!(job = %job.id, "rig job claim broke off as a deadlock; claimed again");
-            claim_once(db, &job, site_at_once).await
+            claim_once(db, &job, site_at_once, stopping).await
         }
         claimed => claimed,
     }
@@ -519,6 +531,7 @@ async fn claim_once(
     db: &DatabaseConnection,
     job: &NewJob,
     site_at_once: u32,
+    stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<Claimed, ClaimError> {
     let txn = db.begin().await?;
     // The owner's pictures lock first, held to the commit: a prune deciding
@@ -532,6 +545,10 @@ async fn claim_once(
         }
     }
     lock_claims(&txn).await?;
+    // Told to stop while it waited for the lock: see `STOPPING`.
+    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(ClaimError::Stopping);
+    }
     interrupt_lapsed(&txn).await?;
     tidy(&txn).await?;
     let caller = job.owner.caller();
@@ -587,18 +604,16 @@ async fn claim_once(
     // waits wherever it would have run.
     let found = room(&txn, &job.owner, None, site_at_once).await?;
     let tenants = matches!(job.owner, Owner::Tenant { .. });
-    let waiting = if tenants && matches!(found, Room::Free | Room::Full) {
-        tenants_waiting(&txn).await?
-    } else {
-        0
+    let (waiting, free) = match found {
+        Room::Free(places) if tenants => (tenants_waiting(&txn).await?, places),
+        Room::Full if tenants => (tenants_waiting(&txn).await?, 0),
+        _ => (0, 0),
     };
-    // Whether it waits for a place as others do, and so within the queue's
-    // bound: not when a place is free with none waiting, where it only
-    // waits for a worker to take it up.
-    let in_queue = tenants && (found == Room::Full || waiting > 0);
     let queued = match found {
-        Room::Free | Room::Full if tenants => in_queue || !job.run_here,
-        Room::Free => !job.run_here,
+        Room::Free(_) | Room::Full if tenants => {
+            found == Room::Full || waiting > 0 || !job.run_here
+        }
+        Room::Free(_) => !job.run_here,
         Room::Full => return Err(ClaimError::Busy),
         Room::Closed => return Err(closed(&txn, &job.owner).await),
         Room::NotOffered => return Err(ClaimError::NotOffered),
@@ -621,12 +636,18 @@ async fn claim_once(
             Err(AdmitError::Db(error)) => return Err(ClaimError::Db(error)),
         }
     }
-    // The queue's bound is told only to a job its tenant's quotas let start:
-    // one they refuse is told so, since no wait would change it. Refused
-    // here, the transaction is dropped uncommitted: its count and its key
-    // are not kept.
-    if in_queue
-        && waiting >= i64::from(crate::services::rig_api::quota::tenants_queued_max(&txn).await?)
+    // The queue's bound (`quota::tenants_queued_max`) is on the tenants'
+    // jobs waiting with no place for them: those waiting, less the pool's
+    // places free, which the first of them are only waiting to be taken up
+    // into. A job that would wait is refused when, with it, more than the
+    // bound would be so. With the pool full that is as many waiting as the
+    // bound. Told only to a job its tenant's quotas let start: one they
+    // refuse is told so, since no wait would change it. Refused here, the
+    // transaction is dropped uncommitted: its count and its key are not kept.
+    if tenants
+        && queued
+        && waiting + 1 - free
+            > i64::from(crate::services::rig_api::quota::tenants_queued_max(&txn).await?)
     {
         return Err(ClaimError::QueueFull);
     }
@@ -742,8 +763,9 @@ async fn advisory_lock(db: &impl ConnectionTrait, name: &str) -> Result<(), DbEr
 }
 
 /// Whether `owner` has room for one more job that holds a place, under the
-/// claim lock in `txn` (`except` not counted): the site within its own
-/// share of `site_at_once` places (one at least); a tenant within its own
+/// claim lock in `txn` (`except` not counted), and with how many places
+/// free (`Room::Free`): the site within its own share of `site_at_once`
+/// places (one at least); a tenant within its own
 /// limit of jobs at once, read under its row lock (taken after the claim
 /// lock), and within the pool all tenants share (`quota::tenants_at_once`),
 /// so that no tenant takes the site's places or all the tenants'. A tenant
@@ -754,7 +776,11 @@ async fn advisory_lock(db: &impl ConnectionTrait, name: &str) -> Result<(), DbEr
 /// (`quota::jobs_running`): the others waiting run nothing yet, so a limit
 /// lowered under them lets them start one by one. The pool's places are
 /// held by running jobs only, so that jobs waiting for one never keep each
-/// other from it.
+/// other from it. The site's share is held likewise: at a claim by its jobs
+/// waiting and running, so that no more are claimed than its share; for a
+/// job taken up or taken back by its jobs running only, so that its jobs
+/// waiting (for a rig worker, or put back) never keep each other from a
+/// place, whatever share the process taking them up reads.
 async fn room(
     txn: &impl ConnectionTrait,
     owner: &Owner,
@@ -801,19 +827,18 @@ async fn room(
                 return Ok(Room::AtOwnLimit { limit, running });
             }
             let all = count(txn.query_one_raw(active(TENANTS, None)).await?)?;
-            Ok(if all < i64::from(pool) {
-                Room::Free
-            } else {
-                Room::Full
-            })
+            Ok(Room::of(i64::from(pool) - all))
         }
         _ => {
-            let its = count(txn.query_one_raw(own()).await?)?;
-            Ok(if its < i64::from(site_at_once.max(1)) {
-                Room::Free
-            } else {
-                Room::Full
-            })
+            let its = match except {
+                Some(_) => active(
+                    "owner_scope = $2 AND state = 'running'",
+                    Some(owner.scope()),
+                ),
+                None => own(),
+            };
+            let its = count(txn.query_one_raw(its).await?)?;
+            Ok(Room::of(i64::from(site_at_once.max(1)) - its))
         }
     }
 }
@@ -821,7 +846,9 @@ async fn room(
 /// What `room` found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Room {
-    Free,
+    /// So many places of the owner's share are free (one at least): of the
+    /// site's, or of the pool every tenant shares.
+    Free(i64),
     /// The owner's share of places is taken: the site's, or every tenant's.
     Full,
     /// The tenants have no place at all.
@@ -830,10 +857,18 @@ enum Room {
     /// Its claim is refused as its admission would refuse it (`closed`).
     Closed,
     /// A tenant has its own limit of jobs at once running.
-    AtOwnLimit {
-        limit: i32,
-        running: i64,
-    },
+    AtOwnLimit { limit: i32, running: i64 },
+}
+
+impl Room {
+    /// What a share with `places` left is.
+    fn of(places: i64) -> Self {
+        if places > 0 {
+            Self::Free(places)
+        } else {
+            Self::Full
+        }
+    }
 }
 
 /// A job of this process's taken from `run` by a sweep while it ran on
@@ -865,6 +900,10 @@ async fn retake_unless(
     }
     let txn = db.begin().await?;
     lock_claims(&txn).await?;
+    // Told to stop while it waited for the lock: see `STOPPING`.
+    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(false);
+    }
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -888,7 +927,12 @@ async fn retake_unless(
     let Some(owner) = owner else {
         return Ok(false);
     };
-    if replaced || room(&txn, &owner, Some(id), site_at_once).await? != Room::Free {
+    if replaced
+        || !matches!(
+            room(&txn, &owner, Some(id), site_at_once).await?,
+            Room::Free(_)
+        )
+    {
         return Ok(false);
     }
     let taken = txn
@@ -1033,8 +1077,12 @@ async fn interrupt_gone(db: &(impl ConnectionTrait + TransactionTrait)) -> Resul
 
 /// This process's running jobs let go at once (`interrupt`: put back to be
 /// run again, or failed as interrupted), so that they do not wait for their
-/// leases to lapse. Once, at its exit, after it stopped answering requests;
-/// given at most `RELEASE_WITHIN`.
+/// leases to lapse. Once, at its exit, after it was told to stop
+/// (`begin_stopping`) and stopped answering requests; given at most
+/// `RELEASE_WITHIN`. Under the claim lock, so that a job being claimed or
+/// taken up by this process meanwhile is let go with the rest (`STOPPING`);
+/// when the lock cannot be had within `RELEASE_LOCK_WITHIN`, or letting go
+/// under it fails, its jobs are let go without it, as they stand then.
 pub async fn release_at_exit(db: &(impl ConnectionTrait + TransactionTrait)) {
     release_once(db, &RELEASED).await;
 }
@@ -1048,16 +1096,13 @@ pub(crate) async fn release_once(
         return;
     }
     let released = tokio::time::timeout(RELEASE_WITHIN, async {
-        let jobs = interrupt(
-            db,
-            "state IN ('queued', 'running') AND runner = $2",
-            vec![this_process().into()],
-            Gone::Stopped,
-        )
-        .await?;
-        // The calls still out of jobs that ended here already.
-        unsettle_own_calls(db).await?;
-        Ok::<_, DbErr>(jobs)
+        match release_under_claim_lock(db).await {
+            Ok(jobs) => Ok(jobs),
+            Err(error) => {
+                tracing::warn!(%error, "rig jobs not let go under the claim lock; let go without it");
+                release(db).await
+            }
+        }
     })
     .await;
     match released {
@@ -1070,6 +1115,38 @@ pub(crate) async fn release_once(
             tracing::warn!("rig jobs not let go in time as the process stops; their leases lapse")
         }
     }
+}
+
+/// This process's jobs let go (`interrupt`), and the calls still out of
+/// jobs that ended here already (`unsettle_own_calls`). How many jobs.
+async fn release(db: &(impl ConnectionTrait + TransactionTrait)) -> Result<u64, DbErr> {
+    let jobs = interrupt(
+        db,
+        "state IN ('queued', 'running') AND runner = $2",
+        vec![this_process().into()],
+        Gone::Stopped,
+    )
+    .await?;
+    unsettle_own_calls(db).await?;
+    Ok(jobs)
+}
+
+/// `release` in one transaction holding the claim lock, waited for at most
+/// `RELEASE_LOCK_WITHIN`.
+async fn release_under_claim_lock(
+    db: &(impl ConnectionTrait + TransactionTrait),
+) -> Result<u64, DbErr> {
+    use sea_orm::TransactionSession;
+    let txn = db.begin().await?;
+    txn.execute_unprepared(&format!(
+        "SET LOCAL lock_timeout = {}",
+        RELEASE_LOCK_WITHIN.as_millis()
+    ))
+    .await?;
+    lock_claims(&txn).await?;
+    let jobs = release(&txn).await?;
+    txn.commit().await?;
+    Ok(jobs)
 }
 
 /// How the process running a job went away.
@@ -1209,7 +1286,16 @@ async fn interrupt(
 /// that no transaction here locks more than one tenant's row. The same job,
 /// not counted again; None when none waits or none has room.
 pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Option<JobRow>, DbErr> {
-    if stopping() {
+    pick_up_unless(db, site_at_once, &STOPPING).await
+}
+
+/// `pick_up`, taking nothing once `stopping` is set.
+pub(crate) async fn pick_up_unless(
+    db: &DatabaseConnection,
+    site_at_once: u32,
+    stopping: &std::sync::atomic::AtomicBool,
+) -> Result<Option<JobRow>, DbErr> {
+    if stopping.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(None);
     }
     end_waiting_cancelled(db).await?;
@@ -1233,7 +1319,7 @@ pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Optio
         .await?;
     for row in waiting {
         let id: String = row.try_get("", "id")?;
-        if let Some(taken) = pick_up_one(db, &id, site_at_once).await? {
+        if let Some(taken) = pick_up_one(db, &id, site_at_once, stopping).await? {
             return Ok(Some(taken));
         }
     }
@@ -1249,14 +1335,19 @@ pub async fn pick_up(db: &DatabaseConnection, site_at_once: u32) -> Result<Optio
 /// (`NewJob::deadline`, its `deadline_at - created_at`). Taken up again, it
 /// keeps the deadline it has. One whose tenant is gone or disabled is
 /// failed where it waits (`fail_waiting`), so that it holds no place it
-/// will never run in. None when it is not to be taken.
+/// will never run in. None when it is not to be taken, or `stopping` is
+/// set once the claim lock is held (`STOPPING`).
 async fn pick_up_one(
     db: &DatabaseConnection,
     id: &str,
     site_at_once: u32,
+    stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<JobRow>, DbErr> {
     let txn = db.begin().await?;
     lock_claims(&txn).await?;
+    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(None);
+    }
     let Some(row) = txn
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -1285,7 +1376,10 @@ async fn pick_up_one(
         txn.commit().await?;
         return Ok(None);
     }
-    if room(&txn, &owner, Some(id), site_at_once).await? != Room::Free {
+    if !matches!(
+        room(&txn, &owner, Some(id), site_at_once).await?,
+        Room::Free(_)
+    ) {
         return Ok(None);
     }
     let taken = JobRow::find_by_statement(Statement::from_sql_and_values(

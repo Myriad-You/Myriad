@@ -35,9 +35,10 @@ pub struct AppState {
     pub db_slot: Arc<RwLock<Option<DatabaseConnection>>>,
     pub config: Arc<TokioRwLock<AppConfig>>,
     pub dynamic_config: Arc<TokioRwLock<DynamicConfig>>,
-    /// Where this process stands to the site's rig jobs: over the same
-    /// database slot and settings as the two above. Rig jobs run here
-    /// unless its process says otherwise (`with_rig`).
+    /// Where this process stands to the site's rig jobs: the one its
+    /// process built for its role and deployment (`from_shared`). A state
+    /// built alone (`new`, a test's) runs them, over its own database slot
+    /// and settings, unless told otherwise (`with_rig`).
     pub rig: RigSite,
 }
 
@@ -54,25 +55,28 @@ impl AppState {
         }
     }
 
-    /// The same state, standing to the rig jobs as `rig` does: the one its
-    /// process built for its role and deployment, or a test's own.
+    /// The same state, standing to the rig jobs as `rig` does.
     pub fn with_rig(mut self, rig: RigSite) -> Self {
         self.rig = rig;
         self
     }
 
     /// Share process config Arcs and the **process DB slot** (reconnect-safe).
+    /// `rig`: where the process stands to the rig jobs, as it built it at
+    /// its start (`RigSite::of_process`); every process's state is given
+    /// it, so none runs rig jobs against what its deployment declares.
     pub fn from_shared(
         db: DatabaseConnection,
         config: Arc<TokioRwLock<AppConfig>>,
         dynamic_config: Arc<TokioRwLock<DynamicConfig>>,
+        rig: RigSite,
     ) -> Self {
         let db_slot = process_db::shared_database_slot();
         *db_slot
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(db);
         Self {
-            rig: RigSite::new(db_slot.clone(), dynamic_config.clone(), true),
+            rig,
             db_slot,
             config,
             dynamic_config,

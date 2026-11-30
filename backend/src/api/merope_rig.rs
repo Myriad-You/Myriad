@@ -65,17 +65,19 @@ pub(crate) fn start_rig_job_resumer(site: RigSite) -> crate::services::jobs::Job
 /// One tick of the rig jobs in a process standing to them as `site`
 /// (`turn_keyforms::launch::resume`): jobs whose process went away, whose
 /// cancel was asked while they waited or whose time to start is over are
-/// let go, wherever rig jobs run; where they run here, the jobs waiting
-/// (never started, or put back) are then taken up and run from their
-/// records, with the site's settings as they are then. How many it took up.
+/// let go, wherever rig jobs run; where this process takes jobs up
+/// (`RigSite::takes_up`), the jobs waiting (never started, or put back) are
+/// then taken up and run from their records, with the site's settings as
+/// they are then. How many it took up.
 pub(crate) async fn sweep_rig_jobs(site: &RigSite) -> usize {
     turn_keyforms::resume(site).await
 }
 
 /// A look at the rig jobs waiting asked of `site`
 /// (`turn_keyforms::launch::take_up_soon`): at most one runs at a time for
-/// it, and one asked for while it runs is looked for before it stops. A run
-/// of this process that ends, and a job claimed waiting, ask one themselves.
+/// it, and one asked for while it runs is looked for before it stops; none
+/// while it takes no job up. A run of this process that ends, and a job
+/// claimed waiting, ask one themselves.
 pub(crate) fn look_at_waiting_rig_jobs(site: &RigSite) {
     turn_keyforms::take_up_soon(site);
 }

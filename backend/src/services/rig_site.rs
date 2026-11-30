@@ -1,11 +1,17 @@
 //! Where one process stands to the site's rig jobs (`RigSite`): the site's
-//! settings and database as it has them, whether rig jobs run in it, and its
-//! one look at the jobs waiting for a place. A process builds one as it
-//! starts, from its role and what its deployment declares
-//! (`runtime_role::RigJobs`), and hands it to its router's state and its
-//! timers; a test builds its own. Nothing of it is the process's alone, so
-//! two of them in one process (a test's web side and its worker side) each
-//! keep to their own.
+//! settings and database as it has them, whether rig jobs run in it, whether
+//! it takes any up now, and its one look at the jobs waiting for a place. A
+//! process builds one as it starts, from its role and what its deployment
+//! declares (`runtime_role::RigJobs`), and hands it to its router's state
+//! and its timers; a test builds its own. Nothing of it is the process's
+//! alone, so two of them in one process (a test's web side and its worker
+//! side) each keep to their own.
+//!
+//! A process that reads the site's settings again on a timer of its own (a
+//! rig worker) says here whether its last read went through
+//! (`settings_read`): while it did not, the jobs it runs go on and it takes
+//! no other up (`takes_up`), so that none starts on settings that may be
+//! stale.
 //!
 //! The look is asked for by whatever may have made a job due a place (a run
 //! ended here, a job was claimed waiting, a timer) and never run twice at
@@ -35,6 +41,9 @@ pub struct RigSite {
     /// Whether rig jobs run in this process: false, it claims them waiting
     /// and takes none up, for a rig worker to run.
     runs_jobs: bool,
+    /// Whether the settings were read at their keeper's last refresh
+    /// (`settings_read`). True where nothing says otherwise.
+    fresh: Arc<AtomicBool>,
     look: Arc<Look>,
 }
 
@@ -66,6 +75,7 @@ impl RigSite {
             db,
             settings,
             runs_jobs,
+            fresh: Arc::new(AtomicBool::new(true)),
             look: Arc::default(),
         }
     }
@@ -99,6 +109,23 @@ impl RigSite {
         &self.settings
     }
 
+    /// Told by what keeps the settings fresh after each read of them:
+    /// whether it went through.
+    pub fn settings_read(&self, read: bool) {
+        self.fresh.store(read, Ordering::Release);
+    }
+
+    /// Whether the settings were read at their keeper's last refresh.
+    pub fn settings_fresh(&self) -> bool {
+        self.fresh.load(Ordering::Acquire)
+    }
+
+    /// Whether this process takes waiting jobs up now: rig jobs run in it,
+    /// and its settings were read at their last refresh.
+    pub fn takes_up(&self) -> bool {
+        self.runs_jobs && self.settings_fresh()
+    }
+
     /// The database as its slot has it now; None while it has none.
     pub fn database(&self) -> Option<DatabaseConnection> {
         self.db
@@ -114,9 +141,10 @@ impl RigSite {
         self.begin()
     }
 
-    /// The look to run now when none is under way, asked for or not (a
-    /// timer's own pass); None when one is.
-    pub fn begin(&self) -> Option<Looking> {
+    /// The look to run when none is under way; None when one is. For `ask`
+    /// and `looks` only: a look runs a pass only for what was asked
+    /// (`looks`), so whatever wants one asks.
+    fn begin(&self) -> Option<Looking> {
         (!self.look.under_way.swap(true, Ordering::SeqCst)).then(|| Looking(self.look.clone()))
     }
 
@@ -213,7 +241,7 @@ mod tests {
         assert!(panicked.await.is_err());
         let looking = site.ask().expect("the panicked one let go");
         drop(looking);
-        assert!(site.begin().is_some(), "the dropped one let go");
+        assert!(site.ask().is_some(), "the dropped one let go");
     }
 
     #[tokio::test]
@@ -222,5 +250,21 @@ mod tests {
         let _web = web.ask().expect("none under way");
         assert!(web.ask().is_none());
         assert!(worker.ask().is_some(), "another site's look is its own");
+    }
+
+    #[test]
+    fn jobs_are_taken_up_only_where_they_run_and_the_settings_were_read() {
+        let (running, claiming) = (site(), RigSite::new(Arc::default(), Arc::default(), false));
+        assert!(running.takes_up());
+        assert!(!claiming.takes_up(), "rig jobs do not run in it");
+        // A failed refresh: none taken up until a read goes through again,
+        // by any clone of the site.
+        running.clone().settings_read(false);
+        assert!(!running.settings_fresh() && !running.takes_up());
+        assert!(running.runs_jobs(), "what it runs, it runs on");
+        running.settings_read(true);
+        assert!(running.takes_up());
+        claiming.settings_read(true);
+        assert!(!claiming.takes_up());
     }
 }

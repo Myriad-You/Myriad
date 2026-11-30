@@ -77,8 +77,8 @@ pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> 
         db.clone(),
         crate::GLOBAL_CONFIG.clone(),
         crate::GLOBAL_DYNAMIC_CONFIG.clone(),
-    )
-    .with_rig(rig);
+        rig,
+    );
     let domain = crate::router::build_persona_router(app_state.clone())
         .with_state(app_state)
         .layer(axum::middleware::from_fn(

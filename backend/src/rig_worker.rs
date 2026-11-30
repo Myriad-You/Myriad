@@ -1,7 +1,8 @@
 //! The rig worker process: takes the site's rig jobs up from their records
-//! and runs them (`api::merope_rig`), and answers `GET /health`. Nothing
-//! else is started here: no other route, no scheduler, no persona or
-//! federation domain, no schema change.
+//! and runs them (`api::merope_rig`), and answers `GET /health`. No other
+//! route is served here, no web scheduler runs, no persona or federation
+//! domain is started and the schema is not changed. What every role runs,
+//! runs here too: the process's memory cleanup and its clock check.
 //!
 //! It takes up what the other processes claim waiting (web for the rig
 //! API's tenants, the persona worker for the site's pages, where their
@@ -15,6 +16,14 @@
 //! all that hold it, however many workers run. Several workers are safe
 //! side by side: a job is taken under the claim lock with its row locked,
 //! by one of them.
+//!
+//! The site's settings are read again every `REFRESH_EVERY`. A read that
+//! fails does not stop the worker, whose running jobs would be put back and
+//! their calls under way lost: it is tried again soon (`refresh_wait`), and
+//! until one goes through the worker reports not ready and takes no job up
+//! (`RigSite::takes_up`), so that none starts on settings that may be stale.
+//! The jobs it runs go on, and its tick still lets go the jobs whose process
+//! went away, which reads no setting.
 //!
 //! Told to stop, it claims and takes up nothing more, drains `/health` for
 //! up to five seconds, then lets its running jobs go
@@ -49,11 +58,16 @@ const SWEEP_EVERY: Duration = Duration::from_secs(15);
 /// How often the worker reads the site's settings again.
 const REFRESH_EVERY: Duration = Duration::from_secs(15);
 
+/// How soon the worker reads the site's settings again after a first failed
+/// read (`refresh_wait`).
+const REFRESH_RETRY: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 struct HealthState {
     db: DatabaseConnection,
-    /// The site's settings were read at the last refresh.
-    configured: Arc<AtomicBool>,
+    /// The worker's standing to the rig jobs: whether the site's settings
+    /// were read at the last refresh (`RigSite::settings_fresh`).
+    site: RigSite,
     /// The loop that takes jobs up is running.
     taking_up: Arc<AtomicBool>,
 }
@@ -122,7 +136,7 @@ pub async fn run(rig: RigSite) -> anyhow::Result<()> {
 
     let state = HealthState {
         db: db.clone(),
-        configured: Arc::new(AtomicBool::new(true)),
+        site: rig.clone(),
         taking_up: Arc::new(AtomicBool::new(false)),
     };
     let address = format!("{}:{}", config.server_host, config.server_port);
@@ -136,7 +150,21 @@ pub async fn run(rig: RigSite) -> anyhow::Result<()> {
             })
             .await
     });
-    let mut refresh = tokio::spawn(keep_settings_fresh(db.clone(), state.configured.clone()));
+    let mut refresh = tokio::spawn(keep_settings_fresh(rig.clone(), {
+        let db = db.clone();
+        move || {
+            let db = db.clone();
+            async move {
+                let config = ConfigService::new(db).load_config().await?;
+                crate::services::config_service::install_dynamic_config(
+                    &crate::GLOBAL_DYNAMIC_CONFIG,
+                    config,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }));
     let mut taking_up = tokio::spawn(take_jobs_up(rig, state.taking_up.clone()));
     tracing::info!(%address, "Rig worker ready");
     let result = tokio::select! {
@@ -172,15 +200,15 @@ fn health_router(state: HealthState) -> Router {
 }
 
 /// The worker's role, whether it is ready (its database answers, its
-/// settings were read at the last refresh, and it is taking jobs up), and
-/// its version and commit.
+/// settings were read at the last refresh, and its loop taking jobs up
+/// runs), and its version and commit.
 async fn health(State(state): State<HealthState>) -> (StatusCode, Json<serde_json::Value>) {
     let database = matches!(
         tokio::time::timeout(Duration::from_secs(2), state.db.ping()).await,
         Ok(Ok(()))
     );
     let taking_up = state.taking_up.load(Ordering::Acquire);
-    let ready = database && taking_up && state.configured.load(Ordering::Acquire);
+    let ready = database && taking_up && state.site.settings_fresh();
     (
         if ready {
             StatusCode::OK
@@ -198,7 +226,10 @@ async fn health(State(state): State<HealthState>) -> (StatusCode, Json<serde_jso
 /// The loop taking jobs up, for as long as the worker runs: a look at the
 /// jobs waiting asked of `site` every `LOOK_EVERY`
 /// (`look_at_waiting_rig_jobs`), and the tick every `SWEEP_EVERY`
-/// (`sweep_rig_jobs`). `running` is set while it runs.
+/// (`sweep_rig_jobs`). Neither takes a job up while `site` takes none
+/// (`RigSite::takes_up`: its settings were not read at the last refresh);
+/// the tick still lets go the jobs whose process went away. `running` is
+/// set while the loop runs.
 async fn take_jobs_up(site: RigSite, running: Arc<AtomicBool>) {
     struct Running(Arc<AtomicBool>);
     impl Drop for Running {
@@ -222,29 +253,45 @@ async fn take_jobs_up(site: RigSite, running: Arc<AtomicBool>) {
     }
 }
 
-/// Reads the site's settings again every `REFRESH_EVERY`. A failed read
-/// ends it, and the worker with it, for its supervisor to restart, rather
-/// than taking jobs up with stale settings for good.
-async fn keep_settings_fresh(
-    db: DatabaseConnection,
-    configured: Arc<AtomicBool>,
-) -> anyhow::Result<()> {
-    let mut interval = tokio::time::interval(REFRESH_EVERY);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+/// How long the worker waits before it reads the site's settings again:
+/// `REFRESH_EVERY` after a read that went through; after `failures` failed
+/// ones in a row `REFRESH_RETRY`, doubled for each after the first, and
+/// `REFRESH_EVERY` at most.
+fn refresh_wait(failures: u32) -> Duration {
+    if failures == 0 {
+        return REFRESH_EVERY;
+    }
+    REFRESH_RETRY
+        .saturating_mul(1 << (failures - 1).min(4))
+        .min(REFRESH_EVERY)
+}
+
+/// Keeps the site's settings fresh for as long as the worker runs: `load`
+/// at the usual pace (`refresh_wait`), and `site` told after each read
+/// whether it went through (`RigSite::settings_read`). A failed read (the
+/// database out of reach, its pool timing out under load) does not stop the
+/// worker: it is tried again after a short wait that doubles up to the
+/// usual interval, and the first good read has the worker ready again.
+async fn keep_settings_fresh<F, Fut>(site: RigSite, mut load: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let mut failures: u32 = 0;
     loop {
-        interval.tick().await;
-        match ConfigService::new(db.clone()).load_config().await {
-            Ok(config) => {
-                crate::services::config_service::install_dynamic_config(
-                    &crate::GLOBAL_DYNAMIC_CONFIG,
-                    config,
-                )
-                .await;
-                configured.store(true, Ordering::Release);
+        tokio::time::sleep(refresh_wait(failures)).await;
+        match load().await {
+            Ok(()) => {
+                if failures > 0 {
+                    tracing::info!(failures, "[rig worker] settings read again");
+                }
+                failures = 0;
+                site.settings_read(true);
             }
             Err(error) => {
-                configured.store(false, Ordering::Release);
-                return Err(error);
+                failures = failures.saturating_add(1);
+                site.settings_read(false);
+                tracing::warn!(%error, failures, "[rig worker] could not read settings; trying again");
             }
         }
     }
@@ -295,7 +342,7 @@ mod tests {
         let schema = crate::db::IsolatedSchema::migrated(&url, "rig_worker_health").await;
         let state = HealthState {
             db: schema.db.clone(),
-            configured: Arc::new(AtomicBool::new(true)),
+            site: RigSite::new(Arc::default(), Arc::default(), true),
             taking_up: Arc::new(AtomicBool::new(false)),
         };
         // Up, its loop not running yet: not ready, and it says why.
@@ -342,12 +389,18 @@ mod tests {
                 "version"
             ]
         );
-        // Its settings unread at the last refresh: not ready.
-        state.configured.store(false, Ordering::Release);
+        // Its settings unread at the last refresh: not ready, until a
+        // read goes through again.
+        state.site.settings_read(false);
+        let (status, body) = asked(&state, "/health").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(
-            asked(&state, "/health").await.0,
-            StatusCode::SERVICE_UNAVAILABLE
+            (&body["ready"], &body["database"], &body["taking_up"]),
+            (&json!(false), &json!(true), &json!(true)),
+            "{body}"
         );
+        state.site.settings_read(true);
+        assert_eq!(asked(&state, "/health").await.0, StatusCode::OK);
         // No other path is answered.
         for path in ["/", "/api/merope/rig", "/rig-api/v1/me", "/health/x"] {
             assert_eq!(asked(&state, path).await.0, StatusCode::NOT_FOUND, "{path}");
@@ -366,5 +419,60 @@ mod tests {
         taking_up.abort();
         let _ = taking_up.await;
         assert!(!running.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_settings_read_is_tried_again_soon_and_the_worker_is_not_ready_until_one_goes_through()
+     {
+        use std::sync::atomic::AtomicU32;
+        // Every 15 s; after a failure 1 s, then 2 s, 4 s, 8 s, and 15 s at most.
+        let waits: Vec<u64> = (0..7).map(|n| refresh_wait(n).as_secs()).collect();
+        assert_eq!(waits, [15, 1, 2, 4, 8, 15, 15]);
+
+        let site = RigSite::new(Arc::default(), Arc::default(), true);
+        let reads = Arc::new(AtomicU32::new(0));
+        let refresh = tokio::spawn(keep_settings_fresh(site.clone(), {
+            let reads = reads.clone();
+            move || {
+                let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    // The second to fourth reads time out, as under load.
+                    if (2..=4).contains(&n) {
+                        anyhow::bail!("pool timed out while waiting for an open connection")
+                    }
+                    Ok(())
+                }
+            }
+        }));
+        let read = |n: u32| {
+            let reads = reads.clone();
+            async move {
+                while reads.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                // The read's outcome is told before the refresh waits again.
+                tokio::task::yield_now().await;
+            }
+        };
+        let started = tokio::time::Instant::now();
+        read(1).await;
+        assert!(site.takes_up(), "read at the usual pace");
+        // The reads that fail: not ready, no job taken up, and the worker
+        // runs on.
+        for n in 2..=4 {
+            read(n).await;
+            assert!(!site.settings_fresh() && !site.takes_up(), "read {n}");
+            assert!(!refresh.is_finished(), "a failed read does not end it");
+        }
+        // The next comes after the backoff, well before the usual interval
+        // three times over, and has the worker ready again.
+        read(5).await;
+        assert!(site.takes_up(), "ready again on a good read");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(15 + 15 + 1 + 2 + 4) && took < Duration::from_secs(40),
+            "{took:?}"
+        );
+        refresh.abort();
     }
 }

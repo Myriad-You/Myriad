@@ -2036,8 +2036,11 @@ async fn where_none_run_a_tenants_start_is_refused_as_anywhere_and_its_wait_ends
     .unwrap();
     assert_eq!(super::super::resume(&claiming).await, 0);
     ended_not_started(&db, &app, &waiting, &b_key).await;
-    // A cancel asked of the process that runs none reaches the job running
-    // in the worker: it ends cancelled.
+    // A cancel asked through the router of the process that runs none ends
+    // the job cancelled. Both sides are this test's one process, so the run
+    // is told at once; a cancel that only the record carries to the process
+    // running the job is read at its next write
+    // (`live::tests::a_cancel_asked_of_another_process_is_seen_at_its_next_write`).
     cancel(&app, &first, &a_key).await;
     let ended = until_ended(&app, &first, &a_key).await;
     assert_eq!(ended["status"], json!("cancelled"), "{ended}");
@@ -2049,9 +2052,63 @@ async fn where_none_run_a_tenants_start_is_refused_as_anywhere_and_its_wait_ends
 }
 
 #[tokio::test]
-async fn two_workers_looking_at_once_take_a_waiting_job_once() {
+async fn a_worker_whose_settings_went_unread_runs_on_and_takes_no_job_up_until_they_are_read() {
     let _slot = JOB_TESTS.lock().await;
-    let Some(schema) = schema("rig_api_jobs_two_workers").await else {
+    let Some(schema) = schema("rig_api_jobs_worker_unread").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    pool_of(&db, 2).await;
+    let config = configured("http://127.0.0.1:9");
+    let (app, _) = app_claiming(&db, &config);
+    let worker = shared(&db, &config);
+    // The worker runs one job, held as it starts; another is claimed.
+    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (first, held) = post_plain_held(&app, &config, &a, &a_key).await;
+    let first = queued(&first);
+    assert_eq!(super::super::resume(&worker).await, 1);
+    started(&held).await;
+    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
+    let second = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    // Its settings could not be read: with a place free, its tick takes
+    // nothing up, and a look asked of it begins none.
+    worker.settings_read(false);
+    assert_eq!(super::super::resume(&worker).await, 0);
+    super::super::take_up_soon(&worker);
+    assert!(worker.ask().is_some(), "no look was begun");
+    let waiting = rig_jobs::get(&db, &second).await.unwrap().unwrap();
+    assert_eq!(
+        (waiting.state(), waiting.attempts, waiting.runner),
+        (rig_jobs::State::Queued, 0, None)
+    );
+    // The job it runs is its own all the while: running, in the run that
+    // took it up.
+    let running = rig_jobs::get(&db, &first).await.unwrap().unwrap();
+    assert_eq!(
+        (running.state(), running.attempts),
+        (rig_jobs::State::Running, 1)
+    );
+    assert_eq!(
+        job_now(&app, &first, &a_key).await["status"],
+        json!("running")
+    );
+    // Read again: its next tick takes the waiting one up, and it runs to
+    // its end.
+    worker.settings_read(true);
+    assert_eq!(super::super::resume(&worker).await, 1);
+    let ended = until_ended(&app, &second, &b_key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn two_looks_at_once_take_a_waiting_job_once() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_two_looks").await else {
         return;
     };
     let db = schema.db.clone();
@@ -2059,7 +2116,10 @@ async fn two_workers_looking_at_once_take_a_waiting_job_once() {
     let (app, _) = app_claiming(&db, &config);
     let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
     let id = queued(&post_plain(&app, &config, &tenant_id, &key, None).await);
-    // Two processes that run jobs, each with its own look, tick at once.
+    // Two standings to the rig jobs, each with its own look, tick at once.
+    // Both are this test's one process (one runner), so what this shows is
+    // that a job is taken by one conditional update, which only one of the
+    // looks can make, and is run once.
     let (one, other) = (shared(&db, &config), shared(&db, &config));
     let (by_one, by_other) = tokio::join!(super::super::resume(&one), super::super::resume(&other));
     assert_eq!(by_one + by_other, 1, "taken up by one of them");

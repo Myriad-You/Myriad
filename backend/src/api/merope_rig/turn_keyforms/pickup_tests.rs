@@ -1018,6 +1018,107 @@ async fn a_sites_job_claimed_where_none_run_waits_for_a_worker_and_is_read_done_
 }
 
 #[tokio::test]
+async fn a_kept_job_handed_over_again_ends_in_the_process_that_claims_it_with_no_worker_up() {
+    use axum::{
+        Extension, Json,
+        extract::{Path, State},
+        http::HeaderMap,
+    };
+    use sea_orm::ConnectionTrait;
+
+    use super::super::archive::{self, ArchiveFiles, ArchiveMeta};
+    use crate::services::rig_jobs;
+
+    let _slot = JOB_TESTS.lock().await;
+    let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "rig_pickup_kept_no_worker").await;
+    let db = schema.db.clone();
+    let master_url = format!("/media/assets/{}/portrait.png", uuid::Uuid::new_v4());
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_admin, is_owner) VALUES (7, 'owner', true, true); \
+         INSERT INTO agent_persona (id, name, updated_at, portrait_asset_id) \
+         VALUES ('site', 'Merope', NOW(), '{master_url}')"
+    ))
+    .await
+    .unwrap();
+    let settings = SiteSettings::set(site_config()).await;
+    // A job of her master, kept in the site's archive.
+    let kept = archive::save(
+        &rig_jobs::Storage::site(),
+        ArchiveMeta {
+            id: archive::new_id(),
+            created_at: crate::clock::now(),
+            outfit_id: None,
+            source_master_asset_id: master_url.clone(),
+            source_generation_fingerprint: None,
+            parent: None,
+            master: String::new(),
+            master_media_type: "image/png".into(),
+            generation_provider: "rig-test-images".into(),
+            generation_model: "test-image-model".into(),
+            prompts: Vec::new(),
+            space: "owner/space".into(),
+            redrawn: Vec::new(),
+            bytes: 0,
+            figure: None,
+            body_motions: None,
+            picture_size: None,
+            canvas: None,
+        },
+        &ArchiveFiles {
+            master: vec![1; 3],
+            turned: std::array::from_fn(|side| vec![2, side as u8]),
+            decompositions: std::array::from_fn(|side| vec![3, side as u8]),
+            keyforms: b"{\"canvas\":[1,1],\"keyforms\":{}}".to_vec(),
+            baked: format!("8BPS kept {}", uuid::Uuid::new_v4()).into_bytes(),
+            figure: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _gone = ResultDirGone(archive::site_root().join(&kept));
+    // Handed to the importer again. Its handler is given no standing to the
+    // rig jobs: a kept job runs from what its request holds, in the process
+    // that claims it, whatever that process does with the others. No
+    // process takes jobs up in this test, and it ends all the same.
+    let Json(loaded) = super::super::load_turn_archive(
+        State(db.clone()),
+        Extension(owner_claims()),
+        Path(kept.clone()),
+        Query(Beside::default()),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let id = loaded["jobId"].as_str().unwrap().to_owned();
+    let claimed = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(claimed.attempts, 1, "claimed running, never waiting");
+    let mut ended = None;
+    for _ in 0..200 {
+        let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+        if row.state().ended() {
+            ended = Some(row);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let ended = ended.expect("it ended in this process");
+    assert_eq!(
+        (ended.state(), ended.attempts, ended.result_ref),
+        (
+            rig_jobs::State::Succeeded,
+            1,
+            Some(archive::result_ref(&kept))
+        )
+    );
+    settings.put_back().await;
+    schema.drop().await;
+}
+
+#[tokio::test]
 async fn a_result_whose_end_was_committed_but_its_answer_lost_stays_and_is_served() {
     use axum::{
         Extension,

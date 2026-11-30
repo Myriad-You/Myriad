@@ -224,7 +224,7 @@ fn claim_refused(error: rig_jobs::ClaimError) -> Response {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Job queue full",
                 "rig_api_jobs_queue_full",
-                "Every place for jobs is taken and as many jobs wait for one as may; try again later.",
+                "No place is free for another job and as many jobs wait for one as may; try again later.",
             );
             response
                 .headers_mut()

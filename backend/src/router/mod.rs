@@ -176,8 +176,8 @@ pub(crate) async fn start_unified_server(
             db,
             GLOBAL_CONFIG.clone(),
             GLOBAL_DYNAMIC_CONFIG.clone(),
-        )
-        .with_rig(rig);
+            rig,
+        );
         let routes = base::build_base_api_router(app_state.clone())
             .merge(authenticated::build_authenticated_router(app_state.clone()))
             .merge(crate::api::blog::router(app_state.clone()))

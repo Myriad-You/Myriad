@@ -238,9 +238,11 @@ fn pinned_of(spec: &RunSpec) -> Option<live::Pinned> {
 /// this process's runs that lost their jobs for good are aborted
 /// (`lost::abort_lost_runs`), and the jobs whose process went away, or
 /// whose time to start is over, are let go (`rig_jobs::interrupt_lapsed`),
-/// wherever rig jobs run; then, where they run here, the jobs waiting are
-/// taken up (`take_up_waiting`) unless a look at them is under way already,
-/// which is then asked to look once more. How many this call took up.
+/// wherever rig jobs run and whatever this process's settings; then, where
+/// this process takes jobs up (`RigSite::takes_up`: they run here, and its
+/// settings were read at their last refresh), the jobs waiting are taken up
+/// (`take_up_waiting`) unless a look at them is under way already, which is
+/// then asked to look once more. How many this call took up.
 pub(crate) async fn resume(site: &RigSite) -> usize {
     let Some(db) = site.database() else {
         return 0;
@@ -251,7 +253,7 @@ pub(crate) async fn resume(site: &RigSite) -> usize {
     if let Err(error) = rig_jobs::interrupt_lapsed(&db).await {
         tracing::warn!(%error, "rig jobs whose process went away could not be swept");
     }
-    if !site.runs_jobs() {
+    if !site.takes_up() {
         return 0;
     }
     match site.ask() {
@@ -264,10 +266,14 @@ pub(crate) async fn resume(site: &RigSite) -> usize {
 /// by this process one by one, in their turn (`rig_jobs::pick_up`), and run
 /// from their records, each with the site's providers as `site`'s settings
 /// have them when it is taken up, within its deadline, until none is left
-/// that has room. How many.
+/// that has room, or this process takes none up any more
+/// (`RigSite::takes_up`). How many.
 pub(super) async fn take_up_waiting(db: &DatabaseConnection, site: &RigSite) -> usize {
     let mut taken = 0;
     loop {
+        if !site.takes_up() {
+            return taken;
+        }
         let row = match rig_jobs::pick_up(db, live::at_once()).await {
             Ok(Some(row)) => row,
             Ok(None) => return taken,
@@ -296,12 +302,13 @@ async fn looks(site: &RigSite, looking: crate::services::rig_site::Looking) -> u
 
 /// A look at the waiting jobs asked of `site`, when one may be due a place
 /// now: a run of this process ended (its place is free), a job was claimed
-/// waiting, a worker's timer came round. Where rig jobs do not run here it
-/// is nothing. One look runs at a time for a `RigSite`, on a task of its
+/// waiting, a worker's timer came round. Where this process takes none up
+/// (`RigSite::takes_up`) it is nothing: the next look asked once it does
+/// finds what waits. One look runs at a time for a `RigSite`, on a task of its
 /// own: asked while it runs, it looks once more before it stops, so however
 /// many ask, none is missed and no two passes run at once.
 pub(crate) fn take_up_soon(site: &RigSite) {
-    if !site.runs_jobs() {
+    if !site.takes_up() {
         return;
     }
     let Some(looking) = site.ask() else {

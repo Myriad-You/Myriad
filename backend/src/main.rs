@@ -243,7 +243,7 @@ async fn run() -> anyhow::Result<()> {
         return persona::worker::run(rig).await;
     }
     if role == runtime_role::RuntimeRole::FederationWorker {
-        return federation::worker::run().await;
+        return federation::worker::run(rig).await;
     }
     if role == runtime_role::RuntimeRole::RigWorker {
         return rig_worker::run(rig).await;
