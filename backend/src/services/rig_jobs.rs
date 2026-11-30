@@ -1403,15 +1403,31 @@ pub async fn call_sent(
 }
 
 /// Paid call `id`, recorded but never sent (its run was dropped first),
-/// withdrawn: as if it had not been recorded.
-pub async fn call_withdrawn(db: &impl ConnectionTrait, id: &str) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "DELETE FROM rig_job_calls WHERE id = $1 AND state = 'sent'",
-        [id.into()],
-    ))
-    .await?;
-    Ok(())
+/// withdrawn in one transaction: as if it had not been recorded. One a sweep
+/// took for lost meanwhile (`unsettled`, `unsettle_calls`) is withdrawn too,
+/// with the estimate that sweep wrote to the ledger for it, so that it is
+/// neither counted as a lost send nor paid for. One settled with an answer
+/// stays: it was made.
+pub async fn call_withdrawn(db: &DatabaseConnection, id: &str) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    let withdrawn = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM rig_job_calls WHERE id = $1 AND state IN ('sent', 'unsettled')",
+            [id.into()],
+        ))
+        .await?
+        .rows_affected();
+    if withdrawn > 0 {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM ai_cost_ledger WHERE call_id = $1 AND status = 'unsettled' \
+             AND tokens_estimated",
+            [id.into()],
+        ))
+        .await?;
+    }
+    txn.commit().await
 }
 
 /// Paid call `id`'s answer come: `answered`, or failed. A call let go as

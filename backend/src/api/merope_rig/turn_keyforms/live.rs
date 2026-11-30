@@ -554,7 +554,6 @@ pub(super) async fn detached<T: Send + 'static>(
             .ok();
             settle(&db, &call_id, out.as_ref().map(answered)).await;
             out
-
         }
         .await;
         #[cfg(test)]
