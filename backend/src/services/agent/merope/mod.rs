@@ -98,7 +98,7 @@ pub(crate) use call::cut_off as answers_cut_off;
 pub(crate) use remembering::counts as remembering_counts;
 pub(crate) use ingest::{InPerson, Told, in_person, spawn_told};
 #[cfg(test)]
-pub(crate) use ingest::apply_task_mood;
+pub(crate) use ingest::{apply_task_mood, switch_in_test};
 pub use motion::{
     MotionContext, MotionPhase, PerformanceDirective, direct_motion, local_directive,
     refine_motion, resolve_round_motion_style,
