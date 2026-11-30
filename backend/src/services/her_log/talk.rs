@@ -495,7 +495,8 @@ pub async fn forget_said_on(
 }
 
 /// [`forget_said_on`] in `user`'s log, on `db`: the records still held and
-/// not forgotten yet (a second time, none), each in its own audience. A
+/// not forgotten yet (a second time, none: a forget names its record too,
+/// and is never one), each in its own audience. A
 /// record is one row of what she said (`speech:<id>`, by the ledger's own
 /// id) or of her transcript, so it is in one audience only.
 async fn forget_said<C: ConnectionTrait>(
@@ -515,7 +516,7 @@ async fn forget_said<C: ConnectionTrait>(
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT DISTINCT audience, object FROM agent_log_rows \
-             WHERE user_id = $1 AND object = ANY($2) AND NOT forgotten \
+             WHERE user_id = $1 AND object = ANY($2) AND NOT forgotten AND kind <> 'forget' \
              ORDER BY audience, object",
             [user.into(), records.to_vec().into()],
         ))
