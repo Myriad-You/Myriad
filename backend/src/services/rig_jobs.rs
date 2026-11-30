@@ -1402,6 +1402,18 @@ pub async fn call_sent(
     })
 }
 
+/// Paid call `id`, recorded but never sent (its run was dropped first),
+/// withdrawn: as if it had not been recorded.
+pub async fn call_withdrawn(db: &impl ConnectionTrait, id: &str) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "DELETE FROM rig_job_calls WHERE id = $1 AND state = 'sent'",
+        [id.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// Paid call `id`'s answer come: `answered`, or failed. A call let go as
 /// unsettled meanwhile is settled too: its answer replaced the estimate.
 pub async fn call_settled(

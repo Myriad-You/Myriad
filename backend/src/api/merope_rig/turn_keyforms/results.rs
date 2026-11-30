@@ -6,10 +6,7 @@
 //! `KEPT` 之后删掉（每写成一份时清一遍它主人的，另外跟着每十分钟的清理清一遍站点和每个租户的），
 //! 之后按 id 再问就和结果不在了一样。
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 use super::archive::{BAKED, KEYFORMS, valid_id};
 use crate::services::rig_jobs::Storage;
@@ -48,8 +45,28 @@ pub(super) fn paths(storage: &Storage, name: &str) -> Option<(PathBuf, PathBuf)>
 }
 
 /// A result written whole in `storage` as `name` (into a temporary
-/// directory of that name's, then renamed), pruning nothing.
+/// directory of that name's, then renamed), pruning nothing; the bytes
+/// handed back. The write runs on a task of its own: a run dropped while it
+/// writes does not cut it short, so nothing is left half written; a whole
+/// result no record names goes with `prune`.
 pub(super) async fn save(
+    storage: &Storage,
+    name: &str,
+    baked: Vec<u8>,
+    keyforms: Vec<u8>,
+) -> (std::io::Result<()>, Vec<u8>, Vec<u8>) {
+    let (storage, name) = (storage.clone(), name.to_owned());
+    let writing = tokio::spawn(async move {
+        let written = save_now(&storage, &name, &baked, &keyforms).await;
+        (written, baked, keyforms)
+    });
+    match writing.await {
+        Ok(done) => done,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+async fn save_now(
     storage: &Storage,
     name: &str,
     baked: &[u8],
@@ -75,11 +92,16 @@ pub(super) async fn save(
     let partial = root.join(&partial_name);
     let _ = storage.remove_within(&[DIR, &partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
-    let mut unfinished = super::archive::Unfinished(Some(partial.clone()));
-    tokio::fs::write(partial.join(BAKED), baked).await?;
-    tokio::fs::write(partial.join(KEYFORMS), keyforms).await?;
-    tokio::fs::rename(&partial, root.join(name)).await?;
-    unfinished.0 = None;
+    let filled = async {
+        tokio::fs::write(partial.join(BAKED), baked).await?;
+        tokio::fs::write(partial.join(KEYFORMS), keyforms).await?;
+        tokio::fs::rename(&partial, root.join(name)).await
+    };
+    // One that fails leaves nothing half written.
+    if let Err(error) = filled.await {
+        let _ = storage.remove_within(&[DIR, &partial_name]).await;
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -102,19 +124,16 @@ pub(super) async fn prune(storage: &Storage) {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if older_than_kept(&entry.path()).await
+        // A half-written one (its writer died) goes sooner.
+        let kept_for = if super::archive::is_partial(&name) {
+            super::archive::PARTIAL_STALE
+        } else {
+            KEPT
+        };
+        if super::archive::older_than(&entry.path(), kept_for).await
             && let Err(error) = storage.remove_within(&[DIR, &name]).await
         {
             tracing::warn!(%error, result = %name, "a turn keys result past its keeping could not be removed");
         }
     }
-}
-
-async fn older_than_kept(path: &Path) -> bool {
-    tokio::fs::metadata(path)
-        .await
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age > KEPT)
 }

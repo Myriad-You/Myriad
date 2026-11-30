@@ -480,9 +480,11 @@ pub(super) async fn detached<T: Send + 'static>(
         .ok()
         .flatten()
         .unwrap_or_else(|| "job".to_owned());
-    // Recorded and, once recorded, sent on a task of its own, which the run
-    // being dropped (cancelled, or aborted as lost) does not stop: no call
-    // is ever recorded as sent and then not sent, nor sent unrecorded.
+    // Recorded and, once recorded, sent on a task of its own: a call is never
+    // recorded as sent and then left unsent, nor sent unrecorded. The run
+    // being dropped (cancelled, or aborted as lost) before the call is
+    // handed on stops it: nothing is recorded, or its record is withdrawn.
+    // A call handed on before is seen to its end.
     let (recorded_tx, recorded_rx) = tokio::sync::oneshot::channel();
     let (job_id, run, artefact_owned, target_owned) = (
         ledger.job_id.clone(),
@@ -491,39 +493,72 @@ pub(super) async fn detached<T: Send + 'static>(
         target.to_owned(),
     );
     let db = ledger.db;
+    // Set when this future is dropped (its run cancelled, or aborted as
+    // lost): from then on its task records nothing more and sends nothing,
+    // up to the moment the call is handed to its provider.
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _waiting = Waiting(gone.clone());
     let sending = tokio::spawn(async move {
-        let recorded = rig_jobs::call_sent(
-            &db,
-            &job_id,
-            &run,
-            &step,
-            &artefact_owned,
-            &target_owned,
-            estimate,
-        )
-        .await;
-        let call_id = match recorded {
-            Ok(rig_jobs::CallRecorded::Sent(id)) => id,
-            other => {
-                let _ = recorded_tx.send(other);
+        #[cfg(test)]
+        let ended = artefact_owned.clone();
+        let out = async move {
+            let dropped = || gone.load(std::sync::atomic::Ordering::Acquire);
+            #[cfg(test)]
+            tests::held_at("recording", &artefact_owned).await;
+            if dropped() {
+                let _ = recorded_tx.send(Err(sea_orm::DbErr::Custom("its run was dropped".into())));
                 return None;
             }
-        };
-        let _ = recorded_tx.send(Ok(rig_jobs::CallRecorded::Sent(call_id.clone())));
-        let attribution = AiLedgerAttribution {
-            call_id: Some(call_id.clone()),
-            ..attribution
-        };
-        // A panic in the call settles it too, as lost: its record never
-        // stays `sent` behind a task that is gone, and its estimate is in
-        // the ledger unless its answer is.
-        let out = std::panic::AssertUnwindSafe(
-            crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, call),
-        )
-        .catch_unwind()
-        .await
-        .ok();
-        settle(&db, &call_id, out.as_ref().map(answered)).await;
+            let recorded = rig_jobs::call_sent(
+                &db,
+                &job_id,
+                &run,
+                &step,
+                &artefact_owned,
+                &target_owned,
+                estimate,
+            )
+            .await;
+            let call_id = match recorded {
+                Ok(rig_jobs::CallRecorded::Sent(id)) => id,
+                other => {
+                    let _ = recorded_tx.send(other);
+                    return None;
+                }
+            };
+            #[cfg(test)]
+            tests::held_at("sending", &artefact_owned).await;
+            // Its run gone while it was recorded: its record withdrawn, nothing sent.
+            if dropped() {
+                if let Err(error) = rig_jobs::call_withdrawn(&db, &call_id).await {
+                    // Left `sent`, it is taken as lost, and settled, at a
+                    // later sweep (`rig_jobs::reconcile_calls`).
+                    tracing::warn!(%error, call = %call_id, "a paid call never sent could not be withdrawn");
+                }
+                let _ = recorded_tx.send(Err(sea_orm::DbErr::Custom("its run was dropped".into())));
+                return None;
+            }
+            let _ = recorded_tx.send(Ok(rig_jobs::CallRecorded::Sent(call_id.clone())));
+            let attribution = AiLedgerAttribution {
+                call_id: Some(call_id.clone()),
+                ..attribution
+            };
+            // A panic in the call settles it too, as lost: its record never
+            // stays `sent` behind a task that is gone, and its estimate is in
+            // the ledger unless its answer is.
+            let out = std::panic::AssertUnwindSafe(
+                crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, call),
+            )
+            .catch_unwind()
+            .await
+            .ok();
+            settle(&db, &call_id, out.as_ref().map(answered)).await;
+            out
+
+        }
+        .await;
+        #[cfg(test)]
+        tests::call_task_ended(&ended);
         out
     });
     match recorded_rx.await {
@@ -549,6 +584,15 @@ pub(super) async fn detached<T: Send + 'static>(
     // Counted here, for the step that sends it: the task it runs on is not the step's.
     rig_jobs::note_backend_call(rig_jobs::Backend::Image);
     Ok(sending.await.ok().flatten())
+}
+
+/// Set when the future of a paid call is dropped before its call is handed on.
+struct Waiting(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Paid call `call_id` settled as `answered` says, or as lost when its
