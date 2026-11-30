@@ -729,7 +729,7 @@ async fn a_result_whose_end_was_committed_but_its_answer_lost_stays_and_is_serve
         super::super::results::paths(&crate::services::rig_jobs::Storage::site(), &name).unwrap();
     let _gone = ResultDirGone(baked.parent().unwrap().to_owned());
     // Its end is committed and the answer to it lost: the end is tried again.
-    crate::services::rig_jobs::lose_next_answer(&id);
+    let _lost = crate::services::rig_jobs::lose_next_answer(&id);
     let work = async {
         super::super::ApiResult::Ok(super::super::figure::plain(
             b"8BPS answered".to_vec(),

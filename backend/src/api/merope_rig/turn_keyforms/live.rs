@@ -117,65 +117,7 @@ pub(super) struct ThisRun {
     /// Set once its work is over and its end is being written.
     pub ending: Arc<std::sync::atomic::AtomicBool>,
     /// Told when the run has lost its job for good (`abort_lost_runs`).
-    pub lost: Arc<Lost>,
-}
-
-/// A run told it has lost its job for good: it is aborted where it stands.
-#[derive(Default)]
-pub(super) struct Lost {
-    told: Notify,
-    aborted: std::sync::atomic::AtomicBool,
-}
-
-impl Lost {
-    /// Whether the run was aborted as lost: its holding then writes nothing.
-    pub(super) fn aborted(&self) -> bool {
-        self.aborted.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-
-/// The runs this process has under way, by job and attempt, so that one
-/// that lost its job for good is aborted (`abort_lost_runs`).
-static UNDER_WAY: LazyLock<Mutex<HashMap<(String, i32), ThisRun>>> =
-    LazyLock::new(Default::default);
-
-/// How long a run of this process's may go on after its job stopped being
-/// its (put back, or ended) or its lease was last renewed, before it is
-/// taken as lost for good: well past a lease and a database that is out of
-/// reach for a while.
-const LOST_AFTER: Duration = Duration::from_secs(4 * rig_jobs::LEASE.as_secs());
-
-/// This process's runs under way that have lost their jobs for good, as
-/// their records say (`rig_jobs::run_lost`): another attempt runs the job,
-/// or the job stopped being theirs, or their lease went unrenewed, longer
-/// than `LOST_AFTER` ago. Each is aborted where it stands: its work, its
-/// end and its keeper are dropped, so it sends nothing more, and its hold
-/// is let go, so that the job can be taken up again. How many.
-pub(super) async fn abort_lost_runs(db: &DatabaseConnection) -> usize {
-    let runs: Vec<ThisRun> = UNDER_WAY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .cloned()
-        .collect();
-    let mut aborted = 0;
-    for this in runs {
-        match rig_jobs::run_lost(db, &this.id, &this.run, LOST_AFTER).await {
-            Ok(true) => {
-                tracing::warn!(job = %this.id, attempt = this.run.epoch, "turn keyforms run lost its job for good; aborted");
-                this.lost
-                    .aborted
-                    .store(true, std::sync::atomic::Ordering::Release);
-                this.lost.told.notify_one();
-                aborted += 1;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, job = %this.id, "whether a turn keyforms run lost its job could not be read")
-            }
-        }
-    }
-    aborted
+    pub lost: Arc<super::lost::Lost>,
 }
 
 /// A task aborted when this is dropped: a run's keeper, gone with its run.
@@ -518,42 +460,40 @@ pub(super) async fn detached<T: Send + 'static>(
         .ok()
         .flatten()
         .unwrap_or_else(|| "job".to_owned());
-    let call_id = match rig_jobs::call_sent(
-        &ledger.db,
-        &ledger.job_id,
-        &ledger.run,
-        &step,
-        artefact,
-        target,
-        estimate,
-    )
-    .await
-    {
-        Ok(rig_jobs::CallRecorded::Sent(id)) => id,
-        Ok(rig_jobs::CallRecorded::Superseded) => {
-            tracing::warn!(job = %ledger.job_id, artefact, "a paid call of a run its job was taken from; not sent");
-            return Err(superseded());
-        }
-        Ok(
-            refused
-            @ (rig_jobs::CallRecorded::AnsweredBefore | rig_jobs::CallRecorded::ResendsUsed),
-        ) => {
-            tracing::warn!(job = %ledger.job_id, artefact, ?refused, "a paid call earlier runs of its job already made; not sent again");
-            return Err(resend_refused());
-        }
-        Err(error) => {
-            tracing::warn!(%error, job = %ledger.job_id, artefact, "a paid call could not be recorded; not sent");
-            return Err(call_unrecorded());
-        }
-    };
-    // Counted here, for the step that sends it: the task it runs on is not the step's.
-    rig_jobs::note_backend_call(rig_jobs::Backend::Image);
-    let attribution = AiLedgerAttribution {
-        call_id: Some(call_id.clone()),
-        ..attribution
-    };
+    // Recorded and, once recorded, sent on a task of its own, which the run
+    // being dropped (cancelled, or aborted as lost) does not stop: no call
+    // is ever recorded as sent and then not sent, nor sent unrecorded.
+    let (recorded_tx, recorded_rx) = tokio::sync::oneshot::channel();
+    let (job_id, run, artefact_owned, target_owned) = (
+        ledger.job_id.clone(),
+        ledger.run.clone(),
+        artefact.to_owned(),
+        target.to_owned(),
+    );
     let db = ledger.db;
-    let call = async move {
+    let sending = tokio::spawn(async move {
+        let recorded = rig_jobs::call_sent(
+            &db,
+            &job_id,
+            &run,
+            &step,
+            &artefact_owned,
+            &target_owned,
+            estimate,
+        )
+        .await;
+        let call_id = match recorded {
+            Ok(rig_jobs::CallRecorded::Sent(id)) => id,
+            other => {
+                let _ = recorded_tx.send(other);
+                return None;
+            }
+        };
+        let _ = recorded_tx.send(Ok(rig_jobs::CallRecorded::Sent(call_id.clone())));
+        let attribution = AiLedgerAttribution {
+            call_id: Some(call_id.clone()),
+            ..attribution
+        };
         // A panic in the call settles it too, as lost: its record never
         // stays `sent` behind a task that is gone, and its estimate is in
         // the ledger unless its answer is.
@@ -565,8 +505,30 @@ pub(super) async fn detached<T: Send + 'static>(
         .ok();
         settle(&db, &call_id, out.as_ref().map(answered)).await;
         out
-    };
-    Ok(tokio::spawn(call).await.ok().flatten())
+    });
+    match recorded_rx.await {
+        Ok(Ok(rig_jobs::CallRecorded::Sent(_))) => {}
+        Ok(Ok(rig_jobs::CallRecorded::Superseded)) => {
+            tracing::warn!(job = %ledger.job_id, artefact, "a paid call of a run its job was taken from; not sent");
+            return Err(superseded());
+        }
+        Ok(Ok(
+            refused
+            @ (rig_jobs::CallRecorded::AnsweredBefore | rig_jobs::CallRecorded::ResendsUsed),
+        )) => {
+            tracing::warn!(job = %ledger.job_id, artefact, ?refused, "a paid call earlier runs of its job already made; not sent again");
+            return Err(resend_refused());
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, job = %ledger.job_id, artefact, "a paid call could not be recorded; not sent");
+            return Err(call_unrecorded());
+        }
+        // The task ended before telling: it panicked while recording.
+        Err(_) => return Err(call_unrecorded()),
+    }
+    // Counted here, for the step that sends it: the task it runs on is not the step's.
+    rig_jobs::note_backend_call(rig_jobs::Backend::Image);
+    Ok(sending.await.ok().flatten())
 }
 
 /// Paid call `call_id` settled as `answered` says, or as lost when its
@@ -625,22 +587,14 @@ pub(super) async fn run_job_within(
     meta: ArchiveMeta,
     deadline: Duration,
 ) {
-    let key = (this.id.clone(), this.run.epoch);
-    UNDER_WAY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key.clone(), this.clone());
+    let _under_way = super::lost::UnderWay::new(&this);
     let lost = this.lost.clone();
     // Aborted as lost, the run is dropped where it stands: its holding lets
     // the job go, writing nothing.
     tokio::select! {
         () = in_scope(this.clone(), run_within(db, this, work, meta, deadline)) => {}
-        () = lost.told.notified() => {}
+        () = lost.told() => {}
     }
-    UNDER_WAY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&key);
 }
 
 async fn run_within(

@@ -167,23 +167,34 @@ pub fn let_go(id: &str, run: &Run) {
         .remove(&(id.to_owned(), run.epoch));
 }
 
-/// Whether `run` has lost job `id` for good, as its record says: it is gone,
-/// another attempt runs it, it stopped being `run`'s (put back, or ended)
-/// longer than `after` ago, or `run`'s lease went unrenewed that long.
+/// Whether `run` has lost job `id`, as its record says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunLost {
+    /// The record is `run`'s, its lease renewed within the bound.
+    No,
+    /// The record still names `run`, but its lease went unrenewed longer
+    /// than the bound: lost only if a renewal now is refused.
+    Unrenewed,
+    /// For good: the job is gone, another attempt runs it, or it stopped
+    /// being `run`'s (put back, or ended) longer than the bound ago.
+    ForGood,
+}
+
+/// Whether `run` has lost job `id` (`RunLost`), `after` being the bound.
 pub async fn run_lost(
     db: &impl ConnectionTrait,
     id: &str,
     run: &Run,
     after: Duration,
-) -> Result<bool, DbErr> {
+) -> Result<RunLost, DbErr> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "SELECT attempts <> $3 \
                OR ((state <> 'running' OR runner IS DISTINCT FROM $2) \
-                   AND updated_at < NOW() - $4::interval) \
-               OR (state = 'running' AND runner = $2 \
-                   AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - $4::interval)) AS lost \
+                   AND updated_at < NOW() - $4::interval) AS for_good, \
+             (state = 'running' AND runner = $2 \
+               AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - $4::interval)) AS unrenewed \
              FROM rig_jobs WHERE id = $1",
             [
                 id.into(),
@@ -193,10 +204,16 @@ pub async fn run_lost(
             ],
         ))
         .await?;
-    match row {
-        Some(row) => row.try_get("", "lost"),
-        None => Ok(true),
-    }
+    let Some(row) = row else {
+        return Ok(RunLost::ForGood);
+    };
+    Ok(if row.try_get::<bool>("", "for_good")? {
+        RunLost::ForGood
+    } else if row.try_get::<bool>("", "unrenewed")? {
+        RunLost::Unrenewed
+    } else {
+        RunLost::No
+    })
 }
 
 /// Whether this process holds run `epoch` of job `id` (`hold`).
@@ -1943,26 +1960,37 @@ static HELD_ENDS: LazyLock<
     >,
 > = LazyLock::new(Default::default);
 
-/// Job `id`'s next end held before its commit: told on the first returned
-/// once it is, committed once the second is told.
+/// Job `id`'s next end held before its commit, until this is dropped: told
+/// on `held` once it is, committed once `go` is told. Dropped first, it
+/// holds nothing.
 #[cfg(test)]
-pub fn hold_next_end_before_commit(
-    id: &str,
-) -> (
-    std::sync::Arc<tokio::sync::Notify>,
-    std::sync::Arc<tokio::sync::Notify>,
-) {
-    let held = (Default::default(), Default::default());
+pub struct HeldEnd {
+    id: String,
+    pub held: std::sync::Arc<tokio::sync::Notify>,
+    pub go: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl Drop for HeldEnd {
+    fn drop(&mut self) {
+        HELD_ENDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+pub fn hold_next_end_before_commit(id: &str) -> HeldEnd {
+    let held = HeldEnd {
+        id: id.to_owned(),
+        held: Default::default(),
+        go: Default::default(),
+    };
     HELD_ENDS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            id.to_owned(),
-            (
-                std::sync::Arc::clone(&held.0),
-                std::sync::Arc::clone(&held.1),
-            ),
-        );
+        .insert(id.to_owned(), (held.held.clone(), held.go.clone()));
     held
 }
 
@@ -1984,13 +2012,28 @@ async fn held_before_commit(id: &str) {
 static ANSWERS_LOST: LazyLock<Mutex<std::collections::HashSet<String>>> =
     LazyLock::new(Default::default);
 
-/// The answer to job `id`'s next committed end lost: its writer is told it failed.
+/// The answer to job `id`'s next committed end lost, until this is dropped:
+/// its writer is told it failed.
 #[cfg(test)]
-pub fn lose_next_answer(id: &str) {
+pub struct AnswerLost(String);
+
+#[cfg(test)]
+impl Drop for AnswerLost {
+    fn drop(&mut self) {
+        ANSWERS_LOST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub fn lose_next_answer(id: &str) -> AnswerLost {
     ANSWERS_LOST
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(id.to_owned());
+    AnswerLost(id.to_owned())
 }
 
 #[cfg(test)]

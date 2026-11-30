@@ -199,37 +199,46 @@ pub(super) async fn recorded(storage: &Storage, id: &str) -> std::io::Result<()>
     }
 }
 
-/// The owner's archives runs wrote that no end named within
-/// `UNRECORDED_GRACE`, settled by the job records: one a record names is
-/// kept (`recorded`: its run stopped between its end and this); one none
-/// names is removed. One whose records cannot be read is left for next time.
+/// The owner's archives runs wrote whose end has not named them yet
+/// (`UNRECORDED`), settled by the owner's job records: one a record of the
+/// owner's names is kept at once (`recorded`: its run stopped between its
+/// end and marking it); one none names is removed once it has waited
+/// `UNRECORDED_GRACE` (a run may still be writing its end until then). One
+/// whose records cannot be read is left for next time.
 pub(super) async fn settle_unrecorded(db: &sea_orm::DatabaseConnection, storage: &Storage) {
     use sea_orm::ConnectionTrait;
     let root = archive_root(storage);
     let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
         return;
     };
+    let scope = storage.owner_scope();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let id = entry.file_name().to_string_lossy().into_owned();
-        let waited = tokio::fs::metadata(entry.path().join(UNRECORDED))
+        let Some(waited) = tokio::fs::metadata(entry.path().join(UNRECORDED))
             .await
             .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|at| at.elapsed().ok());
-        if !valid_id(&id) || waited.is_none_or(|waited| waited < UNRECORDED_GRACE) {
+            .map(|meta| meta.modified().ok().and_then(|at| at.elapsed().ok()))
+        else {
+            continue;
+        };
+        if !valid_id(&id) {
             continue;
         }
         let named = db
             .query_one_raw(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DbBackend::Postgres,
-                "SELECT EXISTS (SELECT 1 FROM rig_jobs WHERE result_ref = $1) AS named",
-                [result_ref(&id).into()],
+                "SELECT EXISTS (SELECT 1 FROM rig_jobs WHERE result_ref = $1 AND owner_scope = $2) \
+                 AS named",
+                [result_ref(&id).into(), scope.clone().into()],
             ))
             .await
             .and_then(|row| row.map(|row| row.try_get::<bool>("", "named")).transpose());
         let settled = match named {
             Ok(Some(true)) => recorded(storage, &id).await,
-            Ok(_) => remove(storage, &id).await.map(|_| ()),
+            Ok(_) if waited.is_some_and(|waited| waited >= UNRECORDED_GRACE) => {
+                remove(storage, &id).await.map(|_| ())
+            }
+            Ok(_) => continue,
             Err(error) => {
                 tracing::warn!(%error, archive = %id, "whether a turn keys archive is recorded could not be read");
                 continue;
@@ -318,6 +327,7 @@ async fn save_in(
     let partial = root.join(&partial_name);
     let _ = remove_within(root, &[&partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
+    let mut unfinished = Unfinished(Some(partial.clone()));
     if !recorded {
         tokio::fs::write(partial.join(UNRECORDED), b"").await?;
     }
@@ -327,7 +337,21 @@ async fn save_in(
     let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
     tokio::fs::write(partial.join(META), json).await?;
     tokio::fs::rename(&partial, root.join(&meta.id)).await?;
+    unfinished.0 = None;
     Ok(meta.id.clone())
+}
+
+/// A temporary directory a write is filling, removed when the write stops
+/// before it is renamed into place (it failed, or the run writing it was
+/// dropped): nothing is left half written.
+pub(super) struct Unfinished(pub(super) Option<PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(partial) = self.0.take() {
+            let _ = std::fs::remove_dir_all(partial);
+        }
+    }
 }
 
 /// A PSD's canvas, width and height, from its header: `8BPS`, its version,
@@ -855,7 +879,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_archive_no_record_names_is_never_listed_nor_kept_over_one_and_is_settled_by_the_records()
+    async fn an_archive_no_record_names_is_never_listed_nor_kept_over_one_and_is_settled_by_its_owners_records()
      {
         use sea_orm::ConnectionTrait;
         let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
@@ -907,40 +931,68 @@ mod tests {
         // A package of one carries nothing of its marking.
         let zipped = zip_in(&root, &orphans[0]).unwrap();
         assert!(!String::from_utf8_lossy(&zipped).contains(UNRECORDED));
-        // Within their grace they wait, however the records stand.
+        let listed = || async {
+            list_in(&root)
+                .await
+                .into_iter()
+                .map(|meta| meta.id)
+                .collect::<Vec<_>>()
+        };
+        let named_by = |scope: String| {
+            let (db, id) = (schema.db.clone(), orphans[0].clone());
+            async move {
+                db.execute_unprepared(&format!(
+                    "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, ledger_task_id, \
+                     state, result_ref) VALUES ('{}', 'plain', 'x', '{scope}', '{{}}', 'rig-job:x', \
+                     'succeeded', '{}')",
+                    uuid::Uuid::new_v4().simple(),
+                    result_ref(&id)
+                ))
+                .await
+                .unwrap();
+            }
+        };
+        // None names them: within their grace they wait.
         settle_unrecorded(&schema.db, &tenant).await;
         assert!(orphans.iter().all(|id| root.join(id).is_dir()));
-        // Past it: the one a record names after all is kept and listed; the
-        // one none names is removed.
-        schema
-            .db
-            .execute_unprepared(&format!(
-                "INSERT INTO rig_jobs (id, kind, caller, input, ledger_task_id, state, result_ref) \
-                 VALUES ('named', 'plain', 'tenant:x', '{{}}', 'rig-job:named', 'succeeded', '{}')",
-                result_ref(&orphans[0])
-            ))
-            .await
-            .unwrap();
-        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        for id in &orphans {
-            std::fs::File::options()
-                .write(true)
-                .open(root.join(id).join(UNRECORDED))
-                .unwrap()
-                .set_modified(long_ago)
-                .unwrap();
-        }
+        // Another owner's record naming one does not make it this owner's.
+        named_by("tenant:ten_someone_else".into()).await;
         settle_unrecorded(&schema.db, &tenant).await;
-        let listed: Vec<_> = list_in(&root)
-            .await
-            .into_iter()
-            .map(|meta| meta.id)
-            .collect();
-        assert!(listed.contains(&orphans[0]), "{listed:?}");
+        assert!(!listed().await.contains(&orphans[0]));
+        // Its own owner's record naming it: kept and listed at once, grace or not.
+        named_by(tenant.owner_scope()).await;
+        settle_unrecorded(&schema.db, &tenant).await;
+        assert!(listed().await.contains(&orphans[0]));
+        // The one none names is removed once its grace is over.
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(&orphans[1]).join(UNRECORDED))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        settle_unrecorded(&schema.db, &tenant).await;
         assert!(!root.join(&orphans[1]).exists());
         assert!(recorded_ids.iter().all(|id| root.join(id).is_dir()));
         std::fs::remove_dir_all(tenant.root()).unwrap();
         schema.drop().await;
+    }
+
+    #[test]
+    fn a_write_that_stops_before_its_rename_leaves_nothing_half_written() {
+        let partial = scratch().join(".half.partial");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join(BAKED), b"8BPS").unwrap();
+        drop(Unfinished(Some(partial.clone())));
+        assert!(!partial.exists());
+        // Renamed into place, it is no longer the writer's to remove.
+        let done = scratch().join("done");
+        std::fs::create_dir_all(&done).unwrap();
+        let mut unfinished = Unfinished(Some(done.clone()));
+        unfinished.0 = None;
+        drop(unfinished);
+        assert!(done.is_dir());
+        std::fs::remove_dir_all(done).unwrap();
     }
 
     fn kept_files() -> ArchiveFiles {

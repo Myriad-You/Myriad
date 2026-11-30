@@ -84,6 +84,7 @@ mod judge;
 mod keeper;
 mod launch;
 mod live;
+mod lost;
 mod pickup;
 mod results;
 mod served;

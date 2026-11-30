@@ -702,30 +702,32 @@ async fn a_step_write_waits_for_an_end_under_way_and_then_lands_nowhere() {
         return;
     };
     let db = &schema.db;
-    claim(db, job("a", "m1", None), 1).await.unwrap();
+    // An id of its own: its end is held by id, process-wide.
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    claim(db, job(&id, "m1", None), 1).await.unwrap();
     let step = running_step("decomposition");
-    save_steps(db, "a", &proc_a(), std::slice::from_ref(&step))
+    save_steps(db, &id, &proc_a(), std::slice::from_ref(&step))
         .await
         .unwrap();
     // The job's end under way (`finish` itself): its row and its running
     // steps written, held before it commits.
-    let (held, go) = hold_next_end_before_commit("a");
+    let held_end = hold_next_end_before_commit(&id);
     let ending = {
-        let db = db.clone();
+        let (db, id) = (db.clone(), id.clone());
         tokio::spawn(async move {
-            finish(&db, "a", &proc_a(), succeeded(), &json!({}))
+            finish(&db, &id, &proc_a(), succeeded(), &json!({}))
                 .await
                 .unwrap()
         })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
+    tokio::time::timeout(std::time::Duration::from_secs(10), held_end.held.notified())
         .await
         .expect("the end is written and held before its commit");
     // The keeper's write of the running step it read before, meanwhile.
     let writing = {
-        let (db, step) = (db.clone(), step.clone());
+        let (db, step, id) = (db.clone(), step.clone(), id.clone());
         tokio::spawn(
-            async move { save_steps(&db, "a", &proc_a(), std::slice::from_ref(&step)).await },
+            async move { save_steps(&db, &id, &proc_a(), std::slice::from_ref(&step)).await },
         )
     };
     // It waits on the end, as the database shows, and has not landed.
@@ -752,10 +754,10 @@ async fn a_step_write_waits_for_an_end_under_way_and_then_lands_nowhere() {
     assert!(waited, "the write waits on the end under way");
     assert!(!writing.is_finished());
     // The end commits; the write then reads the job's row again and lands nowhere.
-    go.notify_one();
+    held_end.go.notify_one();
     assert_eq!(ending.await.unwrap(), Ended::Written);
     writing.await.unwrap().unwrap();
-    let written = steps(db, "a").await.unwrap();
+    let written = steps(db, &id).await.unwrap();
     assert_eq!(written[0].state, State::Cancelled, "{written:?}");
     schema.drop().await;
 }
@@ -2122,15 +2124,18 @@ async fn an_end_tried_again_after_its_commit_lost_its_answer_is_found_written_an
     tenants(db, &["ten_a"], 5, 5).await;
     // A failure of the platform's, and one as interrupted (a resumed run out
     // of time): given back once, never counted again by the second try.
+    // Ids of their own: an answer is lost by id, process-wide.
+    let unique = || uuid::Uuid::new_v4().simple().to_string();
     for (id, ending) in [
-        ("a1", outage()),
-        ("a2", failed_with(INTERRUPTED)),
-        ("a3", Ending::Cancelled),
+        (unique(), outage()),
+        (unique(), failed_with(INTERRUPTED)),
+        (unique(), Ending::Cancelled),
     ] {
+        let id = id.as_str();
         claim(db, owned(id, tenant("ten_a")), 1).await.unwrap();
         let run = run_now(db, id).await;
         let before = count_of(db, "ten_a", id).await.0;
-        lose_next_answer(id);
+        let _lost = lose_next_answer(id);
         assert!(
             finish(db, id, &run, ending.clone(), &json!({}))
                 .await
