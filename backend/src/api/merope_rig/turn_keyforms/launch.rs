@@ -12,8 +12,8 @@ use crate::services::rig_site::RigSite;
 /// at its end. The picture's file is checked to be there under the claim
 /// lock, the lock its removal holds (`supplied`). The job's id, and whether
 /// this call claimed it (false: the one its key gave before, or the one
-/// running already for the same picture). `site`: where this process
-/// stands to the rig jobs (`start_claimed`).
+/// running already for the same picture). `site`: this process's look at
+/// the waiting jobs and the site's settings (`start_claimed`).
 pub(super) async fn start_supplied(
     db: DatabaseConnection,
     owner: rig_jobs::Owner,
@@ -71,13 +71,12 @@ pub(super) struct Lineage {
 
 /// A job of a picture claimed as `claim` has it and, when it is claimed
 /// running (`claim::Taken::Run`), set running on its own task from what its
-/// record keeps (`run_recorded`). One claimed waiting (`Taken::Waiting`: a
-/// tenant's with no place, or any job where this process runs none,
-/// `RigSite::runs_jobs`) is never run from here, whatever this process
-/// tracks of it by now: it is taken up in its turn, looked for at once
-/// where jobs run here (`take_up_soon`). The job's id, and whether this
-/// call claimed it. Its caller has read the picture the input names before,
-/// so that a picture that cannot be had refuses the start.
+/// record keeps (`run_recorded`). A tenant's claimed waiting for a place
+/// (`Taken::Waiting`) is never run from here, whatever this process tracks
+/// of it by now: it is taken up in its turn, looked for at once
+/// (`take_up_soon`, of `site`). The job's id, and whether this call claimed
+/// it. Its caller has read the picture the input names before, so that a
+/// picture that cannot be had refuses the start.
 pub(super) async fn start_claimed(
     db: DatabaseConnection,
     claim: Claim,
@@ -129,8 +128,7 @@ pub(super) async fn start_claimed(
         ),
         ..claim
     };
-    let run_here = site.runs_jobs();
-    let id = match claim_as(&db, claim, make.phase(), stage, total, targets, run_here)
+    let id = match claim_as(&db, claim, make.phase(), stage, total, targets)
         .await
         .map_err(StartError::Claim)?
     {
@@ -234,15 +232,13 @@ fn pinned_of(spec: &RunSpec) -> Option<live::Pinned> {
     })
 }
 
-/// The resumer's tick, in a process standing to the rig jobs as `site`:
-/// this process's runs that lost their jobs for good are aborted
-/// (`lost::abort_lost_runs`), and the jobs whose process went away, or
-/// whose time to start is over, are let go (`rig_jobs::interrupt_lapsed`),
-/// wherever rig jobs run and whatever this process's settings; then, where
-/// this process takes jobs up (`RigSite::takes_up`: they run here, and its
-/// settings were read at their last refresh), the jobs waiting are taken up
-/// (`take_up_waiting`) unless a look at them is under way already, which is
-/// then asked to look once more. How many this call took up.
+/// The resumer's tick: this process's runs that lost their jobs for good
+/// are aborted (`lost::abort_lost_runs`), and the jobs whose process went
+/// away, or whose time to start is over, are let go
+/// (`rig_jobs::interrupt_lapsed`); then the jobs waiting for a place are
+/// taken up by this process and run from their records (`take_up_waiting`),
+/// unless `site`'s look at them is under way already, which is then asked
+/// to look once more. How many this call took up.
 pub(crate) async fn resume(site: &RigSite) -> usize {
     let Some(db) = site.database() else {
         return 0;
@@ -253,27 +249,20 @@ pub(crate) async fn resume(site: &RigSite) -> usize {
     if let Err(error) = rig_jobs::interrupt_lapsed(&db).await {
         tracing::warn!(%error, "rig jobs whose process went away could not be swept");
     }
-    if !site.takes_up() {
-        return 0;
-    }
     match site.ask() {
         Some(looking) => looks(site, looking).await,
         None => 0,
     }
 }
 
-/// The jobs waiting (never started, or put back to be run again) taken up
-/// by this process one by one, in their turn (`rig_jobs::pick_up`), and run
-/// from their records, each with the site's providers as `site`'s settings
-/// have them when it is taken up, within its deadline, until none is left
-/// that has room, or this process takes none up any more
-/// (`RigSite::takes_up`). How many.
+/// The jobs waiting for a place (never started, or put back to be run
+/// again) taken up by this process one by one, in their turn
+/// (`rig_jobs::pick_up`), and run from their records, each with the site's
+/// providers as `site`'s settings have them when it is taken up, within its
+/// deadline, until none is left that has room. How many.
 pub(super) async fn take_up_waiting(db: &DatabaseConnection, site: &RigSite) -> usize {
     let mut taken = 0;
     loop {
-        if !site.takes_up() {
-            return taken;
-        }
         let row = match rig_jobs::pick_up(db, live::at_once()).await {
             Ok(Some(row)) => row,
             Ok(None) => return taken,
@@ -301,16 +290,12 @@ async fn looks(site: &RigSite, looking: crate::services::rig_site::Looking) -> u
 }
 
 /// A look at the waiting jobs asked of `site`, when one may be due a place
-/// now: a run of this process ended (its place is free), a job was claimed
-/// waiting, a worker's timer came round. Where this process takes none up
-/// (`RigSite::takes_up`) it is nothing: the next look asked once it does
-/// finds what waits. One look runs at a time for a `RigSite`, on a task of its
-/// own: asked while it runs, it looks once more before it stops, so however
-/// many ask, none is missed and no two passes run at once.
-pub(crate) fn take_up_soon(site: &RigSite) {
-    if !site.takes_up() {
-        return;
-    }
+/// now: a run of this process ended (its place is free), or a job was
+/// claimed waiting. One look runs at a time for a `RigSite`, on a task of its own:
+/// asked while it runs, it looks once more before it stops, so however many
+/// ask, none is missed and no two passes run at once. The resumer's tick
+/// (`resume`) is what takes up a job whose place freed any other way.
+pub(super) fn take_up_soon(site: &RigSite) {
     let Some(looking) = site.ask() else {
         return;
     };

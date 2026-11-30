@@ -1,17 +1,9 @@
-//! Where one process stands to the site's rig jobs (`RigSite`): the site's
-//! settings and database as it has them, whether rig jobs run in it, whether
-//! it takes any up now, and its one look at the jobs waiting for a place. A
-//! process builds one as it starts, from its role and what its deployment
-//! declares (`runtime_role::RigJobs`), and hands it to its router's state
-//! and its timers; a test builds its own. Nothing of it is the process's
-//! alone, so two of them in one process (a test's web side and its worker
-//! side) each keep to their own.
-//!
-//! A process that reads the site's settings again on a timer of its own (a
-//! rig worker) says here whether its last read went through
-//! (`settings_read`): while it did not, the jobs it runs go on and it takes
-//! no other up (`takes_up`), so that none starts on settings that may be
-//! stale.
+//! One process's look at the site's rig jobs waiting for a place
+//! (`RigSite`), with the site's settings and database as that process has
+//! them. A process builds one as it starts and hands it to its router's
+//! state and its timer; a test builds its own. Nothing of it is the
+//! process's alone, so two of them in one process (two tests side by side)
+//! each keep to their own.
 //!
 //! The look is asked for by whatever may have made a job due a place (a run
 //! ended here, a job was claimed waiting, a timer) and never run twice at
@@ -29,7 +21,8 @@ use tokio::sync::RwLock as TokioRwLock;
 
 use crate::config::DynamicConfig;
 
-/// One process's standing to the site's rig jobs.
+/// One process's look at the site's rig jobs waiting, and what it reads
+/// them with.
 #[derive(Clone)]
 pub struct RigSite {
     /// The slot its process (or its test) keeps its database connection in:
@@ -38,12 +31,6 @@ pub struct RigSite {
     /// The site's settings as their keeper has them, read anew for each job
     /// taken up.
     settings: Arc<TokioRwLock<DynamicConfig>>,
-    /// Whether rig jobs run in this process: false, it claims them waiting
-    /// and takes none up, for a rig worker to run.
-    runs_jobs: bool,
-    /// Whether the settings were read at their keeper's last refresh
-    /// (`settings_read`). True where nothing says otherwise.
-    fresh: Arc<AtomicBool>,
     look: Arc<Look>,
 }
 
@@ -69,61 +56,34 @@ impl RigSite {
     pub fn new(
         db: Arc<RwLock<Option<DatabaseConnection>>>,
         settings: Arc<TokioRwLock<DynamicConfig>>,
-        runs_jobs: bool,
     ) -> Self {
         Self {
             db,
             settings,
-            runs_jobs,
-            fresh: Arc::new(AtomicBool::new(true)),
             look: Arc::default(),
         }
     }
 
     /// The process's own: its database slot and its settings
     /// (`process_db`, `GLOBAL_DYNAMIC_CONFIG`).
-    pub fn of_process(runs_jobs: bool) -> Self {
+    pub fn of_process() -> Self {
         Self::new(
             crate::services::process_db::shared_database_slot(),
             crate::GLOBAL_DYNAMIC_CONFIG.clone(),
-            runs_jobs,
         )
     }
 
     /// A site of a test's own over `db` and `config`.
     #[cfg(test)]
-    pub fn alone(db: &DatabaseConnection, config: DynamicConfig, runs_jobs: bool) -> Self {
+    pub fn alone(db: &DatabaseConnection, config: DynamicConfig) -> Self {
         Self::new(
             Arc::new(RwLock::new(Some(db.clone()))),
             Arc::new(TokioRwLock::new(config)),
-            runs_jobs,
         )
-    }
-
-    /// Whether rig jobs run in this process.
-    pub fn runs_jobs(&self) -> bool {
-        self.runs_jobs
     }
 
     pub fn settings(&self) -> &Arc<TokioRwLock<DynamicConfig>> {
         &self.settings
-    }
-
-    /// Told by what keeps the settings fresh after each read of them:
-    /// whether it went through.
-    pub fn settings_read(&self, read: bool) {
-        self.fresh.store(read, Ordering::Release);
-    }
-
-    /// Whether the settings were read at their keeper's last refresh.
-    pub fn settings_fresh(&self) -> bool {
-        self.fresh.load(Ordering::Acquire)
-    }
-
-    /// Whether this process takes waiting jobs up now: rig jobs run in it,
-    /// and its settings were read at their last refresh.
-    pub fn takes_up(&self) -> bool {
-        self.runs_jobs && self.settings_fresh()
     }
 
     /// The database as its slot has it now; None while it has none.
@@ -184,7 +144,7 @@ mod tests {
     use super::*;
 
     fn site() -> RigSite {
-        RigSite::new(Arc::default(), Arc::default(), true)
+        RigSite::new(Arc::default(), Arc::default())
     }
 
     #[tokio::test]
@@ -246,25 +206,9 @@ mod tests {
 
     #[tokio::test]
     async fn two_sites_each_keep_their_own_look() {
-        let (web, worker) = (site(), site());
-        let _web = web.ask().expect("none under way");
-        assert!(web.ask().is_none());
-        assert!(worker.ask().is_some(), "another site's look is its own");
-    }
-
-    #[test]
-    fn jobs_are_taken_up_only_where_they_run_and_the_settings_were_read() {
-        let (running, claiming) = (site(), RigSite::new(Arc::default(), Arc::default(), false));
-        assert!(running.takes_up());
-        assert!(!claiming.takes_up(), "rig jobs do not run in it");
-        // A failed refresh: none taken up until a read goes through again,
-        // by any clone of the site.
-        running.clone().settings_read(false);
-        assert!(!running.settings_fresh() && !running.takes_up());
-        assert!(running.runs_jobs(), "what it runs, it runs on");
-        running.settings_read(true);
-        assert!(running.takes_up());
-        claiming.settings_read(true);
-        assert!(!claiming.takes_up());
+        let (one, other) = (site(), site());
+        let _looking = one.ask().expect("none under way");
+        assert!(one.ask().is_none());
+        assert!(other.ask().is_some(), "another site's look is its own");
     }
 }

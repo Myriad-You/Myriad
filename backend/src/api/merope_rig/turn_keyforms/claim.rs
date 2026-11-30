@@ -171,14 +171,11 @@ pub(super) async fn claim(
     claim_for(db, submission.claim(phase), phase, stage, total, targets).await
 }
 
-/// A job claimed as `claim` has it, for this process to run: a new one
-/// (true), the one its key gave before, or the one already running for the
-/// same subject asked the same way; refused as the site answers its pages
+/// A job claimed as `claim` has it: a new one this process runs (true), the
+/// one its key gave before, or the one already running for the same subject
+/// asked the same way; refused as the site answers its pages
 /// (`site_claim_error`). The record keeps whose it is and what its steps run
-/// from. What is claimed so runs from what its claimant holds, not from its
-/// record alone (a kept job handed over or fitted again), so it runs in
-/// the process that claims it wherever the deployment has its other rig
-/// jobs run.
+/// from.
 pub(super) async fn claim_for(
     db: &DatabaseConnection,
     claim: Claim,
@@ -187,10 +184,10 @@ pub(super) async fn claim_for(
     total: u8,
     targets: live::Targets,
 ) -> ApiResult<(String, bool)> {
-    match claim_as(db, claim, phase, stage, total, targets, true).await {
+    match claim_as(db, claim, phase, stage, total, targets).await {
         Ok(Taken::Run(id)) => Ok((id, true)),
         Ok(Taken::Given(id)) => Ok((id, false)),
-        // The site's job claimed to run here is never claimed waiting.
+        // Only a tenant's job is ever claimed waiting.
         Ok(Taken::Waiting(id)) => Err(internal_error(format!(
             "a site job claimed waiting for a place: {id}"
         ))),
@@ -206,8 +203,7 @@ pub(super) enum Taken {
     /// A new job, claimed running: tracked here (`live::track`), for its
     /// claimant to run.
     Run(String),
-    /// A new job, claimed waiting (for a place, or for a rig worker when
-    /// this process runs none): taken up in its turn
+    /// A new job, claimed waiting for a place: taken up in its turn
     /// (`launch::take_up_waiting`) by whichever process, never run by its
     /// claimant.
     Waiting(String),
@@ -218,8 +214,6 @@ pub(super) enum Taken {
 
 /// A job claimed as `claim` has it (`Taken`), refused with why the claim
 /// was (`rig_jobs::ClaimError`), for the caller to answer in its own terms.
-/// `run_here`: whether this process runs it when it is claimed running
-/// (`rig_jobs::NewJob::run_here`); false, it is only ever claimed waiting.
 pub(super) async fn claim_as(
     db: &DatabaseConnection,
     claim: Claim,
@@ -227,7 +221,6 @@ pub(super) async fn claim_as(
     stage: Stage,
     total: u8,
     targets: live::Targets,
-    run_here: bool,
 ) -> Result<Taken, rig_jobs::ClaimError> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let job = Job::new(
@@ -253,7 +246,6 @@ pub(super) async fn claim_as(
             progress: job.progress(),
             ledger_task_id: rig_jobs::ledger_task_id(&id),
             runner: live::runner(),
-            run_here,
             requires: claim.requires,
             run_spec: claim.run_spec,
             deadline: live::JOB_DEADLINE,

@@ -15,39 +15,8 @@ pub enum RuntimeRole {
     Web,
     FederationWorker,
     PersonaWorker,
-    /// Runs rig jobs from their records and nothing else (`rig_worker`).
-    RigWorker,
     /// Explicit developer convenience; production must use isolated processes.
     All,
-}
-
-/// Where a deployment has its rig jobs run (`MYRIAD_RIG_JOBS`): a statement
-/// of its topology, like its upstreams, never a site setting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RigJobs {
-    /// In the process that claims them. What an unset variable means.
-    Here,
-    /// In a rig worker: the processes claiming them leave them waiting, and
-    /// run none even while no worker is up.
-    Worker,
-}
-
-impl RigJobs {
-    pub fn from_env() -> anyhow::Result<Self> {
-        match std::env::var("MYRIAD_RIG_JOBS") {
-            Ok(value) => Self::parse(Some(&value)),
-            Err(std::env::VarError::NotPresent) => Self::parse(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    fn parse(value: Option<&str>) -> anyhow::Result<Self> {
-        match value {
-            None | Some("here") => Ok(Self::Here),
-            Some("worker") => Ok(Self::Worker),
-            Some(_) => anyhow::bail!("MYRIAD_RIG_JOBS must be here or worker"),
-        }
-    }
 }
 
 impl RuntimeRole {
@@ -60,7 +29,6 @@ impl RuntimeRole {
         {
             Some("myriad-federation-worker") => return Ok(Self::FederationWorker),
             Some("myriad-persona-worker") => return Ok(Self::PersonaWorker),
-            Some("myriad-rig-worker") => return Ok(Self::RigWorker),
             _ => {}
         }
         match std::env::var("MYRIAD_PROCESS_ROLE") {
@@ -86,27 +54,13 @@ impl RuntimeRole {
             "web" => Ok(Self::Web),
             "federation-worker" => Ok(Self::FederationWorker),
             "persona-worker" => Ok(Self::PersonaWorker),
-            "rig-worker" => Ok(Self::RigWorker),
             "all" if !production => Ok(Self::All),
             "all" => anyhow::bail!(
                 "MYRIAD_PROCESS_ROLE=all is development-only; deploy separate workers"
             ),
             _ => anyhow::bail!(
-                "MYRIAD_PROCESS_ROLE must be web, federation-worker, persona-worker, rig-worker, or development-only all"
+                "MYRIAD_PROCESS_ROLE must be web, federation-worker, persona-worker, or development-only all"
             ),
-        }
-    }
-
-    /// Whether rig jobs run in a process of this role, the deployment
-    /// having `declared` where they run. A rig worker runs them, and so
-    /// does the combined development process, whatever is declared; web and
-    /// the persona worker (which claim them) run them unless a worker is
-    /// declared; the federation worker has none.
-    pub fn runs_rig_jobs(self, declared: RigJobs) -> bool {
-        match self {
-            Self::RigWorker | Self::All => true,
-            Self::Web | Self::PersonaWorker => declared == RigJobs::Here,
-            Self::FederationWorker => false,
         }
     }
 }
@@ -126,37 +80,8 @@ mod tests {
             RuntimeRole::parse("persona-worker", true).unwrap(),
             RuntimeRole::PersonaWorker
         );
-        assert_eq!(
-            RuntimeRole::parse("rig-worker", true).unwrap(),
-            RuntimeRole::RigWorker
-        );
         assert!(RuntimeRole::parse("all", true).is_err());
         assert!(RuntimeRole::parse("federaton-worker", false).is_err());
         assert_eq!(RuntimeRole::parse("all", false).unwrap(), RuntimeRole::All);
-    }
-
-    #[test]
-    fn where_rig_jobs_run_is_here_unless_a_worker_is_declared_and_nothing_else_is_taken() {
-        assert_eq!(RigJobs::parse(None).unwrap(), RigJobs::Here);
-        assert_eq!(RigJobs::parse(Some("here")).unwrap(), RigJobs::Here);
-        assert_eq!(RigJobs::parse(Some("worker")).unwrap(), RigJobs::Worker);
-        for other in ["", "Worker", "web", "true", "rig-worker"] {
-            assert!(RigJobs::parse(Some(other)).is_err(), "{other:?}");
-        }
-    }
-
-    #[test]
-    fn rig_jobs_run_in_the_worker_and_in_those_claiming_them_only_with_none_declared() {
-        use RuntimeRole::*;
-        for (role, here, with_worker) in [
-            (Web, true, false),
-            (PersonaWorker, true, false),
-            (RigWorker, true, true),
-            (All, true, true),
-            (FederationWorker, false, false),
-        ] {
-            assert_eq!(role.runs_rig_jobs(RigJobs::Here), here, "{role:?}");
-            assert_eq!(role.runs_rig_jobs(RigJobs::Worker), with_worker, "{role:?}");
-        }
     }
 }

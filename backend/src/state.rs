@@ -35,10 +35,10 @@ pub struct AppState {
     pub db_slot: Arc<RwLock<Option<DatabaseConnection>>>,
     pub config: Arc<TokioRwLock<AppConfig>>,
     pub dynamic_config: Arc<TokioRwLock<DynamicConfig>>,
-    /// Where this process stands to the site's rig jobs: the one its
-    /// process built for its role and deployment (`from_shared`). A state
-    /// built alone (`new`, a test's) runs them, over its own database slot
-    /// and settings, unless told otherwise (`with_rig`).
+    /// This process's look at the site's rig jobs waiting for a place: the
+    /// one its process built as it started (`from_shared`), so that its
+    /// routes and its timer share it. A state built alone (`new`, a test's)
+    /// has its own, over its own database slot and settings.
     pub rig: RigSite,
 }
 
@@ -48,23 +48,17 @@ impl AppState {
         let db_slot = Arc::new(RwLock::new(Some(db)));
         let dynamic_config = Arc::new(TokioRwLock::new(dynamic_config));
         Self {
-            rig: RigSite::new(db_slot.clone(), dynamic_config.clone(), true),
+            rig: RigSite::new(db_slot.clone(), dynamic_config.clone()),
             db_slot,
             config: Arc::new(TokioRwLock::new(config)),
             dynamic_config,
         }
     }
 
-    /// The same state, standing to the rig jobs as `rig` does.
-    pub fn with_rig(mut self, rig: RigSite) -> Self {
-        self.rig = rig;
-        self
-    }
-
     /// Share process config Arcs and the **process DB slot** (reconnect-safe).
-    /// `rig`: where the process stands to the rig jobs, as it built it at
-    /// its start (`RigSite::of_process`); every process's state is given
-    /// it, so none runs rig jobs against what its deployment declares.
+    /// `rig`: the process's look at the rig jobs waiting, as it built it at
+    /// its start (`RigSite::of_process`), the same one its timer has, so
+    /// that the process has one look and not one for each.
     pub fn from_shared(
         db: DatabaseConnection,
         config: Arc<TokioRwLock<AppConfig>>,

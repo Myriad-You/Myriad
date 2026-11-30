@@ -36,8 +36,8 @@ fn connection_options(url: &str) -> ConnectOptions {
     options
 }
 
-/// `rig`: where this process stands to the rig jobs its routes claim
-/// (`/api/merope/rig`): run here, or left waiting for a rig worker.
+/// `rig`: this process's look at the rig jobs waiting, which the jobs its
+/// routes claim and run (`/api/merope/rig`) ask when they end.
 pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     crate::services::data_key::init_existing()?;

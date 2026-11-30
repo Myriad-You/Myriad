@@ -123,10 +123,10 @@ pub(super) struct ThisRun {
     /// claimed (`pinned`): None for a run begun at its claim, which is this
     /// build's.
     pub pinned: Option<Arc<Pinned>>,
-    /// Where the process the run was started in stands to the rig jobs: at
-    /// its end, when its place is free, a look at the jobs waiting for one
-    /// is asked of it (`launch::take_up_soon`). None: that is left to the
-    /// resumer's tick.
+    /// The look at the waiting jobs of the process the run was started in:
+    /// at its end, when its place is free, a look at the jobs waiting for
+    /// one is asked of it (`launch::take_up_soon`). None: that is left to
+    /// the resumer's tick.
     pub site: Option<RigSite>,
 }
 

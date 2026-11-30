@@ -37,8 +37,8 @@ fn connection_options(url: &str) -> ConnectOptions {
     options
 }
 
-/// `rig`: where this process stands to the rig jobs, which it neither
-/// claims nor runs; its state carries it as every process's does.
+/// `rig`: the process's look at the rig jobs waiting. This process claims
+/// and runs none; its state carries it as every process's does.
 pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     crate::services::federation_gate::wait_until_resolved(Duration::from_secs(30)).await;
