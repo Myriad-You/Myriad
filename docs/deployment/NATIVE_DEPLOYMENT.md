@@ -107,7 +107,7 @@ cd /opt/src/Myriad
 FIGURE_CLOSED_DIR=/opt/src/merope-figure scripts/figure-closed.sh
 ```
 
-Without it the frontend builds and runs with the public figure; nothing warns.
+Without it `scripts/extra/assemble.sh` stops before the frontend build (`FIGURE=public` builds the public figure on purpose); a frontend built or served some other way runs with the public figure and nothing warns.
 See `docs/development/BUILD.md` for what the closed figure is.
 
 ---

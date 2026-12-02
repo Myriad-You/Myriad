@@ -47,6 +47,8 @@ fi
 node "$closed/scripts/closed-bundle.mjs" "$work/bundle" --mechanism "$root/figure"
 grep -qx "closed $rev" "$work/bundle/CLOSED_BUNDLE" || fail "the bundle was not built from $rev"
 
-find "$root/figure" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+# node_modules stays: the bundle has the public package's dependency fields byte for byte, so what is installed
+# for one serves the other, and a running dev server keeps resolving them.
+find "$root/figure" -mindepth 1 -maxdepth 1 ! -name .git ! -name node_modules -exec rm -rf {} +
 cp -R "$work/bundle/." "$root/figure/"
 echo "figure-closed: figure/ is the closed bundle ($(grep -E '^(mechanism|closed) ' "$root/figure/CLOSED_BUNDLE" | tr '\n' ' '))"

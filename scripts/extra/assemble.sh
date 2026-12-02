@@ -102,6 +102,15 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 
     info "[2/4] Building frontend (pnpm build)…"
     command -v pnpm >/dev/null 2>&1 || { err "✗ pnpm not found — run 'corepack enable'"; exit 1; }
+    # The site ships the closed figure (scripts/figure-closed.sh); the submodule as it is has the public one.
+    if [ -f figure/CLOSED_BUNDLE ]; then
+        grep -E '^(mechanism|closed) ' figure/CLOSED_BUNDLE
+    elif [ "${FIGURE:-closed}" = public ]; then
+        warn "building with the public figure (FIGURE=public): no direction of Myriad's, rig tools only as stand-ins"
+    else
+        err "✗ figure/ is the public figure, not the closed bundle: run scripts/figure-closed.sh first (docs/development/BUILD.md), or set FIGURE=public to build the public one on purpose"
+        exit 1
+    fi
     # PUBLIC_API_URL empty  -> SPA calls the API same-origin via relative /api/*
     # HUSKY=0               -> don't trip git hooks during CI-style installs
     # --trust-lockfile      -> the lockfile is committed and reviewed, so don't

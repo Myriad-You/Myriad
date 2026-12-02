@@ -274,6 +274,9 @@ jobs:
 
       - name: Export frontend dist
         uses: docker/build-push-action@v6
+        env:
+          # The build record holds the build's log, which can quote closed source on a failure; keep it off the run.
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           file: docker/Dockerfile.frontend
