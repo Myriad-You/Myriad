@@ -255,8 +255,12 @@ pub(super) async fn prune_supplied(db: &DatabaseConnection, owner: &Owner) {
 /// How often every tenant's pictures are pruned, whether or not it supplies.
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// Every tenant's supplied pictures pruned (`prune_supplied`), at most once
-/// every `SWEEP_EVERY`: from the process's periodic cleanup.
+/// Every tenant's supplied pictures pruned (`prune_supplied`), every owner's
+/// results kept for serving past their time (`results::prune`), and every
+/// owner's archives no end named settled by the job records
+/// (`archive::settle_unrecorded`) and its half-written ones past their time
+/// removed (`archive::prune_partials`), at most once every `SWEEP_EVERY`: from
+/// the process's periodic cleanup.
 pub(crate) async fn sweep(db: &DatabaseConnection) {
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     {
@@ -266,9 +270,16 @@ pub(crate) async fn sweep(db: &DatabaseConnection) {
         }
         *last = Some(std::time::Instant::now());
     }
+    // The site's first: it never waits behind every tenant's.
+    super::results::prune(&Storage::site()).await;
+    super::archive::prune_partials(&Storage::site()).await;
+    super::archive::settle_unrecorded(db, &Storage::site()).await;
     for owner in tenants_storing().await {
         prune_supplied(db, &owner).await;
+        super::archive::prune_partials(&owner.storage()).await;
+        super::archive::settle_unrecorded(db, &owner.storage()).await;
         super::archive::prune_tenant(&owner.storage()).await;
+        super::results::prune(&owner.storage()).await;
     }
     super::tenant_gone::sweep_gone(db).await;
 }

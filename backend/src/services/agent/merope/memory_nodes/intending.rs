@@ -131,17 +131,20 @@ pub(crate) fn spawn_after_turn(
 }
 
 /// Their message in `session` this turn answered: the one of theirs saying
-/// `said`, else their latest; only in their own private talk.
+/// `said`, else their latest; only in their own private talk. Of it, their
+/// own words, and what they passed on in it (a message forwarded from
+/// someone else, `sessions::PASSED`), apart.
 async fn their_message<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     session: &str,
     said: &str,
-) -> Result<Option<(i32, String, DateTime<Utc>)>, Error> {
+) -> Result<Option<(i32, (String, Vec<String>), DateTime<Utc>)>, Error> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT m.id, m.content, m.created_at FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
+            "SELECT m.id, m.content, m.created_at, (m.metadata->'passed')::jsonb AS passed \
+             FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
              WHERE (s.context->>'past') IS NULL AND m.session_id = $1 AND s.user_id = $2 AND s.context->>'mode' = 'chat' \
                AND (s.context->>'venue') IS NULL AND m.role = 'user' \
              ORDER BY (m.content = $3) DESC, m.id DESC LIMIT 1",
@@ -151,11 +154,25 @@ async fn their_message<C: ConnectionTrait>(
     Ok(match row {
         Some(row) => Some((
             row.try_get("", "id")?,
-            row.try_get("", "content")?,
+            own_and_passed(&row.try_get::<String>("", "content")?, row.try_get("", "passed")?),
             row.try_get("", "created_at")?,
         )),
         None => None,
     })
+}
+
+/// Of their message `content`, their own words, and each part they passed
+/// on (`passed`, its `metadata->'passed'`).
+fn own_and_passed(content: &str, passed: Option<serde_json::Value>) -> (String, Vec<String>) {
+    let ranges = crate::services::agent::sessions::passed_in(content, passed.as_ref());
+    if ranges.is_empty() {
+        return (content.to_string(), Vec::new());
+    }
+    let parts = myriad_merope::settle_raw::passed_parts(content, &ranges);
+    let passed = (parts.iter().filter(|(passed, _)| *passed))
+        .map(|(_, part)| part.trim().to_string())
+        .collect();
+    (myriad_merope::settle_raw::own_words(content, &ranges), passed)
 }
 
 /// Their private talk before message `id`, oldest first.
@@ -163,7 +180,8 @@ async fn before<C: ConnectionTrait>(db: &C, user_id: i32, id: i32) -> Result<Vec
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT m.role, m.content FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
+            "SELECT m.role, m.content, (m.metadata->'passed')::jsonb AS passed \
+             FROM agent_messages m JOIN agent_sessions s ON s.id = m.session_id \
              WHERE (s.context->>'past') IS NULL AND s.user_id = $1 AND s.context->>'mode' = 'chat' AND (s.context->>'venue') IS NULL \
                AND (m.metadata->>'piece') IS NULL AND m.id < $2 \
              ORDER BY m.id DESC LIMIT $3",
@@ -173,16 +191,28 @@ async fn before<C: ConnectionTrait>(db: &C, user_id: i32, id: i32) -> Result<Vec
     let mut lines = Vec::with_capacity(rows.len());
     for row in rows.iter().rev() {
         let role: String = row.try_get("", "role")?;
-        lines.push(Line {
-            // Anything but their words and hers (a system line, a helper's
-            // result) is left out by the core.
-            who: match role.as_str() {
-                "user" => Who::Them,
-                "assistant" => Who::You,
-                _ => Who::Other,
-            },
-            text: row.try_get("", "content")?,
-        });
+        let content: String = row.try_get("", "content")?;
+        // What they passed on is no one's here: the core leaves it out.
+        let (own, passed) = match role.as_str() {
+            "user" => own_and_passed(&content, row.try_get("", "passed")?),
+            _ => (content, Vec::new()),
+        };
+        if !own.is_empty() || passed.is_empty() {
+            lines.push(Line {
+                // Anything but their words and hers (a system line, a helper's
+                // result) is left out by the core.
+                who: match role.as_str() {
+                    "user" => Who::Them,
+                    "assistant" => Who::You,
+                    _ => Who::Other,
+                },
+                text: own,
+            });
+        }
+        lines.extend(passed.into_iter().map(|text| Line {
+            who: Who::Other,
+            text,
+        }));
     }
     Ok(lines)
 }
@@ -250,9 +280,15 @@ pub(super) async fn after_turn_till(
         tracing::info!("[memory-nodes] nothing judged for later: her mind is elsewhere");
         return Ok(Judged::default());
     };
-    let Some((id, said, said_at)) = their_message(db, user_id, session, said).await? else {
+    let Some((id, (said, _passed), said_at)) = their_message(db, user_id, session, said).await?
+    else {
         return Ok(Judged::default());
     };
+    // All of it passed on (a message forwarded from someone else): nothing
+    // of theirs to take for later.
+    if said.trim().is_empty() {
+        return Ok(Judged::default());
+    }
     let audience = audience::private_talk(user_id, site_owner);
     // Her intents waiting are shown to the model: what rests on what they
     // took back goes first ([`super::forget::before_reading`]). If it

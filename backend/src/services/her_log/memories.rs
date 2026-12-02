@@ -24,8 +24,10 @@
 //! end (`origin`), its cues as its concepts, who it came from as its
 //! speaker, and when it would come to mind as its `agent_memory_cues` (no
 //! model asked again). Where that end learned it is kept under the same
-//! word when the site has written memories under it itself, else as one
-//! another end kept (`unified::SYNC_SOURCE`); one already here keeps its
+//! word when the site has written memories under it itself, or when the
+//! word says it is no one's word to her (`myriad_nodes::tags::
+//! THIRD_PARTY_SOURCES`), else as one another end kept
+//! (`unified::SYNC_SOURCE`); one already here keeps its
 //! own speaker and source. Its digest, of what the site keeps, is kept, so
 //! the next comparison does not write it back. One whose rows are all forgotten
 //! goes, and with it what rests on it on her nodes, as when it is forgotten
@@ -183,13 +185,20 @@ fn when_of(cues: Option<&str>) -> Vec<String> {
 }
 
 /// Whether the site has a meaning of its own for `source`: it has written
-/// memories under that word itself.
+/// memories under that word itself, or the word says it is no one's word to
+/// her wherever it was written.
 async fn site_source<C: ConnectionTrait>(db: &C, source: &str) -> Result<bool, Error> {
     if source == SYNC_SOURCE {
         return Ok(false);
     }
     // Asked of her wherever she is: never taken for a fact.
     if HOLDS_BACK.contains(&source) {
+        return Ok(true);
+    }
+    // Brought in, looked up, passed on or seen on a screen, wherever: as
+    // `sync` it would be the person's own words, or hers
+    // (`myriad_nodes::tags::said_by_of`).
+    if myriad_nodes::tags::THIRD_PARTY_SOURCES.contains(&source) {
         return Ok(true);
     }
     let row = db

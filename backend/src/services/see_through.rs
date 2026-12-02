@@ -24,7 +24,7 @@ pub const DEFAULT_SPACE: &str = "SomekawaHitomi/see-through-demo";
 /// about the 1280x1280 pixels LayerDiff 3D was trained with.
 pub const CANVAS: &str = "1088x1664";
 /// A standing figure's picture is enlarged to 4096 px tall before it is decomposed in tiles.
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 512 * 1024;
 /// A figure stitched from tiles is a PSD at its enlarged picture's size.
 const MAX_PSD_BYTES: usize = 96 * 1024 * 1024;
@@ -485,7 +485,7 @@ impl SeeThroughClient {
                 || image_extension(media_type).is_none()
             {
                 return Err(SeeThroughError::InvalidInput(
-                    "A picture for the turn keys must be a PNG, JPEG, or WebP up to 10 MB"
+                    "A picture for the turn keys must be a PNG, JPEG, or WebP up to 32 MB"
                         .to_string(),
                 ));
             }
@@ -1369,7 +1369,7 @@ fn image_extension(media_type: &str) -> Option<&'static str> {
 fn validate_image(image: &[u8], media_type: &str) -> Result<(), SeeThroughError> {
     if image.is_empty() || image.len() > MAX_IMAGE_BYTES {
         return Err(SeeThroughError::InvalidInput(
-            "Master portrait is empty or exceeds 10 MB".to_string(),
+            "Master portrait is empty or exceeds 32 MB".to_string(),
         ));
     }
     if !matches!(media_type, "image/png" | "image/jpeg" | "image/webp") {

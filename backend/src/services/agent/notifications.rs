@@ -28,6 +28,24 @@ use super::notification_preferences::{
 /// 全局通知管理器单例
 static NOTIFICATION_MANAGER: OnceLock<Arc<NotificationManager>> = OnceLock::new();
 
+/// Where this process keeps its manager. Tests share one process, and every
+/// link follows the manager's events for its owner, whom every test's site
+/// has as the same user: in a test, the manager is its own thread's (a
+/// test's current-thread runtime), so one test's mood or notice never
+/// reaches another test's links.
+fn manager_cell() -> &'static OnceLock<Arc<NotificationManager>> {
+    #[cfg(test)]
+    {
+        let _ = &NOTIFICATION_MANAGER;
+        thread_local! {
+            static HERE: &'static OnceLock<Arc<NotificationManager>> = Box::leak(Box::default());
+        }
+        HERE.with(|here| *here)
+    }
+    #[cfg(not(test))]
+    &NOTIFICATION_MANAGER
+}
+
 /// 通知类型
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -904,13 +922,13 @@ pub async fn init_notification_publisher(db: DatabaseConnection) {
         max_history: 200,
         db: Some(db),
     };
-    let _ = NOTIFICATION_MANAGER.set(Arc::new(manager));
+    let _ = manager_cell().set(Arc::new(manager));
 }
 
 /// 初始化全局通知管理器（带持久化 + 每日过期清理）
 pub async fn init_notifications(db: DatabaseConnection) {
     let manager = Arc::new(NotificationManager::new_with_db(200, db).await);
-    let _ = NOTIFICATION_MANAGER.set(manager.clone());
+    let _ = manager_cell().set(manager.clone());
     bridge::start(manager.clone());
 
     start_cleanup(
@@ -936,7 +954,7 @@ fn start_cleanup(
 
 /// 获取全局通知管理器
 pub fn get_notification_manager() -> Option<&'static Arc<NotificationManager>> {
-    NOTIFICATION_MANAGER.get()
+    manager_cell().get()
 }
 
 #[cfg(test)]

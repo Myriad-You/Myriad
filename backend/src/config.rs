@@ -846,6 +846,9 @@ pub struct DynamicConfig {
     /// 所有租户合起来同时在跑的生成任务数（站点自己的另算，不被租户占用）；
     /// 默认 0：站长打开之前租户一个任务也不跑
     pub rig_api_jobs_at_once: i32,
+    /// 租户的任务最多能有几个排着队等位置（所有租户合起来）；
+    /// 默认 -1：没设过，用池子大小（`rig_api_jobs_at_once`）的 4 倍
+    pub rig_api_jobs_queued_max: i32,
 
 
     /// 内存节约模式（高级设置）：在当前有界均衡档上再收一档，适合 ~1 GiB 主机。
@@ -1106,6 +1109,7 @@ impl Default for DynamicConfig {
             rig_api_picture_megabytes_kept: 100,
             rig_api_refunds_per_period: 5,
             rig_api_jobs_at_once: 0,
+            rig_api_jobs_queued_max: -1,
 
             memory_saver_enabled: false,
             precise_location_enabled: false,

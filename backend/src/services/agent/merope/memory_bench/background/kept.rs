@@ -432,3 +432,22 @@ async fn writing_kept_under_an_ablation_is_asked_from_under_the_same() {
     assert_eq!(read.len(), 1);
     assert_eq!(read[&("a".to_string(), 0)].ablation, no_nodes.label());
 }
+
+/// With any one layer taken out, the evidence gate too, writing kept with
+/// every layer in is not asked from.
+#[tokio::test]
+async fn writing_kept_with_every_layer_in_is_asked_from_with_none_taken_out() {
+    let row = json!({"id": "a", "round": 0, "keptWritten": {"schema": "memory_long_a",
+        "answering": [], "kept": 1, "failed": []}});
+    let text = format!("{row}\n");
+    for set in super::super::ablation::each_alone() {
+        let refused = super::super::ablation::with(set, async {
+            std::panic::catch_unwind(|| read_kept_written(&text)).is_err()
+        })
+        .await;
+        assert!(refused, "{set:?}");
+    }
+    let read = super::super::ablation::with(Default::default(), async { read_kept_written(&text) })
+        .await;
+    assert_eq!(read.len(), 1);
+}

@@ -232,13 +232,17 @@ async fn run() -> anyhow::Result<()> {
         role == runtime_role::RuntimeRole::PersonaWorker,
         Ordering::Release,
     );
+    // This process's one look at the rig jobs waiting for a place, shared
+    // by its routes and its timer.
+    let rig = services::rig_site::RigSite::of_process();
     let _memory_cleanup = memory_cleanup::start();
     if role == runtime_role::RuntimeRole::PersonaWorker {
-        return persona::worker::run().await;
+        return persona::worker::run(rig).await;
     }
     if role == runtime_role::RuntimeRole::FederationWorker {
-        return federation::worker::run().await;
+        return federation::worker::run(rig).await;
     }
+    let _rig_job_resumer = api::merope_rig::start_rig_job_resumer(rig.clone());
 
     // Initialise the updater proxy client. Unset env 在 production/容器内仍默认
     // `http://updater-gateway:1104`；`None` 时路由仍注册、调用返回 503。
@@ -267,7 +271,7 @@ async fn run() -> anyhow::Result<()> {
     }
     api::updater_admin::init(updater_client);
 
-    run_server(role).await?;
+    run_server(role, rig).await?;
 
     tracing::info!("👋 Backend shutdown complete");
     Ok(())
@@ -351,7 +355,10 @@ fn static_asset_cache_control(path: &str) -> &'static str {
     "no-cache"
 }
 
-async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
+async fn run_server(
+    role: runtime_role::RuntimeRole,
+    rig: services::rig_site::RigSite,
+) -> anyhow::Result<()> {
     SCHEMA_READY.store(false, Ordering::Release);
     // Load configuration
     let config = AppConfig::from_env()?;
@@ -680,7 +687,7 @@ async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
 
     // Start the unified server. If this process booted without a DB, setup writes
     // DATABASE_URL and exits so the supervisor can restart with the full route table.
-    start_unified_server(config, role).await
+    start_unified_server(config, role, rig).await
 }
 
 /// 路由已挂 `admin_middleware`；`AdminClaims` 把同一个检查写进签名。
@@ -789,8 +796,9 @@ async fn restore_settings(
 async fn start_unified_server(
     config: AppConfig,
     role: runtime_role::RuntimeRole,
+    rig: services::rig_site::RigSite,
 ) -> anyhow::Result<()> {
-    router::start_unified_server(config, role).await
+    router::start_unified_server(config, role, rig).await
 }
 
 /// Common server startup logic

@@ -20,6 +20,7 @@ use super::super::{TurnCache, archive, together::JOB_TESTS};
 use super::*;
 use crate::db::IsolatedSchema;
 use crate::services::rig_api::{keys, tenants};
+use crate::services::rig_site::RigSite;
 
 async fn schema(prefix: &str) -> Option<IsolatedSchema> {
     let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
@@ -60,6 +61,12 @@ fn app_with(db: &DatabaseConnection, config: crate::config::DynamicConfig) -> Ro
 
 fn app(db: &DatabaseConnection) -> Router {
     app_with(db, crate::config::DynamicConfig::default())
+}
+
+/// A look at the waiting jobs over `db` with `config` for its settings, as
+/// the resumer's tick is given one: a test's own, never the process's.
+fn shared(db: &DatabaseConnection, config: &crate::config::DynamicConfig) -> RigSite {
+    RigSite::alone(db, config.clone())
 }
 
 struct Answer {
@@ -154,9 +161,9 @@ async fn supply_now(app: &Router, key: &str, picture: Vec<u8>) -> Answer {
     .await
 }
 
-/// A picture of a size the API takes, its content its own: no two alike (a
-/// whole random id in its first row, not one byte of it, which two pictures
-/// of a test shared once in 256 runs).
+/// A 512x640 picture of a size the API takes, unlike any other this helper
+/// makes: its first row holds all sixteen bytes of a fresh random id, so two
+/// pictures share a content id only if two ids do.
 fn portrait() -> Vec<u8> {
     let id = *uuid::Uuid::new_v4().as_bytes();
     let mut picture = image::RgbaImage::new(512, 640);
@@ -168,6 +175,16 @@ fn portrait() -> Vec<u8> {
     image::DynamicImage::ImageRgba8(picture)
         .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
         .unwrap();
+    bytes
+}
+
+/// A PSD's header as the Space writes it, of a canvas `width` by `height`,
+/// and a few bytes past it.
+fn psd(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = b"8BPS\x00\x01\x00\x00\x00\x00\x00\x00\x00\x03".to_vec();
+    bytes.extend(height.to_be_bytes());
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(b"\x00\x08\x00\x03 tenant");
     bytes
 }
 
@@ -266,7 +283,8 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     assert_eq!(supplied.status, StatusCode::CREATED, "{}", supplied.body);
     let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
     assert_eq!(supplied.body["picture"]["mediaType"], json!("image/png"));
-    front_cached(&config, &tenant_storage(&tenant_id), &whole, b"8BPS tenant").await;
+    let split = psd(1088, 1664);
+    front_cached(&config, &tenant_storage(&tenant_id), &whole, &split).await;
 
     let asked = json!({ "picture": picture, "make": "plain" });
     let created = post_json(&app, "/rig-api/v1/jobs", &key, Some("k-1"), asked.clone()).await;
@@ -280,23 +298,39 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     assert_eq!(ended["stage"], json!("done"));
     assert_eq!(ended["progress"]["done"], ended["progress"]["total"]);
     assert_eq!(ended["refunded"], json!(false));
-    // Everything it needed was in the cache: no step is a backend's work.
+    // Everything it needed was in the cache: its step is recorded as asking
+    // no backend, and the job as served from the tenant's earlier work.
     let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert!(!steps.is_empty(), "its steps are recorded");
     assert!(
         steps
             .iter()
             .all(|step| step.backend == "none" && step.backend_target.is_none()),
         "{steps:?}"
     );
+    assert_eq!(ended["servedFromCache"], json!(true));
+    assert_eq!(ended["notKept"], json!(false));
+    assert_eq!(ended["resultKeptUntil"], Value::Null);
+    // The result's canvas, and the submitted 512x640 picture on it: scaled
+    // by 1088/512 to 1088x1360, centred top to bottom.
+    assert_eq!(
+        (&ended["result"]["canvas"], &ended["result"]["placement"]),
+        (
+            &json!({ "width": 1088, "height": 1664 }),
+            &json!({ "x": 0, "y": 152, "width": 1088, "height": 1360 })
+        ),
+        "{ended}"
+    );
     assert_eq!(
         ended["result"]["psd"],
         json!(format!("/rig-api/v1/jobs/{id}/result/psd"))
     );
-    // The result, from the tenant's own archive, after this process let it go.
-    live::JOBS.lock().unwrap().remove(&id);
+    // The result, from the tenant's own archive, after a restart: nothing of
+    // the job is left in this process's memory.
+    live::JOBS.lock().unwrap().clear();
     let psd = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
     assert_eq!(psd.status, StatusCode::OK);
-    assert_eq!(psd.bytes, b"8BPS tenant");
+    assert_eq!(psd.bytes, split);
     let disposition = psd.headers[header::CONTENT_DISPOSITION].to_str().unwrap();
     assert!(disposition.starts_with("attachment"), "{disposition}");
     // Streamed from the archive's file: a range of it is answered as one.
@@ -380,6 +414,1576 @@ async fn a_tenant_runs_a_job_of_its_own_picture_and_fetches_the_result_from_its_
     assert_eq!(counted(&db).await, 1, "a key refused is not counted");
     let listed = get(&app, "/rig-api/v1/jobs", &key).await;
     assert_eq!(listed.body["jobs"][0]["id"], json!(id));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// A 512x640 JPEG whose EXIF says to turn it a quarter clockwise
+/// (orientation 6): upright, it is 640x512.
+fn turned_jpeg() -> Vec<u8> {
+    let id = *uuid::Uuid::new_v4().as_bytes();
+    let picture = image::RgbImage::from_fn(512, 640, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 241) as u8, id[(x as usize) % 16]])
+    });
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgb8(picture)
+        .write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+        .unwrap();
+    // APP1: `Exif`, a big-endian TIFF header, one IFD entry (Orientation = 6).
+    let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+    exif.extend(b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+    let mut segment = vec![0xff, 0xe1];
+    segment.extend(((exif.len() + 2) as u16).to_be_bytes());
+    segment.extend(exif);
+    [&jpeg[..2], &segment[..], &jpeg[2..]].concat()
+}
+
+#[tokio::test]
+async fn a_turned_jpegs_placement_is_of_the_upright_pixels_the_space_was_sent() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_turned_jpeg").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let jpeg = turned_jpeg();
+    let supplied = supply(&app, &key, jpeg.clone()).await;
+    assert_eq!(supplied.status, StatusCode::CREATED, "{}", supplied.body);
+    let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
+    let upright = super::super::input::upright(
+        image_generation::ImageReference::new(jpeg.clone(), "image/jpeg").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        image::load_from_memory(&upright.bytes)
+            .unwrap()
+            .into_rgb8()
+            .dimensions(),
+        (640, 512)
+    );
+    // An opaque picture turned is written as a JPEG, near its own size.
+    assert_eq!(upright.media_type, "image/jpeg");
+    assert!(
+        upright.bytes.len() < jpeg.len() * 2,
+        "{} bytes",
+        upright.bytes.len()
+    );
+    // The split is cached for the pixels as sent; one of the picture as
+    // stored would be taken instead were it sent unturned.
+    front_cached(&config, &storage, &upright.bytes, &psd(1088, 1664)).await;
+    front_cached(&config, &storage, &jpeg, &psd(1088, 1664)).await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    // 640x512 scaled by 1088/640 to 1088x870, centred top to bottom.
+    assert_eq!(
+        ended["result"]["placement"],
+        json!({ "x": 0, "y": 397, "width": 1088, "height": 870 }),
+        "{ended}"
+    );
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_result_its_archive_could_not_keep_is_said_not_kept() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_not_kept").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(&config, &storage, &whole, &psd(1088, 1664)).await;
+    // Its archive cannot be written: a file stands where the directory goes.
+    std::fs::write(archive::archive_root(&storage), b"not a directory").unwrap();
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["status"], &ended["notKept"]),
+        (&json!("succeeded"), &json!(true)),
+        "{ended}"
+    );
+    let listed = get(&app, "/rig-api/v1/jobs", &key).await;
+    assert_eq!(listed.body["jobs"][0]["notKept"], json!(true));
+    // Kept apart for a day from its end, and said so.
+    let ended_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(ended["endedAt"].clone()).unwrap();
+    let until: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(ended["resultKeptUntil"].clone()).unwrap();
+    assert_eq!(until - ended_at, chrono::Duration::hours(24));
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_result_its_archive_could_not_keep_is_still_served_after_a_restart() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_unarchived").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    front_cached(&config, &storage, &whole, &split).await;
+    // Its archive cannot be written: a file stands where the directory goes.
+    std::fs::write(archive::archive_root(&storage), b"not a directory").unwrap();
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    live::JOBS.lock().unwrap().clear();
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_eq!(
+        job.body["job"]["result"]["psd"],
+        json!(format!("/rig-api/v1/jobs/{id}/result/psd")),
+        "{}",
+        job.body
+    );
+    let psd = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd.status, psd.bytes), (StatusCode::OK, split));
+    let keys = get(&app, &format!("/rig-api/v1/jobs/{id}/result/keys"), &key).await;
+    assert_eq!(keys.status, StatusCode::OK);
+    assert_eq!(keys.body["keys"], Value::Null);
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// What a tenant's sweep of its results reaches: a link planted where its
+/// results go is never followed, and what it points at stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_planted_at_a_tenants_results_never_has_what_it_points_at_removed() {
+    let tenant_id = format!("ten_{}", uuid::Uuid::new_v4().simple());
+    let storage = tenant_storage(&tenant_id);
+    // An old archive of the tenant's, and the results' place a link to it.
+    let archives = archive::archive_root(&storage);
+    let old = archives.join("20200101-000000-abcdef00");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("baked.psd"), b"8BPS old").unwrap();
+    let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::open(&old)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    std::os::unix::fs::symlink(&archives, storage.root().join("turn-results")).unwrap();
+    super::super::results::prune(&storage).await;
+    assert!(
+        old.join("baked.psd").is_file(),
+        "what the link points at stays"
+    );
+    // Nor is a result written through it.
+    let (written, ..) = super::super::results::save(
+        &storage,
+        &uuid::Uuid::new_v4().simple().to_string(),
+        b"8BPS".to_vec(),
+        b"null".to_vec(),
+    )
+    .await;
+    assert!(written.is_err());
+    assert_eq!(std::fs::read_dir(&archives).unwrap().count(), 1);
+    std::fs::remove_dir_all(storage.root()).unwrap();
+}
+
+#[tokio::test]
+async fn a_result_kept_nowhere_is_served_while_its_process_holds_it_and_not_advertised_after() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_kept_nowhere").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    front_cached(&config, &storage, &whole, &split).await;
+    // Neither its archive nor the place results are kept apart can be written.
+    std::fs::write(archive::archive_root(&storage), b"not a directory").unwrap();
+    std::fs::write(storage.root().join("turn-results"), b"not a directory").unwrap();
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["notKept"], &ended["resultKeptUntil"]),
+        (&json!(true), &Value::Null),
+        "{ended}"
+    );
+    // Advertised while this process holds it, and served as advertised.
+    let path = ended["result"]["psd"].as_str().unwrap().to_owned();
+    let psd_now = get(&app, &path, &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    let keys = get(&app, &format!("/rig-api/v1/jobs/{id}/result/keys"), &key).await;
+    assert_eq!(keys.status, StatusCode::OK);
+    // Once it is gone with its process, it is neither advertised nor served.
+    live::JOBS.lock().unwrap().clear();
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_eq!(job.body["job"]["result"], Value::Null, "{}", job.body);
+    let gone = get(&app, &path, &key).await;
+    assert_eq!(
+        (gone.status, gone.body["code"].clone()),
+        (StatusCode::NOT_FOUND, json!("rig_api_result_missing"))
+    );
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// A tenant's plain job of a picture of its own whose split is cached, its
+/// run held as it starts: the app, the tenant's key, its id and the job's.
+async fn held_tenant_job(
+    db: &DatabaseConnection,
+    config: &crate::config::DynamicConfig,
+) -> (Router, String, String, String, Vec<u8>) {
+    let app = app_with(db, config.clone());
+    let (tenant_id, key) = tenant(db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    front_cached(config, &tenant_storage(&tenant_id), &whole, &split).await;
+    let held = live::tests::hold_next_run_of(&format!("supplied:{picture}"));
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), held.notified())
+        .await
+        .expect("its run started");
+    (app, key, tenant_id, id, split)
+}
+
+#[tokio::test]
+async fn a_tenants_job_whose_process_went_away_mid_step_is_run_again_and_finishes() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_resumed").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, split) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_gone(&db, &id).await;
+    // Another process's sweep puts it back; this one takes it up and runs it.
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.attempts, 2, "run again as its next attempt");
+    assert_eq!(counted(&db).await, 1, "the same job, counted once");
+    assert_eq!(ended["refunded"], json!(false));
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    // The step its first run was at ended with that run.
+    let steps = rig_jobs::steps(&db, &id).await.unwrap();
+    assert_eq!(steps[0].state, rig_jobs::State::Failed, "{steps:?}");
+    // What the run it replaced still writes lands nowhere; nor what an
+    // earlier attempt of this very process would.
+    let gone = rig_jobs::Run {
+        runner: "proc-gone".into(),
+        epoch: 1,
+    };
+    let earlier_here = rig_jobs::Run::here(1);
+    for late_run in [&gone, &earlier_here] {
+        let late = rig_jobs::finish(&db, &id, late_run, rig_jobs::Ending::Cancelled, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(late, rig_jobs::Ended::Superseded);
+        let ended_step = rig_jobs::StepRow {
+            state: rig_jobs::State::Succeeded,
+            ended_at: Some(crate::clock::now()),
+            ..steps[0].clone()
+        };
+        rig_jobs::save_steps(&db, &id, late_run, std::slice::from_ref(&ended_step))
+            .await
+            .unwrap();
+        assert_eq!(
+            rig_jobs::steps(&db, &id).await.unwrap()[0].state,
+            rig_jobs::State::Failed,
+            "{late_run:?}"
+        );
+    }
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_eq!(job.body["job"]["status"], json!("succeeded"));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_whose_process_died_is_taken_up_again_only_after_its_wait() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_backoff").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, split) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_went_away(&db, &id).await;
+    // Put back by the sweep, it is not taken up before its wait is over.
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 0);
+    let job = get(&app, &format!("/rig-api/v1/jobs/{id}"), &key).await;
+    assert_ne!(job.body["job"]["status"], json!("failed"), "{}", job.body);
+    assert_eq!(
+        rig_jobs::get(&db, &id).await.unwrap().unwrap().state(),
+        rig_jobs::State::Queued
+    );
+    // Once it is, it is.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET not_before = NOW() - INTERVAL '1 second' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_whose_deadline_passed_while_it_was_down_fails_and_is_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_deadline_down").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, _) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_gone(&db, &id).await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        super::super::resume(&shared(&db, &config)).await,
+        0,
+        "nothing to run again"
+    );
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (
+            &ended["status"],
+            &ended["error"]["code"],
+            &ended["refunded"]
+        ),
+        (
+            &json!("failed"),
+            &json!("rig_api_job_interrupted"),
+            &json!(true)
+        ),
+        "{ended}"
+    );
+    assert_eq!(counted(&db).await, 0, "given back");
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_put_back_whose_record_cannot_run_it_again_ends_at_once_and_is_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_unresumable").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, key, tenant_id, id, _) = held_tenant_job(&db, &config).await;
+    live::tests::its_process_gone(&db, &id).await;
+    // Its record, as an older or broken build wrote it, cannot rebuild its run.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = '{{\"holds\": 7}}'::jsonb WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
+    // Ended where it was taken up, not left for its lease to lapse.
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.state(), rig_jobs::State::Failed);
+    assert_eq!(row.attempts, 2);
+    assert!(!live::JOBS.lock().unwrap().contains_key(&id), "not run");
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["error"]["code"], &ended["refunded"]),
+        (&json!("rig_api_job_interrupted"), &json!(true)),
+        "{ended}"
+    );
+    assert_eq!(counted(&db).await, 0, "given back");
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// A tenant's plain job of a newly supplied picture, its split cached as
+/// `cached` puts it, its run held as it starts and then gone with its
+/// process: its id and the split.
+async fn job_gone_mid_run<F: Future<Output = ()>>(
+    db: &DatabaseConnection,
+    app: &Router,
+    key: &str,
+    cached: impl FnOnce(Vec<u8>, Vec<u8>) -> F,
+) -> (String, Vec<u8>) {
+    let whole = portrait();
+    let picture = supply(app, key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let split = psd(1088, 1664);
+    cached(whole, split.clone()).await;
+    let held = live::tests::hold_next_run_of(&format!("supplied:{picture}"));
+    let created = post_json(
+        app,
+        "/rig-api/v1/jobs",
+        key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::ACCEPTED, "{}", created.body);
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(Duration::from_secs(10), held.notified())
+        .await
+        .expect("its run started");
+    live::tests::its_process_gone(db, &id).await;
+    (id, split)
+}
+
+#[tokio::test]
+async fn a_tenants_job_taken_up_again_keeps_to_the_prompts_and_cache_version_it_started_with() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_pinned").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let storage = tenant_storage(&tenant_id);
+    // Its drawings' prompts as it started, which this build no longer writes:
+    // its split is cached under them alone.
+    let started_with: [String; 4] = std::array::from_fn(|i| format!("an earlier prompt {i}"));
+    let pinned = live::ThisRun {
+        pinned: Some(std::sync::Arc::new(live::Pinned {
+            cache_version: super::super::cache::CACHE_VERSION.to_owned(),
+            prompts: started_with.clone(),
+            body: super::super::body_turn::BodyPins::current(),
+        })),
+        ..live::tests::this_run("pinned-cache")
+    };
+    let (id, split) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage, pinned) = (config.clone(), storage.clone(), pinned.clone());
+        async move {
+            live::tests::as_run(&pinned, front_cached(&config, &storage, &whole, &split)).await;
+        }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{archive,prompts}}', '{}'::jsonb) \
+         WHERE id = '{id}'",
+        json!(started_with)
+    ))
+    .await
+    .unwrap();
+    // Taken up again, it finds its split where its first run would have:
+    // nothing is asked of the Space (none answers here).
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    // Started under a cache version this build does not read: ended as it
+    // is taken up, before anything of it runs, given back.
+    let (id, _) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{cacheVersion}}', '\"turn-keyforms-cache-v0\"') \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
+    assert!(!live::JOBS.lock().unwrap().contains_key(&id), "not run");
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (
+            &ended["status"],
+            &ended["error"]["code"],
+            &ended["refunded"]
+        ),
+        (
+            &json!("failed"),
+            &json!("rig_api_job_interrupted"),
+            &json!(true)
+        ),
+        "{ended}"
+    );
+    // Started with another canvas: ended the same way, before anything runs.
+    let (id, _) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{canvas}}', '\"640x640\"') \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(
+        (&ended["status"], &ended["error"]["code"]),
+        (&json!("failed"), &json!("rig_api_job_interrupted")),
+        "{ended}"
+    );
+    // A spec from before it kept its cache version, body prompts, canvas or
+    // options (a job in flight as this deploys, or one an older process
+    // started): read as the first version and this build's, and run again.
+    let (id, split) = job_gone_mid_run(&db, &app, &key, |whole, split| {
+        let (config, storage) = (config.clone(), storage.clone());
+        async move { front_cached(&config, &storage, &whole, &split).await }
+    })
+    .await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = run_spec - 'cacheVersion' - 'body' - 'canvas' - 'decompose' \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 1);
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    let psd_now = get(&app, &format!("/rig-api/v1/jobs/{id}/result/psd"), &key).await;
+    assert_eq!((psd_now.status, psd_now.bytes), (StatusCode::OK, split));
+    let _ = std::fs::remove_dir_all(storage.root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+/// A picture `key`'s tenant supplies now, its split cached: its id.
+async fn supplied_split(
+    app: &Router,
+    config: &crate::config::DynamicConfig,
+    tenant_id: &str,
+    key: &str,
+) -> String {
+    let whole = portrait();
+    let picture = supply(app, key, whole.clone()).await.body["picture"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    front_cached(config, &tenant_storage(tenant_id), &whole, &psd(1088, 1664)).await;
+    picture
+}
+
+/// A plain job of a picture `key`'s tenant supplies now (its split cached),
+/// posted under `idempotency`: the answer.
+async fn post_plain(
+    app: &Router,
+    config: &crate::config::DynamicConfig,
+    tenant_id: &str,
+    key: &str,
+    idempotency: Option<&str>,
+) -> Answer {
+    let picture = supplied_split(app, config, tenant_id, key).await;
+    post_json(
+        app,
+        "/rig-api/v1/jobs",
+        key,
+        idempotency,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await
+}
+
+/// `post_plain`, the job's next run held as it starts, whenever that is
+/// (`live::tests::hold_next_run_of`): the answer, and what is told once it
+/// is held.
+async fn post_plain_held(
+    app: &Router,
+    config: &crate::config::DynamicConfig,
+    tenant_id: &str,
+    key: &str,
+) -> (Answer, std::sync::Arc<tokio::sync::Notify>) {
+    let picture = supplied_split(app, config, tenant_id, key).await;
+    let held = live::tests::hold_next_run_of(&format!("supplied:{picture}"));
+    let answer = post_json(
+        app,
+        "/rig-api/v1/jobs",
+        key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    (answer, held)
+}
+
+/// The id of the job `answer` accepted waiting for a place.
+fn queued(answer: &Answer) -> String {
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{}", answer.body);
+    assert_eq!(
+        answer.body["job"]["status"],
+        json!("queued"),
+        "{}",
+        answer.body
+    );
+    answer.body["job"]["id"].as_str().unwrap().to_owned()
+}
+
+/// A run held as it starts has started.
+async fn started(held: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(10), held.notified())
+        .await
+        .expect("its run started");
+}
+
+/// The tenants' pool set to `places`.
+async fn pool_of(db: &DatabaseConnection, places: i32) {
+    db.execute_unprepared(&format!(
+        "UPDATE configurations SET value = '{places}' WHERE key = 'rig_api_jobs_at_once'"
+    ))
+    .await
+    .unwrap();
+}
+
+/// The tenant's job `id` as the API shows it now.
+async fn job_now(app: &Router, id: &str, key: &str) -> Value {
+    let job = get(app, &format!("/rig-api/v1/jobs/{id}"), key).await;
+    assert_eq!(job.status, StatusCode::OK, "{}", job.body);
+    job.body["job"].clone()
+}
+
+/// Cancel asked of the tenant's job `id`: the answer.
+async fn cancel(app: &Router, id: &str, key: &str) -> Answer {
+    let asked = post_json(
+        app,
+        &format!("/rig-api/v1/jobs/{id}/cancel"),
+        key,
+        None,
+        json!({}),
+    )
+    .await;
+    assert!(asked.status.is_success(), "{}", asked.body);
+    asked
+}
+
+/// The tenant's job `id` ended not started: failed so, given back, and
+/// nothing of it run or paid for (no run of it set up here, no step, no
+/// paid call recorded, nothing in the ledger under it).
+async fn ended_not_started(db: &DatabaseConnection, app: &Router, id: &str, key: &str) {
+    let ended = until_ended(app, id, key).await;
+    assert_eq!(
+        (
+            &ended["status"],
+            &ended["error"]["code"],
+            &ended["refunded"],
+            &ended["startedAt"]
+        ),
+        (
+            &json!("failed"),
+            &json!("rig_api_job_not_started"),
+            &json!(true),
+            &Value::Null
+        ),
+        "{ended}"
+    );
+    assert!(
+        !live::JOBS.lock().unwrap().contains_key(id),
+        "no run of it was set up"
+    );
+    assert!(rig_jobs::steps(db, id).await.unwrap().is_empty());
+    assert!(rig_jobs::calls(db, id).await.unwrap().is_empty());
+    let row = rig_jobs::get(db, id).await.unwrap().unwrap();
+    assert_eq!(
+        rig_jobs::spend(db, &row).await.unwrap(),
+        rig_jobs::Spend::default()
+    );
+}
+
+#[tokio::test]
+async fn a_tenants_job_with_no_place_is_accepted_queued_and_runs_when_one_frees() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    db.execute_unprepared(
+        "INSERT INTO configurations (key, value) VALUES ('rig_api_jobs_queued_max', '1')",
+    )
+    .await
+    .unwrap();
+    let config = configured("http://127.0.0.1:9");
+    // The pool's one place is held by another tenant's job.
+    let (app, first_key, first, running, _) = held_tenant_job(&db, &config).await;
+    // Accepted, waiting: only `queued` is told.
+    let (second, key) = tenant(&db, tenants::Overrides::default()).await;
+    let created = post_plain(&app, &config, &second, &key, Some("wait-1")).await;
+    let id = queued(&created);
+    // Its key gives it again; with another request it is refused.
+    let again = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        Some("wait-1"),
+        json!({ "picture": created.body["job"]["picture"], "make": "plain" }),
+    )
+    .await;
+    assert_eq!(again.body["job"]["id"], json!(id), "{}", again.body);
+    let other = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        Some("wait-1"),
+        json!({ "picture": created.body["job"]["picture"], "make": "bust" }),
+    )
+    .await;
+    assert_eq!(
+        (other.status, other.body["code"].clone()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("rig_api_idempotency_key_reused")
+        ),
+        "{}",
+        other.body
+    );
+    // The queue full, a third tenant is refused, told when to try again:
+    // nothing of its job is counted.
+    let (third, third_key) = tenant(&db, tenants::Overrides::default()).await;
+    let refused = post_plain(&app, &config, &third, &third_key, Some("full-1")).await;
+    assert_eq!(
+        (refused.status, refused.body["code"].clone()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!("rig_api_jobs_queue_full")
+        ),
+        "{}",
+        refused.body
+    );
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(counted(&db).await, 2, "the one running and the one waiting");
+    // A tenant with no jobs left this period is told that, which no wait
+    // for room in the queue would change.
+    let none_left = tenants::Overrides {
+        jobs_per_period: Some(0),
+        ..tenants::Overrides::default()
+    };
+    let (fourth, fourth_key) = tenant(&db, none_left).await;
+    let spent = post_plain(&app, &config, &fourth, &fourth_key, None).await;
+    assert_eq!(
+        (spent.status, spent.body["code"].clone()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!("rig_api_job_quota_exhausted")
+        ),
+        "{}",
+        spent.body
+    );
+    // No place yet: the tick takes nothing up.
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 0);
+    // The place frees as the job holding it ends here: the one waiting is
+    // taken up at once, with no tick, and runs to its end.
+    cancel(&app, &running, &first_key).await;
+    until_ended(&app, &running, &first_key).await;
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    assert!(ended["startedAt"].is_string(), "{ended}");
+    // The key the full queue refused was not kept: it asks anew.
+    let anew = post_plain(&app, &config, &third, &third_key, Some("full-1")).await;
+    assert_eq!(anew.status, StatusCode::ACCEPTED, "{}", anew.body);
+    let anew = anew.body["job"]["id"].as_str().unwrap().to_owned();
+    until_ended(&app, &anew, &third_key).await;
+    for tenant_id in [first, second, third, fourth] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_taken_up_after_a_long_wait_has_its_whole_time() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_time").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, first_key, first, running, _) = held_tenant_job(&db, &config).await;
+    let (second, key) = tenant(&db, tenants::Overrides::default()).await;
+    let id = queued(&post_plain(&app, &config, &second, &key, None).await);
+    // It waited all but a minute of the time it may wait.
+    let waited = live::JOB_DEADLINE.as_secs() - 60;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET created_at = created_at - INTERVAL '{waited} seconds', \
+         deadline_at = deadline_at - INTERVAL '{waited} seconds' WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    cancel(&app, &running, &first_key).await;
+    until_ended(&app, &running, &first_key).await;
+    let ended = until_ended(&app, &id, &key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    // From its first run it had the whole of a job's time, not the minute
+    // its wait left.
+    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    assert_eq!(row.attempts, 1);
+    assert_eq!(
+        (row.deadline_at.unwrap() - row.started_at.unwrap())
+            .to_std()
+            .unwrap(),
+        live::JOB_DEADLINE
+    );
+    for tenant_id in [first, second] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_start_does_not_go_ahead_of_a_job_put_back_and_runs_in_its_turn() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_turn").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    // B's job runs, and its process goes away: put back, it waits, and the
+    // pool's one place is free. Its next run is held as it starts.
+    let (app, b_key, b, b_job, _) = held_tenant_job(&db, &config).await;
+    let picture = job_now(&app, &b_job, &b_key).await["picture"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let again = live::tests::hold_next_run_of(&format!("supplied:{picture}"));
+    live::tests::its_process_gone(&db, &b_job).await;
+    // A's start, with the place free, is accepted waiting: it does not go
+    // ahead of B's.
+    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
+    let a_job = queued(&post_plain(&app, &config, &a, &a_key, None).await);
+    // The look at the queue that start set off takes B's up, and A's waits
+    // on: the place is taken again.
+    started(&again).await;
+    let row = rig_jobs::get(&db, &b_job).await.unwrap().unwrap();
+    assert_eq!((row.state(), row.attempts), (rig_jobs::State::Running, 2));
+    assert_eq!(
+        job_now(&app, &a_job, &a_key).await["status"],
+        json!("queued")
+    );
+    // B's ends here: A's has its turn, with no tick.
+    cancel(&app, &b_job, &b_key).await;
+    until_ended(&app, &b_job, &b_key).await;
+    let ended = until_ended(&app, &a_job, &a_key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_waiting_jobs_start_one_by_one_when_its_limit_is_lowered_under_them() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_limit").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    // The pool's one place is held; two of B's jobs wait, within its limit
+    // of two at once.
+    let (app, _, a, _, _) = held_tenant_job(&db, &config).await;
+    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (first, first_held) = post_plain_held(&app, &config, &b, &b_key).await;
+    let first = queued(&first);
+    let second = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    // The site lowers B's limit to one. A start of B's is refused by it: the
+    // two waiting count against it.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_api_tenants SET max_concurrent_jobs = 1 WHERE id = '{b}'"
+    ))
+    .await
+    .unwrap();
+    let refused = post_plain(&app, &config, &b, &b_key, None).await;
+    assert_eq!(
+        (refused.status, refused.body["code"].clone()),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!("rig_api_concurrency_limited")
+        ),
+        "{}",
+        refused.body
+    );
+    // Places free (the pool grows, and the queue is looked at): the two
+    // waiting do not hold each other back. The first is taken up, the
+    // second waits for it under the limit of one, then has its turn.
+    pool_of(&db, 3).await;
+    super::super::resume(&shared(&db, &config)).await;
+    started(&first_held).await;
+    assert_eq!(
+        job_now(&app, &second, &b_key).await["status"],
+        json!("queued")
+    );
+    cancel(&app, &first, &b_key).await;
+    until_ended(&app, &first, &b_key).await;
+    let ended = until_ended(&app, &second, &b_key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_claim_tells_itself_whether_its_job_runs_here_waits_or_was_given_before() {
+    use super::super::claim::{Claim, Taken};
+    use super::super::{Holds, JobInput, Make, Phase, PictureRef, Stage, claim_as};
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_claim_taken").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let (a, _) = tenant(&db, tenants::Overrides::default()).await;
+    let (b, _) = tenant(&db, tenants::Overrides::default()).await;
+    let claimed = |tenant_id: &str, picture: &str, key: Option<&str>| {
+        let input = JobInput::Picture {
+            picture: PictureRef::SiteMedia {
+                url: picture.to_owned(),
+            },
+            make: Make::Plain,
+        };
+        let claim = Claim {
+            owner: Owner::Tenant {
+                tenant_id: crate::services::rig_jobs::TenantId::parse(tenant_id).unwrap(),
+            },
+            idempotency_key: key.map(str::to_owned),
+            request: input.to_value(),
+            subject: picture.to_owned(),
+            input,
+            holds: Holds::AsMade,
+            requires: None,
+            run_spec: None,
+        };
+        let db = db.clone();
+        async move {
+            claim_as(
+                &db,
+                claim,
+                Phase::Plain,
+                Stage::Decomposing,
+                1,
+                live::Targets::default(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    // The pool's one place free: claimed running, tracked here for its
+    // claimant to run.
+    let Taken::Run(first) = claimed(&a, "one", None).await else {
+        panic!("not claimed running");
+    };
+    assert!(live::ThisRun::of(&first).is_some());
+    // No place: claimed waiting, with nothing of it tracked here, and its
+    // claimant told so by the claim itself.
+    let Taken::Waiting(second) = claimed(&b, "two", Some("k")).await else {
+        panic!("not claimed waiting");
+    };
+    assert!(live::ThisRun::of(&second).is_none());
+    // Its key gives it as a job given before.
+    assert_eq!(
+        claimed(&b, "two", Some("k")).await,
+        Taken::Given(second.clone())
+    );
+    live::JOBS.lock().unwrap().remove(&first);
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_put_back_with_nothing_of_it_run_that_cannot_start_ends_not_started() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_nothing_ran").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    // Its job runs at once, and its process goes away before a step of it
+    // began: put back, as its second attempt to come. No refunds are left it.
+    let (app, key, tenant_id, id, _) = held_tenant_job(&db, &config).await;
+    db.execute_unprepared("UPDATE rig_api_tenants SET max_refunds_per_period = 0")
+        .await
+        .unwrap();
+    live::tests::its_process_gone_with_nothing_run(&db, &id).await;
+    // A deploy meanwhile: this build cannot read the cache version it keeps.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{cacheVersion}}', '\"turn-keyforms-cache-v0\"') \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    super::super::resume(&shared(&db, &config)).await;
+    // Nothing of it ever ran: not started, given back whatever its refunds,
+    // though it was taken up twice.
+    ended_not_started(&db, &app, &id, &key).await;
+    assert_eq!(rig_jobs::get(&db, &id).await.unwrap().unwrap().attempts, 2);
+    assert_eq!(counted(&db).await, 0, "given back");
+    let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_job_given_back_this_period_is_one_of_its_refunds_though_started_in_the_period_before() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_refund_edge").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    // B may be given back one job a period. A job of its started in the
+    // period before was given back in this one.
+    let (b, b_key) = tenant(
+        &db,
+        tenants::Overrides {
+            refunds_per_period: Some(1),
+            ..tenants::Overrides::default()
+        },
+    )
+    .await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, state, ledger_task_id, \
+           attempts, error_code, created_at, refunded_at) \
+         VALUES ('earlier', 'plain', 'tenant:{b}', 'tenant:{b}', '{{}}', 'failed', \
+           'rig-job:earlier', 1, 'job_interrupted', \
+           date_trunc('month', NOW()) - INTERVAL '1 day', NOW())"
+    ))
+    .await
+    .unwrap();
+    let refunds = || {
+        let (app, b_key) = (app.clone(), b_key.clone());
+        async move {
+            let me = get(&app, "/rig-api/v1/me", &b_key).await;
+            assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+            (
+                me.body["usage"]["jobsThisPeriod"].clone(),
+                me.body["usage"]["jobsRefundedThisPeriod"].clone(),
+            )
+        }
+    };
+    // It shows as this period's refund, and it is: a job that runs now and
+    // fails for the platform (its process gone, its record unable to run it
+    // again) is not given back.
+    assert_eq!(refunds().await, (json!(0), json!(1)));
+    let (ran, held) = post_plain_held(&app, &config, &b, &b_key).await;
+    assert_eq!(ran.status, StatusCode::ACCEPTED, "{}", ran.body);
+    let id = ran.body["job"]["id"].as_str().unwrap().to_owned();
+    started(&held).await;
+    live::tests::its_process_gone(&db, &id).await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = '{{\"holds\": 7}}'::jsonb WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    super::super::resume(&shared(&db, &config)).await;
+    let ended = until_ended(&app, &id, &b_key).await;
+    assert_eq!(
+        (&ended["error"]["code"], &ended["refunded"]),
+        (&json!("rig_api_job_interrupted"), &json!(false)),
+        "{ended}"
+    );
+    assert_eq!(refunds().await, (json!(1), json!(1)));
+    let _ = std::fs::remove_dir_all(tenant_storage(&b).root());
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_that_ran_before_is_taken_up_ahead_of_every_job_that_never_started() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_ran").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    pool_of(&db, 2).await;
+    let config = configured("http://127.0.0.1:9");
+    // Two jobs of A's run, and fill the pool; B's waits.
+    let (app, a_key, a, _, _) = held_tenant_job(&db, &config).await;
+    let (second, a_held) = post_plain_held(&app, &config, &a, &a_key).await;
+    assert_eq!(second.status, StatusCode::ACCEPTED, "{}", second.body);
+    let a_job = second.body["job"]["id"].as_str().unwrap().to_owned();
+    started(&a_held).await;
+    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
+    let b_job = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    // The process running A's second job goes away: it is put back, having
+    // run. Its next run is held as it starts.
+    let picture = second.body["job"]["picture"].as_str().unwrap().to_owned();
+    let again = live::tests::hold_next_run_of(&format!("supplied:{picture}"));
+    live::tests::its_process_gone(&db, &a_job).await;
+    // One place is free. Whatever looks at the queue next (here the tick)
+    // takes A's up first, though A has a job running and B has none.
+    super::super::resume(&shared(&db, &config)).await;
+    started(&again).await;
+    let row = rig_jobs::get(&db, &a_job).await.unwrap().unwrap();
+    assert_eq!(
+        (row.state(), row.attempts),
+        (rig_jobs::State::Running, 2),
+        "run again"
+    );
+    assert_eq!(
+        job_now(&app, &b_job, &b_key).await["status"],
+        json!("queued")
+    );
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_that_never_starts_is_given_back_apart_from_its_refunds() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_back").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, _, first, _, _) = held_tenant_job(&db, &config).await;
+    // A tenant given back nothing this period: what never ran is all the same.
+    let (second, key) = tenant(
+        &db,
+        tenants::Overrides {
+            refunds_per_period: Some(0),
+            ..tenants::Overrides::default()
+        },
+    )
+    .await;
+    let cancelled = queued(&post_plain(&app, &config, &second, &key, None).await);
+    let late = queued(&post_plain(&app, &config, &second, &key, None).await);
+    assert_eq!(counted(&db).await, 3);
+    // Cancelled while it waits: at once, and given back.
+    let asked = cancel(&app, &cancelled, &key).await;
+    assert_eq!(
+        asked.body["job"]["status"],
+        json!("cancelled"),
+        "{}",
+        asked.body
+    );
+    assert_eq!(asked.body["job"]["refunded"], json!(true));
+    // The latest it might start passed while it waited: at the tick it is
+    // failed as not started, given back.
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{late}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 0);
+    ended_not_started(&db, &app, &late, &key).await;
+    assert_eq!(counted(&db).await, 1, "only the job that runs is counted");
+    // Neither is one of its refunds a period.
+    let me = get(&app, "/rig-api/v1/me", &key).await;
+    assert_eq!(
+        (
+            &me.body["usage"]["jobsThisPeriod"],
+            &me.body["usage"]["jobsRefundedThisPeriod"]
+        ),
+        (&json!(0), &json!(0)),
+        "{}",
+        me.body
+    );
+    for tenant_id in [first, second] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_job_that_cannot_start_when_its_turn_comes_ends_not_started_and_is_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_unstartable").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    // The site's settings, as the app and whatever takes jobs up read them.
+    let state = crate::state::AppState::new(
+        db.clone(),
+        crate::config::AppConfig::default(),
+        config.clone(),
+    );
+    let (settings, site) = (state.dynamic_config.clone(), state.rig.clone());
+    let app = crate::router::test_api_router(state);
+    // The pool's one place is held by A's job.
+    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (holding, a_held) = post_plain_held(&app, &config, &a, &a_key).await;
+    assert_eq!(holding.status, StatusCode::ACCEPTED, "{}", holding.body);
+    started(&a_held).await;
+    // B has no refunds this period: what never ran is given back all the same.
+    let (b, b_key) = tenant(
+        &db,
+        tenants::Overrides {
+            refunds_per_period: Some(0),
+            ..tenants::Overrides::default()
+        },
+    )
+    .await;
+    // Each time a job of B's is accepted waiting; something changes while
+    // it waits; then its turn comes (a second place, and the tick), and
+    // whatever takes it up finds the change.
+    // A deploy since it was accepted: this build cannot read the cache
+    // version its record keeps.
+    let id = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = jsonb_set(run_spec, '{{cacheVersion}}', '\"turn-keyforms-cache-v0\"') \
+         WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    pool_of(&db, 2).await;
+    super::super::resume(&site).await;
+    ended_not_started(&db, &app, &id, &b_key).await;
+    // The site's image model changed while it waited.
+    pool_of(&db, 1).await;
+    let id = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    *settings.write().await = crate::config::DynamicConfig {
+        ai_image_model: "another-image-model".into(),
+        ..config.clone()
+    };
+    pool_of(&db, 2).await;
+    super::super::resume(&site).await;
+    ended_not_started(&db, &app, &id, &b_key).await;
+    *settings.write().await = config.clone();
+    // Its tenant disabled while it waited (and enabled again, to read it).
+    pool_of(&db, 1).await;
+    let id = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    let disabled = |at: &'static str| {
+        let (db, b) = (db.clone(), b.clone());
+        async move {
+            db.execute_unprepared(&format!(
+                "UPDATE rig_api_tenants SET disabled_at = {at} WHERE id = '{b}'"
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    disabled("NOW()").await;
+    pool_of(&db, 2).await;
+    super::super::resume(&site).await;
+    disabled("NULL").await;
+    ended_not_started(&db, &app, &id, &b_key).await;
+    // All three are given back, and none is one of B's refunds a period.
+    assert_eq!(counted(&db).await, 1, "only A's job is counted");
+    let me = get(&app, "/rig-api/v1/me", &b_key).await;
+    assert_eq!(
+        (
+            &me.body["usage"]["jobsThisPeriod"],
+            &me.body["usage"]["jobsRefundedThisPeriod"]
+        ),
+        (&json!(0), &json!(0)),
+        "{}",
+        me.body
+    );
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_tenants_refunds_are_whole_after_jobs_of_its_that_never_started_were_given_back() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_refunds").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let (app, a_key, a, running, _) = held_tenant_job(&db, &config).await;
+    // B may be given back one job a period.
+    let (b, b_key) = tenant(
+        &db,
+        tenants::Overrides {
+            refunds_per_period: Some(1),
+            ..tenants::Overrides::default()
+        },
+    )
+    .await;
+    // Two of its jobs never start: cancelled where they wait, given back.
+    for _ in 0..2 {
+        let id = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+        let cancelled = cancel(&app, &id, &b_key).await;
+        assert_eq!(cancelled.body["job"]["refunded"], json!(true));
+    }
+    // The place frees. A job of its that runs and fails for the platform
+    // (its process gone, its record unable to run it again) is given back
+    // still: the two before it were none of its refunds.
+    cancel(&app, &running, &a_key).await;
+    until_ended(&app, &running, &a_key).await;
+    let (ran, held) = post_plain_held(&app, &config, &b, &b_key).await;
+    assert_eq!(ran.status, StatusCode::ACCEPTED, "{}", ran.body);
+    let id = ran.body["job"]["id"].as_str().unwrap().to_owned();
+    started(&held).await;
+    live::tests::its_process_gone(&db, &id).await;
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET run_spec = '{{\"holds\": 7}}'::jsonb WHERE id = '{id}'"
+    ))
+    .await
+    .unwrap();
+    super::super::resume(&shared(&db, &config)).await;
+    let ended = until_ended(&app, &id, &b_key).await;
+    assert_eq!(
+        (&ended["error"]["code"], &ended["refunded"]),
+        (&json!("rig_api_job_interrupted"), &json!(true)),
+        "{ended}"
+    );
+    // It is the one of its refunds this period.
+    let me = get(&app, "/rig-api/v1/me", &b_key).await;
+    assert_eq!(
+        (
+            &me.body["usage"]["jobsThisPeriod"],
+            &me.body["usage"]["jobsRefundedThisPeriod"]
+        ),
+        (&json!(0), &json!(1)),
+        "{}",
+        me.body
+    );
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn tenants_jobs_waiting_follow_the_pool_as_the_site_shrinks_it() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_queued_pool").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    pool_of(&db, 2).await;
+    let config = configured("http://127.0.0.1:9");
+    // Two tenants' jobs run, and fill the pool; a third's waits.
+    let (app, a_key, a, a_job, _) = held_tenant_job(&db, &config).await;
+    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (second, b_held) = post_plain_held(&app, &config, &b, &b_key).await;
+    let b_job = second.body["job"]["id"].as_str().unwrap().to_owned();
+    started(&b_held).await;
+    let (c, c_key) = tenant(&db, tenants::Overrides::default()).await;
+    let c_job = queued(&post_plain(&app, &config, &c, &c_key, None).await);
+    // Shrunk to one place: the running ones run on, and one of them ending
+    // frees no place for the one waiting.
+    pool_of(&db, 1).await;
+    cancel(&app, &a_job, &a_key).await;
+    until_ended(&app, &a_job, &a_key).await;
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 0);
+    assert_eq!(
+        (
+            job_now(&app, &b_job, &b_key).await["status"].clone(),
+            job_now(&app, &c_job, &c_key).await["status"].clone()
+        ),
+        (json!("running"), json!("queued"))
+    );
+    // None at all: the running one runs on; ended, it frees no place; a
+    // start is refused, not kept waiting; the one waiting never starts, and
+    // at the latest it might is failed as not started, given back.
+    pool_of(&db, 0).await;
+    assert_eq!(
+        job_now(&app, &b_job, &b_key).await["status"],
+        json!("running")
+    );
+    cancel(&app, &b_job, &b_key).await;
+    until_ended(&app, &b_job, &b_key).await;
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 0);
+    let refused = post_plain(&app, &config, &a, &a_key, None).await;
+    assert_eq!(
+        (refused.status, refused.body["code"].clone()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("rig_api_jobs_not_offered")
+        ),
+        "{}",
+        refused.body
+    );
+    assert_eq!(
+        job_now(&app, &c_job, &c_key).await["status"],
+        json!("queued")
+    );
+    db.execute_unprepared(&format!(
+        "UPDATE rig_jobs SET deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{c_job}'"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(super::super::resume(&shared(&db, &config)).await, 0);
+    ended_not_started(&db, &app, &c_job, &c_key).await;
+    for tenant_id in [a, b, c] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn two_looks_at_once_take_a_waiting_job_once() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_two_looks").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let state = crate::state::AppState::new(
+        db.clone(),
+        crate::config::AppConfig::default(),
+        config.clone(),
+    );
+    let answering = state.rig.clone();
+    let app = crate::router::test_api_router(state);
+    // The pool's one place is held by a running job; another waits.
+    let (a, a_key) = tenant(&db, tenants::Overrides::default()).await;
+    let (first, held) = post_plain_held(&app, &config, &a, &a_key).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
+    started(&held).await;
+    let (b, b_key) = tenant(&db, tenants::Overrides::default()).await;
+    let id = queued(&post_plain(&app, &config, &b, &b_key, None).await);
+    // The look its claim asked of the answering process is over: it found
+    // no place.
+    for _ in 0..500 {
+        if answering.ask().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(job_now(&app, &id, &b_key).await["status"], json!("queued"));
+    // The pool grows by a place, and two looks, each a `RigSite` of its own, tick at
+    // once. Both are this test's one process (one runner), so what this
+    // shows is that a job is taken by one conditional update, which only
+    // one of the looks can make, and is run once.
+    pool_of(&db, 2).await;
+    let (one, other) = (shared(&db, &config), shared(&db, &config));
+    let (by_one, by_other) = tokio::join!(super::super::resume(&one), super::super::resume(&other));
+    assert_eq!(by_one + by_other, 1, "taken up by one of them");
+    let ended = until_ended(&app, &id, &b_key).await;
+    assert_eq!(ended["status"], json!("succeeded"), "{ended}");
+    assert_eq!(rig_jobs::get(&db, &id).await.unwrap().unwrap().attempts, 1);
+    for tenant_id in [a, b] {
+        let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
+    }
+    let_go_jobs();
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn a_square_results_canvas_places_the_picture_padded_to_a_square() {
+    let _slot = JOB_TESTS.lock().await;
+    let Some(schema) = schema("rig_api_jobs_square").await else {
+        return;
+    };
+    let db = schema.db.clone();
+    let config = configured("http://127.0.0.1:9");
+    let app = app_with(&db, config.clone());
+    let (tenant_id, key) = tenant(&db, tenants::Overrides::default()).await;
+    let whole = portrait();
+    let supplied = supply(&app, &key, whole.clone()).await;
+    let picture = supplied.body["picture"]["id"].as_str().unwrap().to_owned();
+    // A Space without its own canvas pads the picture to a square first.
+    front_cached(
+        &config,
+        &tenant_storage(&tenant_id),
+        &whole,
+        &psd(1280, 1280),
+    )
+    .await;
+    let created = post_json(
+        &app,
+        "/rig-api/v1/jobs",
+        &key,
+        None,
+        json!({ "picture": picture, "make": "plain" }),
+    )
+    .await;
+    let id = created.body["job"]["id"].as_str().unwrap().to_owned();
+    let ended = until_ended(&app, &id, &key).await;
+    // 512x640 padded to 640x640 (64 a side), scaled by 2.
+    assert_eq!(
+        (&ended["result"]["canvas"], &ended["result"]["placement"]),
+        (
+            &json!({ "width": 1280, "height": 1280 }),
+            &json!({ "x": 128, "y": 0, "width": 1024, "height": 1280 })
+        ),
+        "{ended}"
+    );
     let _ = std::fs::remove_dir_all(tenant_storage(&tenant_id).root());
     let_go_jobs();
     schema.drop().await;
@@ -1457,8 +3061,9 @@ async fn all_sent(
 }
 
 /// The job's process goes away while its drawings wait (its entry here
-/// dropped, its runner another's), and another process's sweep fails it as
-/// interrupted once its lease lapsed. What lets its work here go: called
+/// dropped, its runner another's), past the job's deadline, so that another
+/// process's sweep fails it as interrupted once its lease lapsed rather than
+/// putting it back to be run again. What lets its work here go: called
 /// once what a gone process leaves is checked, so that nothing of it runs on
 /// (nor asks the Space) after its drawings answer. A work let go writes its
 /// end (as a process that ran on would, its count taken again); the
@@ -1467,12 +3072,12 @@ async fn interrupted_elsewhere(db: &DatabaseConnection, id: &str) -> impl FnOnce
     let cancel = live::with_job(id, |job| job.cancel.clone()).expect("running here");
     live::JOBS.lock().unwrap().remove(id);
     db.execute_unprepared(&format!(
-        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour' \
-         WHERE id = '{id}'"
+        "UPDATE rig_jobs SET runner = 'proc-gone', heartbeat_at = NOW() - INTERVAL '1 hour', \
+         deadline_at = NOW() - INTERVAL '1 second' WHERE id = '{id}'"
     ))
     .await
     .unwrap();
-    rig_jobs::fail_interrupted(db).await.unwrap();
+    rig_jobs::interrupt_lapsed(db).await.unwrap();
     let row = rig_jobs::get(db, id).await.unwrap().unwrap();
     assert!(row.interrupted(), "{:?}", row.error_code);
     move || cancel.notify_one()
@@ -1640,9 +3245,6 @@ fn files_under(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            if relative.starts_with("turn-archive") {
-                continue;
-            }
             if path.is_dir() {
                 walk(root, &path, out);
             } else {
@@ -1656,8 +3258,54 @@ fn files_under(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Set in the process `a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was`
+/// runs itself in.
+const ALONE: &str = "MYRIAD_RIG_TEST_ALONE";
+
 #[tokio::test]
 async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
+    // Run again in a process of its own, alone: its data root
+    // (`rig_jobs::test_data_root`, by process) then holds only what this
+    // test makes, and the whole tree is compared.
+    if std::env::var_os(ALONE).is_none() {
+        if crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]).is_none() {
+            return;
+        }
+        let test = format!(
+            "{}::a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was",
+            module_path!().split_once("::").unwrap().1
+        );
+        let alone = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--test-threads=1"])
+            .env(ALONE, "1")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let data = std::env::temp_dir().join(format!(
+            "myriad-test-data-{}",
+            alone.id().expect("the child's id while it runs")
+        ));
+        let ran =
+            tokio::time::timeout(Duration::from_secs(10 * 60), alone.wait_with_output()).await;
+        let _ = std::fs::remove_dir_all(data);
+        let output = ran
+            .expect("the run alone ended within ten minutes")
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "run alone: {}\n{said}",
+            output.status
+        );
+        // It ran this test and only it: a name that no longer matches runs
+        // none, and passes.
+        assert!(
+            said.contains("test result: ok. 1 passed"),
+            "run alone: {said}"
+        );
+        return;
+    }
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = schema("rig_api_jobs_site_untouched").await else {
         return;
@@ -1675,8 +3323,8 @@ async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
         client.files_kept_at(),
         Some(storage.root().join("see-through/remote-files.json"))
     );
-    let site = rig_jobs::Storage::site();
-    let before = files_under(site.root());
+    let data = rig_jobs::test_data_root();
+    let before = files_under(&data);
     let whole = portrait();
     let picture = supply(&app, &key, whole.clone()).await.body["picture"]["id"]
         .as_str()
@@ -1703,9 +3351,9 @@ async fn a_tenants_job_and_its_removal_leave_the_sites_storage_as_it_was() {
     assert!(removed.is_some());
     assert!(!storage.root().exists(), "its storage went with it");
     assert_eq!(
-        files_under(site.root()),
+        files_under(&data),
         before,
-        "nothing of the tenant's was written to the site's storage, nor left there"
+        "nothing of the tenant's was written to the site's storage, nor left anywhere"
     );
     let_go_jobs();
     schema.drop().await;

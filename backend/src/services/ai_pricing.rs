@@ -31,7 +31,7 @@ pub struct Price {
 /// published table by the coordinating session, 2026-11-11; what a cache
 /// read costs, on 2026-11-24). A model not
 /// here has no price: a capped run refuses to start on it, and the ledger
-/// keeps its cost empty rather than guess.
+/// keeps its cost empty unless its provider reported one (`answered`).
 pub const PRICES: &[(&str, Price)] = &[
     (
         "claude-haiku-5-5",
@@ -193,14 +193,118 @@ pub fn cost_usd(model: &str, usage: &Usage) -> Option<f64> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Answered {
     pub usage: Option<Usage>,
-    /// Dollars: the source's figure, else priced from `usage`.
+    /// Dollars: the source's figure within bounds, else priced from `usage`.
     pub cost_usd: Option<f64>,
     /// The model it names, or the one asked for.
     pub model: String,
 }
 
-/// An answer's usage and cost. `asked` is the model the call named, for an
-/// answer that does not say which model answered.
+/// The most one call is taken to have cost, in dollars: a provider's figure
+/// past it is kept as this much (`reported_cost`).
+pub const MAX_CALL_COST_USD: f64 = 50.0;
+
+/// How often a model's out-of-range costs are each written to the log at
+/// most; the next line says how many went unwritten meanwhile.
+const OUT_OF_RANGE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A cost a provider reported for one call of `model`, as the ledger keeps
+/// it: one below zero as zero, one past `MAX_CALL_COST_USD` as that much.
+/// Each one out of range is written to the log with the call it was for
+/// (its task, its paid call's id when it has one) and the figure reported,
+/// at most one line per model and kind every `OUT_OF_RANGE_EVERY`, and
+/// `OUT_OF_RANGE_LINES` over all models.
+fn reported_cost(cost: f64, model: &str) -> f64 {
+    let (kept, what) = if cost < 0.0 {
+        (0.0, "below zero")
+    } else if cost > MAX_CALL_COST_USD {
+        (MAX_CALL_COST_USD, "past the most one call is taken to cost")
+    } else {
+        return cost;
+    };
+    if let Some((unwritten, held_back)) = out_of_range_due(model, what) {
+        let call = crate::services::ai_cost_ledger::current_ai_attribution();
+        tracing::warn!(
+            cost,
+            kept,
+            model,
+            task = call.as_ref().map(|call| call.task_id.as_str()),
+            call = call.as_ref().and_then(|call| call.call_id.as_deref()),
+            unwritten,
+            held_back,
+            "a provider reported a call's cost {what}; kept within bounds"
+        );
+    }
+    kept
+}
+
+/// Out-of-range cost lines written at most every `OUT_OF_RANGE_EVERY`, over
+/// every model: answers naming a new model each time are still bounded.
+const OUT_OF_RANGE_LINES: u32 = 20;
+
+/// What has been written to the log of out-of-range costs.
+#[derive(Default)]
+struct OutOfRange {
+    /// By model and kind: when one was last written, and how many since not.
+    by_model: std::collections::HashMap<(String, &'static str), (std::time::Instant, u64)>,
+    /// Over every model: when the current window began, and lines written in it.
+    window: Option<(std::time::Instant, u32)>,
+    /// Lines held back by `OUT_OF_RANGE_LINES` since the last written.
+    held_back: u64,
+}
+
+/// Whether an out-of-range cost of `model` of the kind `what` is written to
+/// the log now: with how many of its model and kind went unwritten since its
+/// last line, and how many of any were held back by `OUT_OF_RANGE_LINES`.
+fn out_of_range_due(model: &str, what: &'static str) -> Option<(u64, u64)> {
+    static WRITTEN: std::sync::Mutex<Option<OutOfRange>> = std::sync::Mutex::new(None);
+    WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(OutOfRange::default)
+        .due(model, what)
+}
+
+impl OutOfRange {
+    /// `out_of_range_due`, of what this has written.
+    fn due(&mut self, model: &str, what: &'static str) -> Option<(u64, u64)> {
+        use std::time::Instant;
+        let written = self;
+        // A bounded list: past it, every model starts afresh.
+        if written.by_model.len() >= 256 {
+            written.by_model.clear();
+        }
+        let key = (model.to_owned(), what);
+        let (unwritten, due) = match written.by_model.get(&key) {
+            Some((at, unwritten)) => (*unwritten, at.elapsed() >= OUT_OF_RANGE_EVERY),
+            None => (0, true),
+        };
+        let window = match written.window {
+            Some((began, lines)) if began.elapsed() < OUT_OF_RANGE_EVERY => (began, lines),
+            _ => (Instant::now(), 0),
+        };
+        let full = window.1 >= OUT_OF_RANGE_LINES;
+        if !due || full {
+            if due {
+                written.held_back += 1;
+            }
+            written
+                .by_model
+                .entry(key)
+                .and_modify(|(_, unwritten)| *unwritten += 1)
+                .or_insert((Instant::now(), 1));
+            written.window = Some(window);
+            return None;
+        }
+        written.window = Some((window.0, window.1 + 1));
+        written.by_model.insert(key, (Instant::now(), 0));
+        Some((unwritten, std::mem::take(&mut written.held_back)))
+    }
+}
+
+/// An answer's usage and cost: the cost its provider reported
+/// (`reported_cost`), else, when it reported usage, its model's list price
+/// (`PRICES`) for that usage; none when neither is known. `asked` is the
+/// model the call named, for an answer that does not say which model answered.
 pub fn answered(answer: &Value, asked: Option<&str>) -> Answered {
     let model = answer
         .get("model")
@@ -212,7 +316,8 @@ pub fn answered(answer: &Value, asked: Option<&str>) -> Answered {
     let said = answer
         .get("usage")
         .and_then(|usage| usage.get("cost"))
-        .and_then(Value::as_f64);
+        .and_then(Value::as_f64)
+        .map(|cost| reported_cost(cost, &model));
     let cost_usd = said.or_else(|| usage.as_ref().and_then(|usage| cost_usd(&model, usage)));
     Answered {
         usage,
@@ -370,6 +475,102 @@ mod tests {
             ..Usage::default()
         });
         assert_eq!((usage.prompt(), usage.output), (3000, 900));
+    }
+
+    /// What `tracing` writes while it is in place, as text.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn each_out_of_range_cost_is_logged_with_its_call_at_most_once_a_minute_a_model() {
+        let log = Captured::default();
+        let writer = log.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        // A model of this test's own: no other test's lines count against it.
+        let model = format!("misreporting-{}", uuid::Uuid::new_v4().simple());
+        let answer =
+            |cost: f64| json!({"model": model, "usage": {"input_tokens": 1, "cost": cost}});
+        let attribution = crate::services::ai_cost_ledger::AiLedgerAttribution {
+            call_id: Some("call_misreported".into()),
+            ..crate::services::ai_cost_ledger::AiLedgerAttribution::site(7, "test", "out-of-range")
+        };
+        let kept =
+            crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, async {
+                [
+                    answered(&answer(-3.0), None),
+                    answered(&answer(-4.0), None),
+                    answered(&answer(1.0e9), None),
+                ]
+            })
+            .await;
+        assert_eq!(
+            kept.map(|got| got.cost_usd),
+            [Some(0.0), Some(0.0), Some(MAX_CALL_COST_USD)]
+        );
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let below: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("below zero"))
+            .collect();
+        assert_eq!(
+            below.len(),
+            1,
+            "the second within the minute is counted, not written: {text}"
+        );
+        assert!(
+            below[0].contains("call_misreported") && below[0].contains("out-of-range"),
+            "{text}"
+        );
+        assert!(
+            below[0].contains(&model) && below[0].contains("cost=-3"),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("past the most"))
+                .count(),
+            1,
+            "another kind has its own: {text}"
+        );
+    }
+
+    #[test]
+    fn answers_naming_a_new_model_each_time_are_still_held_to_a_ceiling() {
+        let mut written = OutOfRange::default();
+        let lines: Vec<_> = (0..OUT_OF_RANGE_LINES + 10)
+            .map(|n| written.due(&format!("model-{n}"), "below zero"))
+            .collect();
+        assert!(
+            lines[..OUT_OF_RANGE_LINES as usize]
+                .iter()
+                .all(Option::is_some)
+        );
+        assert!(
+            lines[OUT_OF_RANGE_LINES as usize..]
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(written.held_back, 10, "said on the next line written");
+        // Past the limit of models remembered, the ceiling still holds.
+        let more = (0..300)
+            .filter_map(|n| written.due(&format!("other-{n}"), "below zero"))
+            .count();
+        assert_eq!(more, 0);
     }
 
     #[test]

@@ -30,11 +30,14 @@ use crate::{
     },
 };
 
-/// A picture with something drawn on it, its content its own.
+/// A picture with something drawn on it, unlike any other this helper
+/// makes: its first row holds all sixteen bytes of a fresh random id, so two
+/// pictures share a content id only if two ids do.
 fn portrait() -> Vec<u8> {
-    let seed = uuid::Uuid::new_v4().as_bytes()[0];
+    let id = *uuid::Uuid::new_v4().as_bytes();
     let mut picture = image::RgbaImage::new(512, 640);
     for (x, y, pixel) in picture.enumerate_pixels_mut() {
+        let seed = if y == 0 { id[x as usize % 16] } else { id[0] };
         *pixel = image::Rgba([(x * 5) as u8, (y * 3) as u8, seed, 255]);
     }
     let mut bytes = Vec::new();
@@ -58,13 +61,18 @@ pub(super) fn site_media(url: &str) -> Option<image_generation::ImageReference> 
 /// A picture in the site's media, at a URL of its own, as a test has it:
 /// handed to `load_picture` directly, never written to the site's media or
 /// image cache.
-fn in_site_media(bytes: &[u8]) -> PictureRef {
+pub(in crate::api::merope_rig::turn_keyforms) fn in_site_media(bytes: &[u8]) -> PictureRef {
     let url = format!("/media/assets/{}/portrait.png", uuid::Uuid::new_v4());
     SITE_MEDIA
         .lock()
         .unwrap()
         .insert(url.clone(), bytes.to_vec());
     PictureRef::SiteMedia { url }
+}
+
+/// The picture a test handed in at `url` (`in_site_media`) let go.
+pub(in crate::api::merope_rig::turn_keyforms) fn out_of_site_media(url: &str) {
+    SITE_MEDIA.lock().unwrap().remove(url);
 }
 
 /// An owner of a test's own, with a root nobody else writes to.
@@ -159,6 +167,7 @@ fn claim_of(
         input,
         holds,
         requires: None,
+        run_spec: None,
     }
 }
 
@@ -193,6 +202,7 @@ async fn a_job_for_an_owner_with_no_persona_runs_from_its_record_into_its_own_st
             supplied.clone(),
             Make::Plain,
             providers(),
+            crate::services::rig_site::RigSite::alone(&db, Default::default()),
         )
     };
     let (id, new) = start().await.unwrap();
@@ -351,6 +361,8 @@ fn meta_of(picture: &PictureRef) -> ArchiveMeta {
         bytes: 0,
         figure: None,
         body_motions: None,
+        picture_size: None,
+        canvas: None,
     }
 }
 
@@ -570,8 +582,13 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
 
     let payload: TurnKeyformsRequest =
         serde_json::from_value(json!({ "sourceMasterAssetId": url, "plain": true })).unwrap();
+    let here = crate::services::rig_site::RigSite::alone(
+        &db,
+        crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone(),
+    );
     let started = start_turn_keyforms(
         State(db.clone()),
+        State(here),
         Extension(claims()),
         Query(Beside::default()),
         HeaderMap::new(),
@@ -616,7 +633,7 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
 }
 
 #[tokio::test]
-async fn a_job_ended_without_this_processs_entry_is_failed_not_given_the_sites_end() {
+async fn a_run_ends_as_itself_whatever_this_process_tracks_since_under_its_jobs_id() {
     let _slot = JOB_TESTS.lock().await;
     let Some(schema) = super::super::live::tests::schema("rig_input_untracked").await else {
         return;
@@ -632,18 +649,38 @@ async fn a_job_ended_without_this_processs_entry_is_failed_not_given_the_sites_e
     )
     .await
     .unwrap();
-    live::JOBS.lock().unwrap().remove(&id);
-    super::super::finish(
-        &db,
-        &id,
-        ApiResult::Ok(kept_bust()),
-        meta_of(&site_picture()),
+    let this = live::tests::this_run(&id);
+    // Another run of the job tracked here under its id since, another owner's.
+    let mut other = super::super::Job::new(
+        id.clone(),
+        Phase::Plain,
+        Stage::Decomposing,
+        1,
+        Default::default(),
+        Owner::Site { user_id: 8 },
+        Holds::AsMade,
+    );
+    other.epoch = 2;
+    live::track(other);
+    let failure = json!({ "error": "timed out", "code": "see_through_timeout" });
+    live::tests::as_run(
+        &this,
+        super::super::finish(
+            &db,
+            &this,
+            Err((StatusCode::GATEWAY_TIMEOUT, Json(failure))),
+            meta_of(&site_picture()),
+        ),
     )
     .await;
+    // Its end is its own, in its record.
     let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert_eq!(row.state(), rig_jobs::State::Failed);
-    assert_eq!(row.error_code.as_deref(), Some("turn_keyforms_untracked"));
-    assert_eq!(row.result_ref, None);
+    assert_eq!(row.error_code.as_deref(), Some("see_through_timeout"));
+    // The other run's entry is as it was.
+    let other = live::with_job(&id, |job| (job.epoch, job.stage, job.error.clone()));
+    assert_eq!(other, Some((2, Stage::Decomposing, None)));
+    live::JOBS.lock().unwrap().remove(&id);
     schema.drop().await;
 }
 
@@ -814,7 +851,12 @@ async fn the_site_records_its_owner_and_input_beside_its_request_and_key() {
         }))
     );
     update(&id, |job| job.stage = Stage::Done);
-    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    super::super::end(
+        &db,
+        &live::tests::this_run(&id),
+        rig_jobs::Ending::Cancelled,
+    )
+    .await;
     schema.drop().await;
 }
 
@@ -944,7 +986,12 @@ async fn a_start_of_the_same_portrait_asked_another_way_is_told_the_running_job(
         assert_eq!(body["jobId"], json!(id));
     }
     update(&id, |job| job.stage = Stage::Done);
-    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    super::super::end(
+        &db,
+        &live::tests::this_run(&id),
+        rig_jobs::Ending::Cancelled,
+    )
+    .await;
     schema.drop().await;
 }
 
@@ -1073,9 +1120,15 @@ async fn only_the_sites_own_jobs_read_the_sites_media() {
     // A record of another owner's that names the site's media is run to a
     // failure, not to the site's picture.
     let claim = claim_of(&owner, None, &picture, Make::Plain, Holds::AsMade);
-    let (id, _) = start_claimed(db.clone(), claim, providers(), Default::default())
-        .await
-        .unwrap();
+    let (id, _) = start_claimed(
+        db.clone(),
+        claim,
+        providers(),
+        Default::default(),
+        crate::services::rig_site::RigSite::alone(&db, Default::default()),
+    )
+    .await
+    .unwrap();
     let row = ended(&db, &id).await;
     assert_eq!(row.state(), rig_jobs::State::Failed);
     schema.drop().await;
@@ -1132,7 +1185,12 @@ async fn supplied_pictures_no_job_names_go_once_they_are_old() {
     )
     .await
     .unwrap();
-    super::super::end(&db, &id, rig_jobs::Ending::Cancelled).await;
+    super::super::end(
+        &db,
+        &live::tests::this_run(&id),
+        rig_jobs::Ending::Cancelled,
+    )
+    .await;
     super::super::supplied::prune_supplied(&db, &owner).await;
     assert!(file(&named).exists(), "a job names it");
     assert!(
@@ -1145,4 +1203,77 @@ async fn supplied_pictures_no_job_names_go_once_they_are_old() {
     );
     let _ = std::fs::remove_dir_all(storage.root());
     schema.drop().await;
+}
+
+/// EXIF that says to turn a picture a quarter clockwise (orientation 6), as
+/// a big-endian TIFF block the encoders put in their own containers.
+const TURN_A_QUARTER: &[u8] = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+
+/// A 40x24 picture in `format` with EXIF saying to turn it a quarter.
+fn turned(format: image::ImageFormat, picture: &image::RgbaImage) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    let (width, height) = picture.dimensions();
+    match format {
+        image::ImageFormat::Png => {
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            encoder.set_exif_metadata(TURN_A_QUARTER.to_vec()).unwrap();
+            encoder
+                .write_image(picture, width, height, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        _ => {
+            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut bytes);
+            encoder.set_exif_metadata(TURN_A_QUARTER.to_vec()).unwrap();
+            encoder
+                .write_image(picture, width, height, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+    }
+    bytes
+}
+
+fn noisy(alpha: impl Fn(u32, u32) -> u8) -> image::RgbaImage {
+    image::RgbaImage::from_fn(40, 24, |x, y| {
+        image::Rgba([
+            (x * 6) as u8,
+            (y * 10) as u8,
+            ((x * y) % 251) as u8,
+            alpha(x, y),
+        ])
+    })
+}
+
+#[test]
+fn a_turned_png_stays_lossless_and_a_turned_webp_is_a_jpeg_only_when_it_is_opaque() {
+    let upright = |bytes: Vec<u8>, media_type: &str| {
+        super::upright(image_generation::ImageReference::new(bytes, media_type).unwrap()).unwrap()
+    };
+    // An opaque PNG: turned, still a PNG, every pixel as the turned original's.
+    let picture = noisy(|_, _| 255);
+    let png = upright(turned(image::ImageFormat::Png, &picture), "image/png");
+    assert_eq!(png.media_type, "image/png");
+    let expected = image::imageops::rotate90(&picture);
+    assert_eq!(
+        image::load_from_memory(&png.bytes).unwrap().to_rgba8(),
+        expected
+    );
+    // An opaque WebP with an alpha channel: a JPEG of the turned pixels.
+    let webp = upright(turned(image::ImageFormat::WebP, &picture), "image/webp");
+    assert_eq!(webp.media_type, "image/jpeg");
+    assert_eq!(
+        image::load_from_memory(&webp.bytes)
+            .unwrap()
+            .into_rgb8()
+            .dimensions(),
+        (24, 40)
+    );
+    // One pixel see-through: a PNG, that pixel kept.
+    let clear = noisy(|x, y| if (x, y) == (3, 5) { 0 } else { 255 });
+    let webp = upright(turned(image::ImageFormat::WebP, &clear), "image/webp");
+    assert_eq!(webp.media_type, "image/png");
+    assert_eq!(
+        image::load_from_memory(&webp.bytes).unwrap().to_rgba8(),
+        image::imageops::rotate90(&clear)
+    );
 }

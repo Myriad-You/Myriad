@@ -20,7 +20,7 @@ use myriad_agent_rules::channel::{
     TelegramCallbackAction, channel_can_finish, clarify_base_input, clarify_followup,
     collect_channel_image_urls, decide_pending_reply, discord_dm_capabilities,
     discord_reply_markup, ensure_pending_id, feishu_dm_capabilities, feishu_reply_markup,
-    format_channel_result, format_pending_prompt, panel_entry_reply, parse_channel_command,
+    format_channel_result, format_pending_prompt, panel_entry_reply,
     pending_prompt_from_model_json, plan_delivery, qq_c2c_capabilities, should_deliver_sequence,
     split_channel_text, telegram_callback_action, telegram_dm_capabilities,
     telegram_force_reply_markup, telegram_reply_markup,
@@ -42,6 +42,7 @@ const BINDING_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 const TYPING_REFRESH: Duration = Duration::from_secs(4);
 
 pub(crate) mod attachments;
+pub(crate) mod brought;
 mod chat;
 mod chat_images;
 mod chat_waiting;

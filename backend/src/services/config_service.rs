@@ -262,6 +262,7 @@ standard_fields! {
         rig_api_picture_megabytes_kept,
         rig_api_refunds_per_period,
         rig_api_jobs_at_once,
+        rig_api_jobs_queued_max,
     ],
 }
 

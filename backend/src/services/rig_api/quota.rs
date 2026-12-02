@@ -142,6 +142,41 @@ pub async fn tenants_at_once<C: ConnectionTrait>(db: &C) -> Result<i32, DbErr> {
         .max(0))
 }
 
+/// How many tenants' jobs may wait for a place in their pool at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedMax {
+    /// As the site set it (`rig_api_jobs_queued_max`); None while it is not
+    /// set (kept as a number below zero): the default applies.
+    pub set: Option<i32>,
+    /// What applies now: `set`, or by default four times the pool
+    /// (`tenants_at_once`), so none while the pool is none.
+    pub in_effect: i32,
+}
+
+/// The setting `rig_api_jobs_queued_max` is kept as while it is not set.
+pub const QUEUED_MAX_UNSET: i32 = -1;
+
+/// How many tenants' jobs may wait for a place, as the database has it now
+/// (`QueuedMax`).
+pub async fn tenants_queued<C: ConnectionTrait>(db: &C) -> Result<QueuedMax, DbErr> {
+    let stored =
+        ConfigService::load_values_on(db, &["rig_api_jobs_at_once", "rig_api_jobs_queued_max"])
+            .await
+            .map_err(config_error)?;
+    let config = ConfigService::parse_config(stored);
+    let set = (config.rig_api_jobs_queued_max >= 0).then_some(config.rig_api_jobs_queued_max);
+    Ok(QueuedMax {
+        set,
+        in_effect: set.unwrap_or_else(|| config.rig_api_jobs_at_once.max(0).saturating_mul(4)),
+    })
+}
+
+/// How many tenants' jobs may wait for a place now (`QueuedMax::in_effect`).
+/// Beyond it a start is refused.
+pub async fn tenants_queued_max<C: ConnectionTrait>(db: &C) -> Result<i32, DbErr> {
+    Ok(tenants_queued(db).await?.in_effect)
+}
+
 /// A tenant's limit of jobs at once, read under its row lock
 /// (`FOR NO KEY UPDATE`, held until `db`'s transaction ends): None for a
 /// tenant that is gone or disabled.
@@ -297,23 +332,77 @@ pub async fn count_request<C: ConnectionTrait>(
     })
 }
 
-/// A tenant's jobs that hold a place now: queued or running with a live
-/// lease, or run by this process (whose jobs `rig_jobs::fail_interrupted`
-/// never fails). Read only: no job is failed or locked.
+/// A tenant's jobs counted against its limit of jobs at once when it starts
+/// another (`except` aside): waiting for a place (never started, or put
+/// back to be run again: `rig_jobs::pick_up`), or running (`jobs_running`).
+/// Read only: no job is interrupted or locked.
 pub(crate) async fn running_jobs<C: ConnectionTrait>(
     db: &C,
     tenant_id: &str,
+    except: Option<&str>,
+) -> Result<i64, DbErr> {
+    jobs_at_once(db, tenant_id, except, true).await
+}
+
+/// A tenant's jobs running now (`except` aside): with a live lease, or run
+/// by this process (whose jobs `rig_jobs::interrupt_lapsed` never
+/// interrupts). What a waiting job of its is taken up against
+/// (`rig_jobs::room`): its other waiting jobs run nothing yet, so a limit
+/// lowered under them never keeps them all from starting. Read only.
+pub(crate) async fn jobs_running<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: &str,
+    except: Option<&str>,
+) -> Result<i64, DbErr> {
+    jobs_at_once(db, tenant_id, except, false).await
+}
+
+/// A tenant's jobs running now, with those waiting for a place when
+/// `waiting`, `except` aside.
+async fn jobs_at_once<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: &str,
+    except: Option<&str>,
+    waiting: bool,
 ) -> Result<i64, DbErr> {
     Ok(db
         .query_one_raw(statement(
             "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
-             WHERE caller = $1 AND state IN ('queued', 'running') \
-               AND (heartbeat_at >= NOW() - $2::interval OR runner = $3)",
+             WHERE caller = $1 AND id IS DISTINCT FROM $4 \
+               AND ((state = 'queued' AND $5) OR (state = 'running' \
+                 AND (heartbeat_at >= NOW() - $2::interval OR runner = $3)))",
             vec![
                 tenant_caller(tenant_id).into(),
                 format!("{} seconds", crate::services::rig_jobs::LEASE.as_secs()).into(),
                 crate::services::rig_jobs::this_process().into(),
+                except.map(str::to_owned).into(),
+                waiting.into(),
             ],
+        ))
+        .await?
+        .map(|row| row.try_get::<i64>("", "n"))
+        .transpose()?
+        .unwrap_or(0))
+}
+
+/// How many of a tenant's refunds a period (`refunds_per_period`) it has
+/// had since `since` (its period's start): its jobs given back from then on
+/// of which something ran (`rig_jobs::CAPPED_REFUND`), by when each was
+/// given back, whenever it was started. What the cap is held to
+/// (`rig_jobs::give_back`) and what its usage shows.
+pub(crate) async fn refunds_used<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: &str,
+    since: DateTime<Utc>,
+) -> Result<i64, DbErr> {
+    Ok(db
+        .query_one_raw(statement(
+            &format!(
+                "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
+                 WHERE caller = $1 AND {} AND refunded_at >= $2",
+                crate::services::rig_jobs::CAPPED_REFUND
+            ),
+            vec![tenant_caller(tenant_id).into(), since.into()],
         ))
         .await?
         .map(|row| row.try_get::<i64>("", "n"))
@@ -404,8 +493,10 @@ pub struct Usage {
     pub period_resets_at: DateTime<Utc>,
     pub requests_this_minute: i32,
     pub minute_resets_at: DateTime<Utc>,
-    /// The period's jobs given back to its count: they failed for the
-    /// platform's own reasons (`rig_jobs.refunded_at`).
+    /// How many of its refunds a period (`refunds_per_period`) it has had
+    /// this period (`refunds_used`): jobs given back in it that ran and
+    /// failed for the platform's own reasons. One that never started is
+    /// given back apart from them, and is not among these.
     pub jobs_refunded_this_period: i64,
     /// What the tenant's jobs spent with the providers this period, as the
     /// cost ledger has it (`ai_cost_ledger.tenant_id`).
@@ -486,22 +577,13 @@ pub async fn usage<C: ConnectionTrait>(
         .await?
         .ok_or(DbErr::RecordNotFound("the database's time".into()))?;
     Ok(Usage {
-        concurrent_jobs: running_jobs(db, &tenant.id).await?,
+        concurrent_jobs: running_jobs(db, &tenant.id, None).await?,
         jobs_this_period: period.used,
         period_start: period.start,
         period_resets_at: period.resets_at,
         requests_this_minute: minute.try_get("", "requests")?,
         minute_resets_at: minute.try_get("", "resets_at")?,
-        jobs_refunded_this_period: db
-            .query_one_raw(statement(
-                "SELECT COUNT(*)::BIGINT AS n FROM rig_jobs \
-                 WHERE owner_scope = $1 AND refunded_at IS NOT NULL AND created_at >= $2",
-                vec![tenant_caller(&tenant.id).into(), period.start.into()],
-            ))
-            .await?
-            .map(|row| row.try_get::<i64>("", "n"))
-            .transpose()?
-            .unwrap_or(0),
+        jobs_refunded_this_period: refunds_used(db, &tenant.id, period.start).await?,
         spend_this_period: spend_since(db, &tenant.id, period.start).await?,
     })
 }

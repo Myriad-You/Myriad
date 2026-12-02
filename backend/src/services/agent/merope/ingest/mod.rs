@@ -40,6 +40,20 @@ pub(crate) use in_person::say_on_app;
 
 const SAME_EVENT_MINUTES: i64 = 15;
 
+// The site's settings are the whole process's, and tests that need her on
+// turn her switch on there: a test that has it its own way keeps it for
+// what runs on its thread (a test's current-thread runtime).
+#[cfg(test)]
+thread_local! {
+    static SWITCH_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Her switch on this test's thread, whatever the site's settings say.
+#[cfg(test)]
+pub(crate) fn switch_in_test(on: bool) {
+    SWITCH_IN_TEST.with(|switch| switch.set(Some(on)));
+}
+
 pub async fn is_enabled() -> bool {
     #[cfg(test)]
     if let Some(away) = crate::services::channel_group::g0::away() {
@@ -49,6 +63,10 @@ pub async fn is_enabled() -> bool {
     // nothing of her runs here, as with her switch off (H3e-9).
     if !crate::services::persona_sync::lease::place().here() {
         return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = SWITCH_IN_TEST.with(std::cell::Cell::get) {
+        return on;
     }
     crate::GLOBAL_DYNAMIC_CONFIG
         .read()

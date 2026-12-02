@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::{
     middleware::auth::Claims,
-    services::{image_generation, site_owner::site_owner_user_id},
+    services::{image_generation, rig_site::RigSite, site_owner::site_owner_user_id},
     state::AppState,
 };
 
@@ -42,6 +42,29 @@ mod style_source;
 mod style_source_tests;
 mod turn_keyforms;
 pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
+
+/// How often this process looks for rig jobs waiting for a place.
+const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Rig jobs waiting for a place (never started, or put back when their
+/// process went away), run here from their records
+/// (`turn_keyforms::launch::resume`), every `RESUME_EVERY`, with the site's
+/// settings as they are then. Stopped with the process's job runner. A run
+/// of this process that ends, and a job accepted waiting, have the waiting
+/// jobs looked for at once besides (`turn_keyforms::launch::take_up_soon`);
+/// all of them go through `site`'s one look, so no two passes run at once.
+pub(crate) fn start_rig_job_resumer(site: RigSite) -> crate::services::jobs::JobHandle {
+    crate::services::jobs::jobs().periodic(
+        "rig job resume",
+        crate::services::jobs::Every::new(RESUME_EVERY),
+        move || {
+            let site = site.clone();
+            async move {
+                turn_keyforms::resume(&site).await;
+            }
+        },
+    )
+}
 /// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
 pub(crate) use turn_keyforms::tenant as rig_api_jobs;
 #[cfg(test)]

@@ -160,12 +160,13 @@ pub fn mint_session_claims(
 /// and verifier reads the secret through here.
 pub fn session_secret() -> Option<String> {
     #[cfg(test)]
-    if let Ok(secret) = TEST_SESSION_SECRET.try_with(Clone::clone) {
-        return Some(secret);
-    }
-    env::var("JWT_SECRET")
+    let secret = TEST_SESSION_SECRET
+        .try_with(Clone::clone)
         .ok()
-        .filter(|secret| !secret.trim().is_empty())
+        .or_else(|| env::var("JWT_SECRET").ok());
+    #[cfg(not(test))]
+    let secret = env::var("JWT_SECRET").ok();
+    secret.filter(|secret| !secret.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -181,6 +182,13 @@ tokio::task_local! {
 #[cfg(test)]
 pub async fn with_test_session_secret<F: std::future::Future>(secret: &str, work: F) -> F::Output {
     TEST_SESSION_SECRET.scope(secret.to_owned(), work).await
+}
+
+/// `with_test_session_secret` for a test's synchronous `work`, and what it
+/// runs to its end on this thread.
+#[cfg(test)]
+pub fn with_test_session_secret_blocking<T>(secret: &str, work: impl FnOnce() -> T) -> T {
+    TEST_SESSION_SECRET.sync_scope(secret.to_owned(), work)
 }
 
 /// Encode claims with `JWT_SECRET`. Caller must set cookie / Authorization.
@@ -1473,35 +1481,18 @@ mod tests {
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use sea_orm::DatabaseConnection;
-    use std::sync::{Mutex, Once, OnceLock};
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    static INIT_JWT: Once = Once::new();
     static AUTH_CACHE_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-    const TEST_JWT_SECRET: &str = "auth-unit-test-jwt-secret-at-least-32-bytes";
+    /// The tests' signing key, set for each test that signs through the seam
+    /// (`signed`), never in the process's environment.
+    const SIGNING_KEY: &str = "auth-unit-test-signing-key-at-least-32-bytes";
 
-    /// True when `JWT_SECRET` is missing or empty (unusable as an HMAC key).
-    fn jwt_secret_is_unset() -> bool {
-        match std::env::var("JWT_SECRET") {
-            Ok(s) => s.is_empty(),
-            Err(_) => true,
-        }
-    }
-
-    fn ensure_jwt_secret() {
-        INIT_JWT.call_once(|| {
-            // Missing *and* empty JWT_SECRET are both unsafe for HS256.
-            if jwt_secret_is_unset() {
-                // SAFETY: unit tests, set once before concurrent use.
-                unsafe { std::env::set_var("JWT_SECRET", TEST_JWT_SECRET) };
-            }
-        });
-        // If another test left an empty secret after Once already ran, repair it.
-        if jwt_secret_is_unset() {
-            // SAFETY: unit tests only.
-            unsafe { std::env::set_var("JWT_SECRET", TEST_JWT_SECRET) };
-        }
+    /// `work` with `SIGNING_KEY` as the session signing secret.
+    fn signed<T>(work: impl FnOnce() -> T) -> T {
+        super::with_test_session_secret_blocking(SIGNING_KEY, work)
     }
 
     /// Signing and verifying read the secret only through `session_secret`,
@@ -1727,92 +1718,96 @@ mod tests {
     }
 
     #[test]
-    fn ensure_jwt_secret_treats_empty_like_missing() {
-        // Empty string must be handled like missing — never mint with a zero-length key.
-        // SAFETY: sequential unit tests; restore is best-effort.
-        let previous = std::env::var("JWT_SECRET").ok();
-        unsafe { std::env::set_var("JWT_SECRET", "") };
-        assert!(jwt_secret_is_unset());
-        ensure_jwt_secret();
-        let secret = std::env::var("JWT_SECRET").expect("JWT_SECRET set");
-        assert!(!secret.is_empty());
-        assert_eq!(secret, TEST_JWT_SECRET);
-        match previous {
-            Some(v) if !v.is_empty() => unsafe { std::env::set_var("JWT_SECRET", v) },
-            _ => unsafe { std::env::set_var("JWT_SECRET", TEST_JWT_SECRET) },
+    fn a_blank_secret_is_none_and_signs_nothing() {
+        for blank in ["", "   ", "\t\n"] {
+            super::with_test_session_secret_blocking(blank, || {
+                assert_eq!(super::session_secret(), None, "{blank:?}");
+                let claims = mint_session_claims(1, "u", false, false, 0);
+                assert!(encode_session_token(&claims).is_err(), "{blank:?}");
+            });
         }
+        assert!(signed(super::session_secret).is_some());
     }
 
     #[test]
     fn fixed_hs256_session_token_stays_wire_compatible() {
-        // Signed independently with HMAC-SHA256, before choosing a JWT provider.
+        // Signed independently with HMAC-SHA256, before choosing a JWT
+        // provider, under this key; verified here as every request is.
+        const LEGACY_SIGNING_KEY: &str = "auth-unit-test-jwt-secret-at-least-32-bytes";
         let legacy = concat!(
             "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI0MiIsInVzZXJuYW1lIjoibGVnYWN5LXN",
             "lc3Npb24iLCJpc19hZG1pbiI6dHJ1ZSwiaXNfb3duZXIiOmZhbHNlLCJleHAiOjQxMDI0NDQ4MDAsIml",
             "hdCI6MTcwMDAwMDAwMCwidHYiOjd9.4ukAEW1qKx70z0DMNpfu5-oLj-R53WnifR7KVlCaOE8",
         );
-        let verified = jsonwebtoken::decode::<super::Claims>(
-            legacy,
-            &jsonwebtoken::DecodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
-            &jsonwebtoken::Validation::default(),
-        )
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {legacy}")).expect("header"),
+        );
+        let verified = super::with_test_session_secret_blocking(LEGACY_SIGNING_KEY, || {
+            verify_request_signature(&headers)
+        })
         .expect("legacy session signature");
-        assert_eq!(verified.claims.sub, "42");
-        assert_eq!(verified.claims.username, "legacy-session");
-        assert!(verified.claims.is_admin);
-        assert!(!verified.claims.is_owner);
-        assert_eq!(verified.claims.tv, 7);
+        assert_eq!(verified.sub, "42");
+        assert_eq!(verified.username, "legacy-session");
+        assert!(verified.is_admin);
+        assert!(!verified.is_owner);
+        assert_eq!(verified.tv, 7);
+        // Under any other key it is refused.
+        assert!(signed(|| verify_request_signature(&headers)).is_err());
     }
 
     #[test]
     fn jwt_issue_and_verify_roundtrip() {
         // jsonwebtoken 11: HS256 encode/decode via AWS-LC backend must stay
         // wire-compatible for login cookies and Authorization Bearer tokens.
-        ensure_jwt_secret();
-        let claims = mint_session_claims(42, "roundtrip-user", true, false, 7);
-        let token = encode_session_token(&claims).expect("encode_session_token");
+        signed(|| {
+            let claims = mint_session_claims(42, "roundtrip-user", true, false, 7);
+            let token = encode_session_token(&claims).expect("encode_session_token");
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
-        );
-        let verified = verify_request_signature(&headers).expect("verify_request_signature");
-        assert_eq!(verified.sub, "42");
-        assert_eq!(verified.username, "roundtrip-user");
-        assert!(verified.is_admin);
-        assert!(!verified.is_owner);
-        assert_eq!(verified.tv, 7);
-        assert_eq!(verified.exp, claims.exp);
-        assert_eq!(verified.iat, claims.iat);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
+            );
+            let verified = verify_request_signature(&headers).expect("verify_request_signature");
+            assert_eq!(verified.sub, "42");
+            assert_eq!(verified.username, "roundtrip-user");
+            assert!(verified.is_admin);
+            assert!(!verified.is_owner);
+            assert_eq!(verified.tv, 7);
+            assert_eq!(verified.exp, claims.exp);
+            assert_eq!(verified.iat, claims.iat);
 
-        // Cookie path used by browser sessions
-        let mut cookie_headers = HeaderMap::new();
-        cookie_headers.insert(
-            header::COOKIE,
-            HeaderValue::from_str(&format!("auth_token={token}")).expect("cookie"),
-        );
-        let from_cookie = verify_request_signature(&cookie_headers).expect("cookie verify");
-        assert_eq!(from_cookie.sub, verified.sub);
-        assert_eq!(from_cookie.tv, verified.tv);
+            // Cookie path used by browser sessions
+            let mut cookie_headers = HeaderMap::new();
+            cookie_headers.insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("auth_token={token}")).expect("cookie"),
+            );
+            let from_cookie = verify_request_signature(&cookie_headers).expect("cookie verify");
+            assert_eq!(from_cookie.sub, verified.sub);
+            assert_eq!(from_cookie.tv, verified.tv);
+        })
     }
 
     #[test]
     fn jwt_tampered_token_is_rejected() {
-        ensure_jwt_secret();
-        let claims = mint_session_claims(1, "u", false, false, 0);
-        let token = encode_session_token(&claims).expect("encode");
-        // Flip last character so signature fails.
-        let mut bad = token;
-        let last = bad.pop().expect("non-empty");
-        bad.push(if last == 'A' { 'B' } else { 'A' });
+        signed(|| {
+            let claims = mint_session_claims(1, "u", false, false, 0);
+            let token = encode_session_token(&claims).expect("encode");
+            // Flip last character so signature fails.
+            let mut bad = token;
+            let last = bad.pop().expect("non-empty");
+            bad.push(if last == 'A' { 'B' } else { 'A' });
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {bad}")).expect("header"),
-        );
-        assert!(verify_request_signature(&headers).is_err());
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {bad}")).expect("header"),
+            );
+            assert!(verify_request_signature(&headers).is_err());
+        })
     }
 
     #[test]
@@ -1820,67 +1815,69 @@ mod tests {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
 
-        ensure_jwt_secret();
-        let _test_guard = auth_cache_test_guard();
-        clear_auth_cache_for_test();
-        auth_cache_put(
-            79,
-            Some(AuthSnapshot {
-                token_version: 0,
-                is_admin: false,
-                is_owner: false,
-            }),
-        );
-        let token = encode_session_token(&mint_session_claims(79, "ordinary", false, false, 0))
-            .expect("token");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async {
-            let app = crate::router::test_api_router(crate::state::AppState::new(
-                DatabaseConnection::default(),
-                crate::config::AppConfig::default(),
-                crate::config::DynamicConfig::default(),
-            ));
-            for (method, path, body) in [
-                ("GET", "/api/config", ""),
-                (
-                    "POST",
-                    "/api/config/test",
-                    r#"{"platform":"Discord","config":{}}"#,
-                ),
-                (
-                    "POST",
-                    "/api/prompt/generate",
-                    r#"{"title":"test","summary":"test"}"#,
-                ),
-            ] {
-                for authenticated in [false, true] {
-                    let mut request = Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .header(header::CONTENT_TYPE, "application/json");
-                    if authenticated {
-                        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-                    }
-                    let response = app
-                        .clone()
-                        .oneshot(request.body(Body::from(body)).expect("request"))
-                        .await
-                        .expect("response");
-                    assert_eq!(
-                        response.status(),
+        signed(|| {
+            let _test_guard = auth_cache_test_guard();
+            clear_auth_cache_for_test();
+            auth_cache_put(
+                79,
+                Some(AuthSnapshot {
+                    token_version: 0,
+                    is_admin: false,
+                    is_owner: false,
+                }),
+            );
+            let token = encode_session_token(&mint_session_claims(79, "ordinary", false, false, 0))
+                .expect("token");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let app = crate::router::test_api_router(crate::state::AppState::new(
+                    DatabaseConnection::default(),
+                    crate::config::AppConfig::default(),
+                    crate::config::DynamicConfig::default(),
+                ));
+                for (method, path, body) in [
+                    ("GET", "/api/config", ""),
+                    (
+                        "POST",
+                        "/api/config/test",
+                        r#"{"platform":"Discord","config":{}}"#,
+                    ),
+                    (
+                        "POST",
+                        "/api/prompt/generate",
+                        r#"{"title":"test","summary":"test"}"#,
+                    ),
+                ] {
+                    for authenticated in [false, true] {
+                        let mut request = Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header(header::CONTENT_TYPE, "application/json");
                         if authenticated {
-                            StatusCode::FORBIDDEN
-                        } else {
-                            StatusCode::UNAUTHORIZED
-                        },
-                        "{method} {path}, authenticated={authenticated}"
-                    );
+                            request =
+                                request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                        }
+                        let response = app
+                            .clone()
+                            .oneshot(request.body(Body::from(body)).expect("request"))
+                            .await
+                            .expect("response");
+                        assert_eq!(
+                            response.status(),
+                            if authenticated {
+                                StatusCode::FORBIDDEN
+                            } else {
+                                StatusCode::UNAUTHORIZED
+                            },
+                            "{method} {path}, authenticated={authenticated}"
+                        );
+                    }
                 }
-            }
-        });
+            });
+        })
     }
 
     #[tokio::test]
@@ -2020,127 +2017,129 @@ mod tests {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
 
-        ensure_jwt_secret();
-        let _test_guard = auth_cache_test_guard();
-        clear_auth_cache_for_test();
-        let token = encode_session_token(&mint_session_claims(80, "revoked", false, false, 0))
-            .expect("token");
-        auth_cache_put(
-            80,
-            Some(AuthSnapshot {
-                token_version: 1,
-                is_admin: false,
-                is_owner: false,
-            }),
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async {
-            let state = crate::state::AppState::new(
-                DatabaseConnection::default(),
-                crate::config::AppConfig::default(),
-                crate::config::DynamicConfig::default(),
+        signed(|| {
+            let _test_guard = auth_cache_test_guard();
+            clear_auth_cache_for_test();
+            let token = encode_session_token(&mint_session_claims(80, "revoked", false, false, 0))
+                .expect("token");
+            auth_cache_put(
+                80,
+                Some(AuthSnapshot {
+                    token_version: 1,
+                    is_admin: false,
+                    is_owner: false,
+                }),
             );
-            let app = axum::Router::new()
-                .nest(
-                    "/api/phantasi",
-                    crate::api::phantasi::create_phantasi_routes(state.clone()),
-                )
-                .with_state(state);
-            // 游客可读，空连接上不能走查库。这里只卡撤销/假 token 仍 401。
-            for path in [
-                "/api/phantasi/items/1/comments",
-                "/api/phantasi/comments/1/replies",
-            ] {
-                for value in [format!("Bearer {token}"), "Bearer invalid".to_string()] {
-                    let response = app
-                        .clone()
-                        .oneshot(
-                            Request::builder()
-                                .uri(path)
-                                .header(header::AUTHORIZATION, value)
-                                .body(Body::empty())
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let state = crate::state::AppState::new(
+                    DatabaseConnection::default(),
+                    crate::config::AppConfig::default(),
+                    crate::config::DynamicConfig::default(),
+                );
+                let app = axum::Router::new()
+                    .nest(
+                        "/api/phantasi",
+                        crate::api::phantasi::create_phantasi_routes(state.clone()),
+                    )
+                    .with_state(state);
+                // 游客可读，空连接上不能走查库。这里只卡撤销/假 token 仍 401。
+                for path in [
+                    "/api/phantasi/items/1/comments",
+                    "/api/phantasi/comments/1/replies",
+                ] {
+                    for value in [format!("Bearer {token}"), "Bearer invalid".to_string()] {
+                        let response = app
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .uri(path)
+                                    .header(header::AUTHORIZATION, value)
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+                    }
                 }
-            }
-        });
+            });
+        })
     }
 
     #[test]
     fn optional_current_auth_only_treats_absence_as_anonymous() {
-        ensure_jwt_secret();
-        let _test_guard = auth_cache_test_guard();
-        clear_auth_cache_for_test();
-        let db = sea_orm::DatabaseConnection::default();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        signed(|| {
+            let _test_guard = auth_cache_test_guard();
+            clear_auth_cache_for_test();
+            let db = sea_orm::DatabaseConnection::default();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
 
-        let anonymous = runtime
-            .block_on(authenticate_optional_request(&HeaderMap::new(), &db))
-            .expect("missing credentials are anonymous");
-        assert!(anonymous.is_none());
+            let anonymous = runtime
+                .block_on(authenticate_optional_request(&HeaderMap::new(), &db))
+                .expect("missing credentials are anonymous");
+            assert!(anonymous.is_none());
 
-        let current = mint_session_claims(77, "current", true, true, 4);
-        let token = encode_session_token(&current).expect("encode current token");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
-        );
-        auth_cache_put(
-            77,
-            Some(AuthSnapshot {
-                token_version: 4,
-                is_admin: false,
-                is_owner: false,
-            }),
-        );
-        let resolved = runtime
-            .block_on(authenticate_optional_request(&headers, &db))
-            .expect("current token")
-            .expect("current subject");
-        assert_eq!(resolved.sub, "77");
-        assert!(
-            !resolved.is_admin,
-            "current demotion must override stale JWT role"
-        );
-        assert!(
-            !resolved.is_owner,
-            "current owner state must override stale JWT role"
-        );
-
-        invalidate_auth_cache_local(77);
-        auth_cache_put(
-            77,
-            Some(AuthSnapshot {
-                token_version: 5,
-                is_admin: false,
-                is_owner: false,
-            }),
-        );
-        assert!(
-            runtime
+            let current = mint_session_claims(77, "current", true, true, 4);
+            let token = encode_session_token(&current).expect("encode current token");
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
+            );
+            auth_cache_put(
+                77,
+                Some(AuthSnapshot {
+                    token_version: 4,
+                    is_admin: false,
+                    is_owner: false,
+                }),
+            );
+            let resolved = runtime
                 .block_on(authenticate_optional_request(&headers, &db))
-                .is_err(),
-            "revoked token must not downgrade to anonymous"
-        );
+                .expect("current token")
+                .expect("current subject");
+            assert_eq!(resolved.sub, "77");
+            assert!(
+                !resolved.is_admin,
+                "current demotion must override stale JWT role"
+            );
+            assert!(
+                !resolved.is_owner,
+                "current owner state must override stale JWT role"
+            );
 
-        invalidate_auth_cache_local(77);
-        auth_cache_put(77, None);
-        assert!(
-            runtime
-                .block_on(authenticate_optional_request(&headers, &db))
-                .is_err(),
-            "deleted user must not downgrade to anonymous"
-        );
+            invalidate_auth_cache_local(77);
+            auth_cache_put(
+                77,
+                Some(AuthSnapshot {
+                    token_version: 5,
+                    is_admin: false,
+                    is_owner: false,
+                }),
+            );
+            assert!(
+                runtime
+                    .block_on(authenticate_optional_request(&headers, &db))
+                    .is_err(),
+                "revoked token must not downgrade to anonymous"
+            );
+
+            invalidate_auth_cache_local(77);
+            auth_cache_put(77, None);
+            assert!(
+                runtime
+                    .block_on(authenticate_optional_request(&headers, &db))
+                    .is_err(),
+                "deleted user must not downgrade to anonymous"
+            );
+        })
     }
 
     #[test]
@@ -2148,52 +2147,53 @@ mod tests {
         use axum::{Router, body::Body, middleware::from_fn_with_state, routing::get};
         use tower::ServiceExt;
 
-        ensure_jwt_secret();
-        let _test_guard = auth_cache_test_guard();
-        clear_auth_cache_for_test();
+        signed(|| {
+            let _test_guard = auth_cache_test_guard();
+            clear_auth_cache_for_test();
 
-        let claims = mint_session_claims(78, "revoked", false, false, 4);
-        let token = encode_session_token(&claims).expect("encode revoked token");
-        auth_cache_put(
-            78,
-            Some(AuthSnapshot {
-                token_version: 5,
-                is_admin: false,
-                is_owner: false,
-            }),
-        );
+            let claims = mint_session_claims(78, "revoked", false, false, 4);
+            let token = encode_session_token(&claims).expect("encode revoked token");
+            auth_cache_put(
+                78,
+                Some(AuthSnapshot {
+                    token_version: 5,
+                    is_admin: false,
+                    is_owner: false,
+                }),
+            );
 
-        let app = Router::new()
-            .route("/", get(|| async { StatusCode::OK }))
-            .route_layer(from_fn_with_state(
-                sea_orm::DatabaseConnection::default(),
-                optional_current_auth_middleware,
-            ));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let response = runtime
-            .block_on(
-                app.oneshot(
-                    axum::http::Request::builder()
-                        .uri("/")
-                        .header(header::COOKIE, format!("auth_token={token}"))
-                        .body(Body::empty())
-                        .expect("request"),
-                ),
-            )
-            .expect("middleware response");
+            let app = Router::new()
+                .route("/", get(|| async { StatusCode::OK }))
+                .route_layer(from_fn_with_state(
+                    sea_orm::DatabaseConnection::default(),
+                    optional_current_auth_middleware,
+                ));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let response = runtime
+                .block_on(
+                    app.oneshot(
+                        axum::http::Request::builder()
+                            .uri("/")
+                            .header(header::COOKIE, format!("auth_token={token}"))
+                            .body(Body::empty())
+                            .expect("request"),
+                    ),
+                )
+                .expect("middleware response");
 
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let clear_cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .and_then(|value| value.to_str().ok())
-            .expect("revoked HttpOnly cookie must be cleared by the server");
-        assert!(clear_cookie.starts_with("auth_token=deleted;"));
-        assert!(clear_cookie.contains("HttpOnly"));
-        assert!(clear_cookie.contains("Max-Age=0"));
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let clear_cookie = response
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .expect("revoked HttpOnly cookie must be cleared by the server");
+            assert!(clear_cookie.starts_with("auth_token=deleted;"));
+            assert!(clear_cookie.contains("HttpOnly"));
+            assert!(clear_cookie.contains("Max-Age=0"));
+        })
     }
 
     #[test]
@@ -2202,88 +2202,89 @@ mod tests {
         use axum::{Router, body::Body, middleware::from_fn_with_state, routing::get};
         use tower::ServiceExt;
 
-        ensure_jwt_secret();
-        let _test_guard = auth_cache_test_guard();
-        clear_auth_cache_for_test();
-        // 81 current ordinary user, 82 revoked session, 83 admin claim whose live
-        // check hits the (disconnected) database.
-        for (id, token_version, is_admin) in [(81, 0, false), (82, 1, false), (83, 0, true)] {
-            auth_cache_put(
-                id,
-                Some(AuthSnapshot {
-                    token_version,
-                    is_admin,
-                    is_owner: false,
-                }),
-            );
-        }
-        let bearer = |id: i32, admin: bool| {
-            let claims = mint_session_claims(id, "viewer", admin, false, 0);
-            format!("Bearer {}", encode_session_token(&claims).expect("token"))
-        };
-        let viewer = get(|viewer: OptionalViewer| async move {
-            let sub = viewer.claims.map(|claims| claims.sub).unwrap_or_default();
-            format!("{sub}:{}", viewer.is_admin)
-        });
-        let strict = Router::new()
-            .route("/", viewer.clone())
-            .route_layer(from_fn_with_state(
-                DatabaseConnection::default(),
-                super::optional_current_admin_auth_middleware,
-            ));
-        let lenient = Router::new()
-            .route("/", viewer.clone())
-            .route_layer(from_fn_with_state(
-                DatabaseConnection::default(),
-                super::lenient_current_admin_auth_middleware,
-            ));
-        let unmounted = Router::new().route("/", viewer);
-        let call = |app: axum::Router, auth: Option<String>| async move {
-            let mut request = axum::http::Request::builder().uri("/");
-            if let Some(auth) = auth {
-                request = request.header(header::AUTHORIZATION, auth);
-            }
-            let response = app
-                .oneshot(request.body(Body::empty()).expect("request"))
-                .await
-                .expect("response");
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            (status, String::from_utf8_lossy(&body).into_owned())
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async {
-            let ok = |body: &str| (StatusCode::OK, body.to_string());
-            assert_eq!(call(strict.clone(), None).await, ok(":false"));
-            assert_eq!(
-                call(strict.clone(), Some(bearer(81, false))).await,
-                ok("81:false")
-            );
-            for invalid in ["Bearer invalid".to_string(), bearer(82, false)] {
-                assert_eq!(
-                    call(strict.clone(), Some(invalid.clone())).await.0,
-                    StatusCode::UNAUTHORIZED
+        signed(|| {
+            let _test_guard = auth_cache_test_guard();
+            clear_auth_cache_for_test();
+            // 81 current ordinary user, 82 revoked session, 83 admin claim whose live
+            // check hits the (disconnected) database.
+            for (id, token_version, is_admin) in [(81, 0, false), (82, 1, false), (83, 0, true)] {
+                auth_cache_put(
+                    id,
+                    Some(AuthSnapshot {
+                        token_version,
+                        is_admin,
+                        is_owner: false,
+                    }),
                 );
-                assert_eq!(call(lenient.clone(), Some(invalid)).await, ok(":false"));
             }
-            // A failed live admin check never downgrades to a non-admin viewer.
-            for app in [strict, lenient] {
+            let bearer = |id: i32, admin: bool| {
+                let claims = mint_session_claims(id, "viewer", admin, false, 0);
+                format!("Bearer {}", encode_session_token(&claims).expect("token"))
+            };
+            let viewer = get(|viewer: OptionalViewer| async move {
+                let sub = viewer.claims.map(|claims| claims.sub).unwrap_or_default();
+                format!("{sub}:{}", viewer.is_admin)
+            });
+            let strict = Router::new()
+                .route("/", viewer.clone())
+                .route_layer(from_fn_with_state(
+                    DatabaseConnection::default(),
+                    super::optional_current_admin_auth_middleware,
+                ));
+            let lenient = Router::new()
+                .route("/", viewer.clone())
+                .route_layer(from_fn_with_state(
+                    DatabaseConnection::default(),
+                    super::lenient_current_admin_auth_middleware,
+                ));
+            let unmounted = Router::new().route("/", viewer);
+            let call = |app: axum::Router, auth: Option<String>| async move {
+                let mut request = axum::http::Request::builder().uri("/");
+                if let Some(auth) = auth {
+                    request = request.header(header::AUTHORIZATION, auth);
+                }
+                let response = app
+                    .oneshot(request.body(Body::empty()).expect("request"))
+                    .await
+                    .expect("response");
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                (status, String::from_utf8_lossy(&body).into_owned())
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let ok = |body: &str| (StatusCode::OK, body.to_string());
+                assert_eq!(call(strict.clone(), None).await, ok(":false"));
                 assert_eq!(
-                    call(app, Some(bearer(83, true))).await.0,
+                    call(strict.clone(), Some(bearer(81, false))).await,
+                    ok("81:false")
+                );
+                for invalid in ["Bearer invalid".to_string(), bearer(82, false)] {
+                    assert_eq!(
+                        call(strict.clone(), Some(invalid.clone())).await.0,
+                        StatusCode::UNAUTHORIZED
+                    );
+                    assert_eq!(call(lenient.clone(), Some(invalid)).await, ok(":false"));
+                }
+                // A failed live admin check never downgrades to a non-admin viewer.
+                for app in [strict, lenient] {
+                    assert_eq!(
+                        call(app, Some(bearer(83, true))).await.0,
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    );
+                }
+                // Missing middleware is a wiring bug, not an anonymous viewer.
+                assert_eq!(
+                    call(unmounted, Some(bearer(81, false))).await.0,
                     StatusCode::INTERNAL_SERVER_ERROR
                 );
-            }
-            // Missing middleware is a wiring bug, not an anonymous viewer.
-            assert_eq!(
-                call(unmounted, Some(bearer(81, false))).await.0,
-                StatusCode::INTERNAL_SERVER_ERROR
-            );
-        });
+            });
+        })
     }
 
     #[test]

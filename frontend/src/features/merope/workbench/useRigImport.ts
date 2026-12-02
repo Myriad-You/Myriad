@@ -172,7 +172,7 @@ export function useRigImport({
   const showStatus = (status: TurnKeyformsStatus) => {
     const running = status.stage !== 'done' && status.stage !== 'failed'
     liveJobRef.current = running ? status.jobId : null
-    endedJob.shown(status.jobId)
+    endedJob.shown(status)
     // A cancel asked elsewhere (another tab, before a reload) shows as stopping here too.
     if (running && status.cancelRequested && !cancelAskedRef.current) {
       cancelAskedRef.current = true

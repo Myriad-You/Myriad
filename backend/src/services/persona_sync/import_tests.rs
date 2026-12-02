@@ -575,6 +575,173 @@ async fn what_the_site_forgot_does_not_come_back_with_a_merge() {
     target.close().await;
 }
 
+/// What the owner had her forget on the site stays forgotten when she comes
+/// back whole: she moved off the site after the forgetting, and a copy of
+/// her made before it (a file, a device that did not hear of it) lands into
+/// the empty site, a full import rather than a merge. The memory forgotten
+/// and the line of theirs forgotten, with her answer that went with it, do
+/// not come back; what was not forgotten comes as ever.
+#[tokio::test]
+async fn what_the_site_forgot_does_not_come_back_with_a_full_import() {
+    // Her as she was before the forgetting, kept elsewhere.
+    let Some(source) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    seed(&source.db).await;
+    let file = super::super::export::export(&source.db, 41, "雨天的伞".into())
+        .await
+        .unwrap();
+    source.close().await;
+
+    let Some(target) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &target.db;
+    seed(db).await;
+    let line: i32 = one(
+        db,
+        "SELECT id FROM agent_messages WHERE session_id = 's_owner' AND role = 'user'",
+        "id",
+    )
+    .await;
+    crate::services::agent::memory::manage::forget_line(db, 41, "s_owner", line)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::services::agent::memory::manage::forget_any(db, "m_owner")
+            .await
+            .unwrap()
+    );
+    let lines = "SELECT COUNT(*)::BIGINT AS n FROM agent_messages";
+    let left: i64 = one(db, lines, "n").await;
+    assert_eq!(left, 0, "the line went with her answer to it");
+    // She moves off the site: her own parts go with her, what she was
+    // made to forget stays kept as forgotten.
+    let txn = db.begin().await.unwrap();
+    crate::services::agent::merope::retire_her_on(&txn, 41)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert!(not_empty(db, 41).await.unwrap().is_none());
+
+    let session = begin_file(db, 41, file.bytes.len() as u64).await.unwrap();
+    take_piece(db, &session.id, 0, file.bytes.clone())
+        .await
+        .unwrap();
+    let landed = open_file(db, 41, &session.id, "雨天的伞".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(landed.counts.get("persona"), Some(&1));
+    let memories: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_memories WHERE id = 'm_owner'",
+        "n",
+    )
+    .await;
+    assert_eq!(memories, 0, "the forgotten memory stays forgotten");
+    let came: i64 = one(db, lines, "n").await;
+    assert_eq!(
+        came, 0,
+        "the forgotten line stays forgotten, and her answer to it with it"
+    );
+    let name: String = one(db, "SELECT name FROM agent_persona", "name").await;
+    assert_eq!(name, "Merope", "what was not forgotten comes as ever");
+    let said: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_speech_said WHERE id = 'g1'",
+        "n",
+    )
+    .await;
+    assert_eq!(said, 1);
+    target.close().await;
+}
+
+/// A conversation the site emptied by forgetting every line of it keeps its
+/// row. A full import of a copy that still holds a line the site never
+/// forgot (said there after the copy here was made) lands that line into the
+/// row the site has, as a merge does, rather than fail the whole import on
+/// the conversation's id; the forgotten lines stay forgotten.
+#[tokio::test]
+async fn a_full_import_lands_into_the_conversation_the_site_emptied() {
+    let Some(source) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    seed(&source.db).await;
+    source
+        .db
+        .execute_unprepared(
+            "INSERT INTO agent_messages (session_id, role, content, metadata, created_at) VALUES \
+             ('s_owner', 'user', '明天还下吗', NULL, '2026-10-10T00:00:00Z'); \
+             UPDATE agent_sessions SET message_count = 3, last_active_at = '2026-10-10Z' \
+             WHERE id = 's_owner'",
+        )
+        .await
+        .unwrap();
+    let file = super::super::export::export(&source.db, 41, "雨天的伞".into())
+        .await
+        .unwrap();
+    source.close().await;
+
+    let Some(target) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &target.db;
+    seed(db).await;
+    let line: i32 = one(
+        db,
+        "SELECT id FROM agent_messages WHERE session_id = 's_owner' AND role = 'user'",
+        "id",
+    )
+    .await;
+    crate::services::agent::memory::manage::forget_line(db, 41, "s_owner", line)
+        .await
+        .unwrap()
+        .unwrap();
+    let lines = "SELECT COUNT(*)::BIGINT AS n FROM agent_messages";
+    let left: i64 = one(db, lines, "n").await;
+    assert_eq!(left, 0, "the line went with her answer to it");
+    let rows = "SELECT COUNT(*)::BIGINT AS n FROM agent_sessions WHERE id = 's_owner'";
+    let kept: i64 = one(db, rows, "n").await;
+    assert_eq!(kept, 1, "the emptied conversation keeps its row");
+    let txn = db.begin().await.unwrap();
+    crate::services::agent::merope::retire_her_on(&txn, 41)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert!(not_empty(db, 41).await.unwrap().is_none());
+
+    let session = begin_file(db, 41, file.bytes.len() as u64).await.unwrap();
+    take_piece(db, &session.id, 0, file.bytes.clone())
+        .await
+        .unwrap();
+    let landed = open_file(db, 41, &session.id, "雨天的伞".into(), false)
+        .await
+        .unwrap();
+    assert_eq!(landed.counts.get("conversation"), Some(&1));
+    assert_eq!(landed.counts.get("persona"), Some(&1));
+    let came: String = one(
+        db,
+        "SELECT string_agg(content, '|') AS c FROM agent_messages",
+        "c",
+    )
+    .await;
+    assert_eq!(
+        came, "明天还下吗",
+        "the line not forgotten came, the forgotten ones did not"
+    );
+    let kept: i64 = one(db, rows, "n").await;
+    assert_eq!(kept, 1);
+    let count: i32 = one(
+        db,
+        "SELECT message_count FROM agent_sessions WHERE id = 's_owner'",
+        "message_count",
+    )
+    .await;
+    assert_eq!(count, 1);
+    target.close().await;
+}
+
 /// Her chat diary's note of a line forgotten on the site stays forgotten
 /// when a device's her that still holds it is merged in, whether or not her
 /// log was on to carry the forget there.

@@ -134,12 +134,15 @@ interface Server {
   refuseStart?: () => unknown
   /** The kept jobs the archive list reads. */
   archives?: unknown[]
+  /** Thrown at a dismiss instead of its answer, by which try it is (from 1). */
+  refuseDismiss?: (tries: number) => unknown
 }
 
 function serve(server: Server) {
   const starts: Array<{ path: string; body: unknown; key: string | undefined }> = []
   const cancels: string[] = []
   const dismissed: string[] = []
+  let dismissTries = 0
   let polls = 0
   mock.method(apiService, 'post', async (path: string, _body: unknown, options?: ApiRequestOptions) => {
     if (path.endsWith('/cancel')) {
@@ -147,6 +150,8 @@ function serve(server: Server) {
       return server.cancel?.()
     }
     if (path.endsWith('/dismiss')) {
+      const refused = server.refuseDismiss?.(++dismissTries)
+      if (refused) throw refused
       dismissed.push(path)
       return { dismissed: true }
     }
@@ -265,6 +270,16 @@ it('within the advised count the list says how many are kept', async () => {
   await pass(1)
   assert.ok(text().includes(merope.turnArchivesCount.replace('{count}', '2')), text())
   assert.ok(!text().includes(merope.turnArchivesOverAdvised.slice(0, 10)))
+})
+
+it('the list says how much every saved package takes together, other portraits\' too', async () => {
+  const other = { ...keptOf(3), sourceMasterAssetId: '/media/assets/c/d.png', bytes: 3 * 1024 * 1024 }
+  serve({ poll: () => running(), archives: [keptOf(1), keptOf(2), other] })
+  await open()
+  await click(merope.rigModeBustEnhanced)
+  await pass(1)
+  assert.ok(text().includes(merope.turnArchivesCount.replace('{count}', '2')), text())
+  assert.ok(text().includes(merope.turnArchivesTotal.replace('{size}', '5')), `five MB in all: ${text()}`)
 })
 
 it('a double press of start sends one start, under a key', async () => {
@@ -505,6 +520,49 @@ it('a job interrupted while the page was closed is shown on opening it until it 
   assert.ok(!text().includes(merope.rigJobLostTitle), `no longer shown: ${text()}`)
   assert.ok(!button(merope.rigJobDismiss))
   assert.equal(server.starts.length, 0)
+})
+
+it('a dismiss the server does not take says so and leaves the end shown, to be dismissed again', async () => {
+  const server = serve({
+    pickUp: { jobId: 'run1', stage: 'failed', error: { error: 'gone', code: 'job_interrupted' }, sourceMasterAssetId: PORTRAIT, outfitId: null },
+    poll: interrupted,
+    refuseDismiss: (tries) => (tries === 1 ? new ApiError('Service unavailable', 503) : undefined),
+  })
+  await open()
+  await pass(3)
+  assert.ok(!text().includes(merope.rigJobDismissFailed))
+  await click(merope.rigJobDismiss)
+  await pass(1)
+  assert.ok(text().includes(merope.rigJobDismissFailed), `told it did not go through: ${text()}`)
+  assert.ok(text().includes(merope.rigJobLostTitle), `its end still shown: ${text()}`)
+  await click(merope.rigJobDismiss)
+  await pass(1)
+  assert.equal(server.dismissed.length, 1)
+  assert.ok(!text().includes(merope.rigJobDismissFailed), text())
+  assert.ok(!button(merope.rigJobDismiss))
+})
+
+it('a result the server could not keep is said not kept once it is back, until another start', async () => {
+  const preflighted: File[] = []
+  serve({
+    poll: (polls) => (polls < 3
+      ? running()
+      : polls === 3
+        ? { jobId: 'job1', stage: 'done', done: 1, total: 1, seconds: 60, archiveId: null, notKept: true }
+        : running('job2')),
+  })
+  await open(async (file) => {
+    preflighted.push(file)
+    return { partCount: 1, report: { score: 1, issues: [] }, prepared: { reconciliation: null, source: {} }, partSearch: null }
+  })
+  await startEnhancing()
+  assert.ok(!text().includes(merope.rigJobNotKept), 'not while it runs')
+  await pass(5)
+  assert.equal(preflighted.length, 1, 'the result is delivered')
+  assert.ok(text().includes(merope.rigJobNotKept), `said not kept: ${text()}`)
+  await click(merope.rigEnhanceGenerate)
+  await pass(1)
+  assert.ok(!text().includes(merope.rigJobNotKept), `a new start clears it: ${text()}`)
 })
 
 it('a job\'s end without a result stays until another start, which clears it', async () => {

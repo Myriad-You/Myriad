@@ -81,6 +81,13 @@ pub(super) struct ArchiveMeta {
     /// None for a bust, and for figures kept before it was recorded.
     #[serde(default)]
     pub body_motions: Option<Vec<String>>,
+    /// The picture the job was made from, width and height: what `canvas`
+    /// places it in. None for a job that did not record it.
+    #[serde(default)]
+    pub picture_size: Option<[u32; 2]>,
+    /// The baked PSD's canvas, width and height (the keys' too), as saved.
+    #[serde(default)]
+    pub canvas: Option<[u32; 2]>,
 }
 
 /// One job's files, in memory.
@@ -147,21 +154,169 @@ fn figure_file(media_type: &str) -> &'static str {
     }
 }
 
-/// Writes a job whole in its owner's storage (into a temporary directory,
-/// then renamed). A tenant's older jobs are pruned (`prune_tenant`); the
-/// site's are all kept, however many (`ADVISED_PER_MASTER`).
+/// Writes a job whole in its owner's storage, kept from the start (an
+/// archive handed in, no job's run), then prunes the owner's older ones
+/// (`pruned_after`).
 pub(super) async fn save(
     storage: &Storage,
     mut meta: ArchiveMeta,
     files: &ArchiveFiles,
 ) -> std::io::Result<String> {
+    let id = save_in(&archive_root(storage), &mut meta, files, true).await?;
+    pruned_after(storage, &meta).await;
+    Ok(id)
+}
+
+/// A file in an archive a run wrote whose end has not named it yet: such an
+/// archive is neither listed, nor counted or chosen by pruning, until it is
+/// `recorded`; one left so past `UNRECORDED_GRACE` is settled by what job
+/// records name (`settle_unrecorded`).
+const UNRECORDED: &str = ".unrecorded";
+
+/// How long an archive a run wrote may wait for its end to name it: far
+/// past any run still ending.
+const UNRECORDED_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Writes a job's run's archive whole in its owner's storage, as archive
+/// `meta.id` (into a temporary directory of that id's, then renamed), not
+/// yet recorded (`UNRECORDED`) and pruning nothing; `files` handed back. The
+/// write runs on a task of its own: a run dropped while it writes (aborted
+/// as lost) does not cut it short, so nothing is left half written; the
+/// whole archive it leaves is unrecorded and settled by the job records
+/// (`settle_unrecorded`).
+pub(super) async fn write(
+    storage: &Storage,
+    mut meta: ArchiveMeta,
+    files: ArchiveFiles,
+) -> (std::io::Result<String>, ArchiveFiles) {
     let root = archive_root(storage);
-    let id = save_in(&root, &mut meta, files).await?;
+    let writing = tokio::spawn(async move {
+        let written = save_in(&root, &mut meta, &files, false).await;
+        (written, files)
+    });
+    match writing.await {
+        Ok(done) => done,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// How long a temporary directory a write was filling may be left before
+/// the periodic sweep removes it (`prune_partials`): one only a process that
+/// died while writing leaves, far past any write.
+pub(super) const PARTIAL_STALE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Whether `name` is a temporary directory a write fills (`.<name>.partial`).
+pub(super) fn is_partial(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".partial")
+}
+
+/// The owner's archive directories left half written past `PARTIAL_STALE`
+/// (their writer died), removed through the owner's guarded removal.
+pub(super) async fn prune_partials(storage: &Storage) {
+    let root = archive_root(storage);
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_partial(&name)
+            && older_than(&entry.path(), PARTIAL_STALE).await
+            && let Err(error) = storage.remove_within(&[ARCHIVE_DIR, &name]).await
+        {
+            tracing::warn!(%error, partial = %name, "a half-written turn keys archive could not be removed");
+        }
+    }
+}
+
+/// Whether `path` was last changed longer than `age` ago.
+pub(super) async fn older_than(path: &Path, age: std::time::Duration) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|elapsed| elapsed > age)
+}
+
+/// Archive `id`, named by its job's record now, kept as any other.
+pub(super) async fn recorded(storage: &Storage, id: &str) -> std::io::Result<()> {
+    if !valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    match tokio::fs::remove_file(archive_root(storage).join(id).join(UNRECORDED)).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// The owner's archives runs wrote whose end has not named them yet
+/// (`UNRECORDED`), settled by the owner's job records: one a record of the
+/// owner's names is kept at once (`recorded`: its run stopped between its
+/// end and marking it); one none names is removed once it has waited
+/// `UNRECORDED_GRACE` (a run may still be writing its end until then). One
+/// whose records cannot be read is left for next time.
+pub(super) async fn settle_unrecorded(db: &sea_orm::DatabaseConnection, storage: &Storage) {
+    use sea_orm::ConnectionTrait;
+    let root = archive_root(storage);
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+        return;
+    };
+    let scope = storage.owner_scope();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let Some(waited) = tokio::fs::metadata(entry.path().join(UNRECORDED))
+            .await
+            .ok()
+            .map(|meta| meta.modified().ok().and_then(|at| at.elapsed().ok()))
+        else {
+            continue;
+        };
+        if !valid_id(&id) {
+            continue;
+        }
+        let named = db
+            .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT EXISTS (SELECT 1 FROM rig_jobs WHERE result_ref = $1 AND owner_scope = $2) \
+                 AS named",
+                [result_ref(&id).into(), scope.clone().into()],
+            ))
+            .await
+            .and_then(|row| row.map(|row| row.try_get::<bool>("", "named")).transpose());
+        let settled = match named {
+            Ok(Some(true)) => recorded(storage, &id).await,
+            Ok(_) if waited.is_some_and(|waited| waited >= UNRECORDED_GRACE) => {
+                remove(storage, &id).await.map(|_| ())
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(%error, archive = %id, "whether a turn keys archive is recorded could not be read");
+                continue;
+            }
+        };
+        if let Err(error) = settled {
+            tracing::warn!(%error, archive = %id, "an unrecorded turn keys archive could not be settled");
+        }
+    }
+}
+
+/// The owner's older jobs pruned now that `kept` is kept: a tenant's
+/// (`prune_master`, `prune_tenant`); the site's are all kept, however many
+/// (`ADVISED_PER_MASTER`).
+pub(super) async fn pruned_after(storage: &Storage, kept: &ArchiveMeta) {
     if storage.tenant_id().is_some() {
-        prune_master(storage, &meta).await;
+        prune_master(storage, kept).await;
         prune_tenant(storage).await;
     }
-    Ok(id)
+}
+
+/// Archive `id` removed from its owner's storage, through the owner's
+/// guarded removal (`Storage::remove_within`).
+pub(super) async fn remove(storage: &Storage, id: &str) -> std::io::Result<bool> {
+    if !valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    storage.remove_within(&[ARCHIVE_DIR, id]).await
 }
 
 /// The kept jobs of a tenant's at most: its newest, whatever their pictures.
@@ -191,42 +346,70 @@ async fn save_in(
     root: &Path,
     meta: &mut ArchiveMeta,
     files: &ArchiveFiles,
+    recorded: bool,
 ) -> std::io::Result<String> {
     meta.master = master_file(&meta.master_media_type).to_string();
-    let mut entries: Vec<(&str, &[u8])> = vec![(meta.master.as_str(), &files.master)];
+    let mut entries: Vec<(String, &[u8])> = vec![(meta.master.clone(), &files.master)];
     entries.extend(
         TURNED
             .iter()
-            .copied()
+            .map(|name| (*name).to_owned())
             .zip(files.turned.iter().map(Vec::as_slice)),
     );
     entries.extend(
         DECOMPOSITIONS
             .iter()
-            .copied()
+            .map(|name| (*name).to_owned())
             .zip(files.decompositions.iter().map(Vec::as_slice)),
     );
-    entries.push((KEYFORMS, &files.keyforms));
-    entries.push((BAKED, &files.baked));
+    entries.push((KEYFORMS.to_owned(), &files.keyforms));
+    entries.push((BAKED.to_owned(), &files.baked));
     if let (Some(figure), Some(kept)) = (meta.figure.as_mut(), files.figure.as_ref()) {
         figure.master = figure_file(&figure.master_media_type).to_string();
-        entries.push((figure.master.as_str(), &kept.master));
-        entries.push((FIGURE_DECOMPOSITION, &kept.decomposition));
+        entries.push((figure.master.clone(), &kept.master));
+        entries.push((FIGURE_DECOMPOSITION.to_owned(), &kept.decomposition));
     }
     meta.bytes = entries.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+    meta.canvas = psd_canvas(&files.baked);
 
     tokio::fs::create_dir_all(root).await?;
     let partial_name = format!(".{}.partial", meta.id);
     let partial = root.join(&partial_name);
     let _ = remove_within(root, &[&partial_name]).await;
     tokio::fs::create_dir_all(&partial).await?;
-    for (name, bytes) in &entries {
-        tokio::fs::write(partial.join(name), bytes).await?;
+    let filled = async {
+        if !recorded {
+            tokio::fs::write(partial.join(UNRECORDED), b"").await?;
+        }
+        for (name, bytes) in &entries {
+            tokio::fs::write(partial.join(name), bytes).await?;
+        }
+        #[cfg(test)]
+        tests::held_writing(&meta.id).await;
+        let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
+        tokio::fs::write(partial.join(META), json).await?;
+        tokio::fs::rename(&partial, root.join(&meta.id)).await
+    };
+    // One that fails leaves nothing half written: its directory goes, once
+    // nothing writes into it any more.
+    if let Err(error) = filled.await {
+        let _ = remove_within(root, &[&partial_name]).await;
+        return Err(error);
     }
-    let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
-    tokio::fs::write(partial.join(META), json).await?;
-    tokio::fs::rename(&partial, root.join(&meta.id)).await?;
     Ok(meta.id.clone())
+}
+
+/// A PSD's canvas, width and height, from its header: `8BPS`, its version,
+/// six reserved bytes and its channels, then its height and width.
+pub(super) fn psd_canvas(psd: &[u8]) -> Option<[u32; 2]> {
+    if !psd.starts_with(b"8BPS") {
+        return None;
+    }
+    let at = |offset: usize| {
+        psd.get(offset..offset + 4)
+            .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four bytes")))
+    };
+    Some([at(18)?, at(14)?])
 }
 
 /// A tenant's jobs of `kept`'s picture past `TENANT_KEPT_PER_MASTER`, the
@@ -260,7 +443,11 @@ async fn list_in(root: &Path) -> Vec<ArchiveMeta> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !valid_id(&name) {
+        if !valid_id(&name)
+            || tokio::fs::try_exists(entry.path().join(UNRECORDED))
+                .await
+                .unwrap_or(true)
+        {
             continue;
         }
         if let Some(meta) = read_meta_in(root, &name).await {
@@ -282,21 +469,6 @@ pub(super) fn of_result_ref(result_ref: &str) -> Option<&str> {
 }
 
 const RESULT_REF: &str = "turn-archive:";
-
-/// Whether the archive still has a job's result (its baked decomposition and
-/// keys), without reading them.
-pub(super) async fn has_result(storage: &Storage, id: &str) -> bool {
-    if !valid_id(id) {
-        return false;
-    }
-    let dir = archive_root(storage).join(id);
-    for file in [BAKED, KEYFORMS] {
-        if !tokio::fs::try_exists(dir.join(file)).await.unwrap_or(false) {
-            return false;
-        }
-    }
-    true
-}
 
 pub(super) async fn read_meta(storage: &Storage, id: &str) -> Option<ArchiveMeta> {
     read_meta_in(&archive_root(storage), id).await
@@ -355,18 +527,6 @@ pub(super) fn result_paths(storage: &Storage, id: &str) -> Option<(PathBuf, Path
     })
 }
 
-/// What a kept job hands the importer: its decomposition and its keys.
-pub(super) async fn read_result(
-    storage: &Storage,
-    meta: &ArchiveMeta,
-) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
-    let dir = archive_root(storage).join(&meta.id);
-    Ok((
-        tokio::fs::read(dir.join(BAKED)).await?,
-        tokio::fs::read(dir.join(KEYFORMS)).await?,
-    ))
-}
-
 pub(super) async fn delete(id: &str) -> std::io::Result<bool> {
     if !valid_id(id) {
         return Ok(false);
@@ -388,6 +548,7 @@ fn zip_in(root: &Path, id: &str) -> std::io::Result<Vec<u8>> {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != UNRECORDED)
         .collect();
     names.sort();
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -615,6 +776,8 @@ mod tests {
             bytes: 0,
             figure: None,
             body_motions: None,
+            picture_size: None,
+            canvas: None,
         }
     }
 
@@ -643,11 +806,13 @@ mod tests {
             let mut kept = meta(&format!("supplied:{n}"), n);
             kept.id = format!("20261008-0000{n:02}-abcdef{n:02}");
             kept.created_at = chrono::DateTime::from_timestamp(now - 1000 + n, 0).unwrap();
-            save_in(&root, &mut kept, &files(n as u8)).await.unwrap();
+            save_in(&root, &mut kept, &files(n as u8), true)
+                .await
+                .unwrap();
         }
         let mut old = meta("supplied:old", 99);
         old.created_at = chrono::DateTime::from_timestamp(now - 100 * 24 * 3600, 0).unwrap();
-        save_in(&root, &mut old, &files(9)).await.unwrap();
+        save_in(&root, &mut old, &files(9), true).await.unwrap();
         prune_tenant(&tenant).await;
         let left = list_in(&root).await;
         assert_eq!(left.len(), TENANT_ARCHIVES_KEPT);
@@ -667,7 +832,7 @@ mod tests {
     async fn a_job_is_kept_whole_and_read_back_as_written() {
         let root = scratch();
         let mut kept = meta("/media/assets/a/master.png", 1);
-        let id = save_in(&root, &mut kept, &files(7)).await.unwrap();
+        let id = save_in(&root, &mut kept, &files(7), true).await.unwrap();
         let read = read_meta_in(&root, &id).await.unwrap();
         assert_eq!(read.master, "master.png");
         assert_eq!(read.bytes, 3 + 4 * 2 + 5 * 2 + 30 + 5);
@@ -699,7 +864,7 @@ mod tests {
             master: vec![9; 4],
             decomposition: vec![9; 6],
         });
-        let id = save_in(&root, &mut kept, &made).await.unwrap();
+        let id = save_in(&root, &mut kept, &made, true).await.unwrap();
         let read = read_meta_in(&root, &id).await.unwrap();
         let figure = read.figure.clone().unwrap();
         assert_eq!(figure.master, "figure.webp");
@@ -758,6 +923,211 @@ mod tests {
         std::fs::remove_dir_all(tenant.root()).unwrap();
     }
 
+    #[tokio::test]
+    async fn an_archive_no_record_names_is_never_listed_nor_kept_over_one_and_is_settled_by_its_owners_records()
+     {
+        use sea_orm::ConnectionTrait;
+        let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+            return;
+        };
+        let schema = crate::db::IsolatedSchema::migrated(&url, "rig_archive_unrecorded").await;
+        let tenant = Storage::tenant(
+            &crate::services::rig_jobs::TenantId::parse(&format!(
+                "ten_{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .unwrap(),
+        );
+        let root = archive_root(&tenant);
+        // Two archives the jobs' records name, the older first.
+        let mut recorded_ids = Vec::new();
+        for n in 1..=2 {
+            let made = ArchiveMeta {
+                id: new_id(),
+                ..meta("supplied:one", n)
+            };
+            recorded_ids.push(write(&tenant, made, files(1)).await.0.unwrap());
+            recorded(&tenant, recorded_ids.last().unwrap())
+                .await
+                .unwrap();
+        }
+        // Two that runs wrote and no end named, newer than both.
+        let mut orphans = Vec::new();
+        for n in 3..=4 {
+            let made = ArchiveMeta {
+                id: new_id(),
+                ..meta("supplied:one", n)
+            };
+            orphans.push(write(&tenant, made, files(1)).await.0.unwrap());
+        }
+        pruned_after(&tenant, &meta("supplied:one", 2)).await;
+        // Neither is listed, nor counted, nor chosen over the recorded ones.
+        let listed: Vec<_> = list_in(&root)
+            .await
+            .into_iter()
+            .map(|meta| meta.id)
+            .collect();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            recorded_ids.iter().all(|id| listed.contains(id)),
+            "{listed:?}"
+        );
+        assert!(orphans.iter().all(|id| root.join(id).is_dir()));
+        // A package of one carries nothing of its marking.
+        let zipped = zip_in(&root, &orphans[0]).unwrap();
+        assert!(!String::from_utf8_lossy(&zipped).contains(UNRECORDED));
+        let listed = || async {
+            list_in(&root)
+                .await
+                .into_iter()
+                .map(|meta| meta.id)
+                .collect::<Vec<_>>()
+        };
+        let named_by = |scope: String| {
+            let (db, id) = (schema.db.clone(), orphans[0].clone());
+            async move {
+                db.execute_unprepared(&format!(
+                    "INSERT INTO rig_jobs (id, kind, caller, owner_scope, input, ledger_task_id, \
+                     state, result_ref) VALUES ('{}', 'plain', 'x', '{scope}', '{{}}', 'rig-job:x', \
+                     'succeeded', '{}')",
+                    uuid::Uuid::new_v4().simple(),
+                    result_ref(&id)
+                ))
+                .await
+                .unwrap();
+            }
+        };
+        // None names them: within their grace they wait.
+        settle_unrecorded(&schema.db, &tenant).await;
+        assert!(orphans.iter().all(|id| root.join(id).is_dir()));
+        // Another owner's record naming one does not make it this owner's.
+        named_by("tenant:ten_someone_else".into()).await;
+        settle_unrecorded(&schema.db, &tenant).await;
+        assert!(!listed().await.contains(&orphans[0]));
+        // Its own owner's record naming it: kept and listed at once, grace or not.
+        named_by(tenant.owner_scope()).await;
+        settle_unrecorded(&schema.db, &tenant).await;
+        assert!(listed().await.contains(&orphans[0]));
+        // The one none names is removed once its grace is over.
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(&orphans[1]).join(UNRECORDED))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        settle_unrecorded(&schema.db, &tenant).await;
+        assert!(!root.join(&orphans[1]).exists());
+        assert!(recorded_ids.iter().all(|id| root.join(id).is_dir()));
+        std::fs::remove_dir_all(tenant.root()).unwrap();
+        schema.drop().await;
+    }
+
+    /// Writes held after their files and before their record and rename,
+    /// by archive id, then let go (`held_writing`).
+    static HELD_WRITES: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                (
+                    std::sync::Arc<tokio::sync::Notify>,
+                    std::sync::Arc<tokio::sync::Notify>,
+                ),
+            >,
+        >,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// A write of archive `id` held once when a test asked so.
+    pub(super) async fn held_writing(id: &str) {
+        let held = HELD_WRITES.lock().unwrap().remove(id);
+        if let Some((held, go)) = held {
+            held.notify_one();
+            go.notified().await;
+        }
+    }
+
+    fn tenant_storage() -> Storage {
+        Storage::tenant(
+            &crate::services::rig_jobs::TenantId::parse(&format!(
+                "ten_{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_write_whose_run_is_dropped_part_way_is_written_whole_and_left_unrecorded() {
+        let tenant = tenant_storage();
+        let root = archive_root(&tenant);
+        let made = ArchiveMeta {
+            id: new_id(),
+            ..meta("supplied:one", 1)
+        };
+        let id = made.id.clone();
+        let (held, go) = (
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        );
+        HELD_WRITES
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (held.clone(), go.clone()));
+        let run = tokio::spawn({
+            let tenant = tenant.clone();
+            async move { write(&tenant, made, files(1)).await.0 }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
+            .await
+            .expect("its files written, its rename not yet");
+        // Its run is dropped there, as one aborted as lost is.
+        run.abort();
+        let _ = run.await;
+        go.notify_one();
+        let mut whole = false;
+        for _ in 0..200 {
+            if root.join(&id).join(META).is_file() {
+                whole = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(whole, "written to its end");
+        assert!(!root.join(format!(".{id}.partial")).exists());
+        // Left for the job records to settle: neither listed nor counted.
+        assert!(root.join(&id).join(UNRECORDED).is_file());
+        assert!(list_in(&root).await.is_empty());
+        std::fs::remove_dir_all(tenant.root()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_half_written_archive_or_result_left_past_its_time_is_swept() {
+        let tenant = tenant_storage();
+        let archives = archive_root(&tenant);
+        let results = tenant.root().join("turn-results");
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let mut made = Vec::new();
+        for dir in [&archives, &results] {
+            for (name, aged) in [(".stale.partial", true), (".fresh.partial", false)] {
+                let path = dir.join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                if aged {
+                    std::fs::File::open(&path)
+                        .unwrap()
+                        .set_modified(old)
+                        .unwrap();
+                }
+                made.push((path, aged));
+            }
+        }
+        prune_partials(&tenant).await;
+        super::super::results::prune(&tenant).await;
+        for (path, aged) in made {
+            assert_eq!(path.exists(), !aged, "{}", path.display());
+        }
+        std::fs::remove_dir_all(tenant.root()).unwrap();
+    }
+
     fn kept_files() -> ArchiveFiles {
         let psd = |tag: u8| [b"8BPS".as_slice(), &[tag]].concat();
         let png = |tag: u8| [b"\x89PNG".as_slice(), &[tag]].concat();
@@ -786,7 +1156,7 @@ mod tests {
     #[tokio::test]
     async fn a_downloaded_job_uploaded_again_reads_back_whole() {
         let root = scratch();
-        let id = save_in(&root, &mut meta("/m/one.png", 1), &kept_files())
+        let id = save_in(&root, &mut meta("/m/one.png", 1), &kept_files(), true)
             .await
             .unwrap();
         let path = root.join("upload.zip");

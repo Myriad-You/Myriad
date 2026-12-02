@@ -37,7 +37,9 @@ const MAX_FILES: usize = 512;
 /// The list's file, under its owner's storage root.
 const KEPT_FILE: &str = "see-through/remote-files.json";
 /// The layout of the list's file; a file of another version reads as empty.
-const KEPT_VERSION: u64 = 1;
+/// Version 1's site file was shared with tenants' jobs (and so held what
+/// they found, deleted tenants' too): it reads as empty, once.
+const KEPT_VERSION: u64 = 2;
 /// More than a list's file comes to (`MAX_FILES` entries of the paths Gradio
 /// gives are about a hundred kilobytes); a larger file is not read.
 const MAX_KEPT_BYTES: u64 = 4 * 1024 * 1024;
@@ -736,7 +738,7 @@ mod tests {
         assert_eq!(
             listed,
             json!({
-                "version": 1,
+                "version": KEPT_VERSION,
                 "files": [{
                     "space": SPACE,
                     "sha256": sha256(pixels),
@@ -765,7 +767,7 @@ mod tests {
             "extension": "psd",
             "path": "/tmp/gradio/a1/front.psd",
         });
-        let listed = json!({ "version": 1, "files": [entry] }).to_string();
+        let listed = json!({ "version": KEPT_VERSION, "files": [entry] }).to_string();
         scratch.put(listed.as_bytes());
         assert_eq!(
             scratch.open(8).path(&key(b"front")).as_deref(),
@@ -783,11 +785,13 @@ mod tests {
             listed.as_bytes()[..listed.len() / 2].to_vec(),
             text(json!(null)),
             text(json!([])),
-            text(json!({ "version": 1 })),
-            text(json!({ "version": 1, "files": "none" })),
+            text(json!({ "version": KEPT_VERSION })),
+            text(json!({ "version": KEPT_VERSION, "files": "none" })),
             text(json!({ "files": [entry] })),
-            text(json!({ "version": "1", "files": [entry] })),
-            text(json!({ "version": 2, "files": [entry] })),
+            text(json!({ "version": KEPT_VERSION.to_string(), "files": [entry] })),
+            text(json!({ "version": KEPT_VERSION + 1, "files": [entry] })),
+            // The site's list from when tenants' jobs shared it.
+            text(json!({ "version": 1, "files": [entry] })),
             text(json!({ "version": 0, "files": [entry] })),
             padded,
         ];
@@ -826,7 +830,7 @@ mod tests {
             })
         };
         let listed = json!({
-            "version": 1,
+            "version": KEPT_VERSION,
             "files": [
                 entry(b"front", "psd", "/tmp/gradio/a1/front.psd"),
                 // Not one of Gradio's temporary files.

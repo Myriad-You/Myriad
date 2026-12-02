@@ -10,7 +10,9 @@
 //! 一条记录（`services::rig_jobs`）：进度、每一步的耗时与重试、出错、结果放在哪、花费记在
 //! 账上的哪个 id；页面读的都是记录（`live`）。站点同时跑的任务数有上限，默认一个；
 //! 同一个调用方带同一个 `Idempotency-Key` 提交，拿到的是同一个任务；任务可以取消。
-//! 跑任务的进程不在了，它的任务记成中断（租约过期），不自动重跑。
+//! 跑任务的进程不在了（租约过期），记录上带着重跑要的东西（`run_spec`）、还在时限里的任务放回去，由某个进程
+//! 当作它的下一次尝试接着跑（`launch::resume`），已经做完的生图和拆层从缓存取、已经付过钱的调用不再发；
+//! 别的记成中断。
 //! 任务里互不依赖的生图与拆层一起发出去（`together`），拟合仍是一次一个。
 //! 转头图一画好就开始拆层，和正面拆层同时进行；正面拆层和四张图到齐后预检
 //! 一次，画过头的那张重画一次再拆。
@@ -62,7 +64,7 @@ use super::{
 };
 use crate::{
     middleware::auth::Claims,
-    services::{image_generation, rig_jobs, see_through},
+    services::{image_generation, rig_jobs, rig_site::RigSite, see_through},
 };
 
 mod archive;
@@ -76,11 +78,15 @@ mod figure_picture;
 mod fit_turns;
 mod hair_misfit;
 mod head_first;
+mod holding;
 mod input;
 mod judge;
+mod keeper;
 mod launch;
 mod live;
+mod lost;
 mod pickup;
+mod results;
 mod served;
 pub(crate) mod supplied;
 pub(crate) mod tenant;
@@ -109,6 +115,7 @@ use figure::{fit, plain, put_back, run_figure};
 pub use figure_picture::get_full_body_figure_picture;
 use head_first::{HeadSplit, TileSteps, Way, head_first, in_tiles};
 use input::{JobInput, Make, PictureRef, Providers, SuppliedPicture, load_picture};
+pub(super) use launch::resume;
 use launch::{Lineage, StartError, start_claimed, start_supplied};
 #[cfg(test)]
 use launch::{recorded, run_recorded};
@@ -213,9 +220,19 @@ struct Job {
     keyforms: Option<Arc<Vec<u8>>>,
     /// The archive the finished job was kept as.
     archive_id: Option<String>,
+    /// A result to keep that could not be saved: handed out, not kept.
+    not_kept: bool,
+    /// The size of the picture the job was made from, once read.
+    picture_size: Option<(u32, u32)>,
     started: Instant,
     /// The steps begun, in order (`timed`, `took`).
     steps: Vec<live::Step>,
+    /// The place in the job's record of this run's first step: after those
+    /// of the runs before it, for a job run again.
+    first_step: usize,
+    /// Held while its steps are read and written to its record, so that a
+    /// write of an older reading never lands after a newer one.
+    steps_writing: Arc<tokio::sync::Mutex<()>>,
     /// Where the steps run.
     targets: live::Targets,
     /// Bumped by every change, so that only what changed is written.
@@ -225,6 +242,9 @@ struct Job {
     ending: bool,
     /// Whose it is: its paid calls' ledger subject, where what it makes is kept.
     owner: rig_jobs::Owner,
+    /// The job's attempt this process runs (`rig_jobs::Run`): one for a job
+    /// it claimed, the one it took for a job run again (`launch::resume`).
+    epoch: i32,
     /// What its result must still be true of at its end.
     holds: Holds,
 }
@@ -255,13 +275,18 @@ impl Job {
             psd: None,
             keyforms: None,
             archive_id: None,
+            not_kept: false,
+            picture_size: None,
             started: Instant::now(),
             steps: Vec::new(),
+            first_step: 0,
+            steps_writing: Default::default(),
             targets,
             version: 0,
             cancel: live::cancel_notifier(),
             ending: false,
             owner,
+            epoch: 1,
             holds,
         }
     }
@@ -281,12 +306,13 @@ fn update(id: &str, change: impl FnOnce(&mut Job)) {
     });
 }
 
-/// `update`, as nothing to write again.
+/// `update`, as nothing to write again. In a run's scope, only the job as
+/// that run has it is changed (`live::is_this_runs`).
 fn update_quietly(id: &str, change: impl FnOnce(&mut Job)) {
     let mut jobs = live::JOBS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(job) = jobs.get_mut(id) {
+    if let Some(job) = jobs.get_mut(id).filter(|job| live::is_this_runs(job)) {
         change(job);
     }
 }
@@ -397,6 +423,7 @@ struct FigureKeys {
 
 pub async fn start_turn_keyforms(
     State(db): State<DatabaseConnection>,
+    State(site): State<RigSite>,
     Extension(claims): Extension<Claims>,
     Query(beside): Query<Beside>,
     headers: HeaderMap,
@@ -405,11 +432,12 @@ pub async fn start_turn_keyforms(
     if !payload.head && !payload.plain {
         return Err(bad_request("A bust's enhancement keys its head"));
     }
-    start(db, &claims, None, payload, beside, &headers).await
+    start(db, &claims, None, payload, beside, &headers, site).await
 }
 
 pub async fn start_full_body_turn_keyforms(
     State(db): State<DatabaseConnection>,
+    State(site): State<RigSite>,
     Extension(claims): Extension<Claims>,
     Path(outfit_id): Path<String>,
     Query(beside): Query<Beside>,
@@ -422,7 +450,16 @@ pub async fn start_full_body_turn_keyforms(
     if payload.plain {
         return Err(bad_request("A set is split plain by keying neither part"));
     }
-    start(db, &claims, Some(outfit_id), payload, beside, &headers).await
+    start(
+        db,
+        &claims,
+        Some(outfit_id),
+        payload,
+        beside,
+        &headers,
+        site,
+    )
+    .await
 }
 
 async fn start(
@@ -432,10 +469,11 @@ async fn start(
     payload: TurnKeyformsRequest,
     beside: Beside,
     headers: &HeaderMap,
+    rig: RigSite,
 ) -> ApiResult<Json<Value>> {
     require_merope_enabled().await?;
     let user_id = require_owner(claims, &db).await?;
-    start_as(db, user_id, outfit_id, payload, beside, headers).await
+    start_as(db, user_id, outfit_id, payload, beside, headers, rig).await
 }
 
 /// A start asked by the owner `user_id`: its key, its master, and the job
@@ -447,6 +485,7 @@ async fn start_as(
     payload: TurnKeyformsRequest,
     beside: Beside,
     headers: &HeaderMap,
+    rig: RigSite,
 ) -> ApiResult<Json<Value>> {
     let idempotency_key = idempotency_key(headers)?;
     let fingerprint = payload
@@ -505,7 +544,7 @@ async fn start_as(
         outfit_id,
         fingerprint,
     };
-    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage)
+    let (id, _) = start_claimed(db, submission.claim(phase), providers, lineage, rig)
         .await
         .map_err(StartError::for_site)?;
     Ok(Json(json!({ "jobId": id })))
@@ -521,15 +560,15 @@ async fn run_plain(
 ) -> ApiResult<Made> {
     cache.touch().await;
     let options = see_through::DecomposeOptions::default();
-    let psd = decomposition(
+    let splitting = decomposition(
         client,
         cache,
         0,
         &reference.bytes,
         &reference.media_type,
         options,
-    )
-    .await?;
+    );
+    let psd = timed(id, "decomposition", splitting).await?;
     update(id, |job| job.done = 1);
     Ok(plain(psd, reference.media_type))
 }

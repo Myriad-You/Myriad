@@ -1,11 +1,9 @@
 //! 形象 API 的任务（`/rig-api/v1`，租户的 API 密钥）：租户先交一张自己的图（`supply`），再用它
 //! 开任务（`create_job`），读进度、取消、取结果、列出最近的任务。每一步都只碰这个租户自己的
 //! 任务、图和存储：任务按它的 caller（`Owner::Tenant`）找，图按内容存在它自己的根下，站点的
-//! 媒体它点不了名。任务从记录跑（`run_recorded`），跑它的进程不在了就中断、不再接着跑；取消
+//! 媒体它点不了名。任务从记录跑（`run_recorded`），跑它的进程不在了就放回去由别的进程接着跑（在时限里），接不上就中断；取消
 //! 时已经发出去的付费调用照常计费。结果是拆层后的 PSD 和关键形 JSON（`result`），存在租户
 //! 自己的存档里。
-
-use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -26,6 +24,7 @@ use super::*;
 use crate::config::DynamicConfig;
 use crate::middleware::rig_api_key::ApiTenant;
 use crate::services::rig_jobs::{JobRow, Owner, State as JobState};
+use crate::services::rig_site::RigSite;
 
 /// The largest JSON body a job route takes.
 pub const JSON_MAX_BYTES: usize = 4 * 1024;
@@ -119,7 +118,7 @@ pub struct CreateJob {
 /// one its key or the same picture asked the same way gave before.
 pub async fn create_job(
     crate::extract::Db(db): crate::extract::Db,
-    State(config): State<Arc<RwLock<DynamicConfig>>>,
+    State(site): State<RigSite>,
     caller: ApiTenant,
     headers: HeaderMap,
     body: Result<Json<CreateJob>, axum::extract::rejection::JsonRejection>,
@@ -153,7 +152,7 @@ pub async fn create_job(
     let Some(picture) = SuppliedPicture::kept(&owner.storage(), &body.picture).await else {
         return picture_missing();
     };
-    let providers = match site_providers(&config, &owner.storage()).await {
+    let providers = match site_providers(site.settings(), &owner.storage()).await {
         Ok(providers) => providers,
         Err(message) => {
             return refused(
@@ -172,6 +171,7 @@ pub async fn create_job(
         picture,
         make,
         providers,
+        site,
     )
     .await
     {
@@ -217,16 +217,18 @@ async fn site_providers(
 fn claim_refused(error: rig_jobs::ClaimError) -> Response {
     match error {
         rig_jobs::ClaimError::Refused(refusal) => crate::api::rig_api::job_refused(&refusal),
-        rig_jobs::ClaimError::Busy => {
+        // Only the site's own share refuses so: a tenant's job waits.
+        rig_jobs::ClaimError::Busy => internal("could not claim a job", "refused as the site's"),
+        rig_jobs::ClaimError::QueueFull => {
             let mut response = refused(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Jobs busy",
-                "rig_api_jobs_busy",
-                "Every place for jobs is taken; try again when one ends.",
+                "Job queue full",
+                "rig_api_jobs_queue_full",
+                "No place is free for another job and as many jobs wait for one as may; try again later.",
             );
             response
                 .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
             response
         }
         // No place is offered to tenants' jobs: not a wait, a setting.
@@ -304,9 +306,20 @@ async fn job_json(job: &JobRow) -> Value {
         _ => Value::Null,
     };
     let base = format!("{}/jobs/{}", crate::api::rig_api::PREFIX, job.id);
-    let result = (job.state() == JobState::Succeeded && pickup::result_available(job).await).then(
-        || json!({ "psd": format!("{base}/result/psd"), "keys": format!("{base}/result/keys") }),
-    );
+    let result = match job.state() == JobState::Succeeded && pickup::result_available(job).await {
+        true => {
+            let mut result = json!({
+                "psd": format!("{base}/result/psd"),
+                "keys": format!("{base}/result/keys"),
+            });
+            if let Some((canvas, placement)) = placed(job).await {
+                result["canvas"] = canvas;
+                result["placement"] = placement;
+            }
+            Some(result)
+        }
+        false => None,
+    };
     json!({
         "id": job.id,
         "picture": picture,
@@ -319,14 +332,91 @@ async fn job_json(job: &JobRow) -> Value {
         "stage": job.progress["stage"],
         "progress": { "done": job.progress["done"], "total": job.progress["total"] },
         "cancelRequested": job.cancel_requested_at.is_some(),
-        // Given back to the period's count: it failed for the platform's own reasons.
+        // Given back to the period's count: it failed for the platform's own
+        // reasons, or nothing of it ever ran.
         "refunded": job.refunded_at.is_some(),
+        // Every step taken from what this tenant's earlier jobs made: nothing
+        // was asked of a provider; counted all the same.
+        "servedFromCache": job.progress["fromCache"].as_bool().unwrap_or(false),
+        // Succeeded with a result its archive could not keep: it is not
+        // kept as the tenant's other results are, only until `resultKeptUntil`
+        // (`results::KEPT` from its end), or, kept nowhere, for as long as
+        // the process that ran it holds it (null).
+        "notKept": job.progress["notKept"].as_bool().unwrap_or(false),
+        "resultKeptUntil": kept_apart_until(job),
         "createdAt": job.created_at,
         "startedAt": job.started_at,
         "endedAt": job.ended_at,
         "error": error,
         "result": result,
     })
+}
+
+/// Until when a result its archive could not keep is kept apart
+/// (`results`): about `results::KEPT` from the job's end. None for any other.
+fn kept_apart_until(job: &JobRow) -> Option<chrono::DateTime<chrono::Utc>> {
+    job.result_ref.as_deref().and_then(results::of_result_ref)?;
+    let kept = chrono::Duration::from_std(results::KEPT).ok()?;
+    job.ended_at.map(|ended| ended + kept)
+}
+
+/// A succeeded job's canvas (the PSD's and the keys', `{width, height}`)
+/// and where the submitted picture lies on it (`{x, y, width, height}`, in
+/// canvas pixels), from its archive; None for one kept without them. The
+/// placement is derived from the size of the picture the Space was sent
+/// (turned upright first, `input::upright`) and the canvas, under the fit
+/// rule the Space is documented to apply (`placement`); it is not measured
+/// from the result.
+async fn placed(job: &JobRow) -> Option<(Value, Value)> {
+    let archive_id = job.result_ref.as_deref().and_then(archive::of_result_ref)?;
+    let meta = archive::read_meta(&job.owner()?.storage(), archive_id).await?;
+    let ([width, height], [picture_width, picture_height]) = (meta.canvas?, meta.picture_size?);
+    let [x, y, placed_width, placed_height] =
+        placement((picture_width, picture_height), (width, height));
+    Some((
+        json!({ "width": width, "height": height }),
+        json!({
+            "x": number(x),
+            "y": number(y),
+            "width": number(placed_width),
+            "height": number(placed_height),
+        }),
+    ))
+}
+
+/// A whole number as an integer, any other as it is.
+fn number(value: f64) -> Value {
+    if value.fract() == 0.0 {
+        json!(value as i64)
+    } else {
+        json!(value)
+    }
+}
+
+/// Where the Space puts a picture of `picture` size on a canvas of `canvas`
+/// size, as `[x, y, width, height]`. A square canvas is the picture padded
+/// to a square, centred, then scaled; any other is the picture scaled by one
+/// factor to fit and centred, sizes rounded half up (the Space's
+/// `fit_placement`; `figure/src/rig/psdPlacement.ts` reads PSDs the same way).
+fn placement(picture: (u32, u32), canvas: (u32, u32)) -> [f64; 4] {
+    let (width, height) = (f64::from(picture.0.max(1)), f64::from(picture.1.max(1)));
+    let (canvas_width, canvas_height) = (f64::from(canvas.0), f64::from(canvas.1));
+    if canvas.0 == canvas.1 {
+        let edge = width.max(height);
+        let scale = canvas_width / edge;
+        let pad_x = ((edge - width) / 2.0).floor();
+        let pad_y = ((edge - height) / 2.0).floor();
+        return [pad_x * scale, pad_y * scale, width * scale, height * scale];
+    }
+    let scale = (canvas_width / width).min(canvas_height / height);
+    let placed_width = canvas_width.min((width * scale + 0.5).floor());
+    let placed_height = canvas_height.min((height * scale + 0.5).floor());
+    [
+        ((canvas_width - placed_width) / 2.0).floor(),
+        ((canvas_height - placed_height) / 2.0).floor(),
+        placed_width,
+        placed_height,
+    ]
 }
 
 /// How a failed job's failure is told to its tenant: one of a few codes,
@@ -336,10 +426,14 @@ pub(super) fn failure_of(job: &JobRow) -> (&'static str, &'static str) {
     if job.interrupted() {
         return (
             "rig_api_job_interrupted",
-            "The server running the job went away; it is not resumed. Start another.",
+            "The server running the job went away and the job could not be run again in time. Start another.",
         );
     }
     match job.error_code.as_deref() {
+        Some(rig_jobs::NOT_STARTED) => (
+            "rig_api_job_not_started",
+            "The job could not be started. Nothing of it ran; it is not counted. Start another.",
+        ),
         Some("see_through_invalid_input") => (
             "rig_api_job_picture_unusable",
             "The picture could not be made into a rig.",
@@ -435,16 +529,26 @@ pub async fn get_result(
             "The job's result is no longer kept.",
         )
     };
-    // A tenant's result is always in its archive: served from the file there.
-    let Some((psd, keys)) = job
-        .result_ref
-        .as_deref()
-        .and_then(archive::of_result_ref)
-        .and_then(|archive_id| archive::result_paths(&owner_of(&caller).storage(), archive_id))
-    else {
-        return gone();
+    // Served from the file its record names: in its archive, or kept apart
+    // when its archive could not be saved (`results`). One kept in neither
+    // is served whole from this process while it still holds it.
+    let Some((psd, keys)) = pickup::result_paths(&job) else {
+        let Some(Some((psd, keys))) =
+            live::with_job(&job.id, |live| live.psd.clone().zip(live.keyforms.clone()))
+        else {
+            return gone();
+        };
+        let response = if part == "psd" {
+            Body::from(psd.as_ref().clone()).into_response()
+        } else {
+            match versioned_keys(&keys) {
+                Ok(bytes) => Body::from(bytes).into_response(),
+                Err(error) => return internal("could not read a job's keys", error),
+            }
+        };
+        return as_result(response, content_type, &part, &job.id);
     };
-    let mut response = if part == "psd" {
+    let response = if part == "psd" {
         if tokio::fs::metadata(&psd).await.is_err() {
             return gone();
         }
@@ -493,6 +597,17 @@ pub async fn get_result(
             Err(error) => return internal("could not read a job's keys", error),
         }
     };
+    as_result(response, content_type, &part, &job.id)
+}
+
+/// A result's answer with the headers every result has: its type, never
+/// cached or sniffed, and a download named after its job.
+fn as_result(
+    mut response: Response,
+    content_type: &'static str,
+    part: &str,
+    job_id: &str,
+) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
@@ -503,9 +618,9 @@ pub async fn get_result(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    let name = match part.as_str() {
-        "psd" => format!("attachment; filename=\"{}.psd\"", job.id),
-        _ => format!("attachment; filename=\"{}.keys.json\"", job.id),
+    let name = match part {
+        "psd" => format!("attachment; filename=\"{job_id}.psd\""),
+        _ => format!("attachment; filename=\"{job_id}.keys.json\""),
     };
     if let Ok(name) = HeaderValue::from_str(&name) {
         headers.insert(header::CONTENT_DISPOSITION, name);

@@ -12,8 +12,19 @@ tucked or parted anew, and hair covering an eye still covers it. Same facial exp
 same eye openness. Clean finished art in the original's style.";
 
 /// The four turned drawings, in the Space's order: toward image right and
-/// left (Myriad's angleX ±1), raised and lowered (angleY ±1).
+/// left (Myriad's angleX ±1), raised and lowered (angleY ±1). In a run taken
+/// up again, the ones its job started with (`live::pinned`), so that its
+/// cache is found where its first run left it and its redraws are drawn as
+/// that run's were; otherwise this build's (`current_prompts`).
 pub(super) fn turn_prompts() -> [String; 4] {
+    match live::pinned() {
+        Some(pinned) => pinned.prompts.clone(),
+        None => current_prompts(),
+    }
+}
+
+/// The four turned drawings' prompts as this build writes them.
+pub(super) fn current_prompts() -> [String; 4] {
     let turn = |side: &str| {
         format!(
             "{KEEP} Change only the head: the character turns the head about 30 degrees toward \

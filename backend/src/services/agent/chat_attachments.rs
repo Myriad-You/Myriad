@@ -12,6 +12,13 @@ use serde_json::Value;
 use crate::services::analyzer::ImageInput;
 
 pub const MAX_IMAGES: usize = 4;
+/// Files from a chat app she reads in one turn, at most (`customData.
+/// channelFiles`, `channel_work::brought`). However many messages are read
+/// together (what came while she waited, what was held while she was away)
+/// has no bound, so this is a generous one: four messages' worth of files
+/// (`CHANNEL_FILE_LIMIT`). One past it is named to her as not read
+/// (`channelFilesUnread`), never read as their words.
+pub const CHANNEL_FILES_READ: usize = 4 * myriad_agent_rules::channel::CHANNEL_FILE_LIMIT;
 /// Decoded bytes per image. The browser sends about 1024 px on the long side,
 /// far below this.
 pub const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -108,6 +115,36 @@ pub fn format_attached(custom_data: Option<&Value>, images: usize) -> String {
         })
         .take(MAX_IMAGES);
     lines.extend(files);
+    // From a chat app: so many read, the names of the rest.
+    let data = custom_data.and_then(|data| data.as_object());
+    let channel = (data.and_then(|data| data.get("channelFiles")).and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let text = file.get("text")?.as_str()?.trim();
+            let name: String = (file.get("name").and_then(Value::as_str).unwrap_or("file"))
+                .chars()
+                .take(MAX_NAME_CHARS)
+                .collect();
+            let text: String = text.chars().take(MAX_FILE_CHARS).collect();
+            (!text.is_empty()).then(|| format!("Attached file \"{name}\":\n{text}"))
+        })
+        .take(CHANNEL_FILES_READ);
+    lines.extend(channel);
+    let unread: Vec<String> = (data.and_then(|data| data.get("channelFilesUnread")))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| format!("\"{}\"", name.chars().take(MAX_NAME_CHARS).collect::<String>()))
+        .collect();
+    if !unread.is_empty() {
+        lines.push(format!(
+            "They also sent files you could not read this time, too many at once: {}. \
+             You have not seen what is in them; they can send them again.",
+            unread.join(", ")
+        ));
+    }
     lines.join("\n\n")
 }
 

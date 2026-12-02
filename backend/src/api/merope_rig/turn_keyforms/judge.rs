@@ -171,7 +171,9 @@ impl Judging<'_> {
             tracing::info!(side, attempt = done, faults = ?best.faults, fringe = ?best.fringe, head = ?best.head, "turned drawing redrew what a turn keeps; drawing it again");
             let again = match draw_turn(
                 generation,
-                &format!("judged-redraw-{index}"),
+                // One artefact a redraw: an earlier run's answered redraw is
+                // never taken for this one (`rig_jobs::call_sent`).
+                &format!("judged-redraw-{index}-{done}"),
                 &turn_prompts()[index],
                 reference,
                 width,

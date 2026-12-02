@@ -271,7 +271,7 @@ where
 /// Memory sources that belong to the persona, not to Work: gone when she is
 /// cleared. Every source the site writes is here, or among those that stay
 /// (`memory_sources_tests`).
-pub(crate) const PERSONA_MEMORY_SOURCES: [&str; 34] = [
+pub(crate) const PERSONA_MEMORY_SOURCES: [&str; 35] = [
     "chat",
     crate::services::agent::memory::unified::SHORT_NOTE_SOURCE,
     "event",
@@ -307,6 +307,10 @@ pub(crate) const PERSONA_MEMORY_SOURCES: [&str; 34] = [
     crate::services::agent::memory::unified::SYNC_SOURCE,
     // What a look at their screen told her.
     myriad_merope::screen::FACT_SOURCE,
+    // What another end kept of words they passed on (a message forwarded
+    // from someone else): kept as that here (`her_log::memories`), hers to
+    // have heard, not the next persona's.
+    "passed",
     // What she said of herself: kept with the person when said in private.
     myriad_merope::own_said::SOURCE,
     // Hers whoever is listening: kept as her own (`OWN_VENUE`).
@@ -433,7 +437,15 @@ where
             .filter(
                 sea_orm::Condition::any()
                     .add(Column::Source.is_in(PERSONA_MEMORY_SOURCES))
-                    .add(Column::Venue.eq(crate::services::agent::memory::unified::OWN_VENUE)),
+                    .add(Column::Venue.eq(crate::services::agent::memory::unified::OWN_VENUE))
+                    // What another end of hers brought in and her log kept as
+                    // that (`her_log::memories`): hers, unlike what the site
+                    // itself carried over from before.
+                    .add(
+                        sea_orm::Condition::all().add(Column::Source.eq("import")).add(
+                            Column::Origin.ne(crate::services::agent::memory::unified::ORIGIN_SITE),
+                        ),
+                    ),
             )
             .exec(db)
             .await?;

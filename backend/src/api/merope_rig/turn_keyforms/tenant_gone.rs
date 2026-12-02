@@ -54,7 +54,7 @@ pub(crate) async fn remove_tenant(
 }
 
 /// The tenant's rows removed in one transaction, in the order a job's end
-/// takes them (`rig_jobs::finish`, `fail_interrupted`: its job's row, then
+/// takes them (`rig_jobs::finish`, `interrupt_lapsed`: its job's row, then
 /// the tenant's in `give_back`), so that the two never wait on each other:
 /// its job rows locked first, then its row deleted (from then on no job of
 /// it is let in or claimed), then its job records deleted. That last

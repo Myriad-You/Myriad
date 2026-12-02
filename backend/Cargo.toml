@@ -157,8 +157,11 @@ prost = "0.14"                                          # Feishu long-connection
 tokio = { version = "1", features = ["test-util"] }
 # The recordings' databases answer through a proxy (channel_group::g0).
 sea-orm = { version = "2.0", default-features = false, features = ["proxy"] }
-# The recordings play a seat game with private seats (channel_group::g0).
-myriad-merope = { path = "../core/crates/myriad-merope", features = ["test-games"] }
+# The recordings play a seat game with private seats (channel_group::g0); the
+# memory bench goes over a private talk without the evidence gate when asked
+# (`MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE`). Test builds only: never in
+# [dependencies].
+myriad-merope = { path = "../core/crates/myriad-merope", features = ["test-games", "test-ablation"] }
 # Data keys of a test's own (services::rig_api::keys).
 myriad-data-key = { path = "../crates/myriad-data-key", features = ["test-key"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }

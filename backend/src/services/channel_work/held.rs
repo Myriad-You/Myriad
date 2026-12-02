@@ -25,6 +25,7 @@ use myriad_agent_rules::channel::ChannelImageRef;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 use serde_json::{Value, json};
 
+use super::brought::{WORDS, Words};
 use super::{continue_text, runtime::with_chat_lock};
 use crate::services::channel_platform::ChannelPlatform;
 use crate::services::persona_sync::lease;
@@ -69,8 +70,25 @@ fn images_json(images: &[ChannelImageRef]) -> Value {
     )
 }
 
+/// What a held row keeps beside its text (`images`): its pictures, and,
+/// when the message brought any, where what it brought stands in the text
+/// (`brought::Words::kept`), as `{"images": [...], "words": ...}`.
+fn kept_json(images: &[ChannelImageRef], words: &Words) -> Value {
+    match words.kept() {
+        Some(kept) => json!({ "images": images_json(images), "words": kept }),
+        None => images_json(images),
+    }
+}
+
+/// Of a held row's `images`, the words of `text` ([`kept_json`]).
+fn words_of(text: &str, value: &Value) -> Words {
+    Words::from_kept(text, value.get("words"))
+}
+
 fn images_of(value: &Value) -> Vec<ChannelImageRef> {
     value
+        .get("images")
+        .unwrap_or(value)
         .as_array()
         .into_iter()
         .flatten()
@@ -93,10 +111,11 @@ pub(super) async fn hold(
     sink: &super::ChannelSink,
     session_key: &str,
     user_id: i32,
-    text: &str,
+    words: &Words,
     images: &[ChannelImageRef],
 ) {
     let platform = sink.platform();
+    let text = words.whole.as_str();
     // What a piece of hers had to say is held for the chat it came in.
     let session_key = super::works::chat_of(session_key);
     // Answered from the session once she is back: where, and paired with whom.
@@ -106,7 +125,7 @@ pub(super) async fn hold(
         .ok()
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| format!("held:{}", uuid::Uuid::new_v4()));
-    if lend(db, platform, session_key, user_id, &inbound, text, images).await {
+    if lend(db, platform, session_key, user_id, &inbound, words, images).await {
         return;
     }
     let result = db
@@ -120,7 +139,7 @@ pub(super) async fn hold(
                 inbound.into(),
                 user_id.into(),
                 text.into(),
-                images_json(images).into(),
+                kept_json(images, words).into(),
             ],
         ))
         .await;
@@ -145,10 +164,11 @@ async fn lend(
     session_key: &str,
     user_id: i32,
     inbound: &str,
-    text: &str,
+    words: &Words,
     images: &[ChannelImageRef],
 ) -> bool {
     use crate::services::her_log::lend::{self as her, Place};
+    let text = words.whole.as_str();
     if !images.is_empty() || text.trim().is_empty() {
         return false;
     }
@@ -161,42 +181,25 @@ async fn lend(
     let Ok(chat_session) = kept_chat(db, platform, session_key, user_id).await else {
         return false;
     };
-    let mut recent = Vec::new();
-    if let Some(chat_session) = &chat_session
-        && let Ok(lines) =
-            crate::services::agent::sessions::load_session_history(db, chat_session, RECENT, true)
-                .await
-    {
-        for (n, line) in lines.into_iter().enumerate() {
-            if !matches!(line.role.as_str(), "user" | "assistant") {
-                continue;
-            }
-            let at_ms = line
-                .created_at
-                .as_deref()
-                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-                .map_or(0, |at| at.timestamp_millis());
-            recent.push(her::Message {
-                id: format!("{chat_session}#{n}"),
-                from: None,
-                name: None,
-                text: line.content,
-                at_ms,
-                to_her: false,
-                mine: line.role == "assistant",
-                who: None,
-            });
-        }
-    }
+    let recent = match &chat_session {
+        Some(chat_session) => recent_lines(db, chat_session).await,
+        None => Vec::new(),
+    };
+    // As a turn here reads it: what they said with each file named (no
+    // file's text is their words), and where what they forwarded stands.
+    let said = words.said();
     let one = her::Message {
         id: inbound.to_string(),
         from: None,
         name: None,
-        text: text.to_string(),
+        text: said.text,
         at_ms: crate::clock::now().timestamp_millis(),
         to_her: true,
         mine: false,
         who: None,
+        passed: said.passed,
+        files: said.files,
+        unread: said.unread,
     };
     let place = Place::Chat {
         user: user_id,
@@ -216,6 +219,7 @@ async fn lend(
         user: user_id,
         inbound: inbound.to_string(),
         text: text.to_string(),
+        words: words.clone(),
         chat_session,
     };
     her::lend(
@@ -229,6 +233,66 @@ async fn lend(
     )
 }
 
+/// The lines of `chat_session` before a new one, as a lend carries them:
+/// as a turn here reads each, and in a line of theirs that passed words on
+/// (`sessions::PASSED`), where those stand. Such a line goes as it was kept
+/// (space around it aside), so where they stand stays exact; a file in it
+/// is named, its text not lent.
+async fn recent_lines(
+    db: &DatabaseConnection,
+    chat_session: &str,
+) -> Vec<crate::services::her_log::lend::Message> {
+    use crate::services::agent::sessions::{self, PASSED, PassedOn};
+    let Ok(lines) = sessions::load_session_lines(db, chat_session, RECENT, true).await else {
+        return Vec::new();
+    };
+    let mut recent = Vec::new();
+    for (n, line) in lines.into_iter().enumerate() {
+        if !matches!(line.read.role.as_str(), "user" | "assistant") {
+            continue;
+        }
+        let at_ms = (line.read.created_at.as_deref())
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map_or(0, |at| at.timestamp_millis());
+        let mine = line.read.role == "assistant";
+        let noted = line.metadata.as_ref().and_then(|metadata| metadata.get(PASSED));
+        let stand = sessions::passed_in(&line.content, noted);
+        let (text, passed) = if mine || stand.is_empty() {
+            (line.read.content, Vec::new())
+        } else {
+            let kept: Vec<PassedOn> = noted
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
+            let text = line.content.trim();
+            let lead = line.content.len() - line.content.trim_start().len();
+            let passed = (kept.into_iter())
+                .filter(|one| stand.contains(&(one.start..one.end)))
+                .filter_map(|one| {
+                    let start = one.start.max(lead) - lead;
+                    let end = one.end.min(lead + text.len()) - lead;
+                    (start < end).then_some(PassedOn { start, end, ..one })
+                })
+                .collect();
+            (text.to_string(), passed)
+        };
+        recent.push(crate::services::her_log::lend::Message {
+            id: format!("{chat_session}#{n}"),
+            from: None,
+            name: None,
+            text,
+            at_ms,
+            to_her: false,
+            mine,
+            who: None,
+            passed,
+            files: Vec::new(),
+            unread: Vec::new(),
+        });
+    }
+    recent
+}
+
 /// Her mind on a PC took a private message lent to it: their line is kept
 /// in the chat, as a turn here keeps it, and as heard there: what is kept of
 /// it is kept there alone. In the chat it was lent from, though her persona
@@ -238,11 +302,15 @@ pub(crate) async fn keep_lent(
     chat: &crate::services::her_log::lend::ChatLent,
 ) {
     if let Some(chat_session) = &chat.chat_session {
-        let _ = crate::services::agent::sessions::persist_user_message_left_for_her(
+        // As a turn here keeps it: the files' text, read there, out of it, and
+        // what they forwarded kept as passed on (`brought`).
+        let said = Words::from_kept(&chat.text, chat.words.kept().as_ref()).said();
+        let _ = crate::services::agent::sessions::persist_user_message_left_for_her_with(
             db,
             chat_session,
-            &chat.text,
+            &said.text,
             &chat.platform,
+            &said.passed,
         )
         .await;
     }
@@ -258,13 +326,14 @@ pub(crate) async fn hold_lent(
         .execute_raw(statement(
             "INSERT INTO agent_channel_held \
              (platform, session_key, inbound_id, user_id, text, images) \
-             VALUES ($1, $2, $3, $4, $5, '[]'::jsonb) ON CONFLICT (platform, inbound_id) DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (platform, inbound_id) DO NOTHING",
             vec![
                 chat.platform.clone().into(),
                 chat.session_key.clone().into(),
                 chat.inbound.clone().into(),
                 chat.user.into(),
                 chat.text.clone().into(),
+                kept_json(&[], &Words::from_kept(&chat.text, chat.words.kept().as_ref())).into(),
             ],
         ))
         .await;
@@ -336,7 +405,8 @@ pub(crate) async fn say_lent(
 
 /// What was held in one chat, taken to be read now.
 pub(super) struct Taken {
-    pub(super) text: String,
+    /// All of it read together, with where what each brought stands.
+    pub(super) words: Words,
     pub(super) images: Vec<ChannelImageRef>,
 }
 
@@ -352,13 +422,15 @@ pub(super) async fn take(db: &DatabaseConnection, session_key: &str) -> Option<T
         .await
         .map_err(|error| tracing::warn!(%error, "[Channel] could not read what was held"))
         .ok()?;
-    let mut held: Vec<(i64, String, Vec<ChannelImageRef>, DateTime<Utc>)> = rows
+    let mut held: Vec<(i64, Words, Vec<ChannelImageRef>, DateTime<Utc>)> = rows
         .iter()
         .filter_map(|row| {
+            let text: String = row.try_get("", "text").ok()?;
+            let kept: Value = row.try_get("", "images").ok()?;
             Some((
                 row.try_get("", "id").ok()?,
-                row.try_get("", "text").ok()?,
-                images_of(&row.try_get::<Value>("", "images").ok()?),
+                words_of(&text, &kept),
+                images_of(&kept),
                 row.try_get::<DateTime<chrono::FixedOffset>>("", "arrived_at")
                     .ok()?
                     .with_timezone(&Utc),
@@ -377,17 +449,16 @@ pub(super) async fn take(db: &DatabaseConnection, session_key: &str) -> Option<T
             came_while_away(first, last, held.len()),
         );
     }
-    let text = held
-        .iter()
-        .map(|(_, text, ..)| text.trim())
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let images = held
-        .into_iter()
-        .flat_map(|(_, _, images, _)| images)
-        .collect();
-    Some(Taken { text, images })
+    let mut images = Vec::new();
+    let mut all = Vec::new();
+    for (_, words, kept, _) in held {
+        all.push(words);
+        images.extend(kept);
+    }
+    Some(Taken {
+        words: Words::join(all),
+        images,
+    })
 }
 
 /// The fact she reads with what was held: that it came while she was not
@@ -484,7 +555,10 @@ pub async fn replay(db: DatabaseConnection) {
                 tracing::info!(%platform, "[Channel] she is back: reading what was held");
                 let (db, key) = (db.clone(), session_key.clone());
                 with_chat_lock(&session_key, async move {
-                    continue_text(&db, user_id, "", &taken.text, &taken.images, &key, sink).await;
+                    let words = taken.words.clone();
+                    let text = &taken.words.whole;
+                    let held = continue_text(&db, user_id, "", text, &taken.images, &key, sink);
+                    WORDS.scope(words, held).await;
                 })
                 .await;
             }
@@ -547,13 +621,13 @@ mod tests {
             ("tg:1:7", "下雨了"),
         ] {
             INBOUND
-                .scope(id.to_string(), hold(db, &sink, "tg:1", 41, text, &[]))
+                .scope(id.to_string(), hold(db, &sink, "tg:1", 41, &Words::plain(text), &[]))
                 .await;
         }
-        hold(db, &sink, "tg:2", 41, "另一个对话", &[]).await;
+        hold(db, &sink, "tg:2", 41, &Words::plain("另一个对话"), &[]).await;
         assert_eq!(count(db).await.unwrap(), 3);
         let taken = take(db, "tg:1").await.unwrap();
-        assert_eq!(taken.text, "下雨了\n你在吗");
+        assert_eq!(taken.words.whole, "下雨了\n你在吗");
         let note = note_for("tg:1").unwrap();
         assert!(note.contains("2 message(s)"), "{note}");
         assert!(note_for("tg:1").is_none());
@@ -561,6 +635,171 @@ mod tests {
         assert_eq!(count(db).await.unwrap(), 1);
         assert_eq!(clear(db).await.unwrap(), 1);
         assert_eq!(count(db).await.unwrap(), 0);
+        fixture.close().await;
+    }
+
+    /// What a held message brought (a forward, a file) is held with it and
+    /// read back where it stood, beside what was held after it; given to her
+    /// mind on a PC and taken there, it is kept as a turn here keeps it.
+    #[tokio::test]
+    async fn what_a_held_message_brought_is_held_with_it() {
+        use myriad_agent_rules::channel::{ChannelFileRead, ChannelFileRef, compose_channel_parts};
+        use sea_orm::ConnectionTrait;
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+            return;
+        };
+        let db = &fixture.db;
+        db.execute_unprepared("INSERT INTO users (id, username) VALUES (41, 'owner41')")
+            .await
+            .unwrap();
+        let sink = onebot_sink(db);
+        let file = ChannelFileRef {
+            url: String::new(),
+            name: "a.txt".into(),
+            size: 10,
+        };
+        let parts = compose_channel_parts("明天不来了", &[], &[(file, ChannelFileRead::Text("通知全文".into()))]);
+        let forward = Words::of(&parts, Some("妈妈"));
+        let comment = Words::plain("她说明天不来了，你怎么看");
+        INBOUND
+            .scope("ob:1:1".into(), hold(db, &sink, "ob:1", 41, &comment, &[]))
+            .await;
+        INBOUND
+            .scope("ob:1:2".into(), hold(db, &sink, "ob:1", 41, &forward, &[]))
+            .await;
+        let taken = take(db, "ob:1").await.unwrap();
+        assert!(taken.images.is_empty());
+        let said = taken.words.said();
+        assert_eq!(said.text, "她说明天不来了，你怎么看\n明天不来了\n\n（发来文件「a.txt」）");
+        let passed: Vec<&str> = (said.passed.iter())
+            .map(|one| &said.text[one.start..one.end])
+            .collect();
+        assert_eq!(passed, ["明天不来了\n\n（发来文件「a.txt」）"]);
+        assert_eq!(said.files.len(), 1);
+        // Lent and taken there: kept with what was passed on, the file named.
+        db.execute_unprepared(
+            "INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+             created_at, last_active_at) VALUES ('ses_lent', 41, 't', '{\"mode\":\"chat\"}', 0, \
+             false, NOW(), NOW())",
+        )
+        .await
+        .unwrap();
+        let lent = crate::services::her_log::lend::ChatLent {
+            platform: "onebot".into(),
+            session_key: "ob:1".into(),
+            user: 41,
+            inbound: "ob:1:3".into(),
+            text: forward.whole.clone(),
+            words: forward.clone(),
+            chat_session: Some("ses_lent".into()),
+        };
+        keep_lent(db, &lent).await;
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT content, metadata::jsonb AS metadata FROM agent_messages WHERE session_id = 'ses_lent'",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let content: String = row.try_get("", "content").unwrap();
+        let metadata: Value = row.try_get("", "metadata").unwrap();
+        assert_eq!(content, "明天不来了\n\n（发来文件「a.txt」）");
+        assert_eq!(metadata["leftForHer"], true);
+        assert_eq!(metadata["passed"][0]["start"], 0);
+        assert_eq!(metadata["passed"][0]["end"], content.len());
+        // Never taken there: held again as it came.
+        hold_lent(db, &lent).await;
+        let again = take(db, "ob:1").await.unwrap();
+        assert!(again.words.passes_on());
+        assert_eq!(again.words.said().text, content);
+        fixture.close().await;
+    }
+
+    /// The lines before a new one, lent with it: a line of theirs that
+    /// passed words on says where they stand in the text lent (the line as
+    /// kept, space around it aside), and whom from; a line of theirs with
+    /// none, and hers, say nothing of it, as before.
+    #[tokio::test]
+    async fn the_lines_lent_before_a_new_one_say_what_in_them_was_passed_on() {
+        use sea_orm::ConnectionTrait;
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+            return;
+        };
+        let db = &fixture.db;
+        let forward = "明天不来了\n\n（发来文件「a.txt」）";
+        let kept = format!("  她说：{forward}\n");
+        let start = kept.find(forward).unwrap();
+        let end = start + forward.len();
+        let noted = json!({ "passed": [{ "start": start, "end": end, "from": "妈妈" }] });
+        db.execute_unprepared(
+            "INSERT INTO users (id, username) VALUES (41, 'owner41'); \
+             INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+             created_at, last_active_at) VALUES ('ses_tg', 41, 't', '{\"mode\":\"chat\"}', 3, \
+             false, NOW(), NOW())",
+        )
+        .await
+        .unwrap();
+        for (role, content, metadata, ago) in [
+            ("user", kept.as_str(), Some(noted), 3),
+            ("assistant", "好，我知道了", None, 2),
+            ("user", "  你怎么看 ", None, 1),
+        ] {
+            db.execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO agent_messages (session_id, role, content, metadata, created_at) \
+                 VALUES ('ses_tg', $1, $2, $3, NOW() - $4 * INTERVAL '1 minute')",
+                [role.into(), content.into(), metadata.into(), ago.into()],
+            ))
+            .await
+            .unwrap();
+        }
+        let recent = recent_lines(db, "ses_tg").await;
+        assert_eq!(recent.len(), 3);
+        let first = &recent[0];
+        assert_eq!(first.text, format!("她说：{forward}"));
+        assert_eq!(first.passed.len(), 1);
+        let one = &first.passed[0];
+        assert_eq!(&first.text[one.start..one.end], forward);
+        assert_eq!(one.from, "妈妈");
+        assert!(first.files.is_empty());
+        assert!(recent[1].mine && recent[1].passed.is_empty());
+        assert_eq!(recent[2].text, "你怎么看");
+        assert!(recent[2].passed.is_empty());
+        fixture.close().await;
+    }
+
+    /// Five files sent while she was away, each a message: read back
+    /// together, every file is read and none of their text is in what is
+    /// kept as their words.
+    #[tokio::test]
+    async fn files_held_while_she_was_away_are_read_not_kept_as_theirs() {
+        use myriad_agent_rules::channel::{ChannelFileRead, ChannelFileRef, compose_channel_parts};
+        use sea_orm::ConnectionTrait;
+        let Some(fixture) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+            return;
+        };
+        let db = &fixture.db;
+        db.execute_unprepared("INSERT INTO users (id, username) VALUES (41, 'owner41')")
+            .await
+            .unwrap();
+        let sink = onebot_sink(db);
+        for n in 1..=5 {
+            let file = ChannelFileRef {
+                url: String::new(),
+                name: format!("{n}.txt"),
+                size: 10,
+            };
+            let parts = compose_channel_parts("", &[], &[(file, ChannelFileRead::Text(format!("第{n}份")))]);
+            let words = Words::of(&parts, None);
+            INBOUND
+                .scope(format!("ob:1:{n}"), hold(db, &sink, "ob:1", 41, &words, &[]))
+                .await;
+        }
+        let said = take(db, "ob:1").await.unwrap().words.said();
+        assert_eq!(said.files.len(), 5);
+        assert!((1..=5).all(|n| !said.text.contains(&format!("第{n}份"))), "{}", said.text);
+        assert!((1..=5).all(|n| said.text.contains(&format!("（发来文件「{n}.txt」）"))));
         fixture.close().await;
     }
 
@@ -602,7 +841,7 @@ mod tests {
             .await
             .unwrap();
         let sink = onebot_sink(db);
-        hold(db, &sink, "ob:1", 41, "下雨了", &[]).await;
+        hold(db, &sink, "ob:1", 41, &Words::plain("下雨了"), &[]).await;
         let kept = super::super::load_session(db, platform, "ob:1")
             .await
             .unwrap();

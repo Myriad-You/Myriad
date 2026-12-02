@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use myriad_agent_rules::channel::{
     CHANNEL_FILE_LIMIT, CHANNEL_TEXT_FILE_BYTES, CHANNEL_VOICE_BYTES, CHANNEL_VOICE_LIMIT,
-    ChannelFileRead, ChannelFileRef, ChannelVoiceRef, InboundC2cText, channel_file_is_text,
-    channel_voice_format, compose_channel_input,
+    ChannelFileRead, ChannelFileRef, ChannelInput, ChannelVoiceRef, InboundC2cText,
+    channel_file_is_text, channel_voice_format, compose_channel_parts,
 };
 use tracing::warn;
 
@@ -25,13 +25,14 @@ pub(crate) struct VoiceAudio {
     pub format: String,
 }
 
-/// The text Work starts with: what they typed, then what each voice said,
-/// then each file. Called only once the sender is paired; a stranger's
-/// voices and files are never fetched.
-pub(crate) async fn compose_input<T: PrivateText>(text: &T, typed: &str) -> String {
+/// What they sent, in its parts (`compose_channel_parts`): what they typed,
+/// then what each voice said, then each file; its `whole` is the text Work
+/// starts with. Called only once the
+/// sender is paired; a stranger's voices and files are never fetched.
+pub(crate) async fn compose_input<T: PrivateText>(text: &T, typed: &str) -> ChannelInput {
     let inbound: &InboundC2cText = text.inbound();
     if !inbound.has_attachments() {
-        return typed.to_string();
+        return compose_channel_parts(typed, &[], &[]);
     }
     let mut voices = Vec::new();
     for voice in inbound.voices.iter().take(CHANNEL_VOICE_LIMIT) {
@@ -41,7 +42,7 @@ pub(crate) async fn compose_input<T: PrivateText>(text: &T, typed: &str) -> Stri
     for file in inbound.files.iter().take(CHANNEL_FILE_LIMIT) {
         files.push((file.clone(), read_file(text, file).await));
     }
-    compose_channel_input(typed, &voices, &files)
+    compose_channel_parts(typed, &voices, &files)
 }
 
 async fn voice_said<T: PrivateText>(text: &T, voice: &ChannelVoiceRef) -> Option<String> {

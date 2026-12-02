@@ -100,19 +100,24 @@ impl From<DbErr> for AdmitError {
 ///   this (the tenant's row, `FOR NO KEY UPDATE`). Nothing here takes the
 ///   claim lock or locks a job row.
 /// - Insert the job into `rig_jobs` in `txn`, under
-///   [`Admission::caller`], queued or running, with `heartbeat_at` set: a
-///   job without a live lease holds no place.
+///   [`Admission::caller`]: waiting for a place (queued, no runner), or
+///   running with `heartbeat_at` set (a running job without a live lease is
+///   not counted).
 /// - Commit. A transaction that does not commit leaves no count behind.
 /// - To refund a job later ([`refund_job_in`]), mark the refund on the job's
 ///   row in the same transaction, so that it cannot be refunded twice.
 ///
 /// Admissions of one tenant wait on one another for its row lock until
 /// their transactions end, from any process; admissions of different
-/// tenants take different rows. A job holds a place while it is queued or
-/// running with a live lease (renewed within `rig_jobs::LEASE`), or while
-/// this process runs it: the rule `rig_jobs::fail_interrupted` applies, read
-/// without failing anything or locking a job, so a job whose process went
-/// away frees its place whether or not a sweep has failed it yet.
+/// tenants take different rows. A job counts against its tenant's limit of
+/// jobs at once while it waits for a place (never started, or put back to
+/// be run again), runs with a live lease (renewed within
+/// `rig_jobs::LEASE`), or is run by this process: the rule
+/// `rig_jobs::interrupt_lapsed` applies, read without interrupting anything
+/// or locking a job, so a job whose process went away and that is not to be
+/// run again stops counting whether or not a sweep has failed it yet. The
+/// places of the pool all tenants share are held by running jobs only
+/// (`rig_jobs::room`).
 pub async fn admit_job_in(
     txn: &DatabaseTransaction,
     tenant_id: &str,
@@ -143,7 +148,7 @@ pub async fn admit_job_in(
         return Err(AdmitError::Refused(Refusal::TenantDisabled));
     }
     let limits = limits_for(txn, tenant.overrides).await?;
-    let running = running_jobs(txn, tenant_id).await?;
+    let running = running_jobs(txn, tenant_id, None).await?;
     if running >= i64::from(limits.concurrent_jobs) {
         return Err(AdmitError::Refused(Refusal::Concurrency {
             limit: limits.concurrent_jobs,

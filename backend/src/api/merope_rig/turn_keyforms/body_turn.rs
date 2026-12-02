@@ -43,9 +43,68 @@ pub(super) enum Motion {
     Weight,
 }
 
+/// What a figure's body drawings are made with, by motion: the tag their
+/// cached drawings go under and the prompt for each side. Kept in a job's
+/// spec (`launch::RunSpec`) and kept to by a run taken up again
+/// (`live::pinned`), as the head's prompts are.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct BodyPins {
+    turn: MotionPin,
+    weight: MotionPin,
+}
+
+/// One motion's cache tag and its prompts toward the viewer's right and left.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MotionPin {
+    cache: String,
+    right: String,
+    left: String,
+}
+
+impl BodyPins {
+    /// This build's.
+    pub(super) fn current() -> Self {
+        let pin = |motion: Motion| MotionPin {
+            cache: motion.current_cache().to_owned(),
+            right: motion.current_prompt("right"),
+            left: motion.current_prompt("left"),
+        };
+        Self {
+            turn: pin(Motion::Turn),
+            weight: pin(Motion::Weight),
+        }
+    }
+
+    fn of(&self, motion: Motion) -> &MotionPin {
+        match motion {
+            Motion::Turn => &self.turn,
+            Motion::Weight => &self.weight,
+        }
+    }
+}
+
 impl Motion {
+    /// The tag its cached drawings go under: in a run taken up again, the one
+    /// its job started with; otherwise this build's.
+    fn cache(self) -> String {
+        match super::live::pinned() {
+            Some(pinned) => pinned.body.of(self).cache.clone(),
+            None => self.current_cache().to_owned(),
+        }
+    }
+
+    /// Its prompt toward the viewer's `side`: in a run taken up again, the
+    /// one its job started with; otherwise this build's.
+    fn prompt(self, side: &str) -> String {
+        match super::live::pinned() {
+            Some(pinned) if side == "right" => pinned.body.of(self).right.clone(),
+            Some(pinned) => pinned.body.of(self).left.clone(),
+            None => self.current_prompt(side),
+        }
+    }
+
     /// Cached drawings go with it: bump when its prompt or framing changes.
-    fn cache(self) -> &'static str {
+    fn current_cache(self) -> &'static str {
         match self {
             Self::Turn => "body-v1",
             Self::Weight => "weight-v1",
@@ -60,7 +119,7 @@ impl Motion {
         }
     }
 
-    fn prompt(self, side: &str) -> String {
+    fn current_prompt(self, side: &str) -> String {
         let other = if side == "right" { "left" } else { "right" };
         match self {
             Self::Turn => format!(
@@ -490,5 +549,33 @@ mod tests {
                 .contains("toward the viewer's left")
         );
         assert_ne!(Motion::Turn.cache(), Motion::Weight.cache());
+    }
+
+    #[tokio::test]
+    async fn a_run_taken_up_again_draws_the_body_with_the_prompts_and_tags_its_job_started_with() {
+        let mut started_with = BodyPins::current();
+        started_with.turn.cache = "body-v0".into();
+        started_with.turn.right = "an earlier turn to the right".into();
+        let pinned = super::super::live::ThisRun {
+            pinned: Some(std::sync::Arc::new(super::super::live::Pinned {
+                cache_version: super::super::cache::CACHE_VERSION.to_owned(),
+                prompts: super::super::drawing::current_prompts(),
+                body: started_with,
+            })),
+            ..super::super::live::tests::this_run("body-pinned")
+        };
+        let (cache, right, left) = super::super::live::tests::as_run(&pinned, async {
+            (
+                Motion::Turn.cache(),
+                Motion::Turn.prompt("right"),
+                Motion::Turn.prompt("left"),
+            )
+        })
+        .await;
+        assert_eq!(cache, "body-v0");
+        assert_eq!(right, "an earlier turn to the right");
+        assert_eq!(left, Motion::Turn.current_prompt("left"));
+        // A first run, in no pinned scope, draws as this build does.
+        assert_eq!(Motion::Turn.cache(), "body-v1");
     }
 }

@@ -356,8 +356,12 @@ pub(super) fn report(
     }
     let mut report = json!({"times": times, "wider": wider(), "widerArm": wider_arm(),
         "scores": scores, "voided": voided, "rows": rows});
-    if let Some(ablation) = super::ablation::current().label() {
-        report["ablation"] = ablation;
+    let ablation = super::ablation::current();
+    if let Some(label) = ablation.label() {
+        report["ablation"] = label;
+    }
+    if !ablation.notes().is_empty() {
+        report["ablationNotes"] = json!(ablation.notes());
     }
     report
 }
@@ -965,20 +969,29 @@ mod tests {
             no_nodes: true,
             ..Default::default()
         };
-        let (report, rows) = reported_with(nodes).await;
-        let without = |text: &str| {
-            let mut value: Value = serde_json::from_str(text).unwrap();
-            let said = value.as_object_mut().unwrap().remove("ablation");
-            assert_eq!(
-                said,
-                Some(json!({"noNodes": true, "noNightly": false, "noStanding": false}))
-            );
-            value.to_string()
-        };
-        assert_eq!(without(&report), REPORTED);
-        assert_eq!(rows.len(), PARTIAL_ROWS.len());
-        for (row, before) in rows.iter().zip(PARTIAL_ROWS) {
-            assert_eq!(without(row), before);
+        assert_eq!(
+            nodes.label(),
+            Some(json!({"noNodes": true, "noNightly": false, "noStanding": false,
+                "noEvidenceGate": false}))
+        );
+        for set in super::super::ablation::each_alone() {
+            let (report, rows) = reported_with(set).await;
+            let without = |text: &str| {
+                let mut value: Value = serde_json::from_str(text).unwrap();
+                let value_of = value.as_object_mut().unwrap();
+                assert_eq!(value_of.remove("ablation"), set.label());
+                (value.to_string(), value)
+            };
+            let (mut report, mut value) = without(&report);
+            if let Some(notes) = value.as_object_mut().unwrap().remove("ablationNotes") {
+                assert_eq!(notes, json!(set.notes()));
+                report = value.to_string();
+            }
+            assert_eq!(report, REPORTED, "{set:?}");
+            assert_eq!(rows.len(), PARTIAL_ROWS.len());
+            for (row, before) in rows.iter().zip(PARTIAL_ROWS) {
+                assert_eq!(without(row).0, before, "{set:?}");
+            }
         }
     }
 }

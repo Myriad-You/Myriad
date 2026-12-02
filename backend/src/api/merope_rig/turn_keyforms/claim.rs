@@ -17,6 +17,9 @@ pub(super) struct Claim {
     pub(super) holds: Holds,
     /// The file the job runs from, checked under the claim lock (`rig_jobs::NewJob::requires`).
     pub(super) requires: Option<std::path::PathBuf>,
+    /// What a run of it needs besides its input, for one run again from its
+    /// record (`launch::RunSpec`); None for one that is not.
+    pub(super) run_spec: Option<Value>,
 }
 
 /// What the site's persona page asks a job for: who, under which key, of
@@ -95,6 +98,7 @@ impl Submission {
             input: self.job_input(phase),
             holds: Holds::PersonaMaster,
             requires: None,
+            run_spec: None,
         }
     }
 
@@ -180,13 +184,36 @@ pub(super) async fn claim_for(
     total: u8,
     targets: live::Targets,
 ) -> ApiResult<(String, bool)> {
-    claim_as(db, claim, phase, stage, total, targets)
-        .await
-        .map_err(site_claim_error)
+    match claim_as(db, claim, phase, stage, total, targets).await {
+        Ok(Taken::Run(id)) => Ok((id, true)),
+        Ok(Taken::Given(id)) => Ok((id, false)),
+        // Only a tenant's job is ever claimed waiting.
+        Ok(Taken::Waiting(id)) => Err(internal_error(format!(
+            "a site job claimed waiting for a place: {id}"
+        ))),
+        Err(error) => Err(site_claim_error(error)),
+    }
 }
 
-/// `claim_for`, refused with why the claim was (`rig_jobs::ClaimError`), for
-/// the caller to answer in its own terms.
+/// What a claim gave (`claim_as`), as the claim itself tells it: what this
+/// process tracks of the job by the time its claimant looks says nothing of
+/// it, since a job claimed waiting may have been taken up meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Taken {
+    /// A new job, claimed running: tracked here (`live::track`), for its
+    /// claimant to run.
+    Run(String),
+    /// A new job, claimed waiting for a place: taken up in its turn
+    /// (`launch::take_up_waiting`) by whichever process, never run by its
+    /// claimant.
+    Waiting(String),
+    /// The job its key gave before, or the one already running for the
+    /// same subject asked the same way.
+    Given(String),
+}
+
+/// A job claimed as `claim` has it (`Taken`), refused with why the claim
+/// was (`rig_jobs::ClaimError`), for the caller to answer in its own terms.
 pub(super) async fn claim_as(
     db: &DatabaseConnection,
     claim: Claim,
@@ -194,7 +221,7 @@ pub(super) async fn claim_as(
     stage: Stage,
     total: u8,
     targets: live::Targets,
-) -> Result<(String, bool), rig_jobs::ClaimError> {
+) -> Result<Taken, rig_jobs::ClaimError> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let job = Job::new(
         id.clone(),
@@ -220,6 +247,8 @@ pub(super) async fn claim_as(
             ledger_task_id: rig_jobs::ledger_task_id(&id),
             runner: live::runner(),
             requires: claim.requires,
+            run_spec: claim.run_spec,
+            deadline: live::JOB_DEADLINE,
         },
         live::at_once(),
     )
@@ -227,9 +256,10 @@ pub(super) async fn claim_as(
     Ok(match claimed {
         rig_jobs::Claimed::New(id) => {
             live::track(job);
-            (id, true)
+            Taken::Run(id)
         }
-        rig_jobs::Claimed::Existing(id) => (id, false),
+        rig_jobs::Claimed::Queued(id) => Taken::Waiting(id),
+        rig_jobs::Claimed::Existing(id) => Taken::Given(id),
     })
 }
 
@@ -273,9 +303,9 @@ pub(super) fn site_claim_error(error: rig_jobs::ClaimError) -> ApiError {
         rig_jobs::ClaimError::Refused(refusal) => {
             internal_error(format!("a site job refused by a tenant quota: {refusal:?}"))
         }
-        rig_jobs::ClaimError::InputGone | rig_jobs::ClaimError::NotOffered => {
-            internal_error("a site job refused as a tenant's")
-        }
+        rig_jobs::ClaimError::InputGone
+        | rig_jobs::ClaimError::NotOffered
+        | rig_jobs::ClaimError::QueueFull => internal_error("a site job refused as a tenant's"),
         rig_jobs::ClaimError::Db(error) => internal_error(error),
     }
 }
