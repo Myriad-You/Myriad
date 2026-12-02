@@ -95,6 +95,16 @@ DIST="$ROOT/frontend/dist"
 
 # --- Build -----------------------------------------------------------------
 if [ "$SKIP_BUILD" -eq 0 ]; then
+    # Before the backend build, so a missing swap is told at once. The site ships the closed figure
+    # (scripts/figure-closed.sh); the submodule as it is has the public one.
+    if [ -f figure/CLOSED_BUNDLE ]; then
+        grep -E '^(mechanism|closed) ' figure/CLOSED_BUNDLE
+    elif [ "${FIGURE:-closed}" = public ]; then
+        warn "building with the public figure (FIGURE=public): no direction of Myriad's, rig tools only as stand-ins"
+    else
+        err "✗ figure/ is the public figure, not the closed bundle: run scripts/figure-closed.sh first (docs/development/BUILD.md), or set FIGURE=public to build the public one on purpose"
+        exit 1
+    fi
     info "[1/4] Building backend (release, LTO=$CARGO_PROFILE_RELEASE_LTO, codegen-units=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS)…"
     command -v cargo >/dev/null 2>&1 || { err "✗ cargo not found — install Rust (https://rustup.rs)"; exit 1; }
     MYRIAD_VERSION="$VERSION" cargo build -p myriad-backend --release

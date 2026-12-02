@@ -340,9 +340,16 @@ test('cancelled TTS cannot block the next real WebAudio playback or its body beh
   await page.getByRole('button', { name: 'New reply', exact: true }).click()
   await expect(page.getByTestId('speech-events')).toContainText('new:prosody')
   await expect(page.getByTestId('mouth')).toHaveText('true')
-  await expect
-    .poll(async () => Number(await page.getByTestId('behaviors').textContent()))
-    .toBeGreaterThan(0)
+  // The body behavior is Myriad's direction's (co-speech gestures); the public figure's default direction makes
+  // none, so there it is not asked for. The fixture reads which figure it is from the figure itself.
+  if (await page.evaluate(() => window.__closedFigure)) {
+    await expect
+      .poll(async () => Number(await page.getByTestId('behaviors').textContent()))
+      .toBeGreaterThan(0)
+  }
+  else {
+    test.info().annotations.push({ type: 'needs the closed figure', description: 'the body behavior is Myriad\'s direction\'s; the rest of the test ran' })
+  }
   await old!
     .fulfill({ json: { success: true, audio: audio() } })
     .catch(() => {})

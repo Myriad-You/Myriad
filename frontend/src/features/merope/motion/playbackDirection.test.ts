@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { sanitizePerformanceDirective } from '@myriad/figure/events'
 import { MotionRuntime, RigMotionCoordinator } from '@myriad/figure/motion'
+import { needsClosedFigure } from '../closedFigure.test-support'
 import { TtsPipeline } from '../speech/ttsPipeline'
 import {
   PlaybackDirectionClient,
@@ -239,7 +240,7 @@ test('the closed producer can deliver its last result without clearing ongoing b
   assert.deepEqual(f.closed, ['run'])
 })
 
-test('timeline: model result after text completion revises an upcoming real speech beat, not a past beat', async (t) => {
+test('timeline: model result after text completion revises an upcoming real speech beat, not a past beat', { skip: needsClosedFigure("it plays Myriad's direction") }, async (t) => {
   for (const [label, arrival] of [
     ['early', 200],
     ['after-text-before-beat', 800],

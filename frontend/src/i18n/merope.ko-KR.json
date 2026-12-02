@@ -80,6 +80,7 @@
   "psdNeedAsset": "현재 메인 스탠딩에 자산 id가 없어요.",
   "psdTooLarge": "PSD는 32 MB보다 작아야 해요.",
   "psdPreviewFailed": "PSD 미리보기를 만들지 못했어요.",
+  "rigToolsAbsent": "이 빌드에는 리그 도구가 없어서 {tool}을(를) 쓸 수 없어요.",
   "psdSpecInvalid": "PSD는 256–4096px 8비트 RGB 문서여야 해요.",
   "psdLayerCountInvalid": "PSD의 보이는 픽셀 레이어는 1–64개여야 해요.",
   "canvasUnsupported": "이 브라우저는 2D Canvas를 지원하지 않아요.",

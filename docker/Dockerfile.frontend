@@ -28,7 +28,19 @@ WORKDIR /src/frontend
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 COPY frontend/patches ./patches
 # The 2.5D figure (figure/ submodule) is a workspace package at ../figure.
-COPY figure/package.json /src/figure/package.json
+# The site ships the closed figure (scripts/figure-closed.sh puts it in figure/, with its CLOSED_BUNDLE stamp); the
+# submodule as it is has the public mechanism, whose rig tools are stand-ins and which plays the default direction.
+# A build from it fails here unless asked for with --build-arg FIGURE=public.
+ARG FIGURE=closed
+COPY figure/package.json figure/CLOSED_BUNDLE* /src/figure/
+RUN if [ -f /src/figure/CLOSED_BUNDLE ]; then \
+      grep -E '^(mechanism|closed) ' /src/figure/CLOSED_BUNDLE; \
+    elif [ "$FIGURE" = public ]; then \
+      echo "building with the public figure (FIGURE=public): no direction of Myriad's, rig tools only as stand-ins"; \
+    else \
+      echo "figure/ is the public figure, not the closed bundle: run scripts/figure-closed.sh first (docs/development/BUILD.md), or pass --build-arg FIGURE=public to build the public one on purpose" >&2; \
+      exit 1; \
+    fi
 # The Tapp runtime (tapp/ submodule) is a workspace package at ../tapp/runtime.
 COPY tapp/runtime/package.json /src/tapp/runtime/package.json
 

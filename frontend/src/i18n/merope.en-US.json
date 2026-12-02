@@ -80,6 +80,7 @@
   "psdNeedAsset": "The current master portrait is missing an asset id.",
   "psdTooLarge": "The PSD must be smaller than 32 MB.",
   "psdPreviewFailed": "Could not compose a PSD preview.",
+  "rigToolsAbsent": "This build has no rig tools; {tool} is not available.",
   "psdSpecInvalid": "The PSD must be a 256–4096px 8-bit RGB document.",
   "psdLayerCountInvalid": "The PSD must have 1–64 visible pixel layers.",
   "canvasUnsupported": "This browser does not support 2D Canvas.",

@@ -74,6 +74,9 @@ jobs:
               - shared/**
               - core
               - figure
+              # The closed figure these checks swap in: its pin and the script that builds it.
+              - figure.closed
+              - scripts/figure-closed.sh
               - tapp
             frontend_browser:
               - *frontend_build
@@ -135,6 +138,8 @@ jobs:
               - crates/**
               - core
               - figure
+              - figure.closed
+              - scripts/figure-closed.sh
               - frontend/**
               - tapp
               - shared/**
@@ -159,6 +164,10 @@ jobs:
     name: Frontend unit and static checks
     needs: changes
     if: needs.changes.outputs.frontend_contracts == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md), but never for a pull request from a fork, which would only wait for a reviewer to
+    # get no secret; empty, the job has none and reads the repository secret.
+    environment: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FIGURE_CLOSED_ENVIRONMENT || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -168,6 +177,13 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
+      # The closed figure on pushes and pull requests from this repository (without the deploy key they fail); the
+      # public figure, with a notice in the summary, on pull requests from forks.
+      - uses: ./.github/actions/figure-closed
+        with:
+          deploy-key: ${{ secrets.FIGURE_CLOSED_DEPLOY_KEY }}
+          # Required everywhere but a pull request from a fork, which never gets the secret.
+          required: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: ./.github/actions/setup-frontend
       # The figure reads copies of the core contracts, carried by the renderer
       # it pins, instead of depending on core/. A copy core/ never had was
@@ -183,6 +199,10 @@ jobs:
     name: Frontend build and first-paint budget
     needs: changes
     if: needs.changes.outputs.frontend_build == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md), but never for a pull request from a fork, which would only wait for a reviewer to
+    # get no secret; empty, the job has none and reads the repository secret.
+    environment: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FIGURE_CLOSED_ENVIRONMENT || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -192,6 +212,13 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
+      # The closed figure on pushes and pull requests from this repository (without the deploy key they fail); the
+      # public figure, with a notice in the summary, on pull requests from forks.
+      - uses: ./.github/actions/figure-closed
+        with:
+          deploy-key: ${{ secrets.FIGURE_CLOSED_DEPLOY_KEY }}
+          # Required everywhere but a pull request from a fork, which never gets the secret.
+          required: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: ./.github/actions/setup-frontend
       - name: Production build
         run: pnpm build
@@ -205,6 +232,10 @@ jobs:
     name: Frontend browser regression (${{ matrix.shard }}/3)
     needs: changes
     if: needs.changes.outputs.frontend_browser == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md), but never for a pull request from a fork, which would only wait for a reviewer to
+    # get no secret; empty, the job has none and reads the repository secret.
+    environment: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FIGURE_CLOSED_ENVIRONMENT || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -218,6 +249,13 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
+      # The closed figure on pushes and pull requests from this repository (without the deploy key they fail); the
+      # public figure, with a notice in the summary, on pull requests from forks.
+      - uses: ./.github/actions/figure-closed
+        with:
+          deploy-key: ${{ secrets.FIGURE_CLOSED_DEPLOY_KEY }}
+          # Required everywhere but a pull request from a fork, which never gets the secret.
+          required: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: ./.github/actions/setup-frontend
         with:
           playwright: 'true'
@@ -346,6 +384,10 @@ jobs:
     name: Real backend business smoke
     needs: changes
     if: needs.changes.outputs.smoke == 'true'
+    # The deploy key's protected environment, when the repository variable FIGURE_CLOSED_ENVIRONMENT names one
+    # (docs/development/BUILD.md), but never for a pull request from a fork, which would only wait for a reviewer to
+    # get no secret; empty, the job has none and reads the repository secret.
+    environment: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FIGURE_CLOSED_ENVIRONMENT || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -378,6 +420,13 @@ jobs:
           workspaces: .
           shared-key: workspace
           save-if: false
+      # The closed figure on pushes and pull requests from this repository (without the deploy key they fail); the
+      # public figure, with a notice in the summary, on pull requests from forks.
+      - uses: ./.github/actions/figure-closed
+        with:
+          deploy-key: ${{ secrets.FIGURE_CLOSED_DEPLOY_KEY }}
+          # Required everywhere but a pull request from a fork, which never gets the secret.
+          required: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       - uses: ./.github/actions/setup-frontend
         with:
           playwright: 'true'

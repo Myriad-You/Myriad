@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { meropePerformanceEventDetail } from '@myriad/figure/events'
 import { MotionRuntime, RigMotionCoordinator } from '@myriad/figure/motion'
+import { needsClosedFigure } from '../closedFigure.test-support'
 import {
   beginTurnTrace,
   resetTurnTraceForTest,
@@ -199,7 +200,7 @@ test('same-run strengthening keeps the beat identity; next generation starts a f
   }
 })
 
-test('decision trace distinguishes selected, habituated and resource-busy without recording reply text', () => {
+test('decision trace distinguishes selected, habituated and resource-busy without recording reply text', { skip: needsClosedFigure("it plays Myriad's direction") }, () => {
   resetTurnTraceForTest()
   beginTurnTrace('trace-reply')
   const runtime = new MotionRuntime(new RigMotionCoordinator(), null, figureChannel)

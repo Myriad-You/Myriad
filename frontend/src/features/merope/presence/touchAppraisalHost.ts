@@ -1,4 +1,4 @@
-import type { TouchMotionSource } from '@myriad/figure/motion'
+import type { MotionRuntime } from '@myriad/figure/motion'
 import { TouchAppraisal, TouchEncounter } from '@myriad/figure/interaction'
 import { apiService } from '../../../services/api'
 import { getCSRFToken } from '../../../utils/csrf'
@@ -6,7 +6,10 @@ import { figureChannel } from '../figureChannel'
 import { reportPresence } from '../perception/inbound'
 import { perceptionRegistry } from '../perception/registry'
 
-export function createTouchAppraisal(owner: string, source: TouchMotionSource) {
+/** The runtime's touch source, as whichever figure is installed gives it (the closed one's or the public one's). */
+type RuntimeTouch = MotionRuntime['touch']
+
+export function createTouchAppraisal(owner: string, source: RuntimeTouch) {
   let generation = figureChannel.generation()
   let completion: AbortController | null = null
   const encounter = new TouchEncounter(summary => {
