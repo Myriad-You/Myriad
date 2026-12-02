@@ -115,7 +115,7 @@ at, or the script stops. On a developer machine with a clone of merope-figure:
 ```bash
 FIGURE_CLOSED_DIR=~/GitHub/merope-figure scripts/figure-closed.sh
 # ... build or run the site with the full figure ...
-git -C figure clean -fd && git submodule update --force figure   # back to the public figure
+git submodule update --force figure && git -C figure clean -fd   # back to the public figure (this order keeps figure/node_modules)
 ```
 
 In CI, `.github/actions/figure-closed` checks merope-figure out at

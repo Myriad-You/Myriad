@@ -9,8 +9,9 @@
 # job checks it out with its deploy key). Without one this fails: nothing is built from the stand-ins by mistake.
 #
 #   scripts/figure-closed.sh                 swap figure/ for the closed bundle
-#   git -C figure clean -fd && git submodule update --force figure
-#                                            put the public figure/ back
+#   git submodule update --force figure && git -C figure clean -fd
+#                                            put the public figure/ back (the update first brings back its .gitignore,
+#                                            so the clean leaves figure/node_modules)
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
