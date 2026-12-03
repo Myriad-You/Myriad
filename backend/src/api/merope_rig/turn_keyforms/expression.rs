@@ -1,8 +1,9 @@
 //! A turned drawing's face held against the front's by a vision model: the
 //! Space measures the eyes' openness from the layers, not a changed look (a
-//! frown, a smile, brows raised). Only a drawing the Space passed is asked
-//! about; one it sees with another expression gets the fault `expression`
-//! and is drawn again like any faulted turn. A model that is not there or
+//! frown, a smile, brows raised). A drawing the Space passed is asked about,
+//! and a redraw weighed against one that was asked (so that both badnesses
+//! count the expression); one it sees with another expression gets the
+//! fault `expression` and is drawn again like any faulted turn. A model that is not there or
 //! does not answer leaves the drawing as the Space judged it.
 //!
 //! The question is a paid call of the job's (`live::detached`), one artefact
@@ -65,7 +66,11 @@ impl Verdict {
                 .into_iter::<serde_json::Value>()
                 .next()?
                 .ok()
-                .filter(|value| value.get("sameExpression").is_some())
+                .filter(|value| {
+                    value
+                        .get("sameExpression")
+                        .is_some_and(|same| same.is_boolean())
+                })
         })?;
         let same = answer.get("sameExpression")?.as_bool()?;
         let changed = answer
@@ -131,11 +136,12 @@ where
     }
 }
 
-/// `judgement` of `side`, checked for its expression when the Space found
-/// nothing wrong with it (a faulted one is drawn again anyway), or `always`:
-/// a redraw weighed against a drawing faulted for its expression is checked
-/// too, so that both badnesses count the expression. `ask` is only called
-/// when the verdict is not in the cache.
+/// `judgement` of `side` with its expression checked, and whether it was:
+/// asked when the Space found nothing wrong with it (a faulted one is drawn
+/// again anyway) or `always` (a redraw weighed against a drawing that was
+/// checked). A faulted one whose verdict is in the cache (a run taken up
+/// again) is checked from there, at no cost. `ask` is only called when the
+/// verdict is not in the cache.
 pub(super) async fn judged<F, Fut>(
     judgement: see_through::TurnJudgement,
     always: bool,
@@ -143,15 +149,24 @@ pub(super) async fn judged<F, Fut>(
     cache: &TurnCache,
     name: &str,
     ask: F,
-) -> see_through::TurnJudgement
+) -> (see_through::TurnJudgement, bool)
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
-    if !always && !judgement.faults.is_empty() {
-        return judgement;
-    }
-    let verdict = verdict(cache, name, ask).await;
+    let verdict = if always || judgement.faults.is_empty() {
+        verdict(cache, name, ask).await
+    } else {
+        let kept = cache.read(name).await;
+        let Some(verdict) = kept
+            .as_deref()
+            .and_then(|kept| std::str::from_utf8(kept).ok())
+            .and_then(Verdict::parse)
+        else {
+            return (judgement, false);
+        };
+        Some(verdict)
+    };
     if let Some(Verdict {
         same: false,
         changed,
@@ -159,7 +174,8 @@ where
     {
         tracing::info!(side, ?changed, "the turned drawing changed the expression");
     }
-    with_verdict(judgement, verdict.as_ref())
+    let checked = verdict.is_some();
+    (with_verdict(judgement, verdict.as_ref()), checked)
 }
 
 /// The cache's name for the verdict on `turned` against `front` for `side`.

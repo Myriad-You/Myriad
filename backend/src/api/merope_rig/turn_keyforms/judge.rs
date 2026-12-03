@@ -141,14 +141,15 @@ fn settle(
 
 impl Judging<'_> {
     /// `judgement` of side `index`'s drawing `turned`, with its expression
-    /// checked against the front's (`expression::judged`; `always` as there).
+    /// checked against the front's, and whether it was (`expression::judged`;
+    /// `always` as there).
     async fn expression(
         &self,
         index: usize,
         always: bool,
         judgement: see_through::TurnJudgement,
         (psd, (picture, _)): &Turned,
-    ) -> see_through::TurnJudgement {
+    ) -> (see_through::TurnJudgement, bool) {
         let side = TURN_SIDES[index];
         let (front_psd, (front_picture, _)) = &self.front;
         let name = expression::cache_name(side, front_picture, picture);
@@ -178,7 +179,7 @@ impl Judging<'_> {
         let judge = |psd: Vec<u8>, picture: (Vec<u8>, String)| {
             client.judge_turn(front.clone(), (psd, picture), side)
         };
-        let mut best = match judge(turned.0.clone(), turned.1.clone()).await {
+        let (mut best, mut best_checked) = match judge(turned.0.clone(), turned.1.clone()).await {
             Ok(Some(judgement)) => self.expression(index, false, judgement, &turned).await,
             Ok(None) => return Ok(Side::Unjudged),
             Err(error) => {
@@ -220,10 +221,9 @@ impl Judging<'_> {
             let Ok(Some(next)) = judge(turned.0.clone(), turned.1.clone()).await else {
                 break;
             };
-            // Weighed against a drawing whose badness counts its expression,
-            // the redraw's counts it too, whatever the Space found.
-            let always = best.faults.iter().any(|fault| fault == expression::FAULT);
-            let next = self.expression(index, always, next, &turned).await;
+            // Weighed against a drawing whose expression was checked, the
+            // redraw's is checked too, whatever the Space found.
+            let (next, next_checked) = self.expression(index, best_checked, next, &turned).await;
             if next.badness >= best.badness {
                 tracing::info!(
                     side,
@@ -248,6 +248,7 @@ impl Judging<'_> {
                 .await;
             replaced = Some(turned);
             best = next;
+            best_checked = next_checked;
         }
         Ok(Side::Judged { best, replaced })
     }

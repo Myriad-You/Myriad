@@ -28,7 +28,8 @@ async fn a_turn_the_model_sees_with_the_same_expression_is_left_as_judged() {
         "expression-a",
         answer(SAME),
     )
-    .await;
+    .await
+    .0;
     assert!(judged.faults.is_empty());
     assert_eq!(judged.badness, 0.0);
     cache.remove();
@@ -45,7 +46,8 @@ async fn a_changed_expression_is_a_fault_drawn_again() {
         "expression-a",
         answer(CHANGED),
     )
-    .await;
+    .await
+    .0;
     assert_eq!(judged.faults, ["expression"]);
     assert_eq!(judged.badness, BADNESS);
     // What the Space measured is kept beside it.
@@ -57,10 +59,12 @@ async fn a_changed_expression_is_a_fault_drawn_again() {
 async fn a_model_that_fails_or_gives_no_verdict_leaves_the_turn_as_judged() {
     let cache = TurnCache::scratch();
     let failed = || std::future::ready(Err("vision provider returned HTTP 503".to_string()));
-    let judged_failed = judged(passed(), false, "up", &cache, "expression-a", failed).await;
-    assert!(judged_failed.faults.is_empty() && judged_failed.badness == 0.0);
+    let (judged_failed, checked) =
+        judged(passed(), false, "up", &cache, "expression-a", failed).await;
+    assert!(judged_failed.faults.is_empty() && judged_failed.badness == 0.0 && !checked);
     let rambling = answer("I think they look alike.");
-    let judged_rambling = judged(passed(), false, "up", &cache, "expression-a", rambling).await;
+    let (judged_rambling, _) =
+        judged(passed(), false, "up", &cache, "expression-a", rambling).await;
     assert!(judged_rambling.faults.is_empty() && judged_rambling.badness == 0.0);
     // Neither is kept: the next run asks again.
     assert!(cache.read("expression-a").await.is_none());
@@ -68,7 +72,7 @@ async fn a_model_that_fails_or_gives_no_verdict_leaves_the_turn_as_judged() {
 }
 
 #[tokio::test]
-async fn a_turn_the_space_faulted_is_not_asked_about() {
+async fn a_turn_the_space_faulted_is_asked_about_only_against_a_checked_one() {
     let cache = TurnCache::scratch();
     let faulted = see_through::TurnJudgement {
         fringe: Some(1.4),
@@ -77,21 +81,29 @@ async fn a_turn_the_space_faulted_is_not_asked_about() {
         ..Default::default()
     };
     let never = || -> std::future::Ready<Result<String, String>> { panic!("asked") };
-    let kept = judged(faulted, false, "minus", &cache, "expression-a", never).await;
-    assert_eq!(kept.faults, ["fringe"]);
-    assert_eq!(kept.badness, 0.12);
-    // Weighed against a drawing faulted for its expression, it is asked too.
-    let weighed = judged(
-        kept,
-        true,
+    let (kept, checked) = judged(
+        faulted.clone(),
+        false,
         "minus",
         &cache,
-        "expression-b",
-        answer(CHANGED),
+        "expression-a",
+        never,
     )
     .await;
+    assert_eq!(kept.faults, ["fringe"]);
+    assert_eq!(kept.badness, 0.12);
+    assert!(!checked);
+    // Weighed against a drawing that was checked, it is asked too.
+    let (weighed, checked) =
+        judged(kept, true, "minus", &cache, "expression-b", answer(CHANGED)).await;
     assert_eq!(weighed.faults, ["fringe", "expression"]);
     assert_eq!(weighed.badness, 0.12 + BADNESS);
+    assert!(checked);
+    // Taken up again, a faulted one with its verdict kept is checked from
+    // there, without asking.
+    let (resumed, checked) = judged(faulted, false, "minus", &cache, "expression-b", never).await;
+    assert_eq!(resumed.faults, ["fringe", "expression"]);
+    assert!(checked);
     cache.remove();
 }
 
@@ -108,7 +120,7 @@ async fn an_answer_is_kept_and_a_run_taken_up_again_does_not_ask_again() {
     )
     .await;
     let never = || -> std::future::Ready<Result<String, String>> { panic!("asked again") };
-    let again = judged(passed(), false, "plus", &cache, "expression-a", never).await;
+    let (again, _) = judged(passed(), false, "plus", &cache, "expression-a", never).await;
     assert_eq!(again.faults, ["expression"]);
     assert_eq!(again.badness, BADNESS);
     cache.remove();
@@ -126,6 +138,9 @@ fn verdicts_are_read_from_the_answer() {
     assert_eq!(Verdict::parse(SAME).map(|v| v.same), Some(true));
     assert_eq!(Verdict::parse(r#"{"changed": ["eyes"]}"#), None);
     assert_eq!(Verdict::parse("no"), None);
+    let shadowed =
+        "{\"sameExpression\": false, \"changed\": []} then {\"sameExpression\": \"maybe\"}";
+    assert_eq!(Verdict::parse(shadowed).map(|v| v.same), Some(false));
     // Words before a fenced answer, braces among them, are passed over.
     let fenced = "The mouth {left} is closed; the right one smiles.\n```json\n{\"sameExpression\": false, \"changed\": [\"mouth\"]}\n```";
     assert_eq!(
