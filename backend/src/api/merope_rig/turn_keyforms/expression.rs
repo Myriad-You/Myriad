@@ -55,10 +55,18 @@ pub(super) struct Verdict {
 }
 
 impl Verdict {
-    /// The answer's JSON object, or None when it gives no verdict.
+    /// The answer's JSON object, or None when it gives no verdict. The last
+    /// object that says `sameExpression` is the answer: through OpenRouter the
+    /// model often writes a few lines first (braces and all) and fences the
+    /// JSON (28 of 114 answers on 12-03).
     pub(super) fn parse(raw: &str) -> Option<Self> {
-        let (start, end) = (raw.find('{')?, raw.rfind('}')?);
-        let answer: serde_json::Value = serde_json::from_str(raw.get(start..=end)?).ok()?;
+        let answer = raw.match_indices('{').rev().find_map(|(start, _)| {
+            serde_json::Deserializer::from_str(&raw[start..])
+                .into_iter::<serde_json::Value>()
+                .next()?
+                .ok()
+                .filter(|value| value.get("sameExpression").is_some())
+        })?;
         let same = answer.get("sameExpression")?.as_bool()?;
         let changed = answer
             .get("changed")

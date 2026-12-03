@@ -90,6 +90,12 @@ fn verdicts_are_read_from_the_answer() {
     assert_eq!(Verdict::parse(SAME).map(|v| v.same), Some(true));
     assert_eq!(Verdict::parse(r#"{"changed": ["eyes"]}"#), None);
     assert_eq!(Verdict::parse("no"), None);
+    // Words before a fenced answer, braces among them, are passed over.
+    let fenced = "The mouth {left} is closed; the right one smiles.\n```json\n{\"sameExpression\": false, \"changed\": [\"mouth\"]}\n```";
+    assert_eq!(
+        Verdict::parse(fenced).map(|v| (v.same, v.changed)),
+        Some((false, vec!["mouth".into()]))
+    );
     // A fault is added once, however often it is checked.
     let changed = Verdict::parse(CHANGED);
     let twice = with_verdict(with_verdict(passed(), changed.as_ref()), changed.as_ref());
