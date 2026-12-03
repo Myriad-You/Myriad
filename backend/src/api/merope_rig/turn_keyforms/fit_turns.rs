@@ -11,8 +11,13 @@
 //! 那一侧再拟合一次，读这次拟合自己的报告和第一次的比，留好的。
 //!
 //! 提前这一步没留下重画时（Space 没有 `hair_fit`、限时内问不到、没有哪一侧要
-//! 重画、这套图重画过、重画没变好），由 `redraw_misfit` 读第一次拟合自己的
+//! 重画、这套图重画过、重画没变好），由 `redraw_by_report` 读第一次拟合自己的
 //! 报告来定：报告和提前问到的数一致时它什么都不做。
+//!
+//! 两条路上重画出的图，再拟合、换上之前都先过一遍转头图的判定（`judge`：
+//! Space 的 `judge_turn` 加表情），判出问题的不再拟合、不换；判不了的照旧只比
+//! 头发。提前那条路先量头发（不花钱），量出没变好的就不判，省下表情那一问。
+//! 换上时，`references` 里那一侧的判定换成新图的。
 //!
 //! 第一次拟合失败时任务失败。那时重画还没开始，就不开始，也不写「重画过」的
 //! 标记；已经在画、在拆，就等它做完，量出来更好的那张写进缓存留给重跑。
@@ -22,8 +27,10 @@ use std::time::Duration;
 use futures::future::join_all;
 
 use super::{
-    ApiResult, Stage, TURN_SIDES, TURNED_REDOS, TurnCache, decompose_checked, draw_turn,
-    drawing::redraw_misfit, fit, hair_misfit, turn_prompts, update,
+    ApiResult, Stage, TURN_SIDES, TURNED_REDOS, TurnCache, decompose_checked, draw_turn, fit,
+    hair_misfit,
+    judge::{Judgements, Judging, Redraw, Turned},
+    turn_prompts, update,
 };
 use crate::services::{
     image_generation,
@@ -69,19 +76,49 @@ pub(super) trait Steps: Sync {
     fn draw(&self, index: usize) -> impl Future<Output = ApiResult<Vec<u8>>> + Send;
     /// A turned drawing decomposed, redone when faulty as any turned one is.
     fn decompose(&self, png: &[u8]) -> impl Future<Output = ApiResult<Vec<u8>>> + Send;
+    /// The turn `index` drawn again, `turned`, judged against `front` as the
+    /// judged turns are (`Judging::redraw`).
+    fn judge(
+        &self,
+        front: Turned,
+        index: usize,
+        turned: Turned,
+    ) -> impl Future<Output = Redraw> + Send;
     /// The drawing that won and its decomposition, made the set's own.
     fn keep(&self, index: usize, png: &[u8], psd: &[u8]) -> impl Future<Output = ()> + Send;
     /// The job is fitting once more.
     fn fitting_again(&self);
-    /// The misfit turn told from the first fit's own report (`redraw_misfit`):
+    /// The misfit turn told from the first fit's own report (`redraw_by_report`):
     /// nothing where the report has none or the set was retried already, else
-    /// that turn drawn, decomposed and fitted again.
+    /// that turn drawn, decomposed, judged and fitted again.
     fn by_report(
         &self,
         sets: Sets,
         first: TurnKeyformsOutput,
-        redrawn: &mut Vec<String>,
+        kept: Kept<'_>,
     ) -> impl Future<Output = ApiResult<(Sets, TurnKeyformsOutput)>> + Send;
+}
+
+/// What a job keeps of the turns drawn again: which sides were, and each
+/// side's judgement as `references` will have it.
+pub(super) struct Kept<'a> {
+    pub(super) redrawn: &'a mut Vec<String>,
+    pub(super) judged: &'a mut Judgements,
+}
+
+impl Kept<'_> {
+    /// Side `side` drawn again for its hair made the set's own: listed as
+    /// redrawn, and its judgement the new drawing's (none when it was not
+    /// judged: the one before was of the drawing it replaced).
+    fn took(&mut self, side: &str, judgement: Option<see_through::TurnJudgement>) {
+        if !self.redrawn.iter().any(|known| known == side) {
+            self.redrawn.push(side.to_string());
+        }
+        match judgement {
+            Some(judgement) => self.judged.insert(side.to_string(), judgement),
+            None => self.judged.remove(side),
+        };
+    }
 }
 
 /// A turn drawn again beside the first fit, worth fitting with.
@@ -94,25 +131,27 @@ struct Again {
     /// Its own, when the Space measured it (then less than `before`); none
     /// when it could not be asked: only fitting with it will tell.
     after: Option<f64>,
+    /// Its judgement; none when it could not be judged.
+    judgement: Option<see_through::TurnJudgement>,
 }
 
 /// The four turns fitted onto the front, with the turn whose front hair the
 /// fit cannot follow drawn once more and kept when it is followed better.
 /// The redraw is begun beside the first fit when the Space can tell which
 /// turn it is ahead of the fit's report (`hair_fit`), and told from that
-/// report otherwise (`redraw_misfit`): either way a fit's own report decides
+/// report otherwise (`redraw_by_report`): either way a fit's own report decides
 /// which drawing is kept.
 pub(super) async fn fit_turns(
     steps: &impl Steps,
     (mut decompositions, mut pictures): Sets,
-    redrawn: &mut Vec<String>,
+    mut kept: Kept<'_>,
 ) -> ApiResult<(Sets, TurnKeyformsOutput)> {
     let (first, again) = first_fit(steps, &decompositions, &pictures).await?;
     let Some(again) = again else {
         // With nothing drawn ahead the report is read as if nothing was asked
         // ahead: where it agrees with what was measured, this does nothing.
         return steps
-            .by_report((decompositions, pictures), first, redrawn)
+            .by_report((decompositions, pictures), first, kept)
             .await;
     };
     let Again {
@@ -120,6 +159,7 @@ pub(super) async fn fit_turns(
         png,
         psd,
         before: measured,
+        judgement,
         ..
     } = again;
     let side = TURN_SIDES[index];
@@ -151,9 +191,7 @@ pub(super) async fn fit_turns(
     steps
         .keep(index, &pictures[index + 1].0, &decompositions[index + 1])
         .await;
-    if !redrawn.iter().any(|known| known == side) {
-        redrawn.push(side.to_string());
-    }
+    kept.took(side, judgement);
     Ok(((decompositions, pictures), second))
 }
 
@@ -185,7 +223,8 @@ async fn first_fit(
     let again = match misfit {
         None => None,
         Some((index, before)) => {
-            let redrawing = drawn_again(steps, &decompositions[0], index, before);
+            let front = (decompositions[0].clone(), pictures[0].clone());
+            let redrawing = drawn_again(steps, front, index, before);
             if first.is_some() {
                 redrawing.await?
             } else {
@@ -247,12 +286,12 @@ async fn misfit_ahead(steps: &impl Steps, decompositions: &[Vec<u8>; 5]) -> Opti
     Some((index, outlines[index].unwrap_or(f64::INFINITY)))
 }
 
-/// The misfit turn `index` drawn once more, decomposed and measured. None
-/// when it could not be drawn or was measured as no better: the first fit
-/// then stands. Marked as drawn again before it is drawn.
+/// The misfit turn `index` drawn once more, decomposed, measured and judged.
+/// None when it could not be drawn, was measured as no better or was judged
+/// faulted: the first fit then stands. Marked as drawn again before it is drawn.
 async fn drawn_again(
     steps: &impl Steps,
-    front: &[u8],
+    front: Turned,
     index: usize,
     before: f64,
 ) -> ApiResult<Option<Again>> {
@@ -272,7 +311,7 @@ async fn drawn_again(
     };
     // Decomposed apart from the cached one, which stays the drawing's until this one wins.
     let psd = steps.decompose(&png).await?;
-    let measuring = steps.hair_fit(front.to_vec(), psd.clone());
+    let measuring = steps.hair_fit(front.0.clone(), psd.clone());
     let after = match tokio::time::timeout(steps.hair_fit_wait(), measuring).await {
         // No front hair fitted on it reads as the report's missing figure does: no better.
         Ok(Ok(HairFit::Outline(after))) => Some(after.unwrap_or(f64::INFINITY)),
@@ -298,13 +337,106 @@ async fn drawn_again(
         );
         return Ok(None);
     }
+    // Judged only once its hair could win: the expression is a paid
+    // question, not asked of a drawing that would be dropped anyway.
+    let Some(judgement) = judged(steps, front, index, &png, &psd).await else {
+        return Ok(None);
+    };
     Ok(Some(Again {
         index,
         png,
         psd,
         before,
         after,
+        judgement,
     }))
+}
+
+/// The turn `index` drawn again for its hair, judged before its hair is
+/// weighed: None when it redrew what a turn keeps (it is not to replace the
+/// drawing it was drawn for), else its judgement, if it had one.
+async fn judged(
+    steps: &impl Steps,
+    front: Turned,
+    index: usize,
+    png: &[u8],
+    psd: &[u8],
+) -> Option<Option<see_through::TurnJudgement>> {
+    let turned = (psd.to_vec(), (png.to_vec(), "image/png".to_string()));
+    match steps.judge(front, index, turned).await {
+        Redraw::Passed(judgement) => Some(Some(judgement)),
+        Redraw::Unjudged => Some(None),
+        Redraw::Faulted(judgement) => {
+            let side = TURN_SIDES[index];
+            tracing::info!(side, faults = ?judgement.faults, fringe = ?judgement.fringe, head = ?judgement.head, eyes = ?judgement.eyes, "the turn drawn again for its hair redrew what a turn keeps; kept the drawing before");
+            None
+        }
+    }
+}
+
+/// Draws once more the turn whose front hair the first fit could not follow,
+/// as its own report tells (`hair_misfit`), judges it, fits again with it and
+/// keeps whichever fit follows that turn's front hair better. Once per
+/// drawing set: the marker keeps a rerun from drawing it yet again.
+pub(super) async fn redraw_by_report(
+    steps: &impl Steps,
+    (decompositions, pictures): Sets,
+    first: TurnKeyformsOutput,
+    mut kept: Kept<'_>,
+) -> ApiResult<(Sets, TurnKeyformsOutput)> {
+    let Some(index) = hair_misfit::misfit_side(&first.keyforms) else {
+        return Ok(((decompositions, pictures), first));
+    };
+    let side = TURN_SIDES[index];
+    if steps.retried(index).await {
+        return Ok(((decompositions, pictures), first));
+    }
+    steps.mark_retried(index).await;
+    let before = hair_misfit::hair_outline(&first.keyforms, side).unwrap_or(f64::INFINITY);
+    tracing::info!(
+        side,
+        before,
+        "turned drawing's front hair not followed; drawing it again"
+    );
+    let png = match steps.draw(index).await {
+        Ok(png) => png,
+        Err(error) => {
+            tracing::warn!(side, ?error, "turned drawing could not be drawn again");
+            return Ok(((decompositions, pictures), first));
+        }
+    };
+    // Decomposed apart from the cached one, which stays the drawing's until this one wins.
+    let psd = steps.decompose(&png).await?;
+    let front = (decompositions[0].clone(), pictures[0].clone());
+    let Some(judgement) = judged(steps, front, index, &png, &psd).await else {
+        return Ok(((decompositions, pictures), first));
+    };
+    let mut retried = (decompositions.clone(), pictures.clone());
+    retried.0[index + 1] = psd;
+    retried.1[index + 1] = (png, "image/png".to_string());
+    steps.fitting_again();
+    let second = steps.fit(&retried.0, &retried.1).await?;
+    let after = hair_misfit::hair_outline(&second.keyforms, side).unwrap_or(f64::INFINITY);
+    if after >= before {
+        tracing::info!(
+            side,
+            before,
+            after,
+            "the turn drawn again was no better; kept the first"
+        );
+        return Ok(((decompositions, pictures), first));
+    }
+    tracing::info!(
+        side,
+        before,
+        after,
+        "the turn drawn again is followed better; kept it"
+    );
+    steps
+        .keep(index, &retried.1[index + 1].0, &retried.0[index + 1])
+        .await;
+    kept.took(side, judgement);
+    Ok((retried, second))
 }
 
 /// A job's own steps.
@@ -354,6 +486,10 @@ impl Steps for Turns<'_> {
         .await
     }
 
+    async fn judge(&self, front: Turned, index: usize, turned: Turned) -> Redraw {
+        Judging::of(self, front).redraw(index, &turned).await
+    }
+
     async fn decompose(&self, png: &[u8]) -> ApiResult<Vec<u8>> {
         let bytes = axum::body::Bytes::copy_from_slice(png);
         let (psd, _) = decompose_checked(
@@ -392,23 +528,11 @@ impl Steps for Turns<'_> {
 
     async fn by_report(
         &self,
-        (decompositions, pictures): Sets,
+        sets: Sets,
         first: TurnKeyformsOutput,
-        redrawn: &mut Vec<String>,
+        kept: Kept<'_>,
     ) -> ApiResult<(Sets, TurnKeyformsOutput)> {
-        let (decompositions, pictures, output) = redraw_misfit(
-            self.id,
-            self.generation,
-            self.reference,
-            self.size,
-            self.client,
-            self.cache,
-            self.options,
-            (decompositions, pictures, first),
-            redrawn,
-        )
-        .await?;
-        Ok(((decompositions, pictures), output))
+        redraw_by_report(self, sets, first, kept).await
     }
 }
 
@@ -442,6 +566,8 @@ mod tests {
         draw_fails: bool,
         first_fit_fails: bool,
         retried_already: bool,
+        /// How the turn drawn again is judged.
+        judging: Redraw,
         /// What was done, and when it ended.
         done: Mutex<Vec<(u64, String)>>,
     }
@@ -471,6 +597,7 @@ mod tests {
                 draw_fails: false,
                 first_fit_fails: false,
                 retried_already: false,
+                judging: Redraw::Passed(sound()),
                 done: Mutex::default(),
             }
         }
@@ -565,6 +692,14 @@ mod tests {
             Ok(vec![AGAIN_PNG])
         }
 
+        async fn judge(&self, front: Turned, index: usize, turned: Turned) -> Redraw {
+            // Against the front drawing; the redraw as drawn and decomposed.
+            assert_eq!((front.0, front.1.0), (vec![0], vec![10]));
+            assert_eq!((turned.0, turned.1.0), (vec![AGAIN_PSD], vec![AGAIN_PNG]));
+            self.took(0, format!("judged {index}")).await;
+            self.judging.clone()
+        }
+
         async fn decompose(&self, png: &[u8]) -> ApiResult<Vec<u8>> {
             assert_eq!(png, [AGAIN_PNG]);
             self.took(DECOMPOSE, "decomposed").await;
@@ -586,7 +721,7 @@ mod tests {
             &self,
             sets: Sets,
             first: TurnKeyformsOutput,
-            _: &mut Vec<String>,
+            _: Kept<'_>,
         ) -> ApiResult<(Sets, TurnKeyformsOutput)> {
             self.took(0, "by report").await;
             Ok((sets, first))
@@ -600,17 +735,53 @@ mod tests {
         )
     }
 
-    /// The sets as they end, the turns the keys were fitted with, and how long it all took.
-    async fn fitted(steps: &Staged, redrawn: &mut Vec<String>) -> (Sets, Vec<u64>, u64) {
-        let (sets, output) = fit_turns(steps, sets(), redrawn).await.unwrap();
+    /// A judgement that finds nothing wrong, as the Space and the vision model give it.
+    fn sound() -> see_through::TurnJudgement {
+        see_through::TurnJudgement {
+            eyes: Some(0.97),
+            ..Default::default()
+        }
+    }
+
+    /// One the Space finds with its eyes shut.
+    fn shut() -> see_through::TurnJudgement {
+        see_through::TurnJudgement {
+            eyes: Some(0.2),
+            faults: vec!["eyes".to_string()],
+            badness: 0.8,
+            ..Default::default()
+        }
+    }
+
+    fn kept<'a>(redrawn: &'a mut Vec<String>, judged: &'a mut Judgements) -> Kept<'a> {
+        Kept { redrawn, judged }
+    }
+
+    /// The turns a fit's keys were fitted with.
+    fn turns_of(output: &TurnKeyformsOutput) -> Vec<u64> {
         let keys: serde_json::Value = serde_json::from_slice(&output.keyforms).unwrap();
-        let turns = keys["turns"]
+        keys["turns"]
             .as_array()
             .unwrap()
             .iter()
             .map(|turn| turn.as_u64().unwrap())
-            .collect();
-        (sets, turns, steps.now())
+            .collect()
+    }
+
+    /// The sets as they end, the turns the keys were fitted with, and how long it all took.
+    async fn fitted(steps: &Staged, redrawn: &mut Vec<String>) -> (Sets, Vec<u64>, u64) {
+        fitted_judged(steps, redrawn, &mut Judgements::new()).await
+    }
+
+    async fn fitted_judged(
+        steps: &Staged,
+        redrawn: &mut Vec<String>,
+        judged: &mut Judgements,
+    ) -> (Sets, Vec<u64>, u64) {
+        let (sets, output) = fit_turns(steps, sets(), kept(redrawn, judged))
+            .await
+            .unwrap();
+        (sets, turns_of(&output), steps.now())
     }
 
     /// The left turn's fringe grew (2026-10-10): far worse than its opposite.
@@ -685,6 +856,7 @@ mod tests {
                 (200, "fit [1, 2, 3, 4]".to_string()),
                 (265, "decomposed".into()),
                 (285, "hair 9".into()),
+                (285, "judged 1".into()),
                 (285, "fitting again".into()),
                 (485, "fit [1, 9, 3, 4]".into()),
                 (485, "kept 1".into()),
@@ -822,7 +994,9 @@ mod tests {
             first_fit_fails: true,
             ..Staged::of(MISFIT, 5.0)
         };
-        assert!(fit_turns(&early, sets(), &mut Vec::new()).await.is_err());
+        let mut nothing = (Vec::new(), Judgements::new());
+        let fitting = fit_turns(&early, sets(), kept(&mut nothing.0, &mut nothing.1));
+        assert!(fitting.await.is_err());
         assert_eq!(early.did(), [(10, "fit [1, 2, 3, 4]".to_string())]);
         assert_eq!(early.now(), 10);
         // Failed with no turn to draw again: only the fit's failure.
@@ -830,7 +1004,8 @@ mod tests {
             first_fit_fails: true,
             ..Staged::of([3.0, 4.0, 2.7, 4.6], 1.0)
         };
-        assert!(fit_turns(&none, sets(), &mut Vec::new()).await.is_err());
+        let fitting = fit_turns(&none, sets(), kept(&mut nothing.0, &mut nothing.1));
+        assert!(fitting.await.is_err());
         assert_eq!(none.names()[4..], ["fit [1, 2, 3, 4]".to_string()]);
         assert_eq!(none.now(), FIT);
     }
@@ -842,7 +1017,9 @@ mod tests {
             first_fit_fails: true,
             ..Staged::of(MISFIT, 5.0)
         };
-        assert!(fit_turns(&better, sets(), &mut Vec::new()).await.is_err());
+        let mut nothing = (Vec::new(), Judgements::new());
+        let fitting = fit_turns(&better, sets(), kept(&mut nothing.0, &mut nothing.1));
+        assert!(fitting.await.is_err());
         assert_eq!(
             better.did()[4..],
             [
@@ -851,6 +1028,7 @@ mod tests {
                 (200, "fit [1, 2, 3, 4]".into()),
                 (265, "decomposed".into()),
                 (285, "hair 9".into()),
+                (285, "judged 1".into()),
                 (285, "kept 1".into()),
             ]
         );
@@ -861,10 +1039,148 @@ mod tests {
                 again_unmeasured,
                 ..Staged::of(MISFIT, again)
             };
-            assert!(fit_turns(&steps, sets(), &mut Vec::new()).await.is_err());
+            let fitting = fit_turns(&steps, sets(), kept(&mut nothing.0, &mut nothing.1));
+            assert!(fitting.await.is_err());
             assert!(steps.names().contains(&"hair 9".to_string()));
             assert!(!steps.names().contains(&"kept 1".to_string()));
+            // Measured no better: never judged, so no question paid for a failed job.
+            let judged = steps.names().contains(&"judged 1".to_string());
+            assert_eq!(judged, again_unmeasured);
             assert!(!steps.names().iter().any(|what| what.contains("9, 3, 4")));
         }
+    }
+
+    /// What `references` had for the left turn before its hair was drawn again: a drawing that kept it.
+    fn judged_before() -> Judgements {
+        let mut judged = Judgements::new();
+        judged.insert(
+            "minus".to_string(),
+            see_through::TurnJudgement {
+                fringe: Some(1.1),
+                eyes: Some(1.0),
+                ..Default::default()
+            },
+        );
+        judged
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_redraw_ahead_judged_faulted_is_neither_weighed_nor_kept() {
+        // Its hair would be followed far better, but its eyes are shut.
+        let steps = Staged {
+            judging: Redraw::Faulted(shut()),
+            ..Staged::of(MISFIT, 5.0)
+        };
+        let (mut redrawn, mut judged) = (Vec::new(), judged_before());
+        let (kept, turns, _) = fitted_judged(&steps, &mut redrawn, &mut judged).await;
+        assert_eq!(turns, [1, 2, 3, 4]);
+        assert_eq!(kept.0, sets().0);
+        assert_eq!(kept.1, sets().1);
+        assert!(redrawn.is_empty());
+        assert_eq!(judged["minus"].eyes, Some(1.0));
+        // Judged once its hair was measured better; never fitted with or kept.
+        assert_eq!(
+            steps.names()[4..],
+            [
+                "marked 1".to_string(),
+                "drawn 1".into(),
+                "fit [1, 2, 3, 4]".into(),
+                "decomposed".into(),
+                "hair 9".into(),
+                "judged 1".into(),
+                "by report".into(),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_redraw_ahead_judged_sound_is_kept_with_its_own_judgement() {
+        let steps = Staged::of(MISFIT, 5.0);
+        let (mut redrawn, mut judged) = (Vec::new(), judged_before());
+        let (kept, turns, _) = fitted_judged(&steps, &mut redrawn, &mut judged).await;
+        assert_eq!(turns, [1, 9, 3, 4]);
+        assert_eq!(kept.0[2], [AGAIN_PSD]);
+        assert_eq!(redrawn, ["minus"]);
+        // The judgement is the new drawing's, not the one it replaced.
+        assert_eq!(judged["minus"].eyes, Some(0.97));
+        assert_eq!(judged["minus"].fringe, None);
+        // One the Space could not judge is weighed on its hair alone, and kept
+        // with no judgement: the one before was of the drawing it replaced.
+        let unjudged = Staged {
+            judging: Redraw::Unjudged,
+            ..Staged::of(MISFIT, 5.0)
+        };
+        let (mut redrawn, mut judged) = (Vec::new(), judged_before());
+        let (_, turns, _) = fitted_judged(&unjudged, &mut redrawn, &mut judged).await;
+        assert_eq!(turns, [1, 9, 3, 4]);
+        assert_eq!(redrawn, ["minus"]);
+        assert!(!judged.contains_key("minus"));
+    }
+
+    /// The turn drawn again as the first fit's own report tells.
+    async fn by_report(steps: &Staged, judged: &mut Judgements) -> (Sets, Vec<u64>, Vec<String>) {
+        let (decompositions, pictures) = sets();
+        let first = steps.fit(&decompositions, &pictures).await.unwrap();
+        let mut redrawn = Vec::new();
+        let (sets, output) = redraw_by_report(steps, sets(), first, kept(&mut redrawn, judged))
+            .await
+            .unwrap();
+        (sets, turns_of(&output), redrawn)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_redraw_by_the_report_is_judged_before_it_is_fitted_with() {
+        // Faulted: the first fit stands, nothing fitted again or kept.
+        let faulted = Staged {
+            judging: Redraw::Faulted(shut()),
+            ..Staged::of(MISFIT, 5.0)
+        };
+        let mut judged = judged_before();
+        let (sets_after, turns, redrawn) = by_report(&faulted, &mut judged).await;
+        assert_eq!(turns, [1, 2, 3, 4]);
+        assert_eq!(sets_after.0, sets().0);
+        assert!(redrawn.is_empty());
+        assert_eq!(judged["minus"].eyes, Some(1.0));
+        assert_eq!(
+            faulted.names()[1..],
+            [
+                "marked 1".to_string(),
+                "drawn 1".into(),
+                "decomposed".into(),
+                "judged 1".into(),
+            ]
+        );
+        // Sound and followed better: fitted with and kept, with its own judgement.
+        let sound = Staged::of(MISFIT, 5.0);
+        let mut judged = judged_before();
+        let (sets_after, turns, redrawn) = by_report(&sound, &mut judged).await;
+        assert_eq!(turns, [1, 9, 3, 4]);
+        assert_eq!(sets_after.1[2], (vec![AGAIN_PNG], "image/png".to_string()));
+        assert_eq!(redrawn, ["minus"]);
+        assert_eq!(judged["minus"].eyes, Some(0.97));
+        assert_eq!(
+            sound.names()[4..],
+            [
+                "judged 1".to_string(),
+                "fitting again".into(),
+                "fit [1, 9, 3, 4]".into(),
+                "kept 1".into(),
+            ]
+        );
+        // Sound but no better: the first fit and its judgement stand.
+        let no_better = Staged::of(MISFIT, 26.0);
+        let mut judged = judged_before();
+        let (_, turns, redrawn) = by_report(&no_better, &mut judged).await;
+        assert_eq!(turns, [1, 2, 3, 4]);
+        assert!(redrawn.is_empty());
+        assert_eq!(judged["minus"].eyes, Some(1.0));
+        // A set whose turn was drawn again already: nothing drawn, judged or asked.
+        let retried = Staged {
+            retried_already: true,
+            ..Staged::of(MISFIT, 5.0)
+        };
+        let (_, turns, _) = by_report(&retried, &mut judged_before()).await;
+        assert_eq!(turns, [1, 2, 3, 4]);
+        assert_eq!(retried.names(), ["fit [1, 2, 3, 4]".to_string()]);
     }
 }
