@@ -65,7 +65,7 @@ Base URL:
 | 交图 | `POST /rig-api/v1/pictures` | 请求体就是图本身（PNG / JPEG / WebP，按内容认，不看 `Content-Type`）；201 `{"picture":{"id","mediaType"}}`，`id` 是图内容的 SHA-256。同一张图交两次得到同一个 `id` |
 | 开任务 | `POST /rig-api/v1/jobs` | `{"picture": "<id>", "make": "plain" \| "bust"}`，别的字段一律拒；可带 `Idempotency-Key`。新开的 202，同一把键、同样的请求再来一次 200 回同一个任务；都是 `{"job": …}` |
 | 任务状态 | `GET /rig-api/v1/jobs/{id}` | `{"job": …}`，见下 |
-| 取消 | `POST /rig-api/v1/jobs/{id}/cancel` | 200 `{"job": …}`；还在跑的任务 `cancelRequested` 变成 true，随即变成 `cancelled`，不等手上这一步做完；已经发给生图服务商或拆层 Space 的调用照样等到回答、照样记账（服务商那边已经在做），结果不再用；已经结束的照旧答它的状态 |
+| 取消 | `POST /rig-api/v1/jobs/{id}/cancel` | 200 `{"job": …}`；还在跑的任务 `cancelRequested` 变成 true，几秒内变成 `cancelled`，不等手上这一步做完（在别的进程里跑的，等那边下一次续租时看到，最多约 10 秒）；已经发出的生图调用照样等到回答、照样记账，结果不再用；等着的拆层请求随之断开（Space 那边会不会接着算不在本站控制内）；已经结束的照旧答它的状态 |
 | 取结果 | `GET /rig-api/v1/jobs/{id}/result/psd`、`…/result/keys` | 只有 `succeeded` 的任务有：`psd` 是烘焙好的分层 PSD（`image/vnd.adobe.photoshop`，从存着结果的文件直接流出（存档里的，或存档没存成时另放的），支持 `Range`；超出范围答 416 `rig_api_result_range_invalid`；不做条件请求，不会答 304），`keys` 是转身关键形 JSON（`application/json`），格式见下。`Content-Disposition: attachment`，`Cache-Control: no-store` |
 | 最近的任务 | `GET /rig-api/v1/jobs?limit=` | `{"jobs": […]}`，最新的在前，默认 20 个，最多 100 |
 

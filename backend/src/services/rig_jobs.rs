@@ -1335,8 +1335,9 @@ pub(crate) async fn pick_up_unless(
 /// (`NewJob::deadline`, its `deadline_at - created_at`). Taken up again, it
 /// keeps the deadline it has; taken up either way, it keeps no back-off
 /// (see `retake`). One whose tenant is gone or disabled is failed where it
-/// waits (`fail_waiting`), so that it holds no place it will never run in. None when it is not to be taken, or `stopping` is
-/// set once the claim lock is held (`STOPPING`).
+/// waits (`fail_waiting`), so that it holds no place it will never run in.
+/// None when it is not to be taken, or `stopping` is set once the claim lock
+/// is held (`STOPPING`).
 async fn pick_up_one(
     db: &DatabaseConnection,
     id: &str,
