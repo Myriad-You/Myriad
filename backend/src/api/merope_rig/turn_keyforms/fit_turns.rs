@@ -14,8 +14,9 @@
 //! 重画、这套图重画过、重画没变好），由 `redraw_by_report` 读第一次拟合自己的
 //! 报告来定：报告和提前问到的数一致时它什么都不做。
 //!
-//! 两条路上重画出的图，拆层之后都先过一遍转头图的判定（`judge`：Space 的
-//! `judge_turn` 加表情），判出问题的不拿去比头发、不换；判不了的照旧只比头发。
+//! 两条路上重画出的图，再拟合、换上之前都先过一遍转头图的判定（`judge`：
+//! Space 的 `judge_turn` 加表情），判出问题的不再拟合、不换；判不了的照旧只比
+//! 头发。提前那条路先量头发（不花钱），量出没变好的就不判，省下表情那一问。
 //! 换上时，`references` 里那一侧的判定换成新图的。
 //!
 //! 第一次拟合失败时任务失败。那时重画还没开始，就不开始，也不写「重画过」的
@@ -285,9 +286,9 @@ async fn misfit_ahead(steps: &impl Steps, decompositions: &[Vec<u8>; 5]) -> Opti
     Some((index, outlines[index].unwrap_or(f64::INFINITY)))
 }
 
-/// The misfit turn `index` drawn once more, decomposed, judged and measured.
-/// None when it could not be drawn, was judged faulted or was measured as no
-/// better: the first fit then stands. Marked as drawn again before it is drawn.
+/// The misfit turn `index` drawn once more, decomposed, measured and judged.
+/// None when it could not be drawn, was measured as no better or was judged
+/// faulted: the first fit then stands. Marked as drawn again before it is drawn.
 async fn drawn_again(
     steps: &impl Steps,
     front: Turned,
@@ -310,11 +311,7 @@ async fn drawn_again(
     };
     // Decomposed apart from the cached one, which stays the drawing's until this one wins.
     let psd = steps.decompose(&png).await?;
-    let front_psd = front.0.clone();
-    let Some(judgement) = judged(steps, front, index, &png, &psd).await else {
-        return Ok(None);
-    };
-    let measuring = steps.hair_fit(front_psd, psd.clone());
+    let measuring = steps.hair_fit(front.0.clone(), psd.clone());
     let after = match tokio::time::timeout(steps.hair_fit_wait(), measuring).await {
         // No front hair fitted on it reads as the report's missing figure does: no better.
         Ok(Ok(HairFit::Outline(after))) => Some(after.unwrap_or(f64::INFINITY)),
@@ -340,6 +337,11 @@ async fn drawn_again(
         );
         return Ok(None);
     }
+    // Judged only once its hair could win: the expression is a paid
+    // question, not asked of a drawing that would be dropped anyway.
+    let Some(judgement) = judged(steps, front, index, &png, &psd).await else {
+        return Ok(None);
+    };
     Ok(Some(Again {
         index,
         png,
@@ -827,7 +829,6 @@ mod tests {
                 (50, "drawn 1".into()),
                 (200, "fit [1, 2, 3, 4]".into()),
                 (265, "decomposed".into()),
-                (265, "judged 1".into()),
                 (285, "hair 9".into()),
                 (285, "by report".into()),
             ]
@@ -854,8 +855,8 @@ mod tests {
             [
                 (200, "fit [1, 2, 3, 4]".to_string()),
                 (265, "decomposed".into()),
-                (265, "judged 1".into()),
                 (285, "hair 9".into()),
+                (285, "judged 1".into()),
                 (285, "fitting again".into()),
                 (485, "fit [1, 9, 3, 4]".into()),
                 (485, "kept 1".into()),
@@ -1026,8 +1027,8 @@ mod tests {
                 (50, "drawn 1".into()),
                 (200, "fit [1, 2, 3, 4]".into()),
                 (265, "decomposed".into()),
-                (265, "judged 1".into()),
                 (285, "hair 9".into()),
+                (285, "judged 1".into()),
                 (285, "kept 1".into()),
             ]
         );
@@ -1042,6 +1043,9 @@ mod tests {
             assert!(fitting.await.is_err());
             assert!(steps.names().contains(&"hair 9".to_string()));
             assert!(!steps.names().contains(&"kept 1".to_string()));
+            // Measured no better: never judged, so no question paid for a failed job.
+            let judged = steps.names().contains(&"judged 1".to_string());
+            assert_eq!(judged, again_unmeasured);
             assert!(!steps.names().iter().any(|what| what.contains("9, 3, 4")));
         }
     }
@@ -1074,7 +1078,7 @@ mod tests {
         assert_eq!(kept.1, sets().1);
         assert!(redrawn.is_empty());
         assert_eq!(judged["minus"].eyes, Some(1.0));
-        // Judged once decomposed; never measured, fitted with or kept.
+        // Judged once its hair was measured better; never fitted with or kept.
         assert_eq!(
             steps.names()[4..],
             [
@@ -1082,6 +1086,7 @@ mod tests {
                 "drawn 1".into(),
                 "fit [1, 2, 3, 4]".into(),
                 "decomposed".into(),
+                "hair 9".into(),
                 "judged 1".into(),
                 "by report".into(),
             ]
