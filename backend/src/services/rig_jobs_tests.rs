@@ -2278,6 +2278,36 @@ async fn a_job_taken_back_after_a_sweep_put_it_back_keeps_its_resume_after_a_lap
 }
 
 #[tokio::test]
+async fn a_job_put_back_with_no_lapse_counted_gives_none_back_when_taken_back() {
+    let Some(schema) = schema("rig_jobs_retake_uncounted").await else {
+        return;
+    };
+    let db = &schema.db;
+    claim(db, owned("a", Owner::Site { user_id: 7 }), 1)
+        .await
+        .unwrap();
+    // Its one lapse counted; taken up again after its wait, as its second
+    // attempt, with no back-off left on it.
+    put_back(db, "a").await;
+    let taken = pick_up(db, 1).await.unwrap().unwrap();
+    assert_eq!((taken.id.as_str(), taken.attempts), ("a", 2));
+    // A process of a build from before back-offs puts it back as such a
+    // build does: counting no lapse, setting no back-off.
+    db.execute_unprepared(
+        "UPDATE rig_jobs SET state = 'queued', runner = NULL, heartbeat_at = NULL WHERE id = 'a'",
+    )
+    .await
+    .unwrap();
+    assert!(retake(db, "a", &Run::here(2), 1).await.unwrap());
+    // Taken back, it gave back no lapse it was not counted: its process
+    // going away for real now fails it, its resume after a lapse spent.
+    lapse(db, "a").await;
+    interrupt_lapsed(db).await.unwrap();
+    assert!(get(db, "a").await.unwrap().unwrap().interrupted());
+    schema.drop().await;
+}
+
+#[tokio::test]
 async fn pick_up_tries_each_owners_longest_waiting_so_an_owner_without_room_holds_up_no_other() {
     let Some(schema) = schema("rig_jobs_one_per_owner").await else {
         return;

@@ -155,7 +155,7 @@ pub(super) fn job_status(job: &JobRow) -> Value {
 /// A finished job's two files: from this process, or from where its record
 /// says they are kept in its owner's storage (its archive, or `results`).
 /// None: neither has them.
-pub(super) async fn result_of(job: &JobRow) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>>)> {
+pub(super) async fn result_of(job: &JobRow) -> Option<(axum::body::Bytes, axum::body::Bytes)> {
     if let Some(Some(files)) =
         live::with_job(&job.id, |live| live.psd.clone().zip(live.keyforms.clone()))
     {
@@ -166,7 +166,7 @@ pub(super) async fn result_of(job: &JobRow) -> Option<(Arc<Vec<u8>>, Arc<Vec<u8>
         tokio::fs::read(baked).await.ok()?,
         tokio::fs::read(keyforms).await.ok()?,
     );
-    Some((Arc::new(baked), Arc::new(keyforms)))
+    Some((baked.into(), keyforms.into()))
 }
 
 /// Where a finished job's record says its files are kept in its owner's
@@ -279,7 +279,7 @@ pub(super) async fn fetched(
     caller: &str,
     id: &str,
     part: Part,
-) -> ApiResult<Arc<Vec<u8>>> {
+) -> ApiResult<axum::body::Bytes> {
     let job = job_of(db, caller, id).await?;
     if job.state() != JobState::Succeeded {
         return Err((

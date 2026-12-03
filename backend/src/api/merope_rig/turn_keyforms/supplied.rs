@@ -27,6 +27,8 @@ pub(super) const UNNAMED_KEPT: Duration = Duration::from_secs(60 * 60);
 
 /// How long a picture's half-written file may be another supply's still
 /// being written; past it, it is one a crash left.
+/// Read from its modification time, as `archive::PARTIAL_STALE` is, on the
+/// same assumption: a disk whose writers and sweeper share one clock.
 const PARTIAL_KEPT: Duration = Duration::from_secs(10 * 60);
 
 /// What an owner may keep of supplied pictures at once.

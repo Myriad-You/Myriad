@@ -119,6 +119,9 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
     .await
     .unwrap();
     assert!(new);
+    // The job goes on past its first step only once its record was read
+    // while it ran, however slow the machine.
+    let (go_on, told_to_go_on) = tokio::sync::oneshot::channel::<()>();
     let work = {
         let id = id.clone();
         async move {
@@ -132,7 +135,9 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
             })
             .await?;
             update(&id, |job| job.done = 1);
-            tokio::time::sleep(Duration::from_millis(2000)).await;
+            told_to_go_on
+                .await
+                .expect("the test reads the record first");
             let calls = rig_jobs::backend_calls();
             rig_jobs::note_backend_call(rig_jobs::Backend::Image);
             super::super::took(&id, "head-drawings", Instant::now(), calls);
@@ -140,9 +145,20 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
         }
     };
     let running = tokio::spawn(run_job(db.clone(), id.clone(), work, meta(&db).await));
-    // While it runs, its record has its progress as last written (once a second).
-    tokio::time::sleep(Duration::from_millis(2400)).await;
-    let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+    // While it runs, its record has its progress as last written (once a
+    // second): waited for, as the job waits for this read.
+    let waited_from = Instant::now();
+    let row = loop {
+        let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
+        if row.progress["done"] == json!(1) {
+            break row;
+        }
+        assert!(
+            waited_from.elapsed() < Duration::from_secs(60),
+            "its progress was not written while it ran"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert_eq!(row.state(), rig_jobs::State::Running);
     assert_eq!(row.progress["stage"], json!("decomposing"));
     assert_eq!(row.progress["done"], json!(1));
@@ -153,6 +169,7 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
         .unwrap();
     assert_eq!(status["stage"], json!("decomposing"));
     assert_eq!(status["phase"], json!("plain"));
+    go_on.send(()).unwrap();
     running.await.unwrap();
     let row = rig_jobs::get(&db, &id).await.unwrap().unwrap();
     assert_eq!(row.state(), rig_jobs::State::Succeeded);
@@ -185,7 +202,7 @@ async fn a_jobs_progress_steps_and_end_are_written_to_its_record() {
     let psd = pickup::fetched(&db, &caller(), &id, pickup::Part::Psd)
         .await
         .unwrap();
-    assert_eq!(psd.as_slice(), b"psd");
+    assert_eq!(&psd[..], b"psd");
     // Its record, with its steps and what was spent under its ledger id.
     crate::services::ai_cost_ledger::record_ai_cost(
         &db,
@@ -549,8 +566,8 @@ async fn a_finished_job_survives_its_process_only_with_its_result_kept() {
     .unwrap();
     update(&id, |job| {
         job.stage = Stage::Done;
-        job.psd = Some(Arc::new(b"psd".to_vec()));
-        job.keyforms = Some(Arc::new(b"null".to_vec()));
+        job.psd = Some(axum::body::Bytes::from_static(b"psd"));
+        job.keyforms = Some(axum::body::Bytes::from_static(b"null"));
     });
     super::super::end(
         &db,
@@ -619,7 +636,7 @@ async fn a_result_that_could_not_be_kept_is_handed_out_and_said_not_kept() {
     let psd = pickup::fetched(&db, &caller(), &id, pickup::Part::Psd)
         .await
         .unwrap();
-    assert_eq!(psd.as_slice(), b"8BPS kept");
+    assert_eq!(&psd[..], b"8BPS kept");
     std::fs::remove_dir_all(taken).unwrap();
     schema.drop().await;
 }
@@ -1879,7 +1896,8 @@ pub(in crate::api::merope_rig::turn_keyforms) async fn its_process_gone_with_not
 async fn swept_elsewhere(db: &DatabaseConnection, id: &str) {
     rig_jobs::interrupt_lapsed(db).await.unwrap();
     db.execute_unprepared(&format!(
-        "UPDATE rig_jobs SET not_before = NULL WHERE id = '{id}'"
+        "UPDATE rig_jobs SET not_before = NOW() - INTERVAL '1 second' \
+         WHERE id = '{id}' AND not_before IS NOT NULL"
     ))
     .await
     .unwrap();

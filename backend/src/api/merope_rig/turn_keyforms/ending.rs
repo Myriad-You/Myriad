@@ -104,7 +104,7 @@ pub(super) async fn finish(
             // only when it could be kept nowhere.
             let held = result_ref
                 .is_none()
-                .then(|| (Arc::new(baked), Arc::new(keyforms)));
+                .then(|| (baked.into(), keyforms.into()));
             update(task_id, |job| {
                 job.stage = Stage::Done;
                 if let Some((baked, keyforms)) = held {

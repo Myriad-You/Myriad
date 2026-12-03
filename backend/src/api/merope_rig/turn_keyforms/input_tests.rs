@@ -243,7 +243,7 @@ async fn a_job_for_an_owner_with_no_persona_runs_from_its_record_into_its_own_st
     let psd = pickup::fetched(&db, &owner.caller(), &id, pickup::Part::Psd)
         .await
         .unwrap();
-    assert_eq!(psd.as_slice(), b"8BPS front");
+    assert_eq!(&psd[..], b"8BPS front");
     let (again, new) = start().await.unwrap();
     assert_eq!((again.as_str(), new), (id.as_str(), false));
     // Nothing of it is in the site's storage, and the site's owner has no such job.
@@ -309,10 +309,7 @@ async fn two_owners_under_the_same_key_get_their_own_jobs_and_fetch_only_their_o
         let mine = pickup::fetched(&db, &owner.caller(), id, pickup::Part::Psd)
             .await
             .unwrap();
-        assert_eq!(
-            mine.as_slice(),
-            format!("8BPS {}", owner.scope()).as_bytes()
-        );
+        assert_eq!(&mine[..], format!("8BPS {}", owner.scope()).as_bytes());
     }
     for (caller, id) in [(one.caller(), &second), (two.caller(), &first)] {
         let refused = pickup::fetched(&db, &caller, id, pickup::Part::Psd)
@@ -422,7 +419,7 @@ async fn a_finished_job_is_kept_in_its_owners_archive_and_fetched_from_it_after_
     let keys = pickup::fetched(&db, &owner.caller(), &id, pickup::Part::Keys)
         .await
         .unwrap();
-    assert_eq!(keys.as_slice(), br#"{"keys":1}"#);
+    assert_eq!(&keys[..], br#"{"keys":1}"#);
 
     // The same job held to the site persona's master, with no persona: failed, nothing kept.
     let held = claimed_bust(&db, &owner, &picture, Holds::PersonaMaster).await;
@@ -616,7 +613,7 @@ async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() 
     let psd = pickup::fetched(&db, &rig_jobs::user_caller(OWNER), &id, pickup::Part::Psd)
         .await
         .unwrap();
-    assert_eq!(psd.as_slice(), b"8BPS site");
+    assert_eq!(&psd[..], b"8BPS site");
     // What the job read and kept is under the test build's own data
     // directory; the site's own has nothing of it.
     assert!(site.root().starts_with(std::env::temp_dir()));

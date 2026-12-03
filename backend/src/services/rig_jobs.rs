@@ -866,6 +866,17 @@ impl Room {
 /// job put back that is taken back was not run again: its put-back is not
 /// counted against its resumes after a lapse (`LAPSE_RESUMES`), and it waits
 /// no back-off. False: it stays as the sweep left it.
+///
+/// Only a put-back that counted a lapse gives one back, and it is known by
+/// its back-off (`not_before`): every put-back after a lapse sets one
+/// (`LAPSE_BACKOFF` is never zero), none other does, and a job is taken up
+/// with none (`pick_up_one`), so one left from an earlier put-back is never
+/// read as this one's. In a rolling deploy a process of a build from before
+/// back-offs puts a job back counting no lapse and setting no back-off:
+/// taken back, it gives nothing back, whatever its lapses before. Without
+/// this mark a run taken back from such a process would give back a lapse
+/// counted by an earlier put-back, and its job could be put back after a
+/// lapse once more than `LAPSE_RESUMES` (still within `RESUMES` runs).
 pub async fn retake(
     db: &DatabaseConnection,
     id: &str,
@@ -928,8 +939,8 @@ async fn retake_unless(
             "UPDATE rig_jobs SET state = 'running', error_code = NULL, error_message = NULL, \
              ended_at = NULL, runner = $2, heartbeat_at = NOW(), updated_at = NOW(), \
              refunded_at = NULL, ended_by = NULL, not_before = NULL, \
-             lapse_resumes = CASE WHEN state = 'queued' THEN GREATEST(lapse_resumes - 1, 0) \
-               ELSE lapse_resumes END \
+             lapse_resumes = CASE WHEN state = 'queued' AND not_before IS NOT NULL \
+               THEN GREATEST(lapse_resumes - 1, 0) ELSE lapse_resumes END \
              WHERE id = $1 AND attempts = $4 AND ((state = 'failed' AND error_code = $3) \
              OR (state = 'queued' AND runner IS NULL))",
             [
@@ -1154,8 +1165,10 @@ pub const LAPSE_RESUMES: i32 = 1;
 /// up again, so that a job that takes its process down does not take the
 /// next one down at once. A job let go by a process stopping (a deploy) is
 /// taken up again at once. With one resume after a lapse
-/// (`LAPSE_RESUMES`), this is the only wait a job ever has.
+/// (`LAPSE_RESUMES`), this is the only wait a job ever has. Never zero: a
+/// back-off is how `retake` knows a put-back counted a lapse.
 pub const LAPSE_BACKOFF: Duration = Duration::from_secs(60);
+const _: () = assert!(LAPSE_BACKOFF.as_secs() > 0);
 
 async fn interrupt(
     db: &(impl ConnectionTrait + TransactionTrait),
@@ -1320,9 +1333,9 @@ pub(crate) async fn pick_up_unless(
 /// yet), its deadline, the latest it might start until then, becomes the
 /// end of its whole time from now: as long as its claim gave it
 /// (`NewJob::deadline`, its `deadline_at - created_at`). Taken up again, it
-/// keeps the deadline it has. One whose tenant is gone or disabled is
-/// failed where it waits (`fail_waiting`), so that it holds no place it
-/// will never run in. None when it is not to be taken, or `stopping` is
+/// keeps the deadline it has; taken up either way, it keeps no back-off
+/// (see `retake`). One whose tenant is gone or disabled is failed where it
+/// waits (`fail_waiting`), so that it holds no place it will never run in. None when it is not to be taken, or `stopping` is
 /// set once the claim lock is held (`STOPPING`).
 async fn pick_up_one(
     db: &DatabaseConnection,
@@ -1374,6 +1387,7 @@ async fn pick_up_one(
         format!(
             "UPDATE rig_jobs SET state = 'running', runner = $2, attempts = attempts + 1, \
              heartbeat_at = NOW(), updated_at = NOW(), started_at = COALESCE(started_at, NOW()), \
+             not_before = NULL, \
              deadline_at = CASE WHEN attempts = 0 THEN NOW() + (deadline_at - created_at) \
                ELSE deadline_at END \
              WHERE id = $1 AND state = 'queued' AND runner IS NULL \

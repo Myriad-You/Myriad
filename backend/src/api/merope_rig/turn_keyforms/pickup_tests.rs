@@ -1,7 +1,5 @@
 //! 页面接上任务：做完没取走的结果等页面来取、只交一次；失败只报一次；状态带出任务当初的选择。
 
-use std::sync::Arc;
-
 use axum::{extract::Query, http::Uri};
 use serde_json::{Value, json};
 
@@ -150,8 +148,8 @@ async fn done(db: &sea_orm::DatabaseConnection, id: &str, psd: &[u8], keys: &[u8
     let (psd, keys) = (psd.to_vec(), keys.to_vec());
     update(id, |job| {
         job.stage = Stage::Done;
-        job.psd = Some(Arc::new(psd));
-        job.keyforms = Some(Arc::new(keys));
+        job.psd = Some(psd.into());
+        job.keyforms = Some(keys.into());
     });
     end(db, &this_run(id), Ending::Succeeded { result_ref: None }).await;
 }
@@ -226,10 +224,10 @@ async fn a_result_no_page_fetched_waits_for_one_and_is_handed_out_once() {
     assert!(to_pick_up(db, &caller()).await.unwrap().is_some());
     // One of its two files is not the result either: a page that got only one comes back for it.
     let psd = fetched(db, &caller(), &id, Part::Psd).await.unwrap();
-    assert_eq!(psd.as_slice(), b"psd");
+    assert_eq!(&psd[..], b"psd");
     assert!(to_pick_up(db, &caller()).await.unwrap().is_some());
     let keys = fetched(db, &caller(), &id, Part::Keys).await.unwrap();
-    assert_eq!(keys.as_slice(), b"null");
+    assert_eq!(&keys[..], b"null");
     assert!(
         to_pick_up(db, &caller()).await.unwrap().is_none(),
         "fetched: not handed to a reloaded page again"

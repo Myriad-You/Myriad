@@ -173,7 +173,7 @@ pub async fn get_turn_keyforms_psd(
             "x-see-through-canvas",
             HeaderValue::from_static(see_through::CANVAS),
         )
-        .body(Body::from(psd.as_ref().clone()))
+        .body(Body::from(psd))
         .map_err(internal_error)
 }
 
@@ -193,7 +193,7 @@ pub async fn get_turn_keyforms_keys(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, private"),
         )
-        .body(Body::from(keys.as_ref().clone()))
+        .body(Body::from(keys))
         .map_err(internal_error)
 }
 
@@ -203,7 +203,7 @@ async fn finished(
     claims: &Claims,
     id: &str,
     part: Part,
-) -> ApiResult<Arc<Vec<u8>>> {
+) -> ApiResult<axum::body::Bytes> {
     let caller = owner_caller(db, claims).await?;
     pickup::fetched(db, &caller, id, part).await
 }

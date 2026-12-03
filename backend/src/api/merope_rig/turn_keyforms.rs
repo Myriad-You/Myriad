@@ -216,8 +216,9 @@ struct Job {
     done: u8,
     total: u8,
     error: Option<Value>,
-    psd: Option<Arc<Vec<u8>>>,
-    keyforms: Option<Arc<Vec<u8>>>,
+    /// Held as `Bytes`: each answer of it shares it, never copies it.
+    psd: Option<axum::body::Bytes>,
+    keyforms: Option<axum::body::Bytes>,
     /// The archive the finished job was kept as.
     archive_id: Option<String>,
     /// A result to keep that could not be saved: handed out, not kept.
