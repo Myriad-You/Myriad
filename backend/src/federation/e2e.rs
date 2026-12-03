@@ -751,6 +751,67 @@ mod tests {
         assert_ne!(ab, [0u8; 32]);
     }
 
+    fn hex32(hex: &str) -> [u8; 32] {
+        hex::decode(hex).unwrap().try_into().unwrap()
+    }
+
+    /// The base point's u-coordinate: X25519(k, 9) is k's public key.
+    const BASE: [u8; 32] = {
+        let mut u = [0u8; 32];
+        u[0] = 9;
+        u
+    };
+
+    /// RFC 7748 §6.1: both public keys, and the secret both sides share.
+    #[test]
+    fn ecdh_matches_rfc7748_section_6_1() {
+        let alice = hex32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let alice_public =
+            hex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob = hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let bob_public = hex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        assert_eq!(compute_shared_secret(&alice, &BASE), alice_public);
+        assert_eq!(compute_shared_secret(&bob, &BASE), bob_public);
+        assert_eq!(compute_shared_secret(&alice, &bob_public), shared);
+        assert_eq!(compute_shared_secret(&bob, &alice_public), shared);
+    }
+
+    /// RFC 7748 §5.2: two scalar multiplications (the second's u-coordinate
+    /// has its top bit set, which must be masked), and the function iterated
+    /// once and 1,000 times from k = u = 9.
+    #[test]
+    fn ecdh_matches_rfc7748_section_5_2() {
+        for (scalar, u, out) in [
+            (
+                "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4",
+                "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c",
+                "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552",
+            ),
+            (
+                "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d",
+                "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493",
+                "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957",
+            ),
+        ] {
+            assert_eq!(compute_shared_secret(&hex32(scalar), &hex32(u)), hex32(out));
+        }
+        let (mut k, mut u) = (BASE, BASE);
+        for round in 1..=1000 {
+            (k, u) = (compute_shared_secret(&k, &u), k);
+            if round == 1 {
+                assert_eq!(
+                    k,
+                    hex32("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079")
+                );
+            }
+        }
+        assert_eq!(
+            k,
+            hex32("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")
+        );
+    }
+
     #[test]
     fn aes_gcm_aad_roundtrip_and_binding() {
         // aes-gcm 0.11: Nonce::from([u8;12]), new_from_slice, Payload { msg, aad }

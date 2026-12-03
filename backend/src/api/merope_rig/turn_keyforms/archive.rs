@@ -203,6 +203,13 @@ pub(super) async fn write(
 /// How long a temporary directory a write was filling may be left before
 /// the periodic sweep removes it (`prune_partials`): one only a process that
 /// died while writing leaves, far past any write.
+///
+/// Its age is its modification time against this process's clock: this
+/// assumes the data directory is a disk every process writing to it and
+/// sweeping it shares one clock with (one machine, as today), which sets a
+/// directory's time as entries are made in it. On storage that does not (a
+/// network mount between hosts whose clocks drift, an object store that
+/// keeps no such time), a write still under way could be read as stale.
 pub(super) const PARTIAL_STALE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 /// Whether `name` is a temporary directory a write fills (`.<name>.partial`).

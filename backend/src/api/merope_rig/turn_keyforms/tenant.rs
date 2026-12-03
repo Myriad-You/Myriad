@@ -539,7 +539,7 @@ pub async fn get_result(
             return gone();
         };
         let response = if part == "psd" {
-            Body::from(psd.as_ref().clone()).into_response()
+            Body::from(psd).into_response()
         } else {
             match versioned_keys(&keys) {
                 Ok(bytes) => Body::from(bytes).into_response(),
