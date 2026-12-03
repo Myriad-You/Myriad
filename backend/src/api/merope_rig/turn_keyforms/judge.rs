@@ -3,6 +3,8 @@
 //! head's size, the body, how open the eyes are), or that a vision model
 //! sees with another expression (`expression`), is drawn again, up to
 //! `JUDGED_REDRAWS` times while it is still faulted, and the best judged kept.
+//! A turn drawn again later for its front hair (`fit_turns`) is judged the
+//! same way before its hair is weighed (`Judging::redraw`).
 
 use std::collections::BTreeMap;
 
@@ -10,7 +12,7 @@ use futures::future::join_all;
 
 use super::{
     Stage, TURN_SIDES, TURNED_REDOS, TurnCache, decompose_checked, draw_turn, expression,
-    turn_prompts, update,
+    fit_turns::Turns, turn_prompts, update,
 };
 use crate::{
     api::merope_rig::ApiResult,
@@ -39,7 +41,7 @@ fn redraws_done(marker: Option<Vec<u8>>) -> u32 {
 }
 
 /// A turned drawing's decomposition and the drawing itself.
-type Turned = (Vec<u8>, (Vec<u8>, String));
+pub(super) type Turned = (Vec<u8>, (Vec<u8>, String));
 
 /// How judging one side ended.
 enum Side {
@@ -53,8 +55,20 @@ enum Side {
     },
 }
 
+/// How a turn drawn again for its front hair was judged.
+#[derive(Clone, Debug)]
+pub(super) enum Redraw {
+    /// Not judged (the Space has no judge, or could not judge it just now):
+    /// weighed on its hair alone, and kept with no judgement of its own.
+    Unjudged,
+    /// Nothing found wrong: weighed on its hair, its judgement the side's when it is kept.
+    Passed(see_through::TurnJudgement),
+    /// It redrew what a turn keeps: never kept, whatever its hair.
+    Faulted(see_through::TurnJudgement),
+}
+
 /// What judging any side needs.
-struct Judging<'a> {
+pub(super) struct Judging<'a> {
     id: &'a str,
     generation: &'a image_generation::ImageGenerationConfig,
     reference: &'a image_generation::ImageReference,
@@ -139,7 +153,59 @@ fn settle(
     Ok(judged)
 }
 
-impl Judging<'_> {
+impl<'a> Judging<'a> {
+    /// Judging against `front` (the front's decomposition and drawing) with a job's own steps.
+    pub(super) fn of(turns: &Turns<'a>, front: Turned) -> Self {
+        Self {
+            id: turns.id,
+            generation: turns.generation,
+            reference: turns.reference,
+            size: turns.size,
+            client: turns.client,
+            cache: turns.cache,
+            options: turns.options,
+            front,
+        }
+    }
+
+    /// Side `index`'s drawing `turned`, drawn again for its front hair,
+    /// judged as a judged turn is before it is weighed: by the Space, then
+    /// its expression when the Space found nothing wrong. The question is
+    /// the judged turns' own (one artefact a drawing, its answer cached by
+    /// both pictures), so a run taken up again never asks it twice.
+    pub(super) async fn redraw(&self, index: usize, turned: &Turned) -> Redraw {
+        let side = TURN_SIDES[index];
+        let space = self
+            .client
+            .judge_turn(self.front.clone(), turned.clone(), side)
+            .await;
+        self.redraw_judged(index, space, turned).await
+    }
+
+    /// `redraw` from the Space's answer `space`.
+    async fn redraw_judged(
+        &self,
+        index: usize,
+        space: Result<Option<see_through::TurnJudgement>, see_through::SeeThroughError>,
+        turned: &Turned,
+    ) -> Redraw {
+        let side = TURN_SIDES[index];
+        let judgement = match space {
+            Ok(Some(judgement)) => judgement,
+            Ok(None) => return Redraw::Unjudged,
+            Err(error) => {
+                tracing::warn!(side, %error, "turn drawn again for its hair could not be judged; weighed on its hair alone");
+                return Redraw::Unjudged;
+            }
+        };
+        let (judgement, _) = self.expression(index, false, judgement, turned).await;
+        if judgement.faults.is_empty() {
+            Redraw::Passed(judgement)
+        } else {
+            Redraw::Faulted(judgement)
+        }
+    }
+
     /// `judgement` of side `index`'s drawing `turned`, with its expression
     /// checked against the front's, and whether it was (`expression::judged`;
     /// `always` as there).
@@ -424,5 +490,82 @@ mod tests {
         .unwrap();
         assert_eq!(older.eyes, None);
         assert_eq!(older.fringe, Some(1.1));
+    }
+
+    #[tokio::test]
+    async fn a_turn_drawn_again_for_its_hair_is_judged_as_the_judged_turns_are() {
+        let client = see_through::SeeThroughClient::offline();
+        let cache = TurnCache::scratch();
+        let generation = image_generation::ImageGenerationConfig {
+            provider: "openai".into(),
+            model: "m".into(),
+            api_key: String::new(),
+            base_url: String::new(),
+        };
+        let reference = image_generation::ImageReference {
+            bytes: axum::body::Bytes::from_static(b"master"),
+            media_type: "image/png".to_string(),
+        };
+        let front: Turned = (vec![0], (b"front".to_vec(), "image/png".to_string()));
+        let judging = Judging {
+            id: "none",
+            generation: &generation,
+            reference: &reference,
+            size: (1, 1),
+            client: &client,
+            cache: &cache,
+            options: see_through::DecomposeOptions::default(),
+            front: front.clone(),
+        };
+        let index = 1;
+        let side = TURN_SIDES[index];
+        let turned = |png: &[u8]| -> Turned { (vec![9], (png.to_vec(), "image/png".to_string())) };
+        let passed = || Ok(Some(judgement(0.0)));
+
+        // No judge on the Space, or one that failed: weighed on its hair alone.
+        let unjudged = judging.redraw_judged(index, Ok(None), &turned(b"a")).await;
+        assert!(matches!(unjudged, Redraw::Unjudged));
+        let failed = Err(see_through::SeeThroughError::Timeout);
+        let failed = judging.redraw_judged(index, failed, &turned(b"a")).await;
+        assert!(matches!(failed, Redraw::Unjudged));
+
+        // Faulted by the Space: faulted, with nothing asked of the vision model.
+        let shut = see_through::TurnJudgement {
+            faults: vec!["eyes".to_string()],
+            badness: 0.8,
+            ..Default::default()
+        };
+        let faulted = judging
+            .redraw_judged(index, Ok(Some(shut)), &turned(b"a"))
+            .await;
+        let Redraw::Faulted(faulted) = faulted else {
+            panic!("a turn with its eyes shut is faulted");
+        };
+        assert_eq!(faulted.faults, ["eyes"]);
+
+        // Taken up again with the vision model's answers in the cache (under
+        // the judged turns' own names): read there, never asked again. One
+        // that changed the expression is faulted; one that kept it passes.
+        let name = |png: &[u8]| expression::cache_name(side, b"front", png);
+        let changed = r#"{"sameExpression":false,"changed":["eyes"]}"#;
+        cache.write(&name(b"changed"), changed.as_bytes()).await;
+        let kept = r#"{"sameExpression":true,"changed":[]}"#;
+        cache.write(&name(b"kept"), kept.as_bytes()).await;
+        let Redraw::Faulted(changed) = judging
+            .redraw_judged(index, passed(), &turned(b"changed"))
+            .await
+        else {
+            panic!("a turn that changed the expression is faulted");
+        };
+        assert_eq!(changed.faults, [expression::FAULT]);
+        assert_eq!(changed.badness, expression::BADNESS);
+        let Redraw::Passed(sound) = judging
+            .redraw_judged(index, passed(), &turned(b"kept"))
+            .await
+        else {
+            panic!("a turn that kept everything passes");
+        };
+        assert!(sound.faults.is_empty());
+        cache.remove();
     }
 }

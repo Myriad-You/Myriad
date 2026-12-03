@@ -671,10 +671,15 @@ async fn run(
         &mut pictures,
         &mut redrawn,
     );
-    let judged = timed(id, "head-judging", judging).await?;
+    let mut judged = timed(id, "head-judging", judging).await?;
     update(id, |job| job.stage = Stage::Fitting);
-    // The fit, with the turn whose front hair it cannot follow drawn again beside it.
-    let fitting = fit_turns::fit_turns(&turns, (decompositions, pictures), &mut redrawn);
+    // The fit, with the turn whose front hair it cannot follow drawn again
+    // beside it: judged as the turns were, its judgement the side's if kept.
+    let kept = fit_turns::Kept {
+        redrawn: &mut redrawn,
+        judged: &mut judged,
+    };
+    let fitting = fit_turns::fit_turns(&turns, (decompositions, pictures), kept);
     let ((decompositions, pictures), output) = timed(id, "head-fit", fitting).await?;
     let output = see_through::TurnKeyformsOutput {
         keyforms: judge::with_judgements(output.keyforms, &judged),
