@@ -290,8 +290,18 @@ pub(super) fn parse_observed_visual(
     })
 }
 
+/// The vision model `run_vision_call` would ask now, as `<provider>/<model>`;
+/// None when it would not ask one (`AnalyzerUnavailable`).
+pub(crate) async fn vision_target() -> Option<String> {
+    if !GLOBAL_DYNAMIC_CONFIG.read().await.pro_enabled {
+        return None;
+    }
+    let config = get_ai_config_for_tier(ModelTier::Pro).await.ok()?;
+    Some(format!("{}/{}", config.provider.as_str(), config.model))
+}
+
 /// `purpose` names what the call is for in the log (`VisionCall`).
-pub(super) async fn run_vision_call(
+pub(crate) async fn run_vision_call(
     purpose: &'static str,
     prompt: &str,
     image: &ImageReference,

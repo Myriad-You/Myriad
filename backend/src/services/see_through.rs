@@ -618,7 +618,8 @@ impl SeeThroughClient {
     }
 
     /// The Space's `judge_turn`: whether one turned drawing keeps what a turn
-    /// keeps of the front one (its fringe, its head's size, the body). `None`
+    /// keeps of the front one (its fringe, its head's size, the body, how
+    /// open the eyes are). `None`
     /// when the Space has no judge (the drawing is then fitted as drawn).
     pub async fn judge_turn(
         &self,
@@ -1317,7 +1318,13 @@ pub struct TurnJudgement {
     pub head: Option<f64>,
     /// Share of the uncovered outfit that changed.
     pub body: Option<f64>,
-    /// What it fails: "fringe", "head", "body". Empty: fit it as drawn.
+    /// How open the eyes are, turned over front (a Space from before it
+    /// measured them sends none).
+    #[serde(default)]
+    pub eyes: Option<f64>,
+    /// What it fails: "fringe", "head", "body", "eyes"; and "expression",
+    /// added by the site when a vision model sees the expression changed.
+    /// Empty: fit it as drawn.
     #[serde(default)]
     pub faults: Vec<String>,
     /// How far past the bounds, to choose between two drawings of one side.
