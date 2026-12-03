@@ -20,7 +20,15 @@ const CHANGED: &str =
 #[tokio::test]
 async fn a_turn_the_model_sees_with_the_same_expression_is_left_as_judged() {
     let cache = TurnCache::scratch();
-    let judged = judged(passed(), "plus", &cache, "expression-a", answer(SAME)).await;
+    let judged = judged(
+        passed(),
+        false,
+        "plus",
+        &cache,
+        "expression-a",
+        answer(SAME),
+    )
+    .await;
     assert!(judged.faults.is_empty());
     assert_eq!(judged.badness, 0.0);
     cache.remove();
@@ -29,7 +37,15 @@ async fn a_turn_the_model_sees_with_the_same_expression_is_left_as_judged() {
 #[tokio::test]
 async fn a_changed_expression_is_a_fault_drawn_again() {
     let cache = TurnCache::scratch();
-    let judged = judged(passed(), "down", &cache, "expression-a", answer(CHANGED)).await;
+    let judged = judged(
+        passed(),
+        false,
+        "down",
+        &cache,
+        "expression-a",
+        answer(CHANGED),
+    )
+    .await;
     assert_eq!(judged.faults, ["expression"]);
     assert_eq!(judged.badness, BADNESS);
     // What the Space measured is kept beside it.
@@ -41,10 +57,10 @@ async fn a_changed_expression_is_a_fault_drawn_again() {
 async fn a_model_that_fails_or_gives_no_verdict_leaves_the_turn_as_judged() {
     let cache = TurnCache::scratch();
     let failed = || std::future::ready(Err("vision provider returned HTTP 503".to_string()));
-    let judged_failed = judged(passed(), "up", &cache, "expression-a", failed).await;
+    let judged_failed = judged(passed(), false, "up", &cache, "expression-a", failed).await;
     assert!(judged_failed.faults.is_empty() && judged_failed.badness == 0.0);
     let rambling = answer("I think they look alike.");
-    let judged_rambling = judged(passed(), "up", &cache, "expression-a", rambling).await;
+    let judged_rambling = judged(passed(), false, "up", &cache, "expression-a", rambling).await;
     assert!(judged_rambling.faults.is_empty() && judged_rambling.badness == 0.0);
     // Neither is kept: the next run asks again.
     assert!(cache.read("expression-a").await.is_none());
@@ -61,18 +77,38 @@ async fn a_turn_the_space_faulted_is_not_asked_about() {
         ..Default::default()
     };
     let never = || -> std::future::Ready<Result<String, String>> { panic!("asked") };
-    let judged = judged(faulted, "minus", &cache, "expression-a", never).await;
-    assert_eq!(judged.faults, ["fringe"]);
-    assert_eq!(judged.badness, 0.12);
+    let kept = judged(faulted, false, "minus", &cache, "expression-a", never).await;
+    assert_eq!(kept.faults, ["fringe"]);
+    assert_eq!(kept.badness, 0.12);
+    // Weighed against a drawing faulted for its expression, it is asked too.
+    let weighed = judged(
+        kept,
+        true,
+        "minus",
+        &cache,
+        "expression-b",
+        answer(CHANGED),
+    )
+    .await;
+    assert_eq!(weighed.faults, ["fringe", "expression"]);
+    assert_eq!(weighed.badness, 0.12 + BADNESS);
     cache.remove();
 }
 
 #[tokio::test]
 async fn an_answer_is_kept_and_a_run_taken_up_again_does_not_ask_again() {
     let cache = TurnCache::scratch();
-    judged(passed(), "plus", &cache, "expression-a", answer(CHANGED)).await;
+    judged(
+        passed(),
+        false,
+        "plus",
+        &cache,
+        "expression-a",
+        answer(CHANGED),
+    )
+    .await;
     let never = || -> std::future::Ready<Result<String, String>> { panic!("asked again") };
-    let again = judged(passed(), "plus", &cache, "expression-a", never).await;
+    let again = judged(passed(), false, "plus", &cache, "expression-a", never).await;
     assert_eq!(again.faults, ["expression"]);
     assert_eq!(again.badness, BADNESS);
     cache.remove();

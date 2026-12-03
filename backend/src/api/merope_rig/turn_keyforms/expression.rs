@@ -132,10 +132,13 @@ where
 }
 
 /// `judgement` of `side`, checked for its expression when the Space found
-/// nothing wrong with it (a faulted one is drawn again anyway): `ask` is
-/// only called for such a one whose verdict is not in the cache.
+/// nothing wrong with it (a faulted one is drawn again anyway), or `always`:
+/// a redraw weighed against a drawing faulted for its expression is checked
+/// too, so that both badnesses count the expression. `ask` is only called
+/// when the verdict is not in the cache.
 pub(super) async fn judged<F, Fut>(
     judgement: see_through::TurnJudgement,
+    always: bool,
     side: &str,
     cache: &TurnCache,
     name: &str,
@@ -145,7 +148,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
-    if !judgement.faults.is_empty() {
+    if !always && !judgement.faults.is_empty() {
         return judgement;
     }
     let verdict = verdict(cache, name, ask).await;

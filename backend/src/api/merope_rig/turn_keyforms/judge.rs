@@ -141,10 +141,11 @@ fn settle(
 
 impl Judging<'_> {
     /// `judgement` of side `index`'s drawing `turned`, with its expression
-    /// checked against the front's (`expression::judged`).
+    /// checked against the front's (`expression::judged`; `always` as there).
     async fn expression(
         &self,
         index: usize,
+        always: bool,
         judgement: see_through::TurnJudgement,
         (psd, (picture, _)): &Turned,
     ) -> see_through::TurnJudgement {
@@ -158,7 +159,7 @@ impl Judging<'_> {
             let front = (front_psd.clone(), front_picture.clone());
             expression::ask(artefact, side, front, (psd.clone(), picture.clone()))
         };
-        expression::judged(judgement, side, self.cache, &name, ask).await
+        expression::judged(judgement, always, side, self.cache, &name, ask).await
     }
 
     /// One side judged, and drawn again while it is still faulted.
@@ -178,7 +179,7 @@ impl Judging<'_> {
             client.judge_turn(front.clone(), (psd, picture), side)
         };
         let mut best = match judge(turned.0.clone(), turned.1.clone()).await {
-            Ok(Some(judgement)) => self.expression(index, judgement, &turned).await,
+            Ok(Some(judgement)) => self.expression(index, false, judgement, &turned).await,
             Ok(None) => return Ok(Side::Unjudged),
             Err(error) => {
                 tracing::warn!(side, %error, "turned drawing could not be judged; fitted as drawn");
@@ -219,7 +220,10 @@ impl Judging<'_> {
             let Ok(Some(next)) = judge(turned.0.clone(), turned.1.clone()).await else {
                 break;
             };
-            let next = self.expression(index, next, &turned).await;
+            // Weighed against a drawing whose badness counts its expression,
+            // the redraw's counts it too, whatever the Space found.
+            let always = best.faults.iter().any(|fault| fault == expression::FAULT);
+            let next = self.expression(index, always, next, &turned).await;
             if next.badness >= best.badness {
                 tracing::info!(
                     side,
