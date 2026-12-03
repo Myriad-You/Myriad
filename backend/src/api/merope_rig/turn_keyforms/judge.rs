@@ -1,14 +1,16 @@
 //! The turned references judged before they are fitted (the Space's
 //! `judge_turn`): a drawing that redrew what a turn keeps (its fringe, the
-//! head's size, the body) is drawn again, up to `JUDGED_REDRAWS` times while
-//! it is still faulted, and the best judged kept.
+//! head's size, the body, how open the eyes are), or that a vision model
+//! sees with another expression (`expression`), is drawn again, up to
+//! `JUDGED_REDRAWS` times while it is still faulted, and the best judged kept.
 
 use std::collections::BTreeMap;
 
 use futures::future::join_all;
 
 use super::{
-    Stage, TURN_SIDES, TURNED_REDOS, TurnCache, decompose_checked, draw_turn, turn_prompts, update,
+    Stage, TURN_SIDES, TURNED_REDOS, TurnCache, decompose_checked, draw_turn, expression,
+    turn_prompts, update,
 };
 use crate::{
     api::merope_rig::ApiResult,
@@ -138,8 +140,31 @@ fn settle(
 }
 
 impl Judging<'_> {
+    /// `judgement` of side `index`'s drawing `turned`, with its expression
+    /// checked against the front's, and whether it was (`expression::judged`;
+    /// `always` as there).
+    async fn expression(
+        &self,
+        index: usize,
+        always: bool,
+        judgement: see_through::TurnJudgement,
+        (psd, (picture, _)): &Turned,
+    ) -> (see_through::TurnJudgement, bool) {
+        let side = TURN_SIDES[index];
+        let (front_psd, (front_picture, _)) = &self.front;
+        let name = expression::cache_name(side, front_picture, picture);
+        let ask = || {
+            // One artefact a drawing: a drawing judged again in a later run
+            // finds its answer in the cache, never in a second call.
+            let artefact = format!("expression-{index}-{}", &name[11..23]);
+            let front = (front_psd.clone(), front_picture.clone());
+            expression::ask(artefact, side, front, (psd.clone(), picture.clone()))
+        };
+        expression::judged(judgement, always, side, self.cache, &name, ask).await
+    }
+
     /// One side judged, and drawn again while it is still faulted.
-    async fn side(&self, index: usize, (psd, picture): Turned) -> ApiResult<Side> {
+    async fn side(&self, index: usize, turned: Turned) -> ApiResult<Side> {
         let Self {
             id,
             generation,
@@ -154,8 +179,8 @@ impl Judging<'_> {
         let judge = |psd: Vec<u8>, picture: (Vec<u8>, String)| {
             client.judge_turn(front.clone(), (psd, picture), side)
         };
-        let mut best = match judge(psd, picture).await {
-            Ok(Some(judgement)) => judgement,
+        let (mut best, mut best_checked) = match judge(turned.0.clone(), turned.1.clone()).await {
+            Ok(Some(judgement)) => self.expression(index, false, judgement, &turned).await,
             Ok(None) => return Ok(Side::Unjudged),
             Err(error) => {
                 tracing::warn!(side, %error, "turned drawing could not be judged; fitted as drawn");
@@ -168,7 +193,7 @@ impl Judging<'_> {
         while !best.faults.is_empty() && done < JUDGED_REDRAWS {
             done += 1;
             cache.write(&marker, done.to_string().as_bytes()).await;
-            tracing::info!(side, attempt = done, faults = ?best.faults, fringe = ?best.fringe, head = ?best.head, "turned drawing redrew what a turn keeps; drawing it again");
+            tracing::info!(side, attempt = done, faults = ?best.faults, fringe = ?best.fringe, head = ?best.head, eyes = ?best.eyes, "turned drawing redrew what a turn keeps; drawing it again");
             let again = match draw_turn(
                 generation,
                 // One artefact a redraw: an earlier run's answered redraw is
@@ -192,10 +217,13 @@ impl Judging<'_> {
             let (psd, settled) =
                 decompose_checked(client, &bytes, "image/png", options, &TURNED_REDOS, None)
                     .await?;
-            let picture = (again.clone(), "image/png".to_string());
-            let Ok(Some(next)) = judge(psd.clone(), picture.clone()).await else {
+            let turned = (psd, (again.clone(), "image/png".to_string()));
+            let Ok(Some(next)) = judge(turned.0.clone(), turned.1.clone()).await else {
                 break;
             };
+            // Weighed against a drawing whose expression was checked, the
+            // redraw's is checked too, whatever the Space found.
+            let (next, next_checked) = self.expression(index, best_checked, next, &turned).await;
             if next.badness >= best.badness {
                 tracing::info!(
                     side,
@@ -208,7 +236,7 @@ impl Judging<'_> {
             tracing::info!(side, kept = best.badness, drawn = next.badness, faults = ?next.faults, "the turn drawn again keeps more; kept it");
             cache.write(&format!("turned-{index}.png"), &again).await;
             cache
-                .write(&format!("decomposition-{}.psd", index + 1), &psd)
+                .write(&format!("decomposition-{}.psd", index + 1), &turned.0)
                 .await;
             if settled {
                 cache
@@ -218,8 +246,9 @@ impl Judging<'_> {
             cache
                 .write(&format!("turned-{index}.redrawn"), b"redrawn")
                 .await;
-            replaced = Some((psd, picture));
+            replaced = Some(turned);
             best = next;
+            best_checked = next_checked;
         }
         Ok(Side::Judged { best, replaced })
     }
@@ -362,10 +391,38 @@ mod tests {
                 ..Default::default()
             },
         );
+        // A Space that measures the eyes, and a turn the vision model saw
+        // with another expression.
+        let space: see_through::TurnJudgement = serde_json::from_str(
+            r#"{"fringe":1.0,"head":0.95,"body":0.04,"eyes":0.82,"faults":[],"badness":0.0}"#,
+        )
+        .unwrap();
+        let verdict = expression::Verdict::parse(r#"{"sameExpression":false,"changed":["mouth"]}"#);
+        judged.insert(
+            "up".to_string(),
+            expression::with_verdict(space, verdict.as_ref()),
+        );
         let keys = with_judgements(br#"{"fit":{}}"#.to_vec(), &judged);
         let keys: serde_json::Value = serde_json::from_slice(&keys).unwrap();
         assert_eq!(keys["references"]["minus"]["faults"][0], "fringe");
+        assert_eq!(keys["references"]["minus"]["eyes"], serde_json::Value::Null);
+        assert_eq!(keys["references"]["up"]["eyes"], 0.82);
+        assert_eq!(
+            keys["references"]["up"]["faults"],
+            serde_json::json!(["expression"])
+        );
+        assert_eq!(keys["references"]["up"]["badness"], expression::BADNESS);
         assert_eq!(keys["fit"], serde_json::json!({}));
         assert_eq!(with_judgements(b"null".to_vec(), &judged), b"null");
+    }
+
+    #[test]
+    fn a_judgement_from_a_space_without_eyes_reads_none() {
+        let older: see_through::TurnJudgement = serde_json::from_str(
+            r#"{"fringe":1.1,"head":1.0,"body":null,"faults":[],"badness":0}"#,
+        )
+        .unwrap();
+        assert_eq!(older.eyes, None);
+        assert_eq!(older.fringe, Some(1.1));
     }
 }

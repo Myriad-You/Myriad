@@ -73,6 +73,7 @@ mod cache;
 mod claim;
 mod drawing;
 mod ending;
+mod expression;
 mod figure;
 mod figure_picture;
 mod fit_turns;
