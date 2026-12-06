@@ -298,6 +298,33 @@ fn without_standing(head: &mut serde_json::Value) {
     }
 }
 
+/// Runs `plain` (no cues) and `cued`, skipping both under `wide_only` and
+/// reusing `plain` for `cued` under `no_cues` so the model is never paid twice
+/// for the same recall.
+pub(super) async fn plain_and_cued<T: Clone, FP, FutP, FC, FutC>(
+    wide_only: bool,
+    no_cues: bool,
+    ask_plain: FP,
+    ask_cued: FC,
+) -> (Option<T>, Option<T>)
+where
+    FP: FnOnce() -> FutP,
+    FutP: std::future::Future<Output = T>,
+    FC: FnOnce() -> FutC,
+    FutC: std::future::Future<Output = T>,
+{
+    if wide_only {
+        return (None, None);
+    }
+    let plain = ask_plain().await;
+    let cued = if no_cues {
+        plain.clone()
+    } else {
+        ask_cued().await
+    };
+    (Some(plain), Some(cued))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +448,47 @@ mod tests {
         let mut none = serde_json::json!(null);
         without_standing(&mut none);
         assert_eq!(none, serde_json::json!(null));
+    }
+
+    #[tokio::test]
+    async fn no_cues_reuses_plain_without_asking_a_second_time() {
+        let mut plain_calls = 0usize;
+        let mut cued_calls = 0usize;
+        let (plain, cued) = plain_and_cued(
+            false,
+            true,
+            || {
+                plain_calls += 1;
+                async { "plain" }
+            },
+            || {
+                cued_calls += 1;
+                async { "cued" }
+            },
+        )
+        .await;
+        assert_eq!(plain_calls, 1);
+        assert_eq!(cued_calls, 0);
+        assert_eq!(plain, Some("plain"));
+        assert_eq!(cued, Some("plain"));
+
+        let mut wide_plain_calls = 0usize;
+        let mut wide_cued_calls = 0usize;
+        let (w_plain, w_cued) = plain_and_cued(
+            true,
+            false,
+            || {
+                wide_plain_calls += 1;
+                async { "never" }
+            },
+            || {
+                wide_cued_calls += 1;
+                async { "never" }
+            },
+        )
+        .await;
+        assert_eq!(wide_plain_calls, 0);
+        assert_eq!(wide_cued_calls, 0);
+        assert!(w_plain.is_none() && w_cued.is_none());
     }
 }
