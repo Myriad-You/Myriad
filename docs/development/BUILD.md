@@ -93,11 +93,12 @@ errors and trace), the live entries (`@myriad/figure/anime25drig`, `motion`,
 is added to the right entry in figure first.
 
 The submodule carries no rig tools (the asset postprocess of a PSD, rig
-diagnosis, the Node postprocess behind `@myriad/figure/rig/node`) and no direction of Myriad's own. `rig` and
-`rig/node` still export the tools' names and call shapes, as stand-ins: each
-fails at once with the `FigureError` `rigToolsAbsent` (its `tool` param names
-the call; one that returns a promise rejects, the others throw), which the site
-words as `rigToolsAbsent` in `frontend/src/i18n/merope.*.json`. The closed
+diagnosis, the Node postprocess behind `@myriad/figure/rig/node`) and no
+direction of Myriad's own. `rig` and `rig/node` still export the tools' names
+and call shapes, as stand-ins: each fails at once with the `FigureError`
+`rigToolsAbsent` (its `tool` param names the call; one that returns a promise
+rejects, the others throw), which the site words as `rigToolsAbsent` in
+`frontend/src/i18n/merope.*.json`. The closed
 figure's rig tools name the step the asset postprocess (`postprocessRigPsd`,
 `PostprocessedRigPsd`, `RigPsdPostprocessOptions`; `postprocessAnime25DRigPsd`
 in `./testing`) and keep the names the public mechanism has

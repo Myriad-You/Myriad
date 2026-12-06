@@ -64,7 +64,7 @@ const manifest = {
   parts: [],
 } as MeropeRigManifest
 
-test('rig compiler exposes the complete successful artifact DAG', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('rig compiler exposes the complete successful artifact DAG', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   const events: RigAssetCompileEvent[] = []
   const preflight = await preflightRigAsset(
     file,
@@ -109,7 +109,7 @@ test('rig compiler exposes the complete successful artifact DAG', { skip: needsC
   )
 })
 
-test('rig compiler marks persistence failure as terminal', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('rig compiler marks persistence failure as terminal', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   const events: RigAssetCompileEvent[] = []
   const preflight = await preflightRigAsset(
     file,
@@ -142,7 +142,7 @@ test('rig compiler marks persistence failure as terminal', { skip: needsClosedFi
   })
 })
 
-test('preflight fully compiles and diagnoses without calling persistence', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('preflight fully compiles and diagnoses without calling persistence', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   let persisted = false
   const prepared = {
     atlas: new Blob(),
@@ -164,7 +164,7 @@ test('preflight fully compiles and diagnoses without calling persistence', { ski
   assert.equal(persisted, true)
 })
 
-test('preflight keeps the search for moving parts the preview began', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('preflight keeps the search for moving parts the preview began', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   const prepared = {
     atlas: new Blob(),
     analysisReference: new Blob(),
@@ -184,7 +184,7 @@ test('preflight keeps the search for moving parts the preview began', { skip: ne
   assert.equal(none.partSearch, null)
 })
 
-test('preflight sends the imported PSD composition to one-shot vision analysis, and the atlas only when persisting', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('preflight sends the imported PSD composition to one-shot vision analysis, and the atlas only when persisting', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   const atlas = new Blob([new Uint8Array([3])], { type: 'image/png' })
   const analysisReference = new Blob([new Uint8Array([7])], {
     type: 'image/png',
@@ -248,7 +248,7 @@ function bustSource() {
   return { anime25dPlayback: fixtureManifest('bust').anime25dPlayback! }
 }
 
-test('preflight carries analyzed playback profiles into the persisted source', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('preflight carries analyzed playback profiles into the persisted source', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   const source = bustSource()
   const analyzed = structuredClone(manifest)
   analyzed.anime25dPlayback = {
@@ -315,7 +315,7 @@ test('preflight carries analyzed playback profiles into the persisted source', {
   })
 })
 
-test('a preview package of another version is copied into the source in the source\'s version', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('a preview package of another version is copied into the source in the source\'s version', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   const source = bustSource()
   const analyzed = structuredClone(manifest)
   const current = readAnime25DPlayback(structuredClone(source.anime25dPlayback))
@@ -387,7 +387,7 @@ test('failed preview never produces anything to persist', async () => {
   )
 })
 
-test('a failed preview is sent again without preparing the PSD a second time', { skip: needsClosedFigure("it runs the rig tools (the import's diagnosis)") }, async () => {
+test('a failed preview is sent again without preparing the PSD a second time', { skip: needsClosedFigure("it runs the rig tools (the asset postprocess and its diagnosis)") }, async () => {
   const prepared = {
     atlas: new Blob([new Uint8Array([1, 2])]),
     analysisReference: new Blob([new Uint8Array([3])]),
