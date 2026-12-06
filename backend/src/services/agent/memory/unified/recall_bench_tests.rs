@@ -320,18 +320,21 @@ async fn served_here_splits_doc_and_query_models_stores_under_bare_name_and_is_f
 
 #[tokio::test]
 async fn fill_meaning_uses_fill_timeout_and_records_shortfall_on_failure() {
-    assert_eq!(
-        meaning::current_fill_timeout(),
-        std::time::Duration::from_secs(2)
-    );
-    meaning::FILLING_FOR_TEST
-        .scope((), async {
-            assert_eq!(
-                meaning::current_fill_timeout(),
-                std::time::Duration::from_secs(60)
-            );
-        })
-        .await;
+    bench::with(bench::Switches::default(), async {
+        assert_eq!(
+            meaning::current_fill_timeout(),
+            std::time::Duration::from_secs(2)
+        );
+        meaning::FILLING_FOR_TEST
+            .scope((), async {
+                assert_eq!(
+                    meaning::current_fill_timeout(),
+                    std::time::Duration::from_secs(60)
+                );
+            })
+            .await;
+    })
+    .await;
     bench::with(
         bench::Switches {
             meaning_only: true,
