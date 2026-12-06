@@ -24,6 +24,8 @@ mod questions;
 #[cfg(test)]
 pub(in crate::services::agent) use myriad_merope::motion::semantic_valid;
 #[cfg(test)]
+pub(in crate::services::agent) use questions::decided;
+#[cfg(test)]
 pub(in crate::services::agent) use questions::semantic_contract;
 
 /// MOTION_TIMEOUT 9s; MOTION_TOTAL_TIMEOUT 10s.

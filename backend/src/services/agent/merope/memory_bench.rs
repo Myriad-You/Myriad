@@ -43,6 +43,7 @@ mod attribute;
 mod background;
 mod chinese;
 mod days;
+mod decide_probe;
 mod full_size;
 mod longmemeval;
 mod making;

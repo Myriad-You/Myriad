@@ -187,6 +187,25 @@ RUST_MIN_STACK=8388608 MYRIAD_MEDIA_TEST_DATABASE_URL=… cargo test -p myriad-b
 - `MEROPE_MEMORY_EMBEDDING_URL=<base>`：不是开关，是向量从哪来：换成本机起的一个嵌入模型（`<base>/embeddings`，OpenAI 的格式），不用站点配置的。模型名取 `MEROPE_MEMORY_EMBEDDING_NAME`，不设就是 `served-here`。记一条记忆时按 `<名字>#d` 请求，嵌入提问时按 `<名字>#q` 请求，让服务端给两边各加各的前缀；向量用不带后缀的名字存，和站点的分开。不带密钥，地址只从环境变量读，不写进报告。报告里 `ablation` 记 `servedEmbedding`，顶层多一个 `embedding: {"servedHere": <名字>}`。请求超时 120 秒，等提问的嵌入放宽到 30 秒。只在测试构建里有。
 - 开着任何一个开关，都不接别人留下的东西，除非是在同样的开关下写的：背景快照（`MEROPE_MEMORY_BENCH_SNAPSHOT`、`_RESUME`）一律不接，因为快照不记它是在什么开关下写的；`MEROPE_MEMORY_BENCH_FROM_WRITTEN` 和 `MEROPE_MEMORY_BENCH_ANSWERS_OF` 只接同样开关下的行。
 
+### 决策模型怎么看记忆
+
+站点把记忆上的判断交给聊天模型，从不交给只回答类型化问题的决策模型（`resolve_lite_judge_ai_config`）。`what_a_decisions_model_makes_of_memory` 量的是这件事能不能改：给决策模型一句话和记着的对方的几件事，问三个问题——这句话里有没有值得长久记着的事（`lasting`）、它说哪件记着的事不再成立（`against`）、说的是谁（`whose`）。每个回答带着模型自己有多确定，评测再记下用了多久、花了多少钱、和用例预期的是否一致。不写记忆、不召回、不问聊天模型。
+
+`decide-probe-cases.json` 是 8 个编出来的用例，句子和事实都不来自真实用户。每个用例是 `{id, state, questions, expected}`：`state` 和 `questions` 原样发给决策模型，`expected` 不发，只用来对答案。`choice` 至少要有两个选项，否则决策端点整次拒绝（422）；格式由 `the_committed_cases_read_as_the_probe_needs` 检查，不花钱。
+
+```sh
+MEROPE_DECIDE_PROBE=tests/merope/decide-probe-cases.json \
+MEROPE_DECIDE_PROBE_REPORT=/absolute/file.jsonl \
+DATABASE_URL=… cargo test -p myriad-backend --bin myriad-backend \
+  -- --ignored what_a_decisions_model_makes_of_memory --nocapture
+```
+
+- 会花站点判断模型来源的钱。请求和她的动作提问走同一条路（`motion::decided`）：密钥只从站点配置库读（`DATABASE_URL`，只读连接），不从环境变量读；被拒时只留错误字段，密钥和发出去的内容都去掉。
+- `MEROPE_DECIDE_PROBE_MODEL`：在同一个来源上换一个决策模型。不设就用站点配置的判断模型，它不是决策模型时直接拒跑。
+- `MEROPE_DECIDE_PROBE_LIMIT_USD`（默认 1）：花到这么多美元就不再开始新的用例；哪次回答算不出花费（来源没给，也没有标价），也立即停。已经发出去的照常跑完，所以最多超出 `AT_ONCE` 次的钱。
+- `MEROPE_DECIDE_PROBE_AT_ONCE`（默认 4）：同时问几个用例。
+- 报告每个用例一行：`answers`、`agreed`（每个问题是否和预期一致）、`ms`、`costUsd`、`usage`、`model`，失败时是 `error`。已经有答案的用例重跑时跳过，失败的会再问。旁边的 `<报告>.summary.json` 汇总全部答过的行：每个问题对了几次，答对和答错时平均有多确定。
+
 ## 换模型时
 
 - `MEROPE_MEMORY_BENCH_LITE=<来源>:<模型>`（例如 `openrouter:anthropic/claude-haiku-5.5`）：只在这次评测里把 Lite 换到这个来源和模型，站点配置不动。三个入口（`her_memory_on_longmemeval`、`her_memory_over_weeks`、`her_memory_after_a_long_background`）都认这个变量。不设就用站点配置的 Lite。站点换了模型之后，用它把跑到一半的那套接着在原模型上跑完。
