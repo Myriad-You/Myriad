@@ -491,19 +491,7 @@ pub async fn closeness<C: ConnectionTrait>(
     query: &str,
     fill: usize,
 ) -> HashMap<String, f64> {
-    closeness_within(db, rows, query, fill, ask_within(), Fill::Behind).await
-}
-
-/// How memories still without a vector get one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Fill {
-    /// Behind the reply, which goes on with the vectors already there: a
-    /// batch can take longer than a reply should wait.
-    Behind,
-    /// Before going on, within the same time as the question (a bench
-    /// filling its store at once).
-    #[cfg(test)]
-    Before,
+    closeness_within(db, rows, query, fill, ask_within()).await
 }
 
 /// Whether memories are being given vectors behind a reply now: one batch at
@@ -578,7 +566,6 @@ async fn closeness_within<C: ConnectionTrait>(
     query: &str,
     fill: usize,
     within: Duration,
-    how: Fill,
 ) -> HashMap<String, f64> {
     let query = query.trim();
     if query.is_empty() || rows.is_empty() {
@@ -600,7 +587,7 @@ async fn closeness_within<C: ConnectionTrait>(
         if vectors.len() < AT_LEAST {
             return HashMap::new();
         }
-        let _ = (fill, within, how);
+        let _ = (fill, within);
         return vectors
             .into_iter()
             .map(|(id, vector)| (id, cosine(&asked, &vector)))
@@ -636,39 +623,15 @@ async fn closeness_within<C: ConnectionTrait>(
         .filter(|row| !vectors.contains_key(&row.id))
         .take(fill)
         .collect();
-    // The memories still without a vector go behind the reply; a bench
-    // filling its store embeds them beside the question.
-    let missing: Vec<agent_memories::Model> = match how {
-        Fill::Behind => {
-            fill_behind(missing);
-            Vec::new()
-        }
-        #[cfg(test)]
-        Fill::Before => missing,
-    };
-    let cached_ask = cached(&ASKED, model, query);
-    let ask = async {
-        match &cached_ask {
-            Some(_) => None,
-            None => {
-                let started = std::time::Instant::now();
-                let answered =
-                    tokio::time::timeout(within, meaning.asker().embed(&[query.to_string()])).await;
-                Some((answered, started.elapsed()))
-            }
-        }
-    };
-    let batch = async {
-        if missing.is_empty() {
-            HashMap::new()
-        } else {
-            embed_and_keep(db, &meaning, &missing, within).await
-        }
-    };
-    let (asking, batch) = futures::join!(ask, batch);
-    vectors.extend(batch);
-    let mut asked = cached_ask;
-    if let Some((answered, took)) = asking {
+    // The memories still without a vector go behind the reply so it keeps
+    // going with what is already on hand.
+    fill_behind(missing);
+    let mut asked = cached(&ASKED, model, query);
+    if asked.is_none() {
+        let started = std::time::Instant::now();
+        let answered =
+            tokio::time::timeout(within, meaning.asker().embed(&[query.to_string()])).await;
+        let took = started.elapsed();
         match answered {
             Ok(Ok(mut embedded)) if !embedded.is_empty() => {
                 let vector = Arc::new(embedded.swap_remove(0));
@@ -711,10 +674,14 @@ pub(crate) fn current_fill_timeout() -> Duration {
     }
 }
 
-/// Embed every one of `rows` still without a vector, `FILL_PER_ASK` at a
-/// time and without the reply's hurry (for a store filled at once, as a
-/// bench does). How many are still without one after (all of them when no
-/// model is set).
+#[cfg(test)]
+pub(crate) static FILLING_FOR_TEST: &tokio::task::LocalKey<()> = &FILLING_AT_ONCE;
+
+/// Embed every one of `rows` still without a vector in `db`, `FILL_PER_ASK` at
+/// a time and without the reply's hurry (for a store filled at once, as a
+/// bench does). Vectors already in `KNOWN` for another round/schema are stored
+/// into `db` directly without asking the model again. How many are still without
+/// one after (all of them when no model is set).
 #[cfg(test)]
 pub async fn fill<C: ConnectionTrait>(db: &C, rows: &[agent_memories::Model]) -> usize {
     FILLING_AT_ONCE
@@ -722,28 +689,41 @@ pub async fn fill<C: ConnectionTrait>(db: &C, rows: &[agent_memories::Model]) ->
             let Some(meaning) = Meaning::current().await else {
                 return rows.len();
             };
-            let found = || async {
-                stored(db, &meaning.model, rows)
-                    .await
-                    .map_or(0, |found| found.len())
+            let Ok(kept) = stored(db, &meaning.model, rows).await else {
+                return rows.len();
             };
-            for _ in 0..rows.len().div_ceil(FILL_PER_ASK) + 1 {
-                if found().await >= rows.len() {
-                    return 0;
+            let mut to_embed = Vec::new();
+            for row in rows {
+                if kept.contains_key(&row.id) {
+                    continue;
                 }
-                let _ =
-                    closeness_within(db, rows, "·", FILL_PER_ASK, FILL_WITHIN, Fill::Before).await;
+                if let Some(vector) = cached(&KNOWN, &meaning.model, &digest(&row.content)) {
+                    if let Err(error) = store(db, &meaning.model, row, &vector).await {
+                        tracing::warn!(%error, "a cached memory vector could not be kept");
+                    }
+                } else {
+                    to_embed.push(row.clone());
+                }
             }
-            rows.len().saturating_sub(found().await)
+            for chunk in to_embed.chunks(FILL_PER_ASK) {
+                let embedded = embed_and_keep(db, &meaning, chunk, FILL_WITHIN).await;
+                if embedded.is_empty() {
+                    break;
+                }
+            }
+            let have = stored(db, &meaning.model, rows)
+                .await
+                .map_or(0, |found| found.len());
+            rows.len().saturating_sub(have)
         })
         .await
 }
 
 /// Meaning alone picking in a bench: how close each of `rows` with a vector
-/// is to `query`, however few have one (no crowd to stand out from is
-/// needed: the closest are what it picks). Only the meaning-only recall
-/// asks this; every other caller goes through [`closeness`], held to
-/// `AT_LEAST` as production is. Why not, when what was asked got no vector.
+/// (in `KNOWN` or `db`) is to `query`, however few have one (no crowd to stand
+/// out from is needed: the closest are what it picks). Only the meaning-only
+/// recall asks this; every other caller goes through [`closeness`], held to
+/// `AT_LEAST` as production is.
 #[cfg(test)]
 pub(crate) async fn closeness_alone<C: ConnectionTrait>(
     db: &C,
@@ -756,7 +736,26 @@ pub(crate) async fn closeness_alone<C: ConnectionTrait>(
     let Some(asked) = embed_asked(query).await else {
         return Err("meaning only: what was asked got no vector".to_string());
     };
-    let vectors = stored(db, &model, rows).await.unwrap_or_default();
+    let mut vectors: HashMap<String, Vector> = HashMap::new();
+    let mut unknown = Vec::new();
+    for row in rows {
+        match cached(&KNOWN, &model, &digest(&row.content)) {
+            Some(vector) => {
+                vectors.insert(row.id.clone(), vector);
+            }
+            None => unknown.push(row.clone()),
+        }
+    }
+    if !unknown.is_empty()
+        && let Ok(kept) = stored(db, &model, &unknown).await
+    {
+        for row in &unknown {
+            if let Some(vector) = kept.get(&row.id) {
+                keep(&KNOWN, &model, &digest(&row.content), vector.clone());
+                vectors.insert(row.id.clone(), vector.clone());
+            }
+        }
+    }
     Ok(vectors
         .into_iter()
         .map(|(id, vector)| (id, cosine(&asked, &vector)))

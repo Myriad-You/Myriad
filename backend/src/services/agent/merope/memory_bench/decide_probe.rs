@@ -277,6 +277,16 @@ fn a_case_answered_before_is_not_asked_again() {
     });
     let cases_list = [case_a, case_c];
     let path = std::env::temp_dir().join(format!("decide-probe-{}.jsonl", std::process::id()));
+    let answered_old = json!({
+        "id": "a",
+        "probeModel": "m1",
+        "caseHash": case_hash(&cases_list[0]),
+        "answers": {
+            "lasting": {"noul": 0.1},
+            "against": {"choice": "none", "confidence": 0.9},
+        },
+        "agreed": {"lasting": false, "against": true},
+    });
     let answered = json!({
         "id": "a",
         "probeModel": "m1",
@@ -295,7 +305,11 @@ fn a_case_answered_before_is_not_asked_again() {
         "agreed": {"lasting": false},
     });
     let failed = json!({"id": "b", "probeModel": "m1", "error": "decisions call failed: 402"});
-    std::fs::write(&path, format!("{answered}\n{edited_old}\n{failed}\n")).unwrap();
+    std::fs::write(
+        &path,
+        format!("{answered_old}\n{answered}\n{edited_old}\n{failed}\n"),
+    )
+    .unwrap();
 
     let before = asked_before(path.to_str().unwrap(), "m1", &cases_list);
     assert_eq!(before, HashSet::from(["a".to_string()]));
@@ -307,7 +321,7 @@ fn a_case_answered_before_is_not_asked_again() {
     assert!(wrong_model.is_err());
 
     let summed = summary_for(
-        &[answered, edited_old, failed],
+        &[answered_old, answered, edited_old, failed],
         Some("m1"),
         Some(&cases_list),
     );
@@ -466,7 +480,14 @@ async fn what_a_decisions_model_makes_of_memory() {
                         if !key.trim().is_empty() {
                             said = said.replace(key.trim(), "[key]");
                         }
-                        if said.contains("402") || said.contains("401") || said.contains("403") {
+                        if [
+                            "decisions call failed: 401",
+                            "decisions call failed: 402",
+                            "decisions call failed: 403",
+                        ]
+                        .iter()
+                        .any(|prefix| said.contains(prefix))
+                        {
                             spent.lock().unwrap().1 =
                                 Some(format!("decisions call refused: {said}"));
                         }

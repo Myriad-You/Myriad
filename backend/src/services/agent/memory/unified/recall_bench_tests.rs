@@ -249,23 +249,73 @@ async fn served_here_splits_doc_and_query_models_stores_under_bare_name_and_is_f
         "{model}#q"
     )));
 
-    // `closeness_alone` ranks with fewer than AT_LEAST vectors; regular `closeness` still gates on AT_LEAST.
-    bench::with(
-        bench::Switches {
-            meaning_only: false,
-            fill_meaning: false,
-            ..switches.clone()
-        },
-        async {
-            let alone = meaning::closeness_alone(&db, &rows, "coffee drink")
-                .await
-                .unwrap();
-            assert_eq!(alone.len(), 2);
-            let regular = meaning::closeness(&db, &rows, "coffee drink", 0).await;
-            assert!(regular.is_empty(), "expected < AT_LEAST to return empty");
-        },
+    // `closeness_alone` ranks with fewer than AT_LEAST vectors; regular `closeness` still gates on AT_LEAST
+    // even when `meaning_only` is true.
+    for meaning_only_flag in [false, true] {
+        bench::with(
+            bench::Switches {
+                meaning_only: meaning_only_flag,
+                fill_meaning: false,
+                ..switches.clone()
+            },
+            async {
+                let alone = meaning::closeness_alone(&db, &rows, "coffee drink")
+                    .await
+                    .unwrap();
+                assert_eq!(alone.len(), 2);
+                let regular = meaning::closeness(&db, &rows, "coffee drink", 0).await;
+                assert!(
+                    regular.is_empty(),
+                    "expected < AT_LEAST to return empty (meaning_only={meaning_only_flag})"
+                );
+            },
+        )
+        .await;
+    }
+
+    // A second DB / round with the same model and memory text hits `KNOWN`:
+    // `fill` persists into the new DB with zero new `/embeddings` calls and zero shortfall,
+    // and `recall_among` succeeds via `closeness_alone`.
+    let calls_before_second_db = seen_models.lock().unwrap().len();
+    let db2_inner = Arc::new(MemoryDb::default());
+    let db2 = Database::connect_proxy(
+        DbBackend::Postgres,
+        Arc::new(Box::new(DbProxy(db2_inner.clone()))),
     )
-    .await;
+    .await
+    .unwrap();
+    let rows2 = vec![
+        memory_row("m2-coffee", "prefers morning espresso"),
+        memory_row("m2-tea", "dislikes green tea"),
+    ];
+    let ((recalled2, _), failed2) =
+        crate::services::ai_cost_ledger::spent::failures_in(bench::with(switches, async {
+            recall_among(
+                &db2,
+                rows2,
+                Some("coffee drink"),
+                1,
+                &Priming::default(),
+                1.0,
+            )
+            .await
+            .unwrap()
+        }))
+        .await;
+    assert!(
+        failed2.is_empty(),
+        "unexpected shortfall on cached round: {failed2:?}"
+    );
+    assert_eq!(recalled2.len(), 1);
+    assert_eq!(recalled2[0].id, "m2-coffee");
+    assert_eq!(seen_models.lock().unwrap().len(), calls_before_second_db);
+    assert!(
+        db2_inner
+            .embeddings
+            .lock()
+            .unwrap()
+            .contains_key(&(model, "m2-coffee".into()))
+    );
 }
 
 #[tokio::test]
@@ -274,6 +324,14 @@ async fn fill_meaning_uses_fill_timeout_and_records_shortfall_on_failure() {
         meaning::current_fill_timeout(),
         std::time::Duration::from_secs(2)
     );
+    meaning::FILLING_FOR_TEST
+        .scope((), async {
+            assert_eq!(
+                meaning::current_fill_timeout(),
+                std::time::Duration::from_secs(60)
+            );
+        })
+        .await;
     bench::with(
         bench::Switches {
             meaning_only: true,
@@ -288,7 +346,7 @@ async fn fill_meaning_uses_fill_timeout_and_records_shortfall_on_failure() {
     )
     .await;
 
-    let (url, server) = start_mock_embeddings(|_body| async {
+    let (url, server) = start_mock_embeddings(move |_body| async move {
         (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "down"}))
     })
     .await;
