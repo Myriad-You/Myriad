@@ -21,6 +21,8 @@ interface ConfigField {
 
 interface TripoConfigSectionProps {
   configFields: ConfigField[]
+  /** The server's factory values, shown for a field left blank. */
+  defaults?: Readonly<Record<string, string>>
   updateValue: (key: string, value: string) => void
   title: string
   icon: React.ReactNode
@@ -30,6 +32,7 @@ interface TripoConfigSectionProps {
 
 export const TripoConfigSection: React.FC<TripoConfigSectionProps> = ({
   configFields,
+  defaults,
   updateValue,
   title,
   icon,
@@ -39,11 +42,13 @@ export const TripoConfigSection: React.FC<TripoConfigSectionProps> = ({
   const { t } = useI18n()
   const { catalog: g, bindGuide } = useSettingGuide()
   const value = useCallback(
-    (key: string, fallback = '') =>
-      configFields.find((field) => field.key === key)?.value || fallback,
-    [configFields],
+    (key: string) =>
+      configFields.find((field) => field.key === key)?.value ||
+      defaults?.[key] ||
+      '',
+    [configFields, defaults],
   )
-  const enabled = ['true', '1'].includes(value('tripo_enabled', 'false'))
+  const enabled = ['true', '1'].includes(value('tripo_enabled'))
 
   return (
     <SettingSection
@@ -82,18 +87,18 @@ export const TripoConfigSection: React.FC<TripoConfigSectionProps> = ({
         <InputItem
           itemKey="tripo_base_url"
           label={t.config.tripoBaseUrl}
-          value={value('tripo_base_url', 'https://openapi.tripo3d.ai/v3')}
+          value={value('tripo_base_url')}
           onChange={(next) => updateValue('tripo_base_url', next)}
-          placeholder="https://openapi.tripo3d.ai/v3"
+          placeholder={defaults?.tripo_base_url}
           disabled={!enabled}
           {...bindGuide('tripo.baseUrl', g.tripo.baseUrl)}
         />
         <InputItem
           itemKey="tripo_model"
           label={t.config.tripoModel}
-          value={value('tripo_model', 'P1-20260311')}
+          value={value('tripo_model')}
           onChange={(next) => updateValue('tripo_model', next)}
-          placeholder="P1-20260311"
+          placeholder={defaults?.tripo_model}
           disabled={!enabled}
           {...bindGuide('tripo.model', g.tripo.model)}
         />
@@ -101,7 +106,7 @@ export const TripoConfigSection: React.FC<TripoConfigSectionProps> = ({
           itemKey="tripo_face_limit"
           label={t.config.tripoFaceLimit}
           description={t.config.tripoFaceLimitDesc}
-          value={Number(value('tripo_face_limit', '5000'))}
+          value={Number(value('tripo_face_limit'))}
           onChange={(next) => updateValue('tripo_face_limit', String(next))}
           min={50}
           max={20000}
@@ -112,7 +117,7 @@ export const TripoConfigSection: React.FC<TripoConfigSectionProps> = ({
         <NumberItem
           itemKey="tripo_max_download_mb"
           label={t.config.tripoMaxDownload}
-          value={Number(value('tripo_max_download_mb', '64'))}
+          value={Number(value('tripo_max_download_mb'))}
           onChange={(next) =>
             updateValue('tripo_max_download_mb', String(next))
           }
@@ -125,7 +130,7 @@ export const TripoConfigSection: React.FC<TripoConfigSectionProps> = ({
         <NumberItem
           itemKey="tripo_poll_interval_seconds"
           label={t.config.tripoPollInterval}
-          value={Number(value('tripo_poll_interval_seconds', '2'))}
+          value={Number(value('tripo_poll_interval_seconds'))}
           onChange={(next) =>
             updateValue('tripo_poll_interval_seconds', String(next))
           }
@@ -138,7 +143,7 @@ export const TripoConfigSection: React.FC<TripoConfigSectionProps> = ({
         <NumberItem
           itemKey="tripo_task_timeout_seconds"
           label={t.config.tripoTaskTimeout}
-          value={Number(value('tripo_task_timeout_seconds', '900'))}
+          value={Number(value('tripo_task_timeout_seconds'))}
           onChange={(next) =>
             updateValue('tripo_task_timeout_seconds', String(next))
           }

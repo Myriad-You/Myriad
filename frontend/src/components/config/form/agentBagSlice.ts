@@ -1,12 +1,14 @@
-import type { Config, ConfigField } from './types'
+import type { ConfigBagSnapshot } from './configBagEffects'
+import type { Config, ConfigDefaults, ConfigField } from './types'
 import { AGENT_UI_RESET_KEYS } from '../uiBagOwnership'
-import { AGENT_AI_FIELD_KEYS, defaultAiFieldValue, defaultUiFieldValue, mapConfigFields } from './defaultFieldValues'
-import { DEFAULT_AUTO_FETCH_CONFIG } from './defaults'
+import { AGENT_AI_FIELD_KEYS, mapConfigFields } from './defaultFieldValues'
 
 /** 人设开关要读，但不归 Agent 域写。 */
 export const AGENT_GATE_AI_KEYS = new Set(['lite_ai_model', 'pro_enabled'])
 
 export interface AgentSettingsSlice {
+  /** The server's defaults for a reset; absent until loaded. */
+  defaults?: Pick<ConfigDefaults, 'ai_config' | 'ui_config'>
   aiFields: ConfigField[]
   uiFields: ConfigField[]
 }
@@ -42,6 +44,10 @@ export function omitAgentOwnedFields(config: Config): Config {
 
 export function pickAgentSlice(config: Config): AgentSettingsSlice {
   return {
+    defaults: config.defaults && {
+      ai_config: config.defaults.ai_config,
+      ui_config: config.defaults.ui_config,
+    },
     aiFields: config.ai_config.config_fields.filter(
       (field) =>
         isAgentOwnedAiKey(field.key) || AGENT_GATE_AI_KEYS.has(field.key),
@@ -52,16 +58,18 @@ export function pickAgentSlice(config: Config): AgentSettingsSlice {
   }
 }
 
+/** Throws, writing nothing, when the server sent no default for a field. */
 export function resetAgentSlice(slice: AgentSettingsSlice): AgentSettingsSlice {
   return {
+    ...slice,
     aiFields: mapConfigFields(
       slice.aiFields,
-      defaultAiFieldValue,
+      slice.defaults?.ai_config,
       AGENT_AI_FIELD_KEYS,
     ),
     uiFields: mapConfigFields(
       slice.uiFields,
-      defaultUiFieldValue,
+      slice.defaults?.ui_config,
       new Set(AGENT_UI_RESET_KEYS),
     ),
   }
@@ -85,10 +93,11 @@ export function agentSlicePersistPayload(slice: AgentSettingsSlice) {
   }
 }
 
-export function agentSliceAsConfig(slice: AgentSettingsSlice): Config {
+export function agentSliceAsConfig(
+  slice: AgentSettingsSlice,
+): ConfigBagSnapshot {
   return {
     platforms: [],
-    auto_fetch: DEFAULT_AUTO_FETCH_CONFIG,
     ai_config: { config_fields: slice.aiFields },
     tripo_config: { config_fields: [] },
     ui_config: { config_fields: slice.uiFields },

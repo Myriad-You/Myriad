@@ -77,7 +77,7 @@ settings/
 
 页面通过 `SettingsDefaultsProvider` 注入提示源；未注入时通用控件不显示产品提示。设置页的 `ConfigDefaultsProvider` 负责默认值目录与持久化。产品默认变更时，在对应选项标题旁显示「默认值有更新」标签（可 × 关闭，状态存 `localStorage`）。
 
-1. 修改代码默认时，同步更新 `config/settingDefaultChanges.ts` 里的 **`SETTING_PRODUCT_DEFAULTS`**（与 `defaultFieldValues` / 后端默认对齐）。
+1. 产品默认取自后端：`GET /api/config` 的 `defaults.ai_config`（出厂配置），设置页加载后交给 `setSettingProductDefaults`。前端只在 `config/settingDefaultChanges.ts` 的 **`SETTING_DEFAULT_NOTICE_KEYS`** 里列出要提示哪些字段，不写默认值。
 2. 用户点标签「默认值有更新」→ 写入新默认并关闭提示；点 × → 只关闭、不改值。
 3. 关闭后不再显示该次 `from→to` 变更（已写入 draft 的仍需用户保存配置）。
 4. 调试可在控制台：`localStorage.removeItem('myriad_setting_default_notices_v1')` 后刷新。

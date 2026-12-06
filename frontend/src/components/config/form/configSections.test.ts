@@ -5,12 +5,11 @@ import en from '../../../i18n/en-US.json'
 import { buildSearchableContent } from './buildSearchableContent'
 import { CONFIG_NAV_SECTIONS } from './configNavPersistence'
 import { configSectionCatalog } from './configSections'
-import { DEFAULT_AUTO_FETCH_CONFIG } from './defaults'
 
 const t = { ...en, config: configCopy }
 const config = {
   platforms: [],
-  auto_fetch: DEFAULT_AUTO_FETCH_CONFIG,
+  auto_fetch: { enabled: false, interval_hours: 24 },
   ai_config: { config_fields: [] },
   tripo_config: { config_fields: [] },
   ui_config: { config_fields: [] },
@@ -25,7 +24,10 @@ describe('settings page catalog', () => {
     })
     const ids = pages.map((page) => page.id)
     assert.ok(ids.includes('agent'))
-    assert.equal(pages.find((page) => page.id === 'agent')?.href, '/agent/settings')
+    assert.equal(
+      pages.find((page) => page.id === 'agent')?.href,
+      '/agent/settings',
+    )
     assert.deepEqual(
       ids.filter((id) => id !== 'agent'),
       [...CONFIG_NAV_SECTIONS],

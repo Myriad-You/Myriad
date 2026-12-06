@@ -7,7 +7,6 @@ import {
   pickAgentSlice,
   resetAgentSlice,
 } from './agentBagSlice.ts'
-import { DEFAULT_AUTO_FETCH_CONFIG } from './defaults.ts'
 
 function field(key: string, value = 'custom'): ConfigField {
   return {
@@ -22,8 +21,22 @@ function field(key: string, value = 'custom'): ConfigField {
 
 function config(): Config {
   return {
+    defaults: {
+      platforms: {},
+      auto_fetch: { enabled: false, interval_hours: 24 },
+      ai_config: {
+        qq_bot_enabled: 'server-off',
+        telegram_bot_token: '',
+        lite_ai_model: 'must not be applied',
+      },
+      tripo_config: {},
+      ui_config: {
+        merope_enabled: 'server-off',
+        merope_speech_enabled: 'false',
+      },
+    },
     platforms: [],
-    auto_fetch: DEFAULT_AUTO_FETCH_CONFIG,
+    auto_fetch: { enabled: false, interval_hours: 24 },
     ai_config: {
       config_fields: [
         field('gemini_model'),
@@ -49,12 +62,7 @@ describe('agent bag slice', () => {
     const slice = pickAgentSlice(config())
     assert.deepEqual(
       slice.aiFields.map((item) => item.key),
-      [
-        'lite_ai_model',
-        'pro_enabled',
-        'qq_bot_enabled',
-        'telegram_bot_token',
-      ],
+      ['lite_ai_model', 'pro_enabled', 'qq_bot_enabled', 'telegram_bot_token'],
     )
     assert.deepEqual(
       slice.uiFields.map((item) => item.key),
@@ -76,11 +84,11 @@ describe('agent bag slice', () => {
     )
   })
 
-  it('resets Agent keys and leaves Lite/Pro gates alone', () => {
+  it('resets Agent keys to the server defaults and leaves Lite/Pro gates alone', () => {
     const reset = resetAgentSlice(pickAgentSlice(config()))
     assert.equal(
       reset.aiFields.find((item) => item.key === 'qq_bot_enabled')?.value,
-      'false',
+      'server-off',
     )
     assert.equal(
       reset.aiFields.find((item) => item.key === 'telegram_bot_token')?.value,
@@ -92,7 +100,18 @@ describe('agent bag slice', () => {
     )
     assert.equal(
       reset.uiFields.find((item) => item.key === 'merope_enabled')?.value,
-      'false',
+      'server-off',
+    )
+  })
+
+  it('refuses to reset without the server defaults, leaving the slice as it was', () => {
+    const initial = config()
+    delete initial.defaults
+    const slice = pickAgentSlice(initial)
+    assert.throws(() => resetAgentSlice(slice), /qq_bot_enabled/)
+    assert.equal(
+      slice.aiFields.find((item) => item.key === 'qq_bot_enabled')?.value,
+      'true',
     )
   })
 

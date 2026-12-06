@@ -62,15 +62,19 @@ pub async fn get_permissions(
     // 获取权限下放配置
     let perm_config = TappPermissionService::get_permission_config(&config);
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "success": true,
-            "role": role.as_str(),
-            "allowed_levels": allowed_levels,
-            "config": perm_config
-        })),
-    )
+    let mut body = json!({
+        "success": true,
+        "role": role.as_str(),
+        "allowed_levels": allowed_levels,
+        "config": perm_config
+    });
+    // 管理台「恢复默认」恢复的是出厂的下放与限额，前端不另存一份。
+    if matches!(role, UserRole::Admin) {
+        body["defaults"] = json!(TappPermissionService::get_permission_config(
+            &crate::db::schema_check::factory_config()
+        ));
+    }
+    (StatusCode::OK, Json(body))
 }
 
 /// 更新 Tapp 权限下放配置（仅管理员）
@@ -152,6 +156,52 @@ mod tapp_permission_payload_tests {
                 "{ignored} must not be stored"
             );
         }
+    }
+
+    #[test]
+    fn a_permission_reset_restores_the_factory_delegation() {
+        use crate::services::config_service::ConfigService;
+        use crate::services::permission_service::{DELEGATIONS, TappPermissionService};
+        use serde_json::{Value, json};
+
+        let factory = crate::db::schema_check::factory_config();
+        let defaults = json!(TappPermissionService::get_permission_config(&factory));
+        // Default delegation: theme and shortcuts for users, nothing for guests.
+        for (name, open) in defaults["user"].as_object().expect("user") {
+            let expected = name == "component_theme" || name == "shortcut_register";
+            assert_eq!(open, &json!(expected), "user {name}");
+        }
+        for (name, open) in defaults["guest"].as_object().expect("guest") {
+            assert_eq!(open, &json!(false), "guest {name}");
+        }
+
+        let Value::Object(factory_rows) = json!(factory) else {
+            panic!("config serializes as an object");
+        };
+        let mut rows: std::collections::HashMap<String, Value> =
+            factory_rows.clone().into_iter().collect();
+        let keys = || {
+            DELEGATIONS
+                .iter()
+                .flat_map(|row| std::iter::once(row.user_key).chain(row.guest_key))
+        };
+        // A site that delegated everything it can, then reset to the defaults.
+        let everything = keys().map(|key| (key.to_string(), json!(true))).collect();
+        rows.extend(super::delegation_updates(&everything));
+        let opened = ConfigService::parse_config(rows.clone());
+        assert_ne!(
+            json!(TappPermissionService::get_permission_config(&opened)),
+            defaults
+        );
+        let reset = keys()
+            .map(|key| (key.to_string(), factory_rows[key].clone()))
+            .collect();
+        rows.extend(super::delegation_updates(&reset));
+        let after = ConfigService::parse_config(rows);
+        assert_eq!(
+            json!(TappPermissionService::get_permission_config(&after)),
+            defaults
+        );
     }
 
     #[test]

@@ -25,7 +25,34 @@ pub(crate) async fn build_config(
         tracing::error!(error = %error, "stored configuration could not be read");
         "Stored configuration could not be read".to_string()
     })?;
+    Ok(config_response(
+        &stored,
+        reveal_sensitive,
+        FieldValues::Effective,
+    ))
+}
 
+/// What a field shows for a setting whose blank means "follow something else"
+/// (a tier's source, her voice mode).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldValues {
+    /// What is in effect: the page shows the source a blank one follows.
+    Effective,
+    /// The choice as stored, blank when never chosen. Saving these values
+    /// stores the same choices again; the reset defaults are built this way.
+    AsStored,
+}
+
+/// The admin form for `stored`, without reading the database.
+pub(super) fn config_response(
+    stored: &crate::config::DynamicConfig,
+    reveal_sensitive: bool,
+    values: FieldValues,
+) -> ConfigResponse {
+    let chosen = |effective: String, as_stored: &str| match values {
+        FieldValues::Effective => effective,
+        FieldValues::AsStored => as_stored.to_string(),
+    };
     // Helper to mask sensitive values (passwords, API keys, tokens).
     // Must stay aligned with [`is_masked_secret_value`] (save + platform_test).
     let mask_sensitive = |value: String| -> String {
@@ -40,8 +67,9 @@ pub(crate) async fn build_config(
         }
     };
 
-    let config = ConfigResponse {
-        platforms: build_platforms(&stored, reveal_sensitive, true),
+    ConfigResponse {
+        defaults: None,
+        platforms: build_platforms(stored, reveal_sensitive, true),
         auto_fetch: Some(PlatformAutoFetchConfig {
             enabled: stored.enable_auto_fetch,
             interval_hours: crate::services::platform_auto_refresh::clamp_interval_hours(
@@ -56,7 +84,7 @@ pub(crate) async fn build_config(
                     key: "ai_source".to_string(),
                     label: "Standard AI source".to_string(),
                     field_type: "text".to_string(),
-                    value: stored.tier_source(ModelTier::Standard),
+                    value: chosen(stored.tier_source(ModelTier::Standard), &stored.ai_source),
                     placeholder: String::new(),
                     required: false,
                 },
@@ -72,7 +100,7 @@ pub(crate) async fn build_config(
                     key: "lite_ai_source".to_string(),
                     label: "Lite AI source".to_string(),
                     field_type: "text".to_string(),
-                    value: stored.tier_source(ModelTier::Lite),
+                    value: chosen(stored.tier_source(ModelTier::Lite), &stored.lite_ai_source),
                     placeholder: String::new(),
                     required: false,
                 },
@@ -96,7 +124,7 @@ pub(crate) async fn build_config(
                     key: "pro_ai_source".to_string(),
                     label: "Pro AI source".to_string(),
                     field_type: "text".to_string(),
-                    value: stored.tier_source(ModelTier::Pro),
+                    value: chosen(stored.tier_source(ModelTier::Pro), &stored.pro_ai_source),
                     placeholder: String::new(),
                     required: false,
                 },
@@ -112,7 +140,7 @@ pub(crate) async fn build_config(
                     key: "aux_ai_source".to_string(),
                     label: "Judgment and embedding source".to_string(),
                     field_type: "text".to_string(),
-                    value: stored.aux_source_slug(),
+                    value: chosen(stored.aux_source_slug(), &stored.aux_ai_source),
                     placeholder: String::new(),
                     required: false,
                 },
@@ -226,7 +254,10 @@ pub(crate) async fn build_config(
                     label: "AI vendor sources".to_string(),
                     field_type: "text".to_string(),
                     value: {
-                            let mut sources = stored.effective_vendor_sources();
+                            let mut sources = match values {
+                                FieldValues::Effective => stored.effective_vendor_sources(),
+                                FieldValues::AsStored => stored.ai_vendor_sources.clone(),
+                            };
                             for source in &mut sources {
                                 if source
                                     .api_key
@@ -259,7 +290,7 @@ pub(crate) async fn build_config(
                     key: "ai_image_source".to_string(),
                     label: "Image AI source".to_string(),
                     field_type: "text".to_string(),
-                    value: stored.image_source(),
+                    value: chosen(stored.image_source(), &stored.ai_image_source),
                     placeholder: "".to_string(),
                     required: false,
                 },
@@ -267,7 +298,7 @@ pub(crate) async fn build_config(
                     key: "speech_source".to_string(),
                     label: "Speech source".to_string(),
                     field_type: "text".to_string(),
-                    value: stored.speech_source_slug(),
+                    value: chosen(stored.speech_source_slug(), &stored.speech_source),
                     placeholder: "".to_string(),
                     required: false,
                 },
@@ -752,7 +783,12 @@ pub(crate) async fn build_config(
                     key: "music_enabled".to_string(),
                     label: "Enable Music Player".to_string(),
                     field_type: "checkbox".to_string(),
-                    value: stored.music_enabled.clone().unwrap_or_default(),
+                    // Never set reads as off everywhere (`=== 'true'`), so say so:
+                    // a reset then writes `false` instead of a blank the save skips.
+                    value: stored
+                        .music_enabled
+                        .clone()
+                        .unwrap_or_else(|| "false".to_string()),
                     placeholder: "false".to_string(),
                     required: false,
                 },
@@ -868,8 +904,8 @@ pub(crate) async fn build_config(
                     // What was chosen, even if it cannot be met now (the page
                     // says why); never chosen: what she does as before.
                     value: match stored.merope_voice_mode.trim() {
-                        "" => stored.merope_voice_mode_resolved().to_string(),
-                        chosen => chosen.to_string(),
+                        "" => chosen(stored.merope_voice_mode_resolved().to_string(), ""),
+                        mode => mode.to_string(),
                     },
                     placeholder: "tts".to_string(),
                     required: false,
@@ -953,14 +989,15 @@ pub(crate) async fn build_config(
                 (!origin.is_empty()).then(|| origin.to_string())
             }),
         },
-    };
-
-    Ok(config)
+    }
 }
 
 pub async fn get_config(crate::extract::Db(db): crate::extract::Db) -> (StatusCode, Json<Value>) {
     match build_config(&db, false).await {
-        Ok(config) => (StatusCode::OK, Json(json!(config))),
+        Ok(mut config) => {
+            config.defaults = Some(Box::new(super::defaults::config_defaults()));
+            (StatusCode::OK, Json(json!(config)))
+        }
         Err(message) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": message, "code": "CONFIG_UNREADABLE" })),

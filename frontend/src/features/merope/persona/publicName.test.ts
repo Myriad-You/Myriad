@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildSearchableContent } from '../../../components/config/form/buildSearchableContent'
 import { configSectionCatalog } from '../../../components/config/form/configSections'
-import { DEFAULT_AUTO_FETCH_CONFIG } from '../../../components/config/form/defaults'
 import configCopy from '../../../i18n/config.en-US.json'
 import en from '../../../i18n/en-US.json'
 import {
@@ -64,7 +63,7 @@ test('settings nav and search follow the same public persona name', () => {
   const search = buildSearchableContent(
     {
       platforms: [],
-      auto_fetch: DEFAULT_AUTO_FETCH_CONFIG,
+      auto_fetch: { enabled: false, interval_hours: 24 },
       ai_config: { config_fields: [] },
       tripo_config: { config_fields: [] },
       ui_config: { config_fields: [] },

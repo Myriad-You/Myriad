@@ -38,7 +38,7 @@ pub(crate) use ensure_heals::AGENT_MEMORIES_DDL;
 #[cfg(test)]
 pub(crate) use old_rows::rewrite_old_rows as rewrite_old_rows_for_test;
 pub use orchestrator::{ensure_schema, report_schema_drift};
-pub use seeds::{DefaultPlatformSeed, default_platform_seeds};
+pub use seeds::{DefaultPlatformSeed, default_platform_seeds, factory_config};
 #[cfg(test)]
 pub use seeds::{default_config_seeds, ensure_default_config};
 

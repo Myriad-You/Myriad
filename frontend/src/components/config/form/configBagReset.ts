@@ -6,14 +6,7 @@ import {
   PLATFORMS_UI_RESET_KEYS,
   UI_RESET_KEYS,
 } from '../uiBagOwnership'
-import {
-  AGENT_AI_FIELD_KEYS,
-  defaultAiFieldValue,
-  defaultTripoFieldValue,
-  defaultUiFieldValue,
-  mapConfigFields,
-} from './defaultFieldValues'
-import { DEFAULT_AUTO_FETCH_CONFIG } from './defaults'
+import { AGENT_AI_FIELD_KEYS, mapConfigFields } from './defaultFieldValues'
 
 const uiKeys: Record<string, readonly string[]> = {
   basic: UI_RESET_KEYS,
@@ -23,7 +16,11 @@ const uiKeys: Record<string, readonly string[]> = {
   all: ALL_OWNED_UI_BAG_KEYS,
 }
 
-/** Transform only this page's fields; the caller supplies the persisted snapshot for writes. */
+/**
+ * Transform only this page's fields to the server's defaults; the caller
+ * supplies the persisted snapshot for writes. Throws, writing nothing, when
+ * the server sent no default for a field the page owns.
+ */
 export function resetConfigBag(
   config: Config | null,
   scope: string,
@@ -31,24 +28,34 @@ export function resetConfigBag(
   if (!config || (!uiKeys[scope] && scope !== 'ai' && scope !== 'lab'))
     return undefined
   const next = structuredClone(config)
+  const defaults = next.defaults
   if (uiKeys[scope]) {
     next.ui_config.config_fields = mapConfigFields(
       next.ui_config.config_fields,
-      defaultUiFieldValue,
+      defaults?.ui_config,
       new Set(uiKeys[scope]),
     )
   }
   if (scope === 'all' || scope === 'platforms') {
-    next.auto_fetch = structuredClone(DEFAULT_AUTO_FETCH_CONFIG)
-    next.platforms = next.platforms.map((platform) => ({
-      ...platform,
-      enabled: false,
-      has_token: false,
-      config_fields: platform.config_fields.map((field) => ({
-        ...field,
-        value: '',
-      })),
-    }))
+    if (!defaults) throw new Error('No platform defaults from the server')
+    next.auto_fetch = structuredClone(defaults.auto_fetch)
+    next.platforms = next.platforms.map((platform) => {
+      const factory = Object.hasOwn(defaults.platforms, platform.name)
+        ? defaults.platforms[platform.name]
+        : undefined
+      if (!factory) {
+        throw new Error(`No default from the server for ${platform.name}`)
+      }
+      return {
+        ...platform,
+        enabled: factory.enabled,
+        has_token: factory.has_token,
+        config_fields: mapConfigFields(
+          platform.config_fields,
+          factory.config_fields,
+        ),
+      }
+    })
   }
   if (scope === 'all' || scope === 'ai') {
     const keys = new Set(
@@ -58,14 +65,14 @@ export function resetConfigBag(
     )
     next.ai_config.config_fields = mapConfigFields(
       next.ai_config.config_fields,
-      defaultAiFieldValue,
+      defaults?.ai_config,
       keys,
     )
   }
   if (scope === 'all' || scope === 'lab') {
     next.tripo_config.config_fields = mapConfigFields(
       next.tripo_config.config_fields,
-      defaultTripoFieldValue,
+      defaults?.tripo_config,
     )
   }
   return next

@@ -1174,9 +1174,11 @@ impl DynamicConfig {
         }
     }
 
-    /// 保存时的选择：认得的三种之一，其余一律当朗读。
+    /// 保存时的选择：认得的三种之一，其余一律当朗读。留空是「没选过」，即出厂值
+    /// （恢复默认写回的就是它），按 [`Self::merope_voice_mode_resolved`] 走。
     pub fn voice_mode_choice(value: &str) -> &'static str {
         match value.trim() {
+            "" => "",
             "omni" => "omni",
             "agora" => "agora",
             _ => "tts",

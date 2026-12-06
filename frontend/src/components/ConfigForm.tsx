@@ -28,7 +28,6 @@ import {
 import { ConfigDefaultsProvider } from './config/ConfigDefaultsProvider'
 import {
   ConfigNavItem,
-  DEFAULT_AUTO_FETCH_CONFIG,
   useConfigBagState,
   useConfigDomains,
   useConfigEditor,
@@ -39,6 +38,7 @@ import {
   useFederationEnabled,
 } from './config/form'
 import MyriadConfigIcon from './config/MyriadConfigIcon'
+import { setSettingProductDefaults } from './config/settingDefaultChanges'
 import { useSpeechTest } from './config/useSpeechTest'
 import {
   SectionSwitch,
@@ -68,6 +68,8 @@ const ModernConfigForm: React.FC = () => {
     updateAutoFetchConfig,
     reorderPlatform,
   } = bag
+  const productDefaults = config?.defaults?.ai_config
+  useEffect(() => setSettingProductDefaults(productDefaults), [productDefaults])
 
   const federationEnabled = useFederationEnabled()
   const drafts = useConfigDomains(
@@ -245,7 +247,7 @@ const ModernConfigForm: React.FC = () => {
         return (
           <PlatformsConfigSection
             platforms={config.platforms}
-            autoFetch={config.auto_fetch || DEFAULT_AUTO_FETCH_CONFIG}
+            autoFetch={config.auto_fetch}
             onUpdateField={updateFieldValue}
             onToggle={togglePlatform}
             onReorder={reorderPlatform}
@@ -285,6 +287,7 @@ const ModernConfigForm: React.FC = () => {
         return (
           <TripoConfigSection
             configFields={config.tripo_config.config_fields}
+            defaults={config.defaults?.tripo_config}
             updateValue={updateTripoFieldValue}
             {...props}
           />
@@ -327,16 +330,23 @@ const ModernConfigForm: React.FC = () => {
           />
         )
       case 'permissions':
+        if (!drafts.permissions.draft) return null
         return (
           <PermissionsConfigSection
-            permissionConfig={drafts.permissions.draft}
+            permissionConfig={drafts.permissions.draft.values}
             updatePermissionConfig={(keyOrPatch, value) =>
-              drafts.permissions.setDraft((current) => ({
-                ...current,
-                ...(typeof keyOrPatch === 'string'
-                  ? { [keyOrPatch]: value as boolean | number }
-                  : keyOrPatch),
-              }))
+              drafts.permissions.setDraft(
+                (current) =>
+                  current && {
+                    ...current,
+                    values: {
+                      ...current.values,
+                      ...(typeof keyOrPatch === 'string'
+                        ? { [keyOrPatch]: value as boolean | number }
+                        : keyOrPatch),
+                    },
+                  },
+              )
             }
             loading={drafts.permissions.loading}
             {...props}
