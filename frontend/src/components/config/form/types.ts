@@ -33,11 +33,29 @@ export interface UiConfig {
 }
 
 export interface Config {
+  /** Only from `GET /api/config`: what a reset restores. Never sent back. */
+  defaults?: ConfigDefaults
   platforms: PlatformConfig[]
   auto_fetch: PlatformAutoFetchConfig
   ai_config: AiConfig
   tripo_config: TripoConfig
   ui_config: UiConfig
+}
+
+/** The factory configuration, as the server's form shows it; fields by key. */
+export interface ConfigDefaults {
+  platforms: Record<
+    string,
+    {
+      enabled: boolean
+      has_token: boolean
+      config_fields: Record<string, string>
+    }
+  >
+  auto_fetch: PlatformAutoFetchConfig
+  ai_config: Record<string, string>
+  tripo_config: Record<string, string>
+  ui_config: Record<string, string>
 }
 
 export interface QuickAccessItem {

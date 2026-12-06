@@ -8,7 +8,6 @@ import {
 import { omitAgentOwnedFields } from './agentBagSlice'
 import { configBagEffects } from './configBagEffects'
 import { resetConfigBag } from './configBagReset'
-import { DEFAULT_AUTO_FETCH_CONFIG } from './defaults'
 import { useConfigDomain } from './useConfigDomain'
 
 export function useConfigBagState(messages: {
@@ -20,13 +19,7 @@ export function useConfigBagState(messages: {
     id: 'config',
     initial: null,
     readBack: true,
-    load: async () => {
-      const data: Config = await fetchConfig()
-      return omitAgentOwnedFields({
-        ...data,
-        auto_fetch: data.auto_fetch || DEFAULT_AUTO_FETCH_CONFIG,
-      })
-    },
+    load: async () => omitAgentOwnedFields(await fetchConfig()),
     persist: async (config) => {
       if (!config) throw new Error(messages.configEmpty)
       if (
@@ -39,7 +32,9 @@ export function useConfigBagState(messages: {
       ) {
         throw new Error(messages.bangumiCredentialMissing)
       }
-      const result = await updateConfig(omitAgentOwnedFields(config))
+      // The reset defaults are the server's to give, not to be sent back.
+      const { defaults: _defaults, ...fields } = omitAgentOwnedFields(config)
+      const result = await updateConfig(fields)
       if (result?.success === false)
         throw new Error(result.message || messages.configSaveFailed)
       return omitAgentOwnedFields(config)

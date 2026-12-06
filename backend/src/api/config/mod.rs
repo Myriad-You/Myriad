@@ -6,6 +6,7 @@
 
 mod backup;
 mod build;
+mod defaults;
 mod extras;
 mod flags;
 mod permissions_oauth;

@@ -1,0 +1,150 @@
+{
+  "ai_config": [
+    "ai_image_model",
+    "ai_image_source",
+    "ai_model",
+    "ai_source",
+    "ai_vendor_sources",
+    "aux_ai_source",
+    "aux_embedding_model",
+    "aux_judge_model",
+    "discord_bot_enabled",
+    "discord_bot_hear_other_bots",
+    "discord_bot_token",
+    "feishu_bot_app_id",
+    "feishu_bot_app_secret",
+    "feishu_bot_enabled",
+    "lite_ai_model",
+    "lite_ai_source",
+    "onebot_bot_access_token",
+    "onebot_bot_enabled",
+    "onebot_bot_group_ids",
+    "onebot_bot_groups_enabled",
+    "onebot_bot_ws_url",
+    "pro_ai_model",
+    "pro_ai_source",
+    "pro_enabled",
+    "provider_gemini_api_key",
+    "provider_openai_api_key",
+    "provider_openrouter_api_key",
+    "provider_tinyfish_api_key",
+    "provider_volcengine_api_key",
+    "qq_bot_app_id",
+    "qq_bot_app_secret",
+    "qq_bot_enabled",
+    "qq_bot_group_ids",
+    "qq_bot_groups_enabled",
+    "speech_source",
+    "speech_stt_model",
+    "speech_tts_model",
+    "speech_tts_voice",
+    "telegram_bot_enabled",
+    "telegram_bot_token"
+  ],
+  "platforms": {
+    "Bangumi": [
+      "access_token",
+      "user_agent",
+      "username"
+    ],
+    "Bilibili": [
+      "uid"
+    ],
+    "Discord": [
+      "access_token",
+      "refresh_token",
+      "user_id"
+    ],
+    "GitHub": [
+      "token",
+      "username"
+    ],
+    "MyAnimeList": [
+      "client_id",
+      "username"
+    ],
+    "Netease Music": [
+      "user_id"
+    ],
+    "PlayStation": [
+      "npsso",
+      "online_id"
+    ],
+    "Steam": [
+      "api_key",
+      "steam_id"
+    ],
+    "X": [
+      "bearer_token",
+      "username"
+    ],
+    "Xbox": [
+      "gamertag",
+      "openxbl_api_key"
+    ],
+    "YouTube": [
+      "api_key",
+      "channel_id"
+    ]
+  },
+  "tripo_config": [
+    "tripo_api_key",
+    "tripo_base_url",
+    "tripo_enabled",
+    "tripo_face_limit",
+    "tripo_max_download_mb",
+    "tripo_model",
+    "tripo_poll_interval_seconds",
+    "tripo_task_timeout_seconds"
+  ],
+  "ui_config": [
+    "analytics_enabled",
+    "cloud_sponsors",
+    "evocative_dynamic_blur",
+    "evocative_fps",
+    "evocative_parallax",
+    "evocative_ripple",
+    "evocative_ripple_quality",
+    "ga_measurement_id",
+    "gemini_base_url",
+    "github_api_base_url",
+    "google_site_verification",
+    "island_show_greeting",
+    "island_show_music",
+    "island_show_quote",
+    "island_show_tapp",
+    "island_show_weather",
+    "memory_saver_enabled",
+    "merope_enabled",
+    "merope_speech_enabled",
+    "merope_voice_mode",
+    "merope_voice_voice",
+    "music_enabled",
+    "music_playlist_id",
+    "music_preload_enabled",
+    "music_proxy_enabled",
+    "music_source",
+    "outbound_fake_ip_ranges",
+    "precise_location_enabled",
+    "proxy_bypass",
+    "proxy_enabled",
+    "proxy_url",
+    "pwa_enabled",
+    "site_ai_intro",
+    "site_description",
+    "site_favicon",
+    "site_footer_custom",
+    "site_gongan",
+    "site_icp",
+    "site_keywords",
+    "site_noindex",
+    "site_og_image",
+    "site_seo_review_cadence",
+    "site_title",
+    "site_visibility_policy",
+    "umami_script_url",
+    "umami_website_id",
+    "wallpaper_blur",
+    "wallpaper_url"
+  ]
+}

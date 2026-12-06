@@ -25,9 +25,15 @@ import {
   configChangesNeedWallpaperReload,
 } from '../uiBagOwnership'
 
+/** What the effects compare: the bag's fields, not its reset defaults. */
+export type ConfigBagSnapshot = Pick<
+  Config,
+  'platforms' | 'ai_config' | 'tripo_config' | 'ui_config'
+>
+
 export function configBagEffects(
-  next: Config | null,
-  previous: Config | null,
+  next: ConfigBagSnapshot | null,
+  previous: ConfigBagSnapshot | null,
 ): ConfigEffect[] {
   if (!next || !previous) return []
   const effects: ConfigEffect[] = []

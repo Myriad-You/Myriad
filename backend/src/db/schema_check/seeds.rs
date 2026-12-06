@@ -201,6 +201,18 @@ pub fn default_config_seeds() -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The configuration of a site nobody has configured yet: the rows
+/// [`ensure_default_config`] seeds, read back the way the site reads its own.
+/// Settings a site takes from its environment on first start are not part of
+/// it. Resetting a setting in /config restores this value.
+pub fn factory_config() -> DynamicConfig {
+    let rows = EXPLICIT_OPEN_CONFIG_KEYS
+        .into_iter()
+        .map(|key| (key.to_string(), Value::Bool(true)))
+        .chain(default_config_seeds());
+    crate::services::config_service::ConfigService::parse_config(rows.collect())
+}
+
 /// Seed missing runtime configuration rows without overwriting administrator
 /// choices. The two explicitly default-open permissions carry a fixed `true`
 /// value and are excluded from `default_config_seeds()`, so every key appears
@@ -254,7 +266,7 @@ pub async fn ensure_default_config(db: &DatabaseConnection) -> Result<usize, DbE
 
 #[cfg(test)]
 mod tests {
-    use super::values_placeholders;
+    use super::*;
 
     #[test]
     fn values_placeholders_number_rows_sequentially() {
@@ -262,6 +274,38 @@ mod tests {
         assert_eq!(
             values_placeholders(2, 2, ", CURRENT_TIMESTAMP"),
             "($1, $2, CURRENT_TIMESTAMP), ($3, $4, CURRENT_TIMESTAMP)"
+        );
+    }
+
+    #[test]
+    fn the_factory_is_the_seeded_rows_read_back() {
+        let factory = serde_json::to_value(factory_config()).unwrap();
+        for key in EXPLICIT_OPEN_CONFIG_KEYS {
+            assert_eq!(factory[key], Value::Bool(true), "{key}");
+        }
+        // Reading the rows back is not the same as `DynamicConfig::default()`:
+        // a null row reads as the text "null", and the cadence is normalised.
+        // A site that was seeded sees these values, so the factory does too.
+        let default = serde_json::to_value(DynamicConfig::default()).unwrap();
+        let differs: Vec<&str> = factory
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, value)| {
+                !EXPLICIT_OPEN_CONFIG_KEYS.contains(&key.as_str())
+                    && default[key.as_str()] != **value
+            })
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(
+            differs,
+            [
+                "custom_platforms",
+                "dashboard_layout",
+                "site_seo_review_cadence",
+                "tapp_window_schemes",
+                "widget_theme",
+            ]
         );
     }
 }

@@ -2,10 +2,33 @@ import type { SettingDefaultChangeNotice } from '../settings/SettingsDefaultsCon
 
 const STORAGE_KEY = 'myriad_setting_default_notices_v1'
 
-export const SETTING_PRODUCT_DEFAULTS: Readonly<Record<string, string>> = {
-  ai_model: 'minimax/minimax-m3',
-  pro_ai_model: 'anthropic/claude-opus-5.5',
-  ai_image_model: 'openai/gpt-image-2.5-sunburst',
+/** Fields whose product default is announced when it changes. */
+export const SETTING_DEFAULT_NOTICE_KEYS: readonly string[] = Object.freeze([
+  'ai_model',
+  'pro_ai_model',
+  'ai_image_model',
+])
+
+/** The server's factory values for those fields; empty until /config loads. */
+let productDefaults: Readonly<Record<string, string>> = {}
+
+/** Takes the product defaults from `GET /api/config` (`defaults.ai_config`). */
+export function setSettingProductDefaults(
+  defaults: Readonly<Record<string, string>> | undefined,
+): void {
+  const next = Object.fromEntries(
+    SETTING_DEFAULT_NOTICE_KEYS.flatMap((key) =>
+      defaults && typeof defaults[key] === 'string'
+        ? [[key, defaults[key]]]
+        : [],
+    ),
+  )
+  const same =
+    Object.keys(next).length === Object.keys(productDefaults).length &&
+    Object.entries(next).every(([key, value]) => productDefaults[key] === value)
+  if (same) return
+  productDefaults = next
+  notify()
 }
 
 interface StoredState {
@@ -69,7 +92,7 @@ function writeState(state: StoredState, options?: { silent?: boolean }): void {
 /** first run: today's defaults are known, so nothing is a change yet */
 function seedInitialState(): StoredState {
   const state: StoredState = {
-    known: { ...SETTING_PRODUCT_DEFAULTS },
+    known: { ...productDefaults },
     dismissed: [],
   }
   // write without notifying; first-paint storage read must not rerender
@@ -86,7 +109,7 @@ export function getSettingDefaultChangeNotice(
   fieldKey: string | undefined | null,
 ): SettingDefaultChangeNotice | null {
   if (!fieldKey) return null
-  const product = SETTING_PRODUCT_DEFAULTS[fieldKey]
+  const product = productDefaults[fieldKey]
   if (product == null) return null
 
   const state = readState()
@@ -118,7 +141,7 @@ export function dismissSettingDefaultChange(
   fieldKey: string | undefined | null,
 ): void {
   if (!fieldKey) return
-  const product = SETTING_PRODUCT_DEFAULTS[fieldKey]
+  const product = productDefaults[fieldKey]
   if (product == null) return
 
   const state = readState()

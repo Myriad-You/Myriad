@@ -11,20 +11,12 @@ export {
   snapshotConfigNavScroll,
 } from './configNavPersistence'
 export type { ConfigNavSection } from './configNavPersistence'
-export {
-  defaultAiFieldValue,
-  defaultUiFieldValue,
-  mapConfigFields,
-} from './defaultFieldValues'
-export {
-  DEFAULT_AUTO_FETCH_CONFIG,
-  DEFAULT_CONFIG_FAVORITES,
-  DEFAULT_PERMISSION_CONFIG,
-  loadConfigFavorites,
-} from './defaults'
+export { mapConfigFields } from './defaultFieldValues'
+export { DEFAULT_CONFIG_FAVORITES, loadConfigFavorites } from './defaults'
 export type {
   AiConfig,
   Config,
+  ConfigDefaults,
   ConfigField,
   PlatformConfig,
   QuickAccessItem,

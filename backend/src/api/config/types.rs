@@ -1,14 +1,38 @@
 //! Admin config response bag types.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigResponse {
+    /// Only in `GET /api/config`: what each field holds on a site nobody has
+    /// configured yet, which a reset restores. Never read from a request or
+    /// a settings backup.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<Box<ConfigDefaults>>,
     pub platforms: Vec<PlatformConfig>,
     pub auto_fetch: Option<PlatformAutoFetchConfig>,
     pub ai_config: AiConfig,
     pub tripo_config: TripoConfig,
     pub ui_config: UiConfig,
+}
+
+/// Each section's fields as `key → value`, platforms by name.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ConfigDefaults {
+    pub platforms: BTreeMap<String, PlatformDefaults>,
+    pub auto_fetch: PlatformAutoFetchConfig,
+    pub ai_config: BTreeMap<String, String>,
+    pub tripo_config: BTreeMap<String, String>,
+    pub ui_config: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PlatformDefaults {
+    pub enabled: bool,
+    pub has_token: bool,
+    pub config_fields: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
