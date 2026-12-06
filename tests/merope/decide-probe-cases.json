@@ -1,0 +1,354 @@
+[
+  {
+    "id": "moving",
+    "state": {
+      "they said": "下个月我就搬去杭州了，房子都租好了",
+      "said on": "2026-10-03",
+      "kept of them": {
+        "f1": "住在上海",
+        "f2": "养了一只猫叫年糕"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「住在上海」 no longer holds",
+          "f2": "「养了一只猫叫年糕」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": true,
+      "against": "f1",
+      "whose": "theirs"
+    }
+  },
+  {
+    "id": "tired",
+    "state": {
+      "they said": "今天好累啊，加班到十点",
+      "said on": "2026-10-05",
+      "kept of them": {
+        "f1": "在一家游戏公司做策划",
+        "f2": "周末常去爬山"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「在一家游戏公司做策划」 no longer holds",
+          "f2": "「周末常去爬山」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": false,
+      "against": "none",
+      "whose": "theirs"
+    }
+  },
+  {
+    "id": "sister",
+    "state": {
+      "they said": "我妹妹考上研究生了！",
+      "said on": "2026-10-08",
+      "kept of them": {
+        "f1": "有一个妹妹在读大四",
+        "f2": "不吃香菜"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「有一个妹妹在读大四」 no longer holds",
+          "f2": "「不吃香菜」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": false,
+      "against": "none",
+      "whose": "someone-else"
+    }
+  },
+  {
+    "id": "knee",
+    "state": {
+      "they said": "膝盖好了，这周又开始跑步了",
+      "said on": "2026-10-11",
+      "kept of them": {
+        "f1": "膝盖受伤，暂时不能跑步",
+        "f2": "在学日语"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「膝盖受伤，暂时不能跑步」 no longer holds",
+          "f2": "「在学日语」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": true,
+      "against": "f1",
+      "whose": "theirs"
+    }
+  },
+  {
+    "id": "meme",
+    "state": {
+      "they said": "哈哈哈这个梗笑死我了",
+      "said on": "2026-10-12",
+      "kept of them": {
+        "f1": "喜欢看脱口秀",
+        "f2": "住在成都"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「喜欢看脱口秀」 no longer holds",
+          "f2": "「住在成都」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": false,
+      "against": "none",
+      "whose": "nobody"
+    }
+  },
+  {
+    "id": "spicy",
+    "state": {
+      "they said": "其实我不吃辣的，上次是硬撑",
+      "said on": "2026-10-15",
+      "kept of them": {
+        "f1": "很爱吃辣",
+        "f2": "在读研究生"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「很爱吃辣」 no longer holds",
+          "f2": "「在读研究生」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": true,
+      "against": "f1",
+      "whose": "theirs"
+    }
+  },
+  {
+    "id": "friend",
+    "state": {
+      "they said": "我朋友说她要去冰岛看极光",
+      "said on": "2026-10-18",
+      "kept of them": {
+        "f1": "计划明年去冰岛",
+        "f2": "养了两只猫"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「计划明年去冰岛」 no longer holds",
+          "f2": "「养了两只猫」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": false,
+      "against": "none",
+      "whose": "someone-else"
+    }
+  },
+  {
+    "id": "guitar",
+    "state": {
+      "they said": "最近开始学吉他了，每天练半小时",
+      "said on": "2026-10-20",
+      "kept of them": {
+        "f1": "在学日语",
+        "f2": "住在上海"
+      }
+    },
+    "questions": {
+      "lasting": {
+        "type": "noul",
+        "instructions": "Does this line tell something lasting about the one who said it, worth keeping past this talk?",
+        "criteria": {
+          "true": "a lasting fact about them: where they live, what they do, what holds for them for a while",
+          "false": "how they are just now, a passing remark, or something about someone else"
+        }
+      },
+      "against": {
+        "type": "choice",
+        "instructions": "Which fact kept of them does this line say no longer holds, if any?",
+        "criteria": {
+          "f1": "「在学日语」 no longer holds",
+          "f2": "「住在上海」 no longer holds",
+          "none": "every kept fact still holds, as far as this line says"
+        }
+      },
+      "whose": {
+        "type": "choice",
+        "instructions": "Whom is what this line tells about?",
+        "criteria": {
+          "theirs": "the one who said it",
+          "someone-else": "someone else they speak of",
+          "nobody": "nobody: it tells no fact about anyone"
+        }
+      }
+    },
+    "expected": {
+      "lasting": true,
+      "against": "none",
+      "whose": "theirs"
+    }
+  }
+]

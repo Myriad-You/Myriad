@@ -43,6 +43,7 @@ mod attribute;
 mod background;
 mod chinese;
 mod days;
+mod decide_probe;
 mod full_size;
 mod longmemeval;
 mod making;
@@ -452,8 +453,11 @@ async fn answer_for(
         tag,
     );
     let Written { answering, kept } = written;
-    // As a chat turn does: think what to look for, then recall with it.
+    // As a chat turn does: think what to look for, then recall with it;
+    // with `NO_CUES` (`ablation`), not at all.
+    let no_cues = ablation::current().no_cues;
     let (asked, cues_try) = match asked {
+        _ if no_cues => (None, None),
         Some(asked) => (Some(asked), None),
         None => {
             let (raw, outcome) = ask_cues_once_with(
@@ -471,29 +475,33 @@ async fn answer_for(
     };
     let cues = asked.as_deref().and_then(myriad_merope::remembering::parse);
     // The same memories, recalled once from their words alone and once
-    // with the cues: the difference is recall's, not writing's.
-    let (plain, cued) = if wide_only() {
-        (None, None)
-    } else {
-        let plain = answer_one(
-            db, judge, lite, question, user_id, &present, None, THOROUGH, false, &answering,
-        )
-        .await;
-        let cued = answer_one(
-            db,
-            judge,
-            lite,
-            question,
-            user_id,
-            &present,
-            cues.as_ref(),
-            THOROUGH,
-            false,
-            &answering,
-        )
-        .await;
-        (Some(plain), Some(cued))
-    };
+    // with the cues: the difference is recall's, not writing's. With
+    // `NO_CUES`, `cues` is `None`, so reuse `plain` instead of asking and
+    // grading the exact same recall a second time.
+    let (plain, cued) = ablation::plain_and_cued(
+        wide_only(),
+        no_cues,
+        || {
+            answer_one(
+                db, judge, lite, question, user_id, &present, None, THOROUGH, false, &answering,
+            )
+        },
+        || {
+            answer_one(
+                db,
+                judge,
+                lite,
+                question,
+                user_id,
+                &present,
+                cues.as_ref(),
+                THOROUGH,
+                false,
+                &answering,
+            )
+        },
+    )
+    .await;
     // The same, also scrolling back through the chat when answering needs
     // all of it, as production does.
     let wide = Box::pin(answer_one(
@@ -515,7 +523,8 @@ async fn answer_for(
     // still scrolls back on empty cues; `WIDE_ONLY=1` runs 1 extra answer+grade
     // whenever `!reaches_back`).
     let reaches_back = myriad_merope::remembering::reaches_back(&question.question);
-    let gated = if reaches_back {
+    let gated = if reaches_back || no_cues {
+        // Without cues there is nothing to wait for: the same answer.
         wide.clone()
     } else if let Some(plain) = &plain {
         plain.clone()

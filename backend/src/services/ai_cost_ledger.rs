@@ -696,6 +696,26 @@ pub(crate) mod spent {
     /// spends is no longer known. Never taken.
     static UNPRICED: Mutex<std::collections::BTreeSet<String>> =
         Mutex::new(std::collections::BTreeSet::new());
+    /// Models asked for that cost nothing: a model served on this machine
+    /// for a bench (`memory::meaning::bench`). Their answers are counted
+    /// at no cost, never as unpriced.
+    static FREE: Mutex<std::collections::BTreeSet<String>> =
+        Mutex::new(std::collections::BTreeSet::new());
+
+    /// `model`, asked by that name, costs nothing.
+    pub(crate) fn costs_nothing(model: &str) {
+        FREE.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(model.to_string());
+    }
+
+    /// Whether an answer from `model` was counted as having no cost.
+    pub(crate) fn unpriced(model: &str) -> bool {
+        UNPRICED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(model)
+    }
 
     /// A successful answer's body: what it cost, kept. `asked` is the
     /// model the call named, for an answer that does not say.
@@ -703,7 +723,12 @@ pub(crate) mod spent {
         let answered = serde_json::from_slice::<serde_json::Value>(body)
             .map(|body| crate::services::ai_pricing::answered(&body, asked))
             .unwrap_or_default();
-        let cost = answered.cost_usd;
+        let free = asked.is_some_and(|asked| {
+            FREE.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(asked)
+        });
+        let cost = if free { Some(0.0) } else { answered.cost_usd };
         // `MEROPE_BENCH_SHOW_USAGE=1`: each answer's own usage, to check the
         // totals against.
         if std::env::var_os("MEROPE_BENCH_SHOW_USAGE").is_some() {
@@ -1092,6 +1117,18 @@ pub(crate) mod spent {
 
 #[cfg(test)]
 mod tests {
+    /// A model served on this machine costs nothing and is known to: its
+    /// answers, with no price and no cost, never stop a capped run.
+    #[test]
+    fn a_model_that_costs_nothing_is_never_unpriced() {
+        let answer = br#"{"data": [{"index": 0, "embedding": [1.0]}]}"#;
+        super::spent::charged(answer, Some("priced-nowhere-test#d"));
+        assert!(super::spent::unpriced("priced-nowhere-test#d"));
+        super::spent::costs_nothing("served-free-test#d");
+        super::spent::charged(answer, Some("served-free-test#d"));
+        assert!(!super::spent::unpriced("served-free-test#d"));
+    }
+
     #[tokio::test]
     async fn a_call_keeps_what_its_answers_reported_and_so_does_the_call_around_it() {
         use serde_json::json;

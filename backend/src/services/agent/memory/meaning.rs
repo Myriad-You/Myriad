@@ -28,6 +28,17 @@ use crate::services::retained_cache::RetainedCache;
 
 /// Past this, recall goes by words: a reply does not wait on meaning.
 const ASK_WITHIN: Duration = Duration::from_secs(2);
+/// How long what is asked may take to embed: [`ASK_WITHIN`], but in a
+/// bench longer when a model served on this machine embeds (one process
+/// for every question under way) or meaning alone picks (a slow answer is
+/// waited for, not passed by for words). See [`bench`].
+fn ask_within() -> Duration {
+    #[cfg(test)]
+    if bench::served_here().is_some() || bench::meaning_only() {
+        return Duration::from_secs(30);
+    }
+    ASK_WITHIN
+}
 /// Memories without a vector embedded in one batch.
 const FILL_PER_ASK: usize = 63;
 /// Fewer memories with vectors than this give no sense of the rest.
@@ -36,23 +47,93 @@ use myriad_agent_rules::memory::rank::AT_LEAST;
 /// The embedding model in use, when one is set.
 pub struct Meaning {
     analyzer: AiAnalyzer,
+    /// A model served on this machine for a bench reads what is asked with
+    /// a prefix of its own, so what is asked goes to it through this.
+    #[cfg(test)]
+    asking: Option<AiAnalyzer>,
     model: String,
 }
 
 impl Meaning {
     pub async fn current() -> Option<Self> {
+        #[cfg(test)]
+        if let Some(here) = Self::served_here().await {
+            return Some(here);
+        }
+        // In a bench, a store filled at once ([`fill`]) and meaning alone
+        // picking are given the time a whole batch of memories takes, not
+        // a reply's.
+        #[cfg(test)]
+        let within = current_fill_timeout();
+        #[cfg(not(test))]
+        let within = ASK_WITHIN;
         let analyzer =
-            crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(ASK_WITHIN))
-                .await?;
+            crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(within)).await?;
         let model = crate::GLOBAL_DYNAMIC_CONFIG
             .read()
             .await
             .aux_embedding_model
             .trim()
             .to_string();
-        Some(Self { analyzer, model })
+        Some(Self {
+            analyzer,
+            #[cfg(test)]
+            asking: None,
+            model,
+        })
+    }
+
+    /// Who embeds what is asked; what is kept goes to `analyzer`.
+    fn asker(&self) -> &AiAnalyzer {
+        #[cfg(test)]
+        if let Some(asking) = &self.asking {
+            return asking;
+        }
+        &self.analyzer
+    }
+
+    /// The model served on this machine for a bench ([`bench::served_here`]):
+    /// asked as `<name>#d` for a memory and `<name>#q` for what is asked, so
+    /// the server can give each its own prefix; vectors are kept under the
+    /// bare name, apart from the site's. It costs nothing, and the spend
+    /// ledger is told so: a capped run is not stopped by its answers having
+    /// no price. Reached as every model is, through the site's proxy
+    /// configuration.
+    #[cfg(test)]
+    async fn served_here() -> Option<Self> {
+        let (url, model) = bench::served_here()?;
+        for suffix in ["#d", "#q"] {
+            crate::services::ai_cost_ledger::spent::costs_nothing(&format!("{model}{suffix}"));
+        }
+        let reach = |suffix: &'static str| {
+            AiAnalyzer::new_with_timeout(
+                crate::services::analyzer::AiProvider::OpenAI,
+                String::new(),
+                format!("{model}{suffix}"),
+                Some(url.clone()),
+                Duration::from_secs(120),
+            )
+        };
+        Some(Self {
+            analyzer: reach("#d").await,
+            asking: Some(reach("#q").await),
+            model,
+        })
     }
 }
+
+/// What a memory bench changes here (test builds only; production reads none
+/// of it), read in this one place: the bench labels its report with each
+/// (`merope::memory_bench::ablation`), so a run is never read, or taken up,
+/// as another. A test sets them with [`bench::with`] instead of the
+/// environment.
+#[cfg(test)]
+#[path = "meaning_bench.rs"]
+pub(crate) mod bench;
+#[cfg(test)]
+pub use bench::fill;
+#[cfg(test)]
+pub(crate) use bench::{FILLING_FOR_TEST, closeness_alone, current_fill_timeout};
 
 type Vector = Arc<Vec<f32>>;
 
@@ -168,7 +249,7 @@ pub async fn warm(texts: &[String]) {
         return;
     }
     // Not answered: counted, no line of its own; the turn asks again.
-    match tokio::time::timeout(ASK_WITHIN, meaning.analyzer.embed(&wanted)).await {
+    match tokio::time::timeout(ask_within(), meaning.asker().embed(&wanted)).await {
         Ok(Ok(vectors)) if !vectors.is_empty() => {
             for (text, vector) in wanted.iter().zip(vectors) {
                 keep(&ASKED, &meaning.model, text, Arc::new(vector));
@@ -330,19 +411,7 @@ pub async fn closeness<C: ConnectionTrait>(
     query: &str,
     fill: usize,
 ) -> HashMap<String, f64> {
-    closeness_within(db, rows, query, fill, ASK_WITHIN, Fill::Behind).await
-}
-
-/// How memories still without a vector get one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Fill {
-    /// Behind the reply, which goes on with the vectors already there: a
-    /// batch can take longer than a reply should wait.
-    Behind,
-    /// Before going on, within the same time as the question (a bench
-    /// filling its store at once).
-    #[cfg(test)]
-    Before,
+    closeness_within(db, rows, query, fill, ask_within()).await
 }
 
 /// Whether memories are being given vectors behind a reply now: one batch at
@@ -417,7 +486,6 @@ async fn closeness_within<C: ConnectionTrait>(
     query: &str,
     fill: usize,
     within: Duration,
-    how: Fill,
 ) -> HashMap<String, f64> {
     let query = query.trim();
     if query.is_empty() || rows.is_empty() {
@@ -439,7 +507,7 @@ async fn closeness_within<C: ConnectionTrait>(
         if vectors.len() < AT_LEAST {
             return HashMap::new();
         }
-        let _ = (fill, within, how);
+        let _ = (fill, within);
         return vectors
             .into_iter()
             .map(|(id, vector)| (id, cosine(&asked, &vector)))
@@ -475,40 +543,15 @@ async fn closeness_within<C: ConnectionTrait>(
         .filter(|row| !vectors.contains_key(&row.id))
         .take(fill)
         .collect();
-    // The memories still without a vector go behind the reply; a bench
-    // filling its store embeds them beside the question.
-    let missing: Vec<agent_memories::Model> = match how {
-        Fill::Behind => {
-            fill_behind(missing);
-            Vec::new()
-        }
-        #[cfg(test)]
-        Fill::Before => missing,
-    };
-    let cached_ask = cached(&ASKED, model, query);
-    let ask = async {
-        match &cached_ask {
-            Some(_) => None,
-            None => {
-                let started = std::time::Instant::now();
-                let answered =
-                    tokio::time::timeout(within, meaning.analyzer.embed(&[query.to_string()]))
-                        .await;
-                Some((answered, started.elapsed()))
-            }
-        }
-    };
-    let batch = async {
-        if missing.is_empty() {
-            HashMap::new()
-        } else {
-            embed_and_keep(db, &meaning, &missing, within).await
-        }
-    };
-    let (asking, batch) = futures::join!(ask, batch);
-    vectors.extend(batch);
-    let mut asked = cached_ask;
-    if let Some((answered, took)) = asking {
+    // The memories still without a vector go behind the reply so it keeps
+    // going with what is already on hand.
+    fill_behind(missing);
+    let mut asked = cached(&ASKED, model, query);
+    if asked.is_none() {
+        let started = std::time::Instant::now();
+        let answered =
+            tokio::time::timeout(within, meaning.asker().embed(&[query.to_string()])).await;
+        let took = started.elapsed();
         match answered {
             Ok(Ok(mut embedded)) if !embedded.is_empty() => {
                 let vector = Arc::new(embedded.swap_remove(0));
@@ -528,26 +571,6 @@ async fn closeness_within<C: ConnectionTrait>(
         .into_iter()
         .map(|(id, vector)| (id, cosine(&asked, &vector)))
         .collect()
-}
-
-/// Embed every one of `rows` still without a vector, `FILL_PER_ASK` at a
-/// time and without the reply's hurry (for a store filled at once, as a
-/// bench does).
-#[cfg(test)]
-pub async fn fill<C: ConnectionTrait>(db: &C, rows: &[agent_memories::Model]) {
-    const FILL_WITHIN: Duration = Duration::from_secs(60);
-    let Some(meaning) = Meaning::current().await else {
-        return;
-    };
-    for _ in 0..rows.len().div_ceil(FILL_PER_ASK) + 1 {
-        let found = stored(db, &meaning.model, rows)
-            .await
-            .map_or(0, |found| found.len());
-        if found >= rows.len() {
-            return;
-        }
-        let _ = closeness_within(db, rows, "·", FILL_PER_ASK, FILL_WITHIN, Fill::Before).await;
-    }
 }
 
 /// The model vectors are kept under now; none when no model is set.
@@ -573,6 +596,17 @@ pub(crate) async fn embed_to_keep(
             .map(|text| crate::services::channel_group::g0::vector(text.trim()))
             .collect();
         return vectors.map(|vectors| ("g0".to_string(), vectors));
+    }
+    // Served on this machine for a bench: kept under its name, by it.
+    #[cfg(test)]
+    if let Some(here) = Meaning::served_here().await {
+        return match tokio::time::timeout(within, here.analyzer.embed(texts)).await {
+            Ok(Ok(vectors)) if vectors.len() == texts.len() => Some((here.model, vectors)),
+            answered => {
+                unanswered(&KEEPING, &answered);
+                None
+            }
+        };
     }
     let analyzer =
         crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(within)).await?;
@@ -736,7 +770,7 @@ pub async fn embed_asked(query: &str) -> Option<Vec<f32>> {
         return Some(vector.as_ref().clone());
     }
     let started = std::time::Instant::now();
-    match tokio::time::timeout(ASK_WITHIN, meaning.analyzer.embed(&[query.to_string()])).await {
+    match tokio::time::timeout(ask_within(), meaning.asker().embed(&[query.to_string()])).await {
         Ok(Ok(mut embedded)) if !embedded.is_empty() => {
             let vector = Arc::new(embedded.swap_remove(0));
             keep(&ASKED, model, query, vector.clone());

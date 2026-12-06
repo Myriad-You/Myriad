@@ -139,6 +139,49 @@ async fn recall_among<C: ConnectionTrait>(
 ) -> Result<(Vec<MemoryRecord>, Priming), DbErr> {
     // Each read with when it would come to mind; given back as it was said.
     let (rows, said) = super::cues::with_cues(db, rows).await;
+    // A bench giving every one its vector first (`meaning::bench::fills`),
+    // as read here, with its cues: the site fills them behind a reply
+    // through the process's database, which a bench does not set, so there
+    // they would never get one. Any left without is said as a failed call.
+    #[cfg(test)]
+    if super::super::meaning::bench::fills() {
+        let left = super::super::meaning::fill(db, &rows).await;
+        if left > 0 {
+            let model = super::super::meaning::model_in_use().await;
+            super::super::meaning::bench::fell_short(
+                model.as_deref().unwrap_or("embedding"),
+                format!("fill: {left} of {} memories left without a vector", rows.len()),
+            );
+        }
+    }
+    // A bench where the embedding model alone picks (`meaning::bench`): the
+    // closest by cosine, nothing by words, nothing spread or primed, nothing
+    // recent filled in, nothing counted as recalled. What was asked left
+    // without a vector is said as a failed call, not taken for her missing
+    // it. Without a query, recall goes on as it always does.
+    #[cfg(test)]
+    if let Some(query) = query.filter(|_| super::super::meaning::bench::meaning_only()) {
+        let close = match super::super::meaning::closeness_alone(db, &rows, query).await {
+            Ok(close) => close,
+            Err(why) => {
+                let model = super::super::meaning::model_in_use().await;
+                super::super::meaning::bench::fell_short(
+                    model.as_deref().unwrap_or("embedding"),
+                    why,
+                );
+                std::collections::HashMap::new()
+            }
+        };
+        let recalled = by_meaning_alone(rows, &close, limit)
+            .into_iter()
+            .map(|row| MemoryRecord {
+                brought_to_mind: false,
+                recent: false,
+                ..MemoryRecord::from(super::cues::as_said(row, &said))
+            })
+            .collect();
+        return Ok((recalled, Priming::default()));
+    }
     let by_meaning = match query {
         Some(query) => super::super::meaning::standing_out(
             &super::super::meaning::closeness(db, &rows, query, super::super::meaning::FILL).await,
@@ -180,6 +223,27 @@ async fn recall_among<C: ConnectionTrait>(
         next,
     ))
 }
+
+/// The `limit` of `rows` closest by meaning (`close`, memory id → cosine),
+/// closest first; one without a vector is not among them.
+#[cfg(test)]
+pub(super) fn by_meaning_alone(
+    rows: Vec<agent_memories::Model>,
+    close: &std::collections::HashMap<String, f64>,
+    limit: usize,
+) -> Vec<agent_memories::Model> {
+    let mut ranked: Vec<(agent_memories::Model, f64)> = rows
+        .into_iter()
+        .filter_map(|row| close.get(&row.id).copied().map(|at| (row, at)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(row, _)| row).collect()
+}
+
+#[cfg(test)]
+#[path = "recall_bench_tests.rs"]
+mod bench_tests;
 
 #[cfg(test)]
 pub(super) fn rank(

@@ -686,7 +686,7 @@ async fn no_answer_is_taken_from_a_run_with_other_layers() {
             })
             .collect();
         let text = format!("{baseline}\n{}\n", others.join("\n"));
-        let taken = super::ablation::with(set, async { answers_in(&text) }).await;
+        let taken = super::ablation::with(set.clone(), async { answers_in(&text) }).await;
         assert!(taken.is_empty(), "{set:?}: {:?}", taken.keys());
     }
 }

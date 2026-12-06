@@ -91,6 +91,29 @@ async fn decide(
     questions: Value,
     timeout: std::time::Duration,
 ) -> anyhow::Result<Value> {
+    Ok(decided(source, state, questions, timeout).await?.answers)
+}
+
+/// What the decisions model answered one round with, and what else its
+/// answer said: the model that answered and its usage, cost too where the
+/// source gives it.
+pub(in crate::services::agent) struct Decided {
+    pub(in crate::services::agent) answers: Value,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the memory bench's decide probe")
+    )]
+    pub(in crate::services::agent) said: Value,
+}
+
+/// [`decide`], with what else the answer said. A refusal says why without
+/// the key or what was sent ([`refusal_shape`]).
+pub(in crate::services::agent) async fn decided(
+    source: &crate::config::ResolvedAiConfig,
+    state: Value,
+    questions: Value,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Decided> {
     let url =
         decisions_url(&source.base_url).ok_or_else(|| anyhow::anyhow!("no decisions endpoint"))?;
     let key = source
@@ -131,7 +154,9 @@ async fn decide(
         "decisions call failed: {status}; {}",
         refusal_shape(&text, key)
     );
-    Ok(parsed?["answers"].take())
+    let mut said = parsed?;
+    let answers = said["answers"].take();
+    Ok(Decided { answers, said })
 }
 
 /// What a refused call says about why, fit for the log: the error's type,

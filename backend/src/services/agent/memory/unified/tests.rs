@@ -61,6 +61,32 @@ fn what_she_noted_in_passing_is_recalled_when_named_not_as_filler() {
     assert!(named.contains(&"played".to_string()));
 }
 
+/// A bench where meaning alone picks: closest first, as many as asked, and
+/// none without a vector, however important or recent.
+#[test]
+fn meaning_alone_picks_the_closest_and_nothing_without_a_vector() {
+    let rows = vec![
+        row("far", "周末去爬山", 0.2, 10),
+        row("unseen", "养了一只猫叫年糕", 0.9, 1),
+        row("near", "下个月搬去杭州", 0.2, 10_000),
+        row("nearer", "在杭州找房子", 0.2, 10_000),
+    ];
+    let close: std::collections::HashMap<String, f64> =
+        [("far", 0.1), ("near", 0.7), ("nearer", 0.8)]
+            .into_iter()
+            .map(|(id, at)| (id.to_string(), at))
+            .collect();
+    let picked = |limit| -> Vec<String> {
+        by_meaning_alone(rows.clone(), &close, limit)
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    };
+    assert_eq!(picked(2), ["nearer", "near"]);
+    assert_eq!(picked(8), ["nearer", "near", "far"]);
+    assert!(by_meaning_alone(rows.clone(), &Default::default(), 8).is_empty());
+}
+
 #[test]
 fn what_she_looked_up_comes_back_when_the_talk_comes_to_it_not_every_turn() {
     // One failed search, put before her every turn, became a story she
