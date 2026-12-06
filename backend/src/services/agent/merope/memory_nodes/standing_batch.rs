@@ -120,11 +120,14 @@ pub(super) fn step_node_ids<'a>(
             ordered.push(id.clone());
         }
     }
+    if ordered.is_empty() {
+        return ordered;
+    }
     let mut rest: Vec<&str> = heads
         .values()
         .filter(|head| {
             !is_her(&head.node_id, Some(head))
-                && !matches!(head.status.as_str(), "absorbed" | "forgotten" | "retracted")
+                && super::known::is_live(&head.status)
                 && !seen.contains(&head.node_id)
         })
         .map(|head| head.node_id.as_str())
@@ -438,15 +441,17 @@ mod tests {
 
     #[test]
     fn step_node_ids_puts_primary_first_appends_other_live_nodes_and_excludes_her_and_gone() {
-        let audience = "own:";
+        let audience = "personal:7";
         let her_id = myriad_nodes::node_id(audience, "her").unwrap();
         let mut heads: HashMap<String, read::Head> = [
-            head("n-aken", "person", "阿Ken", &[], "active"),
-            head("n-drink", "topic", "喝酒聚会", &[], "ongoing"),
-            head("n-run", "topic", "跑步", &[], "active"),
+            head("n-z", "person", "阿Ken", &[], "active"),
+            head("n-b", "topic", "喝酒聚会", &[], "ongoing"),
+            head("n-a", "topic", "跑步", &[], "active"),
             head("n-abs", "topic", "旧家", &[], "absorbed"),
             head("n-fgt", "topic", "忘了", &[], "forgotten"),
             head("n-ret", "topic", "撤回", &[], "retracted"),
+            head("n-drm", "topic", "歇着", &[], "dormant"),
+            head("n-sa", "topic", "暂存", &[], "set_aside"),
             read::Head {
                 node_id: her_id.clone(),
                 node_key: Some("her".into()),
@@ -468,9 +473,13 @@ mod tests {
         .map(|h| (h.node_id.clone(), h))
         .collect();
 
-        let primary = ["n-aken".to_string(), "n-aken".to_string(), her_id];
+        // Empty (or her-only) primary returns empty without loading elsewhere nodes.
+        assert!(step_node_ids(audience, std::iter::empty(), &heads).is_empty());
+        assert!(step_node_ids(audience, std::slice::from_ref(&her_id).iter(), &heads).is_empty());
+
+        let primary = ["n-z".to_string(), "n-z".to_string(), her_id];
         let ordered = step_node_ids(audience, primary.iter(), &heads);
-        assert_eq!(ordered, vec!["n-aken", "n-drink", "n-run"]);
+        assert_eq!(ordered, vec!["n-z", "n-a", "n-b"]);
 
         // Also check exclusion when node_key is absent and only node_id matches `her`.
         heads
@@ -478,7 +487,7 @@ mod tests {
             .unwrap()
             .node_key = None;
         let ordered_no_key = step_node_ids(audience, primary.iter(), &heads);
-        assert_eq!(ordered_no_key, vec!["n-aken", "n-drink", "n-run"]);
+        assert_eq!(ordered_no_key, vec!["n-z", "n-a", "n-b"]);
     }
 
     #[test]
