@@ -2195,15 +2195,23 @@ async fn a_fact_on_one_topic_can_end_what_stands_on_another_topic_via_elsewhere(
         vec![update("每周五晚上去鹿角桌游馆", &[], under("兴趣社团"))],
     )
     .await;
-    answering(&[(
-        "memory_standing_step",
-        r#"{"whose":"them","set":[],"end":[],"add":[{"topic":"搬迁","text":"张三常驻本地总部"}]}"#,
-    )]);
-    settle(
-        db,
-        vec![update("张三明天出发去新城市出差", &[], under("搬迁"))],
-    )
-    .await;
+    // Seed 9 newer memories on 搬迁 sharing "海滨分公司" so recall fills all stands::KNOWN (8)
+    // slots from 搬迁 without pulling 兴趣社团 into `known`.
+    let move_updates: Vec<_> = (1..=9)
+        .map(|i| update(&format!("海滨分公司办妥调动第{i}项"), &[], under("搬迁")))
+        .collect();
+    let whose_all: Vec<_> = (1..=9)
+        .map(|i| json!({"fact": i, "whose": "them"}))
+        .collect();
+    let move_reply = json!({
+        "whose": whose_all,
+        "set": [],
+        "end": [],
+        "add": [{"fact": 1, "whose": "them", "topic": "搬迁", "text": "张三常驻本地总部"}],
+    })
+    .to_string();
+    answering(&[("memory_standing_step", move_reply.as_str())]);
+    settle(db, move_updates).await;
 
     let heads = read::heads(db, OTHER, &talk(), None).await.unwrap();
     let club_id = heads
