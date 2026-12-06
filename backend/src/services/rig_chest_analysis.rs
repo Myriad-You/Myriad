@@ -298,18 +298,22 @@ fn profile_from_estimate(context: PlaybackContext, estimate: AiChestEstimate) ->
         if let Some((minimum_x, maximum_x)) = chest_horizontal_bounds(context, topwear) {
             center_x = center_x.clamp(minimum_x, maximum_x);
         }
-        let (minimum_y, maximum_y) = chest_vertical_bounds(context, topwear);
-        center_y = center_y.clamp(minimum_y, maximum_y);
+        if let Some((minimum_y, maximum_y)) = chest_vertical_bounds(context, topwear) {
+            center_y = center_y.clamp(minimum_y, maximum_y);
+        }
     }
     center_x = lerp(fallback_x, center_x, spatial_weight);
     center_y = lerp(fallback_y, center_y, spatial_weight);
     center_y = center_y.max(minimum_ai_center_y(context, visible_scale));
     let face_width = (context.face_x1 - context.face_x0).abs().max(1.0);
     let face_height = (context.face_y1 - context.face_y0).abs().max(1.0);
-    let maximum_radius_x = (face_width * 0.82).min(context.width * 0.32);
-    let maximum_radius_y = (face_height * 0.42).min(context.height * 0.22);
-    let minimum_radius_x = minimum_ai_radius_x(context, visible_scale).min(maximum_radius_x);
-    let minimum_radius_y = minimum_ai_radius_y(context, visible_scale).min(maximum_radius_y);
+    // At least 1, as the player takes no smaller radius (a canvas lower than
+    // 1 / 0.22 or narrower than 1 / 0.32 caps it below that); still within
+    // half of a canvas of 2 or more.
+    let maximum_radius_x = (face_width * 0.82).min(context.width * 0.32).max(1.0);
+    let maximum_radius_y = (face_height * 0.42).min(context.height * 0.22).max(1.0);
+    let minimum_radius_x = minimum_ai_radius_x(context, visible_scale).clamp(1.0, maximum_radius_x);
+    let minimum_radius_y = minimum_ai_radius_y(context, visible_scale).clamp(1.0, maximum_radius_y);
     let radius_x = (estimate.radius_x * context.width).clamp(minimum_radius_x, maximum_radius_x);
     let radius_y = (estimate.radius_y * context.height).clamp(minimum_radius_y, maximum_radius_y);
     let radius_x = lerp(fallback_rx, radius_x, spatial_weight).max(minimum_radius_x);
@@ -346,8 +350,9 @@ fn fallback_geometry(context: PlaybackContext) -> (f32, f32, f32, f32) {
         if let Some((minimum_x, maximum_x)) = chest_horizontal_bounds(context, topwear) {
             center_x = center_x.clamp(minimum_x, maximum_x);
         }
-        let (minimum_y, maximum_y) = chest_vertical_bounds(context, topwear);
-        center_y = center_y.clamp(minimum_y, maximum_y);
+        if let Some((minimum_y, maximum_y)) = chest_vertical_bounds(context, topwear) {
+            center_y = center_y.clamp(minimum_y, maximum_y);
+        }
     }
     // Capped first, then at least 1: on a canvas lower than 1 / 0.22 the cap
     // is below 1 (a `clamp` there panics), and 1 is still within half of it.
@@ -369,15 +374,25 @@ fn chest_horizontal_bounds(context: PlaybackContext, topwear: Rect) -> Option<(f
     (minimum <= maximum).then_some((minimum, maximum))
 }
 
-fn chest_vertical_bounds(context: PlaybackContext, topwear: Rect) -> (f32, f32) {
+/// Where the chest may sit down the picture: within the middle of the top
+/// (20%–62% of its height) and the band below the neck, on the canvas. None
+/// when that middle of the top is not on the canvas at all (a top above or
+/// below it): as across, the top then says nothing of where the chest is, and
+/// the neck alone places it.
+fn chest_vertical_bounds(context: PlaybackContext, topwear: Rect) -> Option<(f32, f32)> {
+    let top = topwear.y + topwear.height * 0.20;
+    let bottom = topwear.y + topwear.height * 0.62;
+    if top > context.height || bottom < 0.0 {
+        return None;
+    }
     let face_height = (context.face_y1 - context.face_y0).abs().max(1.0);
-    let minimum = (topwear.y + topwear.height * 0.20)
+    let minimum = top
         .max(context.neck_bottom + face_height * 0.12)
         .clamp(0.0, context.height);
-    let maximum = (topwear.y + topwear.height * 0.62)
+    let maximum = bottom
         .min(context.neck_bottom + face_height * 0.78)
         .clamp(minimum, context.height);
-    (minimum, maximum)
+    Some((minimum, maximum))
 }
 
 fn lerp(from: f32, to: f32, amount: f32) -> f32 {
@@ -388,10 +403,13 @@ fn minimum_ai_center_y(context: PlaybackContext, visible_scale: f32) -> f32 {
     let face_height = (context.face_y1 - context.face_y0).abs().max(1.0);
     let minimum = (context.neck_bottom + face_height * (0.44 + 0.20 * visible_scale))
         .clamp(0.0, context.height);
-    context.topwear.map_or(minimum, |topwear| {
-        let (_, maximum) = chest_vertical_bounds(context, topwear);
-        minimum.min(maximum)
-    })
+    match context
+        .topwear
+        .and_then(|topwear| chest_vertical_bounds(context, topwear))
+    {
+        Some((_, maximum)) => minimum.min(maximum),
+        None => minimum,
+    }
 }
 
 fn minimum_ai_radius_x(context: PlaybackContext, visible_scale: f32) -> f32 {
@@ -421,11 +439,11 @@ fn valid_profile(profile: &Value, context: PlaybackContext, require_enabled: boo
     };
     let source = profile.get("source").and_then(Value::as_str);
     let face_height = (context.face_y1 - context.face_y0).abs().max(1.0);
-    let (minimum_center_y, maximum_center_y) =
-        context.topwear.map_or((0.0, context.height), |topwear| {
-            chest_vertical_bounds(context, topwear)
-        });
-    let maximum_radius_y = (face_height * 0.42).min(context.height * 0.22);
+    let (minimum_center_y, maximum_center_y) = context
+        .topwear
+        .and_then(|topwear| chest_vertical_bounds(context, topwear))
+        .unwrap_or((0.0, context.height));
+    let maximum_radius_y = (face_height * 0.42).min(context.height * 0.22).max(1.0);
     let ai_spatial_region_is_valid = || {
         let Some(visible_scale) = number("visibleScale").map(|value| value as f32) else {
             return false;
@@ -870,10 +888,40 @@ mod tests {
     fn a_top_off_the_canvas_leaves_the_chest_on_it() {
         // None of the top's middle on the canvas: the neck places the chest.
         let off = json!([{ "name": "topwear", "role": "topwear", "x": 1000, "y": 637, "w": 600, "h": 697 }]);
-        assert_eq!(region(&with_layers(off)).unwrap()[0], f64::from(525.84_f32));
+        assert_eq!(
+            region(&with_layers(off.clone())).unwrap()[0],
+            f64::from(525.84_f32)
+        );
         // Some of it there: the chest stays in that part.
         let some = json!([{ "name": "topwear", "role": "topwear", "x": 700, "y": 637, "w": 600, "h": 697 }]);
         assert_eq!(region(&with_layers(some)).unwrap()[0], 790.0);
+        // So too down it: a top below or above the canvas leaves the neck to
+        // place the chest (the edge it would be pinned to is far from it)...
+        for y in [1400, -800] {
+            let away = json!([{ "name": "topwear", "role": "topwear", "x": 234, "y": y, "w": 613, "h": 697 }]);
+            assert_eq!(region(&with_layers(away)).unwrap()[1], 994.0, "{y}");
+        }
+        // ...and one whose middle reaches onto it still holds it there.
+        let low = json!([{ "name": "topwear", "role": "topwear", "x": 234, "y": 1200, "w": 613, "h": 697 }]);
+        assert_eq!(
+            region(&with_layers(low)).unwrap()[1],
+            f64::from(1200.0_f32 + 697.0_f32 * 0.20)
+        );
+        // The model's estimate is held the same way: on the canvas.
+        let context = playback_context(&with_layers(off)).expect("context");
+        let estimate = AiChestEstimate {
+            center_x: 1.0,
+            center_y: 0.5,
+            radius_x: 0.2,
+            radius_y: 0.1,
+            visible_scale: 0.5,
+            support_scale: 0.5,
+            garment_motion_scale: 0.5,
+            confidence: 1.0,
+        };
+        let profile = profile_from_estimate(context, estimate).expect("profile");
+        let center_x = profile["centerX"].as_f64().unwrap();
+        assert!((0.0..=1041.0).contains(&center_x), "{center_x}");
         // A canvas edge f32 rounds up is read as the f32 below it.
         let mut tall = with_layers(json!([]));
         tall["pixelCanvas"]["height"] = json!(4096.0 / 3.0);
@@ -944,6 +992,7 @@ mod tests {
             3.4e38,
         ];
         let spots = [-3.4e38, -1e6, -1.0, 0.0, 0.5, 1.0, 600.0, 1e6, 3.4e38];
+        let mut other = 0x9e37_79b9_7f4a_7c15_u64;
         for _ in 0..20_000 {
             let value = json!({
                 "pixelCanvas": { "width": pick(&edges), "height": pick(&edges) },
@@ -970,20 +1019,30 @@ mod tests {
                     && number("radiusY").is_some_and(|value| (1.0..=height / 2.0).contains(&value))
             };
             assert!(takes(&fallback_profile(context)), "{value}");
-            let estimate = |share: f32| AiChestEstimate {
-                center_x: share,
-                center_y: share,
-                radius_x: share.max(0.01),
-                radius_y: share.max(0.01),
-                visible_scale: share,
-                support_scale: share,
-                garment_motion_scale: share,
-                confidence: 1.0 - share * 0.5,
-            };
-            for share in [0.0, 0.5, 1.0] {
-                // Not every estimate is kept (`ensure_safe_enabled_profile`
-                // checks), but none panics.
-                let _ = profile_from_estimate(context, estimate(share));
+            // The vision model's estimate, as the preview keeps it before
+            // the import checks it again: every one made is one the player
+            // takes too.
+            let shares = [0.0, 1e-7, 0.25, 0.5, 0.75, 1.0];
+            for _ in 0..4 {
+                let mut share = || {
+                    other ^= other << 13;
+                    other ^= other >> 7;
+                    other ^= other << 17;
+                    shares[other as usize % shares.len()] as f32
+                };
+                let estimate = AiChestEstimate {
+                    center_x: share(),
+                    center_y: share(),
+                    radius_x: share().max(1e-7),
+                    radius_y: share().max(1e-7),
+                    visible_scale: share(),
+                    support_scale: share(),
+                    garment_motion_scale: share(),
+                    confidence: 0.75 + share() * 0.25,
+                };
+                if let Some(profile) = profile_from_estimate(context, estimate) {
+                    assert!(takes(&profile), "{value} {profile}");
+                }
             }
         }
     }
