@@ -51,7 +51,7 @@ a spot, drags it and checks that the drawn point follows the pointer, picks a
 second spot on the stage, holds the before view, and saves.
 
 The rig's asset postprocess, player and real-artwork replays live with the closed
-figure, in merope-figure's `tests/browser/` (`pnpm test:browser` there); neither
+figure, in merope-figure-kit's `tests/browser/` (`pnpm test:browser` there); neither
 the public `figure/` nor the closed bundle carries them. See the README there.
 
 ## Director-to-renderer replay
