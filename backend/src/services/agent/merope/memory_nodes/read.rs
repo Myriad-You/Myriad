@@ -74,6 +74,33 @@ pub(crate) async fn node<C: ConnectionTrait>(
     Ok(row.map(|row| row.try_get("", "node")).transpose()?)
 }
 
+/// Multiple nodes of `user_id`'s `audience` as the core folded them, by `node_id`.
+pub(crate) async fn nodes<C: ConnectionTrait>(
+    db: &C,
+    user_id: i32,
+    audience: &str,
+    node_ids: &[String],
+) -> Result<std::collections::HashMap<String, Value>, Error> {
+    let mut out = std::collections::HashMap::new();
+    if node_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT node_id, node FROM agent_node_heads \
+             WHERE user_id = $1 AND audience = $2 AND node_id = ANY($3)",
+            [user_id.into(), audience.into(), node_ids.to_vec().into()],
+        ))
+        .await?;
+    for row in rows {
+        let id: String = row.try_get("", "node_id")?;
+        let folded: Value = row.try_get("", "node")?;
+        out.insert(id, folded);
+    }
+    Ok(out)
+}
+
 /// One entry on a node: its row, its text (the memory's), who said it,
 /// where, and the memory rows it is the place of.
 #[derive(Debug, Clone, PartialEq, Eq)]

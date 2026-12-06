@@ -20,7 +20,10 @@ use crate::services::her_log::pen::Thought;
 /// Output a batched stretch step may take, thinking included.
 const BATCH_STEP_OUTPUT: u32 = 3072;
 
-pub(super) async fn placement_on(db: &DatabaseConnection, memory: &str) -> Result<Vec<String>, Error> {
+pub(super) async fn placement_on(
+    db: &DatabaseConnection,
+    memory: &str,
+) -> Result<Vec<String>, Error> {
     Ok(placements::placement(db, memory)
         .await?
         .and_then(|placement| placement.node_id)
@@ -91,14 +94,48 @@ fn people_of(heads: &HashMap<String, read::Head>) -> Vec<PersonIn> {
 /// group's, learned from what any member says, and nothing ties one to the
 /// member whose fact it is: one member's 老妈 never reaches another's
 /// mother by a name someone gave her there.
-pub(super) fn people_for(
-    present: &Audience,
-    heads: &HashMap<String, read::Head>,
-) -> Vec<PersonIn> {
+pub(super) fn people_for(present: &Audience, heads: &HashMap<String, read::Head>) -> Vec<PersonIn> {
     if present.is_group() {
         return Vec::new();
     }
     people_of(heads)
+}
+
+/// Ordered node ids for `stands::step_*`: primary touched nodes (`own ∪ known.on`)
+/// first, followed by all remaining live non-`her` nodes in `heads` sorted by id
+/// so #194 lets 「现在」 inspect and update standing items on other topics too.
+pub(super) fn step_node_ids<'a>(
+    audience: &str,
+    primary: impl Iterator<Item = &'a String>,
+    heads: &HashMap<String, read::Head>,
+) -> Vec<String> {
+    let her = myriad_nodes::node_id(audience, "her").ok();
+    let is_her = |id: &str, head: Option<&read::Head>| {
+        her.as_deref() == Some(id) || head.and_then(|h| h.node_key.as_deref()) == Some("her")
+    };
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    for id in primary {
+        if !is_her(id, heads.get(id)) && seen.insert(id.clone()) {
+            ordered.push(id.clone());
+        }
+    }
+    let mut rest: Vec<&str> = heads
+        .values()
+        .filter(|head| {
+            !is_her(&head.node_id, Some(head))
+                && !matches!(head.status.as_str(), "absorbed" | "forgotten" | "retracted")
+                && !seen.contains(&head.node_id)
+        })
+        .map(|head| head.node_id.as_str())
+        .collect();
+    rest.sort_unstable();
+    for id in rest {
+        if seen.insert(id.to_string()) {
+            ordered.push(id.to_string());
+        }
+    }
+    ordered
 }
 
 pub(super) async fn collect_nodes<'a>(
@@ -108,15 +145,14 @@ pub(super) async fn collect_nodes<'a>(
     ids: impl Iterator<Item = &'a String>,
     heads: &HashMap<String, read::Head>,
 ) -> Result<Vec<NodeIn>, Error> {
-    let mut nodes: Vec<NodeIn> = Vec::new();
-    for id in ids {
-        if nodes.iter().any(|node| &node.id == id) {
-            continue;
-        }
-        if let Some(folded) = read::node(db, owner, audience, id).await? {
-            let head = heads.get(id);
+    let ordered = step_node_ids(audience, ids, heads);
+    let mut folded_map = read::nodes(db, owner, audience, &ordered).await?;
+    let mut nodes: Vec<NodeIn> = Vec::with_capacity(ordered.len());
+    for id in ordered {
+        if let Some(folded) = folded_map.remove(&id) {
+            let head = heads.get(&id);
             nodes.push(NodeIn {
-                id: id.clone(),
+                id,
                 name: head.and_then(|head| head.name.clone()),
                 kind: head.and_then(|head| head.kind.clone()),
                 folded,
@@ -138,7 +174,10 @@ pub(super) async fn step_batch(
     heads: &HashMap<String, read::Head>,
     pen: &Thought,
 ) -> Result<usize, Error> {
-    let batch = batch_of(db, user_id, owner, present, audience, facts, replaced, heads).await?;
+    let batch = batch_of(
+        db, user_id, owner, present, audience, facts, replaced, heads,
+    )
+    .await?;
     let prepared = stands::step_batch_prepare(batch.clone())?;
     let Some(output) = Box::pin(ask(
         user_id,
@@ -395,5 +434,142 @@ mod tests {
         assert!(got.left.is_empty(), "{:?}", got.left);
         assert_eq!(got.rows[0].body["item"], serde_json::json!(item));
         assert_eq!(got.rows[0].body["ended"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn step_node_ids_puts_primary_first_appends_other_live_nodes_and_excludes_her_and_gone() {
+        let audience = "own:";
+        let her_id = myriad_nodes::node_id(audience, "her").unwrap();
+        let mut heads: HashMap<String, read::Head> = [
+            head("n-aken", "person", "阿Ken", &[], "active"),
+            head("n-drink", "topic", "喝酒聚会", &[], "ongoing"),
+            head("n-run", "topic", "跑步", &[], "active"),
+            head("n-abs", "topic", "旧家", &[], "absorbed"),
+            head("n-fgt", "topic", "忘了", &[], "forgotten"),
+            head("n-ret", "topic", "撤回", &[], "retracted"),
+            read::Head {
+                node_id: her_id.clone(),
+                node_key: Some("her".into()),
+                kind: Some("person".into()),
+                name: Some("她".into()),
+                aliases: Vec::new(),
+                status: "active".into(),
+            },
+            read::Head {
+                node_id: "n-her-by-key".into(),
+                node_key: Some("her".into()),
+                kind: Some("person".into()),
+                name: Some("她".into()),
+                aliases: Vec::new(),
+                status: "active".into(),
+            },
+        ]
+        .into_iter()
+        .map(|h| (h.node_id.clone(), h))
+        .collect();
+
+        let primary = ["n-aken".to_string(), "n-aken".to_string(), her_id];
+        let ordered = step_node_ids(audience, primary.iter(), &heads);
+        assert_eq!(ordered, vec!["n-aken", "n-drink", "n-run"]);
+
+        // Also check exclusion when node_key is absent and only node_id matches `her`.
+        heads
+            .get_mut(&myriad_nodes::node_id(audience, "her").unwrap())
+            .unwrap()
+            .node_key = None;
+        let ordered_no_key = step_node_ids(audience, primary.iter(), &heads);
+        assert_eq!(ordered_no_key, vec!["n-aken", "n-drink", "n-run"]);
+    }
+
+    #[test]
+    fn elsewhere_topic_standing_item_is_marked_elsewhere_and_can_be_ended_in_step_and_batch() {
+        let drink_item = stands::item_id("them", "n-drink", "u-drink-1", 0);
+        let primary_folded = serde_json::json!({"entries": [], "standing": {}});
+        let drink_folded = serde_json::json!({
+            "entries": [],
+            "standing": {
+                drink_item.clone(): {
+                    "at": 1760000007000000_i64,
+                    "base": ["u-drink-1"],
+                    "value": {"text": "每周五和阿Ken去鹿角"}
+                }
+            }
+        });
+        let nodes = vec![
+            NodeIn {
+                id: "n-aken".into(),
+                name: Some("阿Ken".into()),
+                kind: Some("person".into()),
+                folded: primary_folded,
+            },
+            NodeIn {
+                id: "n-drink".into(),
+                name: Some("喝酒聚会".into()),
+                kind: Some("topic".into()),
+                folded: drink_folded,
+            },
+        ];
+        let fact = stands::FactIn {
+            memory: "m-beijing".into(),
+            text: "阿Ken调去北京了".into(),
+            happened: None,
+            learned: Some("2026-11-20".into()),
+            replaced: false,
+            on: vec!["n-aken".into()],
+        };
+
+        let prep = stands::step_prepare(stands::StepInput {
+            fact: fact.clone(),
+            known: Vec::new(),
+            nodes: nodes.clone(),
+            people: Vec::new(),
+        })
+        .unwrap();
+        assert!(!prep.skip);
+        let parsed: serde_json::Value = serde_json::from_str(&prep.input).unwrap();
+        assert_eq!(parsed["topics"], serde_json::json!(["阿Ken"]));
+        assert_eq!(parsed["list"][0]["topic"], serde_json::json!("喝酒聚会"));
+        assert_eq!(parsed["list"][0]["elsewhere"], serde_json::json!(true));
+
+        let step_out = stands::step_read(stands::StepReadInput {
+            output: r#"{"whose": "them", "set": [], "end": [1], "add": [{"topic": "阿Ken", "text": "阿Ken调去北京"}]}"#.into(),
+            sync: myriad_nodes::tags::Sync::Local("site".into()),
+            fact: fact.clone(),
+            known: Vec::new(),
+            nodes: nodes.clone(),
+            people: Vec::new(),
+        })
+        .unwrap();
+        assert!(step_out.rows.iter().any(|row| row.node == "n-drink"
+            && row.body["item"] == serde_json::json!(drink_item)
+            && row.body["ended"] == serde_json::json!(true)));
+
+        let batch_prep = stands::step_batch_prepare(BatchStepInput {
+            facts: vec![fact.clone()],
+            known: Vec::new(),
+            nodes: nodes.clone(),
+            people: Vec::new(),
+        })
+        .unwrap();
+        assert!(!batch_prep.skip);
+        let batch_parsed: serde_json::Value = serde_json::from_str(&batch_prep.input).unwrap();
+        assert_eq!(batch_parsed["topics"], serde_json::json!(["阿Ken"]));
+        assert_eq!(
+            batch_parsed["list"][0]["elsewhere"],
+            serde_json::json!(true)
+        );
+
+        let batch_out = stands::step_batch_read(BatchStepReadInput {
+            output: r#"{"whose": [{"fact": 1, "whose": "them"}], "set": [], "end": [{"fact": 1, "whose": "them", "item": 1}], "add": []}"#.into(),
+            sync: myriad_nodes::tags::Sync::Local("site".into()),
+            facts: vec![fact],
+            known: Vec::new(),
+            nodes,
+            people: Vec::new(),
+        })
+        .unwrap();
+        assert!(batch_out.rows.iter().any(|row| row.node == "n-drink"
+            && row.body["item"] == serde_json::json!(drink_item)
+            && row.body["ended"] == serde_json::json!(true)));
     }
 }
