@@ -255,7 +255,7 @@ interface TurnKeyformsChoices {
 /**
  * Splits a portrait with the head's turns keyed: the decomposition, with
  * what the turns uncover baked in, and its keys remembered on the file for
- * the importer. Polls the server's job until it finishes.
+ * the asset postprocess. Polls the server's job until it finishes.
  *
  * The start goes under an `Idempotency-Key` (turnKeyformsStartKey): sent
  * again with no answer, or pressed again before one came, it gives the same

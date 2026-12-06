@@ -50,7 +50,7 @@ set to a local `manifest.json` + `atlas.png` directory, it poses the head, adds
 a spot, drags it and checks that the drawn point follows the pointer, picks a
 second spot on the stage, holds the before view, and saves.
 
-Rig import, player and real-artwork replays live with the figure in
+The rig's asset postprocess, player and real-artwork replays live with the figure in
 `figure/tests/browser/` (`pnpm test:browser` in `figure/`); see the README there.
 
 ## Director-to-renderer replay

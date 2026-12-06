@@ -8,7 +8,7 @@ import { createRoot } from 'react-dom/client'
 import Anime25DCharacter from '../../../src/features/merope/character/Anime25DCharacter'
 import { createHyalite } from '../../../src/utils/liquidGlass/vendor/hyalite'
 
-/** The rig these measurements play: the figure's synthetic PSD, imported by its rig tools. */
+/** The rig these measurements play: the figure's synthetic PSD, postprocessed by its rig tools. */
 function importedRig() {
   const psd = syntheticSeeThroughPsd()
   psd.height = 300

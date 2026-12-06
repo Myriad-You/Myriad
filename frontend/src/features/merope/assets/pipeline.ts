@@ -23,7 +23,11 @@ export type {
   RigAssetPreflight,
 } from './compiler'
 
-/** The figure's import, against this site's API and in its language. */
+/**
+ * The figure's asset postprocess, against this site's API and in its language.
+ * Called by the names the public mechanism has too (`prepareRigPsdImport`, not
+ * `postprocessRigPsd`): docs/development/BUILD.md.
+ */
 async function prepareSitePsd(
   file: File,
   options: Omit<RigPsdImportOptions, 'apiUrl'>,
@@ -96,7 +100,7 @@ export async function preflightFullBodyPsdAsset(
             profile: 'fullBody',
             skeleton: skeleton ?? undefined,
             referenceUrl,
-            // Drawn on the enlarged picture, which is what the importer checks against.
+            // Drawn on the enlarged picture, which is what the asset postprocess checks against.
             armVariants,
           }),
         preview: fullBodyRigImport(outfitId).preview,

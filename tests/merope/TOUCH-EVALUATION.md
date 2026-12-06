@@ -69,7 +69,7 @@ Repeated samples test independent-call stability, not remembered dialogue:
 `displayedReaction` supplies the last rendered response where observed, not an
 unapplied model decision. `differsFromLocal` is
 only a semantic disagreement, not evidence of better visible acting. Real
-renderer integration is covered separately in `frontend/tests/browser/rigImport.spec.ts`;
+renderer integration is covered separately by the figure's `tests/browser/rigPostprocess.spec.ts` (merope-figure);
 the semantic report deliberately leaves `visibleImprovement` null.
 
 ## Touch-to-speech lifecycle regression

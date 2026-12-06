@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { countCalls, installHeadlessPage } from './headless'
 
-/** A legal bust manifest with its playback package, as an importer makes one. */
+/** A legal bust manifest with its playback package, as the asset postprocess makes one. */
 export function bustManifest(): Record<string, any> {
   return JSON.parse(readFileSync(new URL('fixtures/bust-manifest.json', import.meta.url), 'utf8'))
 }
