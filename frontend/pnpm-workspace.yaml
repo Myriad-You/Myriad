@@ -45,6 +45,10 @@ overrides:
   brace-expansion: '>=5.0.12'
   chokidar: '>=5.0.0'
   colord: ^2.10.0
+  # GHSA-ghv9-86vm-4v8m / GHSA-m6qr-m48x-3xhh / GHSA-w3gc-668g-rf8f: Windows command/argument injection in cross-spawn 7.x.
+  cross-spawn: ^7.1.1
+  # GHSA-hrxw-jjj6-2g2j / GHSA-qm7q-q8h9-jg8q: DOMPurify SAFE_FOR_TEMPLATES nested <form> / template bypass (keep isomorphic-dompurify@4.6.0 / jsdom@30.1.3).
+  dompurify: ^3.5.1
   fast-uri: '>=4.1.5'
   # GHSA-mrwp-f3q8-3g9p: keep custom credentials from following cross-origin redirects (axios under the Agora SDK).
   follow-redirects: '>=1.16.2'
