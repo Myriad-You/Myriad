@@ -893,8 +893,7 @@ async fn what_she_knew_on_a_node_stands_first_whatever_stands_elsewhere() {
         })
     };
     let step_nothing = r#"{"whose":"them","set":[],"end":[],"add":[]}"#;
-    let batch_nothing =
-        r#"{"whose":[{"fact":1,"whose":"them"},{"fact":2,"whose":"them"}],"set":[],"end":[],"add":[]}"#;
+    let batch_nothing = r#"{"whose":[{"fact":1,"whose":"them"},{"fact":2,"whose":"them"}],"set":[],"end":[],"add":[]}"#;
     // One of hers stands on 跑步; 咖啡 holds a memory, none of hers.
     answering(&[(
         "memory_standing_step",
@@ -978,7 +977,10 @@ async fn multi_fact_stretch_batches_step_includes_nowhere_and_notes_still_so() {
         .node_id;
     let shown = myriad_nodes::stands::shown_on(
         &node,
-        &read::node(db, OTHER, &talk(), &node).await.unwrap().unwrap(),
+        &read::node(db, OTHER, &talk(), &node)
+            .await
+            .unwrap()
+            .unwrap(),
     );
     assert_eq!(shown.len(), 2);
     // Batch 1: Fact 1 is Placement::Nowhere; Fact 2 is on an unrelated node 咖啡.
@@ -1029,12 +1031,10 @@ async fn multi_fact_stretch_batches_step_includes_nowhere_and_notes_still_so() {
     )
     .await;
     assert_eq!(asked("memory_standing_step"), 1);
-    let kept = super::kept::of_node(db, OTHER, &talk(), &node).await.unwrap();
-    let shoe_item = &shown
-        .iter()
-        .find(|s| s.text == "穿飞马跑鞋")
-        .unwrap()
-        .item;
+    let kept = super::kept::of_node(db, OTHER, &talk(), &node)
+        .await
+        .unwrap();
+    let shoe_item = &shown.iter().find(|s| s.text == "穿飞马跑鞋").unwrap().item;
     assert!(
         kept.iter().any(|(item, _, _)| item == shoe_item),
         "batch still_so recorded in agent_node_kept: {kept:?}"
@@ -2171,4 +2171,111 @@ async fn a_line_lets_go_of_what_she_knows_for_good_as_what_it_said() {
         assert_eq!(entries, stubs, "{name}");
         schema.drop().await;
     }
+}
+
+#[tokio::test]
+async fn a_fact_on_one_topic_can_end_what_stands_on_another_topic_via_elsewhere() {
+    let Some(schema) = schema("memory_nodes_elsewhere").await else {
+        return;
+    };
+    let db = &schema.db;
+    let under = |name: &str| {
+        Some(GoesUnder::New {
+            name: name.into(),
+            aliases: Vec::new(),
+        })
+    };
+    // 1. Seed topic 兴趣社团 (with an active standing item) and unrelated topic 搬迁.
+    answering(&[(
+        "memory_standing_step",
+        r#"{"whose":"them","set":[],"end":[],"add":[{"topic":"兴趣社团","text":"每周五晚上去鹿角桌游馆"}]}"#,
+    )]);
+    settle(
+        db,
+        vec![update("每周五晚上去鹿角桌游馆", &[], under("兴趣社团"))],
+    )
+    .await;
+    // Seed 9 newer memories on 搬迁 sharing "海滨分公司" so recall fills all stands::KNOWN (8)
+    // slots from 搬迁 without pulling 兴趣社团 into `known`.
+    let move_updates: Vec<_> = (1..=9)
+        .map(|i| update(&format!("海滨分公司办妥调动第{i}项"), &[], under("搬迁")))
+        .collect();
+    let whose_all: Vec<_> = (1..=9)
+        .map(|i| json!({"fact": i, "whose": "them"}))
+        .collect();
+    let move_reply = json!({
+        "whose": whose_all,
+        "set": [],
+        "end": [],
+        "add": [{"fact": 1, "whose": "them", "topic": "搬迁", "text": "张三常驻本地总部"}],
+    })
+    .to_string();
+    answering(&[("memory_standing_step", move_reply.as_str())]);
+    settle(db, move_updates).await;
+
+    let heads = read::heads(db, OTHER, &talk(), None).await.unwrap();
+    let club_id = heads
+        .iter()
+        .find(|h| h.name.as_deref() == Some("兴趣社团"))
+        .unwrap()
+        .node_id
+        .clone();
+    let move_id = heads
+        .iter()
+        .find(|h| h.name.as_deref() == Some("搬迁"))
+        .unwrap()
+        .node_id
+        .clone();
+
+    // 2. Verify batch read::nodes handles empty slice and fetches both nodes together.
+    assert!(
+        read::nodes(db, OTHER, &talk(), &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let batched = read::nodes(db, OTHER, &talk(), &[club_id.clone(), move_id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(batched.len(), 2);
+
+    // 3. New fact placed ONLY on 搬迁 with zero lexical overlap with 兴趣社团:
+    //    兴趣社团 reaches step_single purely as `elsewhere: true` (#194).
+    //    Item 1 is 搬迁's own item, Item 2 is 兴趣社团's elsewhere item.
+    answering(&[(
+        "memory_standing_step",
+        r#"{"whose":"them","set":[],"end":[2],"add":[]}"#,
+    )]);
+    settle(
+        db,
+        vec![update(
+            "昨天已经办完调动手续并搬到海滨分公司",
+            &[],
+            under("搬迁"),
+        )],
+    )
+    .await;
+
+    let inputs = step_inputs();
+    assert_eq!(inputs.len(), 1);
+    let parsed: Value = serde_json::from_str(&inputs[0]).unwrap();
+    assert_eq!(parsed["topics"], serde_json::json!(["搬迁"]));
+    let list = parsed["list"].as_array().unwrap();
+    assert!(
+        list.iter()
+            .any(|item| item["topic"] == serde_json::json!("兴趣社团")
+                && item["text"] == serde_json::json!("每周五晚上去鹿角桌游馆")
+                && item["elsewhere"] == serde_json::json!(true)),
+        "{list:?}"
+    );
+
+    let club_folded = read::node(db, OTHER, &talk(), &club_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        myriad_nodes::stands::shown_on(&club_id, &club_folded).is_empty(),
+        "elsewhere item should be ended after settle: {club_folded}"
+    );
+    schema.drop().await;
 }
