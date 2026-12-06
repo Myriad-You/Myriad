@@ -428,7 +428,7 @@ async fn writing_kept_under_an_ablation_is_asked_from_under_the_same() {
         "keptWritten": {"schema": "memory_long_a", "answering": [], "kept": 1, "failed": []}});
     let nothing = json!({"id": "b", "round": 0});
     let text = format!("{row}\n{nothing}\n");
-    let read = super::super::ablation::with(no_nodes, async { read_kept_written(&text) }).await;
+    let read = super::super::ablation::with(no_nodes.clone(), async { read_kept_written(&text) }).await;
     assert_eq!(read.len(), 1);
     assert_eq!(read[&("a".to_string(), 0)].ablation, no_nodes.label());
 }
@@ -441,7 +441,7 @@ async fn writing_kept_with_every_layer_in_is_asked_from_with_none_taken_out() {
         "answering": [], "kept": 1, "failed": []}});
     let text = format!("{row}\n");
     for set in super::super::ablation::each_alone() {
-        let refused = super::super::ablation::with(set, async {
+        let refused = super::super::ablation::with(set.clone(), async {
             std::panic::catch_unwind(|| read_kept_written(&text)).is_err()
         })
         .await;

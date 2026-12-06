@@ -22,22 +22,30 @@
 //!   source; unset, the site's judgment model, which must answer decisions.
 //! - `MEROPE_DECIDE_PROBE_LIMIT_USD` (default 1): nothing more is started
 //!   once the answers have cost this much, or once one answer's cost is not
-//!   known (no cost and no list price); what is under way finishes.
-//! - `MEROPE_DECIDE_PROBE_AT_ONCE` (default 4): cases asked at a time.
+//!   known (no `usage.cost` in the response and no list price in `ai_pricing`);
+//!   what is under way (`AT_ONCE`) finishes. Note: if the decisions model has
+//!   no list price in `ai_pricing` and the endpoint omits `usage.cost`, the
+//!   probe stops after at most the first batch.
+//! - `MEROPE_DECIDE_PROBE_AT_ONCE` (default 4): positive integer cases asked at
+//!   a time.
 //!
-//! One line per case is added to the report; a case already answered there
-//! is not asked again. Beside it, `<report>.summary.json`: how often each
-//! question agreed with the case, and how sure it was when it did and when
-//! it did not, over every line answered.
+//! One line per case is added to the report, tagged with `probeModel` and
+//! `caseHash`; resuming refuses to mix different `probeModel`s in the same
+//! report, and re-asks any case whose `caseHash` changed. Beside it,
+//! `<report>.summary.json`: how often each question agreed with the case, and
+//! how sure it was when it did and when it did not, over the latest answered
+//! row per current case.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
 
 use super::*;
 
 /// One case: what the model is shown, what it is asked, and what each
 /// question is expected to be answered with (never sent).
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Case {
     id: String,
     state: Value,
@@ -46,19 +54,26 @@ struct Case {
     expected: BTreeMap<String, Value>,
 }
 
+fn case_hash(case: &Case) -> String {
+    let bytes = serde_json::to_vec(case).expect("case serializes");
+    let digest = Sha256::digest(&bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn cases(text: &str) -> Vec<Case> {
     serde_json::from_str(text).expect("the cases: [{id, state, questions, expected}]")
 }
 
 /// Whether `answer` is what was `expected`: a choice its option, a yes or
-/// no the side it leans to. None when there is nothing to hold it to.
+/// no the side it leans to (exact 0.5 is undecided and agrees with neither).
+/// None when there is nothing to hold it to.
 fn agrees(answer: &Value, expected: &Value) -> Option<bool> {
     match expected {
         Value::String(option) => Some(answer["choice"].as_str() == Some(option.as_str())),
         Value::Bool(yes) => Some(
             answer["noul"]
                 .as_f64()
-                .is_some_and(|noul| (noul >= 0.5) == *yes),
+                .is_some_and(|noul| if *yes { noul > 0.5 } else { noul < 0.5 }),
         ),
         _ => None,
     }
@@ -72,13 +87,35 @@ fn sure(answer: &Value) -> Option<f64> {
         .or_else(|| answer["noul"].as_f64().map(|noul| noul.max(1.0 - noul)))
 }
 
-/// The ids a report already holds an answer for.
-fn asked_before(report: &str) -> HashSet<String> {
-    rows(&std::fs::read_to_string(report).unwrap_or_default())
-        .into_iter()
-        .filter(|row| row["answers"].is_object())
-        .filter_map(|row| row["id"].as_str().map(str::to_owned))
-        .collect()
+/// The ids a report already holds a matching answer for (`probeModel == model`
+/// and `caseHash == current case_hash`). Refuses if the report already holds
+/// answered rows from a different (or missing) `probeModel`.
+fn asked_before(report: &str, model: &str, cases: &[Case]) -> HashSet<String> {
+    let expected_hashes: HashMap<&str, String> = cases
+        .iter()
+        .map(|case| (case.id.as_str(), case_hash(case)))
+        .collect();
+    let mut before = HashSet::new();
+    for row in rows(&std::fs::read_to_string(report).unwrap_or_default()) {
+        if !row["answers"].is_object() {
+            continue;
+        }
+        let row_model = row["probeModel"].as_str();
+        assert!(
+            row_model == Some(model),
+            "report {report} holds an answer written under model {row_model:?}, and this run \
+             asks {model:?}: write a separate report or run with the same model"
+        );
+        let Some(id) = row["id"].as_str() else {
+            continue;
+        };
+        if let Some(expected) = expected_hashes.get(id)
+            && row["caseHash"].as_str() == Some(expected.as_str())
+        {
+            before.insert(id.to_string());
+        }
+    }
+    before
 }
 
 fn rows(text: &str) -> Vec<Value> {
@@ -87,9 +124,10 @@ fn rows(text: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Over every answered line: each question's agreement with its case, and
-/// the mean sureness of the answers that agreed and that did not.
-fn summary(rows: &[Value]) -> Value {
+/// Over the latest matching answered line per case id: each question's
+/// agreement with its case, and the mean sureness of the answers that agreed
+/// and that did not.
+fn summary_for(rows: &[Value], model: Option<&str>, cases: Option<&[Case]>) -> Value {
     #[derive(Default)]
     struct Tally {
         agreed: u64,
@@ -97,8 +135,38 @@ fn summary(rows: &[Value]) -> Value {
         sure_right: Vec<f64>,
         sure_wrong: Vec<f64>,
     }
+    let expected_hashes: Option<HashMap<&str, String>> = cases.map(|list| {
+        list.iter()
+            .map(|case| (case.id.as_str(), case_hash(case)))
+            .collect()
+    });
+    // Keep only the latest matching answered row per id (or sequentially if id absent).
+    let mut latest_by_id: BTreeMap<String, &Value> = BTreeMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if !row["answers"].is_object() {
+            continue;
+        }
+        if let Some(expected_model) = model
+            && row["probeModel"].as_str() != Some(expected_model)
+        {
+            continue;
+        }
+        let id = row["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("__anon_{idx}"));
+        if let Some(hashes) = &expected_hashes {
+            let Some(expected) = hashes.get(id.as_str()) else {
+                continue;
+            };
+            if row["caseHash"].as_str() != Some(expected.as_str()) {
+                continue;
+            }
+        }
+        latest_by_id.insert(id, row);
+    }
     let mut by_question: BTreeMap<String, Tally> = BTreeMap::new();
-    for row in rows.iter().filter(|row| row["answers"].is_object()) {
+    for row in latest_by_id.into_values() {
         for (question, agreed) in row["agreed"].as_object().into_iter().flatten() {
             let Some(agreed) = agreed.as_bool() else {
                 continue;
@@ -129,6 +197,18 @@ fn summary(rows: &[Value]) -> Value {
             "sureWhenNot": mean(&tally.sure_wrong),
         }))).collect::<serde_json::Map<_, _>>(),
     })
+}
+
+fn parse_limit(raw: Option<&str>, default: f64) -> f64 {
+    raw.and_then(|value| value.trim().parse().ok())
+        .filter(|value: &f64| value.is_finite() && *value > 0.0)
+        .unwrap_or(default)
+}
+
+fn parse_at_once(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(default)
 }
 
 /// The cases committed beside the bench read as the probe needs: unique
@@ -172,22 +252,65 @@ fn the_committed_cases_read_as_the_probe_needs() {
     }
 }
 
-/// A case answered before is not asked again (one that failed is), and
-/// the summary holds each answer to its case.
+/// A case answered before is not asked again (one that failed, or whose
+/// case contents changed, is), resuming under another model refuses, and
+/// the summary holds only the latest answer per case.
 #[test]
 fn a_case_answered_before_is_not_asked_again() {
+    let case_a = Case {
+        id: "a".to_string(),
+        state: json!({"line": "x"}),
+        questions: json!({}),
+        expected: BTreeMap::new(),
+    };
+    let case_c = Case {
+        id: "c".to_string(),
+        state: json!({"line": "edited"}),
+        questions: json!({}),
+        expected: BTreeMap::new(),
+    };
+    let stale_hash_c = case_hash(&Case {
+        id: "c".to_string(),
+        state: json!({"line": "old"}),
+        questions: json!({}),
+        expected: BTreeMap::new(),
+    });
+    let cases_list = [case_a, case_c];
     let path = std::env::temp_dir().join(format!("decide-probe-{}.jsonl", std::process::id()));
-    let answered = json!({"id": "a", "answers": {
+    let answered = json!({
+        "id": "a",
+        "probeModel": "m1",
+        "caseHash": case_hash(&cases_list[0]),
+        "answers": {
             "lasting": {"noul": 0.9},
             "against": {"choice": "f1", "confidence": 0.6},
         },
-        "agreed": {"lasting": true, "against": false}});
-    let failed = json!({"id": "b", "error": "decisions call failed: 402"});
-    std::fs::write(&path, format!("{answered}\n{failed}\n")).unwrap();
-    let before = asked_before(path.to_str().unwrap());
-    std::fs::remove_file(&path).ok();
+        "agreed": {"lasting": true, "against": false},
+    });
+    let edited_old = json!({
+        "id": "c",
+        "probeModel": "m1",
+        "caseHash": stale_hash_c,
+        "answers": {"lasting": {"noul": 0.1}},
+        "agreed": {"lasting": false},
+    });
+    let failed = json!({"id": "b", "probeModel": "m1", "error": "decisions call failed: 402"});
+    std::fs::write(&path, format!("{answered}\n{edited_old}\n{failed}\n")).unwrap();
+
+    let before = asked_before(path.to_str().unwrap(), "m1", &cases_list);
     assert_eq!(before, HashSet::from(["a".to_string()]));
-    let summed = summary(&[answered, failed]);
+
+    let wrong_model = std::panic::catch_unwind(|| {
+        asked_before(path.to_str().unwrap(), "m2", &cases_list);
+    });
+    std::fs::remove_file(&path).ok();
+    assert!(wrong_model.is_err());
+
+    let summed = summary_for(
+        &[answered, edited_old, failed],
+        Some("m1"),
+        Some(&cases_list),
+    );
     assert_eq!(summed["agreed"], 1);
     assert_eq!(summed["total"], 2);
     assert_eq!(summed["byQuestion"]["lasting"]["sureWhenAgreed"], 0.9);
@@ -205,10 +328,24 @@ fn an_answer_agrees_only_with_what_was_expected() {
     assert_eq!(agrees(&choice, &json!("none")), Some(false));
     assert_eq!(agrees(&json!({"noul": 0.2}), &json!(false)), Some(true));
     assert_eq!(agrees(&json!({"noul": 0.2}), &json!(true)), Some(false));
+    // Exact 0.5 is undecided and agrees with neither side.
+    assert_eq!(agrees(&json!({"noul": 0.5}), &json!(true)), Some(false));
+    assert_eq!(agrees(&json!({"noul": 0.5}), &json!(false)), Some(false));
     // Unanswered is not agreed; nothing expected, nothing held to.
     assert_eq!(agrees(&Value::Null, &json!(true)), Some(false));
     assert_eq!(agrees(&choice, &json!(2)), None);
     assert_eq!(sure(&json!({"noul": 0.2})), Some(0.8));
+}
+
+#[test]
+fn probe_env_parsers_reject_fractional_or_zero_concurrency() {
+    assert_eq!(parse_at_once(Some("0.5"), 4), 4);
+    assert_eq!(parse_at_once(Some("0"), 4), 4);
+    assert_eq!(parse_at_once(Some("-2"), 4), 4);
+    assert_eq!(parse_at_once(Some(" 3 "), 4), 3);
+    assert_eq!(parse_limit(Some("0"), 1.0), 1.0);
+    assert_eq!(parse_limit(Some("NaN"), 1.0), 1.0);
+    assert_eq!(parse_limit(Some("0.25"), 1.0), 0.25);
 }
 
 #[tokio::test]
@@ -218,15 +355,16 @@ async fn what_a_decisions_model_makes_of_memory() {
         return;
     };
     let report = std::env::var("MEROPE_DECIDE_PROBE_REPORT").expect("a report path");
-    let number = |name: &str, default: f64| -> f64 {
-        std::env::var(name)
+    let limit = parse_limit(
+        std::env::var("MEROPE_DECIDE_PROBE_LIMIT_USD")
             .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .filter(|value: &f64| *value > 0.0)
-            .unwrap_or(default)
-    };
-    let limit = number("MEROPE_DECIDE_PROBE_LIMIT_USD", 1.0);
-    let at_once = number("MEROPE_DECIDE_PROBE_AT_ONCE", 4.0) as usize;
+            .as_deref(),
+        1.0,
+    );
+    let at_once = parse_at_once(
+        std::env::var("MEROPE_DECIDE_PROBE_AT_ONCE").ok().as_deref(),
+        4,
+    );
     let cases = cases(&std::fs::read_to_string(&path).expect("the cases"));
     let config_db = super::super::super::semantic_eval::load_configured_lite().await;
     config_db.close().await.ok();
@@ -254,14 +392,16 @@ async fn what_a_decisions_model_makes_of_memory() {
         ),
     }
     let key = source.api_key.clone().unwrap_or_default();
-    let before = asked_before(&report);
+    let known_price = crate::services::ai_pricing::price_of(&source.model).is_some();
+    let before = asked_before(&report, &source.model, &cases);
     let todo: Vec<&Case> = cases
         .iter()
         .filter(|case| !before.contains(&case.id))
         .collect();
     println!(
-        "asking {}: {} cases, {} answered before, at most ${limit}",
+        "asking {} (list price known: {}): {} cases, {} answered before, at most ${limit}",
         source.model,
+        known_price,
         todo.len(),
         cases.len() - todo.len()
     );
@@ -289,8 +429,12 @@ async fn what_a_decisions_model_makes_of_memory() {
                     Duration::from_secs(30),
                 )
                 .await;
-                let mut row = json!({"id": case.id,
-                    "ms": started.elapsed().as_millis() as u64});
+                let mut row = json!({
+                    "id": case.id,
+                    "probeModel": source.model,
+                    "caseHash": case_hash(case),
+                    "ms": started.elapsed().as_millis() as u64,
+                });
                 match decided {
                     Ok(decided) => {
                         let cost = crate::services::ai_pricing::answered(
@@ -322,6 +466,10 @@ async fn what_a_decisions_model_makes_of_memory() {
                         if !key.trim().is_empty() {
                             said = said.replace(key.trim(), "[key]");
                         }
+                        if said.contains("402") || said.contains("401") || said.contains("403") {
+                            spent.lock().unwrap().1 =
+                                Some(format!("decisions call refused: {said}"));
+                        }
                         row["error"] = json!(said);
                     }
                 }
@@ -334,7 +482,11 @@ async fn what_a_decisions_model_makes_of_memory() {
     if let Some(why) = stopped {
         println!("stopped starting: {why}");
     }
-    let summed = summary(&rows(&std::fs::read_to_string(&report).unwrap()));
+    let summed = summary_for(
+        &rows(&std::fs::read_to_string(&report).unwrap()),
+        Some(&source.model),
+        Some(&cases),
+    );
     println!("spent ${spent:.4} of ${limit}; {summed}");
     std::fs::write(
         format!("{report}.summary.json"),

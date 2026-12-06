@@ -43,8 +43,8 @@
 //!   what comes to mind for a message (`memory::meaning::bench`): every
 //!   memory is given its vector first, then the closest by cosine, nothing
 //!   by words, spread, priming or recency. Recall without a message goes
-//!   on as it always does. A recall where some memory was left without a
-//!   vector is said on stderr (`MEANING_ONLY_SHORT`).
+//!   on as it always does. A recall where some memory or the query got no
+//!   vector is counted as a failed call (`spent::because`).
 //! - `MEROPE_MEMORY_BENCH_FILL_MEANING=1`: takes nothing out. Every memory
 //!   recall goes through is given its vector before it goes on, as the
 //!   site gives them behind its replies (a bench has no process database
@@ -52,8 +52,10 @@
 //!   what recall finds, so it is labelled like the rest.
 //! - `MEROPE_MEMORY_EMBEDDING_URL`: not a switch but where meaning comes
 //!   from, a model served on this machine instead of the site's
-//!   (`memory::meaning::bench::served_here`). Labelled the same way
-//!   (`servedEmbedding`), its name beside the report (`embedding`).
+//!   (`memory::meaning::bench::served_here`). Labelled with its model name
+//!   (`servedEmbedding`) so runs under different local embedding models are
+//!   never taken up for one another, and also recorded beside the report
+//!   (`embedding`).
 //!
 //! A run with none of the last four on labels nothing new: they are left
 //! out of a label while off, so what an earlier run kept reads as before.
@@ -67,7 +69,7 @@ use super::super::memory_nodes::context::NodeTurn;
 use crate::services::agent::memory::meaning::bench as meaning;
 
 /// Which layers are taken out of this run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Ablation {
     pub(super) no_nodes: bool,
@@ -80,8 +82,8 @@ pub(super) struct Ablation {
     pub(super) meaning_only: bool,
     #[serde(skip_serializing_if = "is_off")]
     pub(super) fill_meaning: bool,
-    #[serde(skip_serializing_if = "is_off")]
-    pub(super) served_embedding: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) served_embedding: Option<String>,
 }
 
 /// A switch added after a label had a shape, left out of it while off.
@@ -96,29 +98,22 @@ tokio::task_local! {
 
 /// This run's: as a test set it, else as the environment says.
 pub(super) fn current() -> Ablation {
-    SET.try_with(|set| *set).unwrap_or_else(|_| {
-        let on = |name: &str| std::env::var(name).is_ok_and(|value| value.trim() == "1");
-        Ablation {
-            no_nodes: on("MEROPE_MEMORY_BENCH_NO_NODES"),
-            no_nightly: on("MEROPE_MEMORY_BENCH_NO_NIGHTLY"),
-            no_standing: on("MEROPE_MEMORY_BENCH_NO_STANDING"),
-            no_evidence_gate: on("MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE"),
-            no_cues: on("MEROPE_MEMORY_BENCH_NO_CUES"),
-            meaning_only: meaning::meaning_only(),
-            fill_meaning: meaning::fill_meaning(),
-            served_embedding: meaning::served_here().is_some(),
-        }
+    SET.try_with(Clone::clone).unwrap_or_else(|_| Ablation {
+        no_nodes: meaning::on("MEROPE_MEMORY_BENCH_NO_NODES"),
+        no_nightly: meaning::on("MEROPE_MEMORY_BENCH_NO_NIGHTLY"),
+        no_standing: meaning::on("MEROPE_MEMORY_BENCH_NO_STANDING"),
+        no_evidence_gate: meaning::on("MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE"),
+        no_cues: meaning::on("MEROPE_MEMORY_BENCH_NO_CUES"),
+        meaning_only: meaning::meaning_only(),
+        fill_meaning: meaning::fill_meaning(),
+        served_embedding: meaning::served_here().map(|(_, name)| name),
     })
 }
 
 /// The name of the model served on this machine that meaning came from,
 /// for the report: only its name, never where it was reached.
 pub(super) fn served_embedding_name() -> Option<String> {
-    current()
-        .served_embedding
-        .then(meaning::served_here)
-        .flatten()
-        .map(|(_, name)| name)
+    current().served_embedding
 }
 
 /// Whether going over a private talk is read without the evidence gate
@@ -146,19 +141,19 @@ pub(super) async fn with<F: std::future::Future>(set: Ablation, work: F) -> F::O
 
 impl Ablation {
     /// Whether any layer is taken out.
-    pub(super) fn any(self) -> bool {
-        self != Self::default()
+    pub(super) fn any(&self) -> bool {
+        *self != Self::default()
     }
 
     /// What a report says of it: nothing when no layer is taken out, so a
     /// run without one reports as it always did.
-    pub(super) fn label(self) -> Option<serde_json::Value> {
+    pub(super) fn label(&self) -> Option<serde_json::Value> {
         self.any().then(|| serde_json::json!(self))
     }
 
     /// What a report says beside the ablation, so its numbers are read
     /// for what they are: nothing when none of this applies.
-    pub(super) fn notes(self) -> Vec<&'static str> {
+    pub(super) fn notes(&self) -> Vec<&'static str> {
         let mut notes = Vec::new();
         if self.no_standing {
             notes.push(
@@ -182,8 +177,8 @@ impl Ablation {
         if self.meaning_only {
             notes.push(
                 "meaningOnly lets the embedding model alone pick, by cosine, among memories each \
-                 given its vector first; a recall where some had none was said on stderr as \
-                 MEANING_ONLY_SHORT",
+                 given its vector first; any memory or query left without a vector is recorded as \
+                 a failed call",
             );
         }
         if self.fill_meaning {
@@ -192,10 +187,10 @@ impl Ablation {
                  first, as the site gives them behind its replies over time",
             );
         }
-        if self.served_embedding {
+        if self.served_embedding.is_some() {
             notes.push(
                 "servedEmbedding: meaning came from a model served on this machine (named in \
-                 embedding), not the site's embedding model",
+                 servedEmbedding and embedding), not the site's embedding model",
             );
         }
         notes
@@ -206,7 +201,7 @@ impl Ablation {
     /// What was kept already has, or lacks, what a layer writes, whatever
     /// this run takes out, so it would be scored as one ablation and
     /// labelled another.
-    pub(super) fn takes_up(self, under: Option<&serde_json::Value>, what: &str) {
+    pub(super) fn takes_up(&self, under: Option<&serde_json::Value>, what: &str) {
         let now = self.label();
         assert!(
             under == now.as_ref(),
@@ -218,7 +213,7 @@ impl Ablation {
     /// A background kept by another run (`MEROPE_MEMORY_BENCH_SNAPSHOT`, or
     /// `_RESUME` to write on from), taken up by this one: not with a layer
     /// taken out, since a snapshot does not say what it was written under.
-    pub(super) fn takes_up_background(self, kept: Option<&str>, resume: Option<&str>) {
+    pub(super) fn takes_up_background(&self, kept: Option<&str>, resume: Option<&str>) {
         if let Some(name) = kept.or(resume).filter(|_| self.any()) {
             panic!(
                 "the background {name} does not say what it was written under, and this run \
@@ -233,7 +228,7 @@ impl Ablation {
     /// gone over from what was said, so a run without it is refused here,
     /// before anything is asked, rather than scored with the gate and
     /// labelled without it.
-    pub(super) fn notes_line_by_line(self) {
+    pub(super) fn notes_line_by_line(&self) {
         assert!(
             !self.no_evidence_gate,
             "the evidence gate is taken out only in going over a private talk: run \
@@ -243,7 +238,7 @@ impl Ablation {
 
     /// Her nodes as read for an answer, without how their life stands when
     /// it is taken out: off every node's head, and what was kept beside it.
-    pub(super) fn read(self, mut nodes: NodeTurn) -> NodeTurn {
+    pub(super) fn read(&self, mut nodes: NodeTurn) -> NodeTurn {
         if self.no_standing {
             for node in &mut nodes.shown.nodes {
                 without_standing(&mut node.head);
@@ -259,39 +254,38 @@ impl Ablation {
 /// Each layer taken out on its own, the evidence gate too, and each other
 /// switch on its own.
 pub(super) fn each_alone() -> [Ablation; 8] {
-    let none = Ablation::default();
     [
         Ablation {
             no_nodes: true,
-            ..none
+            ..Default::default()
         },
         Ablation {
             no_nightly: true,
-            ..none
+            ..Default::default()
         },
         Ablation {
             no_standing: true,
-            ..none
+            ..Default::default()
         },
         Ablation {
             no_evidence_gate: true,
-            ..none
+            ..Default::default()
         },
         Ablation {
             no_cues: true,
-            ..none
+            ..Default::default()
         },
         Ablation {
             meaning_only: true,
-            ..none
+            ..Default::default()
         },
         Ablation {
             fill_meaning: true,
-            ..none
+            ..Default::default()
         },
         Ablation {
-            served_embedding: true,
-            ..none
+            served_embedding: Some("served-here".to_string()),
+            ..Default::default()
         },
     ]
 }
@@ -320,7 +314,7 @@ mod tests {
             no_standing: true,
             ..Default::default()
         };
-        assert_eq!(with(standing, async { current() }).await, standing);
+        assert_eq!(with(standing.clone(), async { current() }).await, standing);
         assert!(standing.any());
         assert_eq!(
             standing.label(),
@@ -332,7 +326,7 @@ mod tests {
             no_evidence_gate: true,
             ..Default::default()
         };
-        assert!(with(gate, async { without_evidence_gate() }).await);
+        assert!(with(gate.clone(), async { without_evidence_gate() }).await);
         assert!(!with(standing, async { without_evidence_gate() }).await);
         assert_eq!(gate.label().unwrap()["noEvidenceGate"], true);
     }
@@ -349,16 +343,34 @@ mod tests {
             ..Default::default()
         };
         standing.takes_up(Some(&written_before), "an answer");
-        let later = ["noCues", "meaningOnly", "fillMeaning", "servedEmbedding"];
-        for (set, name) in each_alone()[4..].iter().zip(later) {
+        let later = [
+            ("noCues", serde_json::json!(true)),
+            ("meaningOnly", serde_json::json!(true)),
+            ("fillMeaning", serde_json::json!(true)),
+            ("servedEmbedding", serde_json::json!("served-here")),
+        ];
+        let all = each_alone();
+        for (set, (name, expected)) in all[4..].iter().zip(later) {
             let label = set.label().unwrap();
-            assert_eq!(label[name], true, "{set:?}");
+            assert_eq!(label[name], expected, "{set:?}");
             assert_eq!(label.as_object().unwrap().len(), 5, "{label}");
             assert_eq!(set.notes().len(), 1, "{set:?}");
             let taken = std::panic::catch_unwind(|| set.takes_up(Some(&written_before), "x"));
             assert!(taken.is_err(), "{set:?}");
             assert!(std::panic::catch_unwind(|| set.takes_up(None, "x")).is_err());
         }
+        // Two different local embedding model names never take up each other's rows.
+        let model_a = Ablation {
+            served_embedding: Some("embed-a".to_string()),
+            ..Default::default()
+        };
+        let model_b = Ablation {
+            served_embedding: Some("embed-b".to_string()),
+            ..Default::default()
+        };
+        let label_a = model_a.label().unwrap();
+        model_a.takes_up(Some(&label_a), "same local embedding");
+        assert!(std::panic::catch_unwind(|| model_b.takes_up(Some(&label_a), "other local embedding")).is_err());
         let both = Ablation {
             no_cues: true,
             meaning_only: true,

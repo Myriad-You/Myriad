@@ -978,7 +978,7 @@ mod tests {
                 "noEvidenceGate": false}))
         );
         for set in super::super::ablation::each_alone() {
-            let (report, rows) = reported_with(set).await;
+            let (report, rows) = reported_with(set.clone()).await;
             let without = |text: &str| {
                 let mut value: Value = serde_json::from_str(text).unwrap();
                 let value_of = value.as_object_mut().unwrap();
@@ -988,6 +988,13 @@ mod tests {
             let (mut report, mut value) = without(&report);
             if let Some(notes) = value.as_object_mut().unwrap().remove("ablationNotes") {
                 assert_eq!(notes, json!(set.notes()));
+                report = value.to_string();
+            }
+            if let Some(name) = &set.served_embedding {
+                assert_eq!(
+                    value.as_object_mut().unwrap().remove("embedding"),
+                    Some(json!({"servedHere": name}))
+                );
                 report = value.to_string();
             }
             assert_eq!(report, REPORTED, "{set:?}");

@@ -475,29 +475,33 @@ async fn answer_for(
     };
     let cues = asked.as_deref().and_then(myriad_merope::remembering::parse);
     // The same memories, recalled once from their words alone and once
-    // with the cues: the difference is recall's, not writing's.
-    let (plain, cued) = if wide_only() {
-        (None, None)
-    } else {
-        let plain = answer_one(
-            db, judge, lite, question, user_id, &present, None, THOROUGH, false, &answering,
-        )
-        .await;
-        let cued = answer_one(
-            db,
-            judge,
-            lite,
-            question,
-            user_id,
-            &present,
-            cues.as_ref(),
-            THOROUGH,
-            false,
-            &answering,
-        )
-        .await;
-        (Some(plain), Some(cued))
-    };
+    // with the cues: the difference is recall's, not writing's. With
+    // `NO_CUES`, `cues` is `None`, so reuse `plain` instead of asking and
+    // grading the exact same recall a second time.
+    let (plain, cued) = plain_and_cued(
+        wide_only(),
+        no_cues,
+        || {
+            answer_one(
+                db, judge, lite, question, user_id, &present, None, THOROUGH, false, &answering,
+            )
+        },
+        || {
+            answer_one(
+                db,
+                judge,
+                lite,
+                question,
+                user_id,
+                &present,
+                cues.as_ref(),
+                THOROUGH,
+                false,
+                &answering,
+            )
+        },
+    )
+    .await;
     // The same, also scrolling back through the chat when answering needs
     // all of it, as production does.
     let wide = Box::pin(answer_one(
@@ -747,5 +751,95 @@ async fn answer_for(
         need_ranks,
         asked,
         cues_try,
+    }
+}
+
+/// Runs `plain` (no cues) and `cued`, skipping both under `wide_only` and
+/// reusing `plain` for `cued` under `no_cues` so the model is never paid twice
+/// for the same recall.
+async fn plain_and_cued<FP, FutP, FC, FutC>(
+    wide_only: bool,
+    no_cues: bool,
+    ask_plain: FP,
+    ask_cued: FC,
+) -> (Option<Answered>, Option<Answered>)
+where
+    FP: FnOnce() -> FutP,
+    FutP: std::future::Future<Output = Answered>,
+    FC: FnOnce() -> FutC,
+    FutC: std::future::Future<Output = Answered>,
+{
+    if wide_only {
+        return (None, None);
+    }
+    let plain = ask_plain().await;
+    let cued = if no_cues {
+        plain.clone()
+    } else {
+        ask_cued().await
+    };
+    (Some(plain), Some(cued))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_answered(tag: &str) -> Answered {
+        Answered {
+            answer: tag.to_string(),
+            correct: Some(true),
+            dragged: None,
+            why: None,
+            retrieved: true,
+            recalled: Vec::new(),
+            through: None,
+            scrolled: None,
+            standing: Vec::new(),
+            cues: None,
+            prompt: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn no_cues_reuses_plain_without_asking_a_second_time() {
+        let mut plain_calls = 0usize;
+        let mut cued_calls = 0usize;
+        let (plain, cued) = plain_and_cued(
+            false,
+            true,
+            || {
+                plain_calls += 1;
+                async { stub_answered("plain") }
+            },
+            || {
+                cued_calls += 1;
+                async { stub_answered("cued") }
+            },
+        )
+        .await;
+        assert_eq!(plain_calls, 1);
+        assert_eq!(cued_calls, 0);
+        assert_eq!(plain.unwrap().answer, "plain");
+        assert_eq!(cued.unwrap().answer, "plain");
+
+        let mut wide_plain_calls = 0usize;
+        let mut wide_cued_calls = 0usize;
+        let (w_plain, w_cued) = plain_and_cued(
+            true,
+            false,
+            || {
+                wide_plain_calls += 1;
+                async { stub_answered("never") }
+            },
+            || {
+                wide_cued_calls += 1;
+                async { stub_answered("never") }
+            },
+        )
+        .await;
+        assert_eq!(wide_plain_calls, 0);
+        assert_eq!(wide_cued_calls, 0);
+        assert!(w_plain.is_none() && w_cued.is_none());
     }
 }

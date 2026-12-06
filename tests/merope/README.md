@@ -181,10 +181,10 @@ RUST_MIN_STACK=8388608 MYRIAD_MEDIA_TEST_DATABASE_URL=… cargo test -p myriad-b
 - `MEROPE_MEMORY_BENCH_NO_NIGHTLY=1`：不做夜里的节点整理；没放上节点的照每小时那样归位。
 - `MEROPE_MEMORY_BENCH_NO_STANDING=1`：**只在作答时**拿掉「现在」：读节点作答时去掉它，既不常驻显示，也不当节点里的行显示。聊天过程中「现在」照生产一样建、一样放在节点上，这笔钱照样花，所以这一路的花费和什么都不拿掉一样。它量的是「给她看现在」值多少，不是「建现在」值多少。
 - `MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE=1`：私聊整理时不再要求事实的原话在对方的话里找得到（证据门）。整理走的还是生产的 `chat_remember::settle_raw::go_over`，每一步都在，只是读整理结果时用核心里不带证据门的读法（`parse_raw_settle_without_evidence_gate`，只在测试构建里有：核心的 `test-ablation` 只由站点的 dev-dependencies 打开）。转述的话（`Who::Passed`）和游戏里的话照旧什么都不留。只有 settle 方式（`MEROPE_MEMORY_BENCH_WAY=settle`）按生产那样整理私聊，逐句记的方式开着它会直接拒跑；群聊仍逐句记，证据门还在。
-- `MEROPE_MEMORY_BENCH_NO_CUES=1`：去掉「先想想要找什么」这一步。不为它问判断模型，之前那次留下的线索也不用，召回只拿到这句话本身；所以生产会等线索的那一路（`gated`）和不等的那一路（`wide`）是同一个答案。
-- `MEROPE_MEMORY_BENCH_MEANING_ONLY=1`：只让嵌入模型挑。召回前先给每条记忆补上向量，然后只按余弦相似度取最近的几条，不看字面、不扩散、不受上一轮影响、不拿最近的补位，也不算作「想起过」。没有提问的召回照旧。哪次召回里还有记忆没有向量，就在 stderr 打一行 `MEANING_ONLY_SHORT <有向量的条数> of <总条数> with a vector`，这一路的数要连同它一起看。等嵌入的时间从回复用的 2 秒放宽到 30 秒（批量补向量 60 秒），因为这一路没有退回字面的余地。
-- `MEROPE_MEMORY_BENCH_FILL_MEANING=1`：不拿掉什么。召回经过的每条记忆，先补上向量再往下走。站点是在回复之后、通过进程里的数据库慢慢补的，评测没有那个数据库，不开它就一直没有向量，按意思召回的那部分量不到。它会改变召回的结果，所以也照开关的规矩标在报告里。
-- `MEROPE_MEMORY_EMBEDDING_URL=<base>`：不是开关，是向量从哪来：换成本机起的一个嵌入模型（`<base>/embeddings`，OpenAI 的格式），不用站点配置的。模型名取 `MEROPE_MEMORY_EMBEDDING_NAME`，不设就是 `served-here`。记一条记忆时按 `<名字>#d` 请求，嵌入提问时按 `<名字>#q` 请求，让服务端给两边各加各的前缀；向量用不带后缀的名字存，和站点的分开。不带密钥，地址只从环境变量读，不写进报告。报告里 `ablation` 记 `servedEmbedding`，顶层多一个 `embedding: {"servedHere": <名字>}`。请求超时 120 秒，等提问的嵌入放宽到 30 秒。只在测试构建里有。
+- `MEROPE_MEMORY_BENCH_NO_CUES=1`：去掉「先想想要找什么」这一步。不为它问判断模型，之前那次留下的线索也不用，召回只拿到这句话本身；`cued` 直接复用 `plain`（不重问一次），生产会等线索的那一路（`gated`）和不等的那一路（`wide`）是同一个答案。
+- `MEROPE_MEMORY_BENCH_MEANING_ONLY=1`：只让嵌入模型挑。召回前先给每条记忆补上向量，然后只按余弦相似度取最近的几条，不看字面、不扩散、不受上一轮影响、不拿最近的补位，也不算作「想起过」。没有提问的召回照旧。如果补向量后仍有记忆没有向量，或提问本身没有取到向量，记入该题的 `failed`（`spent::because`），按网络失败计，不当作她没答出来。等嵌入的时间从回复用的 2 秒放宽到 30 秒（批量补向量 60 秒），因为这一路没有退回字面的余地。
+- `MEROPE_MEMORY_BENCH_FILL_MEANING=1`：不拿掉什么。召回经过的每条记忆，先补上向量（每批最多等 60 秒）再往下走。站点是在回复之后、通过进程里的数据库慢慢补的，评测没有那个数据库，不开它就一直没有向量，按意思召回的那部分量不到。它会改变召回的结果，所以也照开关的规矩标在报告里。
+- `MEROPE_MEMORY_EMBEDDING_URL=<base>`：不是开关，是向量从哪来：换成本机起的一个嵌入模型（`<base>/embeddings`，OpenAI 的格式），不用站点配置的。模型名取 `MEROPE_MEMORY_EMBEDDING_NAME`（区别于测模型本身的 `MEROPE_MEMORY_EMBEDDING_MODEL`），不设就是 `served-here`。记一条记忆时按 `<名字>#d` 请求，嵌入提问时按 `<名字>#q` 请求，让服务端给两边各加各的前缀；向量用不带后缀的名字存，和站点的分开。本机模型不计费、也不会因无标价停跑限额任务。不带密钥，地址只从环境变量读，不写进报告。报告里 `ablation.servedEmbedding` 记为模型名（不同模型名互不续接），顶层多一个 `embedding: {"servedHere": <名字>}`。请求超时 120 秒，等提问的嵌入放宽到 30 秒。只在测试构建里有。
 - 开着任何一个开关，都不接别人留下的东西，除非是在同样的开关下写的：背景快照（`MEROPE_MEMORY_BENCH_SNAPSHOT`、`_RESUME`）一律不接，因为快照不记它是在什么开关下写的；`MEROPE_MEMORY_BENCH_FROM_WRITTEN` 和 `MEROPE_MEMORY_BENCH_ANSWERS_OF` 只接同样开关下的行。
 
 ### 决策模型怎么看记忆
@@ -202,9 +202,9 @@ DATABASE_URL=… cargo test -p myriad-backend --bin myriad-backend \
 
 - 会花站点判断模型来源的钱。请求和她的动作提问走同一条路（`motion::decided`）：密钥只从站点配置库读（`DATABASE_URL`，只读连接），不从环境变量读；被拒时只留错误字段，密钥和发出去的内容都去掉。
 - `MEROPE_DECIDE_PROBE_MODEL`：在同一个来源上换一个决策模型。不设就用站点配置的判断模型，它不是决策模型时直接拒跑。
-- `MEROPE_DECIDE_PROBE_LIMIT_USD`（默认 1）：花到这么多美元就不再开始新的用例；哪次回答算不出花费（来源没给，也没有标价），也立即停。已经发出去的照常跑完，所以最多超出 `AT_ONCE` 次的钱。
-- `MEROPE_DECIDE_PROBE_AT_ONCE`（默认 4）：同时问几个用例。
-- 报告每个用例一行：`answers`、`agreed`（每个问题是否和预期一致）、`ms`、`costUsd`、`usage`、`model`，失败时是 `error`。已经有答案的用例重跑时跳过，失败的会再问。旁边的 `<报告>.summary.json` 汇总全部答过的行：每个问题对了几次，答对和答错时平均有多确定。
+- `MEROPE_DECIDE_PROBE_LIMIT_USD`（默认 1）：花到这么多美元就不再开始新的用例；哪次回答算不出花费（来源没给 `usage.cost`，且 `ai_pricing` 没有标价），或遇到 401/402/403 拒绝，也立即停。已经发出去的照常跑完，所以最多超出 `AT_ONCE` 次的钱（若所选决策模型未进 `ai_pricing` 标价表且端点不返回 `usage.cost`，第一批结束后就会停下）。
+- `MEROPE_DECIDE_PROBE_AT_ONCE`（默认 4）：正整数，同时问几个用例。
+- 报告每个用例一行：`probeModel`、`caseHash`、`answers`、`agreed`（每个问题是否和预期一致；`noul` 刚好 0.5 视为未倾向任何一方，不计一致）、`ms`、`costUsd`、`usage`、`model`，失败时是 `error`。同一份报告续跑时只跳过同 `probeModel` 且 `caseHash` 一致的已答用例，换模型续跑同一报告会直接拒跑，修改过的用例会重问；`<报告>.summary.json` 按最新匹配的已答行汇总。
 
 ## 换模型时
 

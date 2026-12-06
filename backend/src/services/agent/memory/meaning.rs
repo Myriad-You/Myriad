@@ -60,14 +60,11 @@ impl Meaning {
         if let Some(here) = Self::served_here().await {
             return Some(here);
         }
-        // Meaning alone picking in a bench is given the time a whole batch
-        // of memories takes, not a reply's.
+        // In a bench, a store filled at once ([`fill`]) and meaning alone
+        // picking are given the time a whole batch of memories takes, not
+        // a reply's.
         #[cfg(test)]
-        let within = if bench::meaning_only() {
-            Duration::from_secs(60)
-        } else {
-            ASK_WITHIN
-        };
+        let within = current_fill_timeout();
         #[cfg(not(test))]
         let within = ASK_WITHIN;
         let analyzer =
@@ -98,10 +95,16 @@ impl Meaning {
     /// The model served on this machine for a bench ([`bench::served_here`]):
     /// asked as `<name>#d` for a memory and `<name>#q` for what is asked, so
     /// the server can give each its own prefix; vectors are kept under the
-    /// bare name, apart from the site's.
+    /// bare name, apart from the site's. It costs nothing, and the spend
+    /// ledger is told so: a capped run is not stopped by its answers having
+    /// no price. Reached as every model is, through the site's proxy
+    /// configuration.
     #[cfg(test)]
     async fn served_here() -> Option<Self> {
         let (url, model) = bench::served_here()?;
+        for suffix in ["#d", "#q"] {
+            crate::services::ai_cost_ledger::spent::costs_nothing(&format!("{model}{suffix}"));
+        }
         let reach = |suffix: &'static str| {
             AiAnalyzer::new_with_timeout(
                 crate::services::analyzer::AiProvider::OpenAI,
@@ -120,32 +123,84 @@ impl Meaning {
 }
 
 /// What a memory bench changes here (test builds only; production reads none
-/// of it). The bench labels its report with each
+/// of it), read in this one place: the bench labels its report with each
 /// (`merope::memory_bench::ablation`), so a run is never read, or taken up,
-/// as another.
+/// as another. A test sets them with [`bench::with`] instead of the
+/// environment.
 #[cfg(test)]
 pub(crate) mod bench {
-    fn on(name: &str) -> bool {
+    /// The switches read here, as one run has them.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Switches {
+        /// `MEROPE_MEMORY_BENCH_MEANING_ONLY=1`: the embedding model alone
+        /// picks what comes to mind (`unified::recall`).
+        pub(crate) meaning_only: bool,
+        /// `MEROPE_MEMORY_BENCH_FILL_MEANING=1`: every memory recall goes
+        /// through is given its vector before it goes on (`unified::recall`).
+        pub(crate) fill_meaning: bool,
+        /// `MEROPE_MEMORY_EMBEDDING_URL`: an embedding model served on this
+        /// machine, an OpenAI-shaped `/embeddings` under that base, instead
+        /// of the site's; named `MEROPE_MEMORY_EMBEDDING_NAME` (`served-here`
+        /// unless given). Its URL and its name.
+        pub(crate) served_here: Option<(String, String)>,
+    }
+
+    tokio::task_local! {
+        static SET: Switches;
+    }
+
+    /// Whether the bench's switch `name` is on: set to `1`. Every switch of
+    /// the bench is read through this.
+    pub(crate) fn on(name: &str) -> bool {
         std::env::var(name).is_ok_and(|value| value.trim() == "1")
     }
 
-    /// `MEROPE_MEMORY_BENCH_MEANING_ONLY=1`: the embedding model alone picks
-    /// what comes to mind (`unified::recall`).
+    /// This run's: as a test set them, else as the environment says.
+    pub(crate) fn current() -> Switches {
+        SET.try_with(Clone::clone).unwrap_or_else(|_| Switches {
+            meaning_only: on("MEROPE_MEMORY_BENCH_MEANING_ONLY"),
+            fill_meaning: on("MEROPE_MEMORY_BENCH_FILL_MEANING"),
+            served_here: served_here_by_env(),
+        })
+    }
+
+    /// `work` run with `set` as this run's, whatever the environment says.
+    pub(crate) async fn with<F: std::future::Future>(set: Switches, work: F) -> F::Output {
+        SET.scope(set, work).await
+    }
+
     pub(crate) fn meaning_only() -> bool {
-        on("MEROPE_MEMORY_BENCH_MEANING_ONLY")
+        current().meaning_only
     }
 
-    /// `MEROPE_MEMORY_BENCH_FILL_MEANING=1`: every memory recall goes
-    /// through is given its vector before it goes on (`unified::recall`).
     pub(crate) fn fill_meaning() -> bool {
-        on("MEROPE_MEMORY_BENCH_FILL_MEANING")
+        current().fill_meaning
     }
 
-    /// `MEROPE_MEMORY_EMBEDDING_URL`: an embedding model served on this
-    /// machine, an OpenAI-shaped `/embeddings` under that base, instead of
-    /// the site's; named `MEROPE_MEMORY_EMBEDDING_NAME` (`served-here`
-    /// unless given). Its URL and its name.
     pub(crate) fn served_here() -> Option<(String, String)> {
+        current().served_here
+    }
+
+    /// Whether recall gives every memory its vector before it goes on: asked
+    /// for, or needed. Meaning alone picking needs them all, and so does a
+    /// model served here (a bench has no process database to give them
+    /// vectors behind its replies, so without filling it would only ever
+    /// embed what is asked).
+    pub(crate) fn fills() -> bool {
+        let set = current();
+        set.fill_meaning || set.meaning_only || set.served_here.is_some()
+    }
+
+    /// Meaning that fell short of what this run asked of it (a memory left
+    /// without a vector, what was asked embedded by nothing): counted as a
+    /// failed call of `model`, as every failed call is, so the question's
+    /// row says it among `failed` and is scored as the network's, never as
+    /// hers.
+    pub(crate) fn fell_short(model: &str, why: String) {
+        crate::services::ai_cost_ledger::spent::because(model, &anyhow::anyhow!(why));
+    }
+
+    fn served_here_by_env() -> Option<(String, String)> {
         let url = std::env::var("MEROPE_MEMORY_EMBEDDING_URL").ok()?;
         let url = url.trim();
         if url.is_empty() {
@@ -626,13 +681,7 @@ async fn closeness_within<C: ConnectionTrait>(
     let Some(asked) = asked else {
         return HashMap::new();
     };
-    // Meaning alone picking in a bench needs no crowd to stand out from: the
-    // closest by cosine are what it picks, however few have a vector.
-    #[cfg(test)]
-    let alone = bench::meaning_only() && !vectors.is_empty();
-    #[cfg(not(test))]
-    let alone = false;
-    if vectors.len() < AT_LEAST && !alone {
+    if vectors.len() < AT_LEAST {
         return HashMap::new();
     }
     vectors
@@ -641,24 +690,77 @@ async fn closeness_within<C: ConnectionTrait>(
         .collect()
 }
 
+/// How long a store filled at once ([`fill`]) waits on each batch, the
+/// requests' own timeout too.
+#[cfg(test)]
+const FILL_WITHIN: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Set while a store is filled at once: the model is asked with
+    /// [`FILL_WITHIN`], not a reply's two seconds.
+    static FILLING_AT_ONCE: ();
+}
+
+#[cfg(test)]
+pub(crate) fn current_fill_timeout() -> Duration {
+    if bench::meaning_only() || FILLING_AT_ONCE.try_with(|_| ()).is_ok() {
+        FILL_WITHIN
+    } else {
+        ASK_WITHIN
+    }
+}
+
 /// Embed every one of `rows` still without a vector, `FILL_PER_ASK` at a
 /// time and without the reply's hurry (for a store filled at once, as a
-/// bench does).
+/// bench does). How many are still without one after (all of them when no
+/// model is set).
 #[cfg(test)]
-pub async fn fill<C: ConnectionTrait>(db: &C, rows: &[agent_memories::Model]) {
-    const FILL_WITHIN: Duration = Duration::from_secs(60);
-    let Some(meaning) = Meaning::current().await else {
-        return;
+pub async fn fill<C: ConnectionTrait>(db: &C, rows: &[agent_memories::Model]) -> usize {
+    FILLING_AT_ONCE
+        .scope((), async {
+            let Some(meaning) = Meaning::current().await else {
+                return rows.len();
+            };
+            let found = || async {
+                stored(db, &meaning.model, rows)
+                    .await
+                    .map_or(0, |found| found.len())
+            };
+            for _ in 0..rows.len().div_ceil(FILL_PER_ASK) + 1 {
+                if found().await >= rows.len() {
+                    return 0;
+                }
+                let _ =
+                    closeness_within(db, rows, "·", FILL_PER_ASK, FILL_WITHIN, Fill::Before).await;
+            }
+            rows.len().saturating_sub(found().await)
+        })
+        .await
+}
+
+/// Meaning alone picking in a bench: how close each of `rows` with a vector
+/// is to `query`, however few have one (no crowd to stand out from is
+/// needed: the closest are what it picks). Only the meaning-only recall
+/// asks this; every other caller goes through [`closeness`], held to
+/// `AT_LEAST` as production is. Why not, when what was asked got no vector.
+#[cfg(test)]
+pub(crate) async fn closeness_alone<C: ConnectionTrait>(
+    db: &C,
+    rows: &[agent_memories::Model],
+    query: &str,
+) -> Result<HashMap<String, f64>, String> {
+    let Some(model) = model_in_use().await else {
+        return Err("no embedding model is set".to_string());
     };
-    for _ in 0..rows.len().div_ceil(FILL_PER_ASK) + 1 {
-        let found = stored(db, &meaning.model, rows)
-            .await
-            .map_or(0, |found| found.len());
-        if found >= rows.len() {
-            return;
-        }
-        let _ = closeness_within(db, rows, "·", FILL_PER_ASK, FILL_WITHIN, Fill::Before).await;
-    }
+    let Some(asked) = embed_asked(query).await else {
+        return Err("meaning only: what was asked got no vector".to_string());
+    };
+    let vectors = stored(db, &model, rows).await.unwrap_or_default();
+    Ok(vectors
+        .into_iter()
+        .map(|(id, vector)| (id, cosine(&asked, &vector)))
+        .collect())
 }
 
 /// The model vectors are kept under now; none when no model is set.
