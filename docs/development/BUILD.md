@@ -92,12 +92,22 @@ errors and trace), the live entries (`@myriad/figure/anime25drig`, `motion`,
 `@myriad/figure/testing` for tests. A name the site needs that no entry lists
 is added to the right entry in figure first.
 
-The submodule carries no rig tools (PSD import, rig diagnosis, the Node import
-behind `@myriad/figure/rig/node`) and no direction of Myriad's own. `rig` and
-`rig/node` still export the tools' names and call shapes, as stand-ins: each
-fails at once with the `FigureError` `rigToolsAbsent` (its `tool` param names
-the call; one that returns a promise rejects, the others throw), which the site
-words as `rigToolsAbsent` in `frontend/src/i18n/merope.*.json`. A build from the
+The submodule carries no rig tools (the asset postprocess of a PSD, rig
+diagnosis, the Node postprocess behind `@myriad/figure/rig/node`) and no
+direction of Myriad's own. `rig` and `rig/node` still export the tools' names
+and call shapes, as stand-ins: each fails at once with the `FigureError`
+`rigToolsAbsent` (its `tool` param names the call; one that returns a promise
+rejects, the others throw), which the site words as `rigToolsAbsent` in
+`frontend/src/i18n/merope.*.json`. The closed
+figure's rig tools name the step the asset postprocess (`postprocessRigPsd`,
+`PostprocessedRigPsd`, `RigPsdPostprocessOptions`; `postprocessAnime25DRigPsd`
+in `./testing`) and keep the names the public mechanism has
+(`prepareRigPsdImport`, `PreparedRigPsdImport`, `RigPsdImportOptions`,
+`prepareAnime25DRigPsd`) as `@deprecated` aliases of them. The public mechanism
+has only those older names, its stand-ins among them, so the site and
+`frontend/packages/figure-interface` use the older ones: with the new names a
+build from the public figure would not type-check. They move to the new names
+once the public mechanism exports them. A build from the
 submodule as it is plays existing rigs with the default direction, and the rig
 workbench's import says the tools are absent. The deployed site uses the full
 figure: the deploy job replaces `figure/` with the closed figure bundle (the
@@ -133,12 +143,12 @@ rig tools fail with `rigToolsAbsent`), not from the environment, so they never
 skip where the closed figure is installed:
 
 - `frontend/src/features/merope/assets/compiler.test.ts`: eight tests that run
-  the rig compiler, which diagnoses the imported rig with the rig tools;
+  the rig compiler, which diagnoses the postprocessed rig with the rig tools;
 - `frontend/src/features/merope/motion/playbackDirection.test.ts` and
   `frontend/src/features/merope/presence/performancePipeline.test.ts`: one test
   each that plays Myriad's direction (the public figure plays its default one);
 - `frontend/tests/browser/memoryGpu.spec.ts`: every test, since each measures a
-  rig the rig tools import from the figure's synthetic PSD.
+  rig the rig tools postprocess from the figure's synthetic PSD.
 - `frontend/tests/browser/speech.spec.ts` (`cancelled TTS cannot block the next
   real WebAudio playback or its body behavior`): only its body-behavior
   assertion, which needs Myriad's co-speech gestures; the rest of the test runs.

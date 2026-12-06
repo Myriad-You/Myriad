@@ -23,16 +23,16 @@ const ifaceRoot = path.join(frontend, 'packages/figure-interface')
 const ifaceSrc = path.join(ifaceRoot, 'src')
 
 // Tests that drive one implementation's insides (its testing entry, runtime internals, the rig
-// importer). They belong with that implementation's own suite and are not held to the interface.
+// asset postprocess). They belong with that implementation's own suite and are not held to the interface.
 const IMPLEMENTATION_SPECIFIC = new Set([
   'src/features/merope/assets/compiler.test.ts', // figure's rig compiler through @myriad/figure/testing
-  'src/features/merope/turnKeyformsApi.test.ts', // figure's importer memory through @myriad/figure/testing
+  'src/features/merope/turnKeyformsApi.test.ts', // figure's postprocess memory through @myriad/figure/testing
   'src/features/merope/body/anime25dAdapter.test.ts', // builds MotionRuntime itself and reads its frames
   'src/features/merope/motion/playbackDirection.test.ts', // reads speech and performance sources' internals
   'src/features/merope/presence/performancePipeline.test.ts', // ditto
   'src/features/merope/presence/touchAppraisalHost.test.ts', // builds TouchMotionSource itself
   'tests/browser/fixture/main.tsx', // figure's SpeechMotionSource through @myriad/figure/testing
-  'tests/browser/fixture/memoryGpu.ts', // figure's PSD importer and Anime25DPlayer.loadAtlas
+  'tests/browser/fixture/memoryGpu.ts', // figure's PSD postprocess and Anime25DPlayer.loadAtlas
   'tests/browser/fixture/touchHandoff.tsx', // figure's runtime parts through @myriad/figure/testing
 ])
 
