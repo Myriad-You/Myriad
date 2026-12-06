@@ -99,12 +99,12 @@ The `figure/` submodule is the public figure: her rig runtime with a plain
 default direction, and the rig tools only as stand-ins that fail with
 `rigToolsAbsent`. Myriad's own deployment builds the frontend from the closed
 figure instead (her direction and rig tools); with read access to
-`Myriad-You/merope-figure`, put it in before building the frontend:
+`Myriad-You/merope-figure-kit`, put it in before building the frontend:
 
 ```bash
-git clone https://github.com/Myriad-You/merope-figure.git /opt/src/merope-figure
+git clone https://github.com/Myriad-You/merope-figure-kit.git /opt/src/merope-figure-kit
 cd /opt/src/Myriad
-FIGURE_CLOSED_DIR=/opt/src/merope-figure scripts/figure-closed.sh
+FIGURE_CLOSED_DIR=/opt/src/merope-figure-kit scripts/figure-closed.sh
 ```
 
 Without it `scripts/extra/assemble.sh` stops before the frontend build (`FIGURE=public` builds the public figure on purpose); a frontend built or served some other way runs with the public figure and nothing warns.
@@ -538,7 +538,7 @@ git -C figure clean -fd   # the closed figure's files, if it was put in
 git pull
 git submodule update --init --force
 # The closed figure again, if this deployment builds from it (section 3)
-FIGURE_CLOSED_DIR=/opt/src/merope-figure scripts/figure-closed.sh
+FIGURE_CLOSED_DIR=/opt/src/merope-figure-kit scripts/figure-closed.sh
 
 # Rebuild artifacts
 (cd backend  && cargo build --release)

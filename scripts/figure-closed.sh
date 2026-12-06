@@ -1,11 +1,11 @@
 #!/bin/sh
 # Puts the closed figure bundle in figure/: the public mechanism the figure/ submodule pins, with Myriad's direction,
-# rig tools and closed entries, as merope-figure's scripts/closed-bundle.mjs builds it at the commit figure.closed
+# rig tools and closed entries, as merope-figure-kit's scripts/closed-bundle.mjs builds it at the commit figure.closed
 # names. The deployed site is built from it; a build of figure/ as it is plays rigs with the default direction and its
 # rig tools are stand-ins that fail with rigToolsAbsent. The bundle's package.json has the same dependency fields as
 # the public one, so frontend/pnpm-lock.yaml installs either.
 #
-# The merope-figure checkout comes from $FIGURE_CLOSED_DIR (a developer's clone) or ./.figure-closed (where the deploy
+# The merope-figure-kit checkout comes from $FIGURE_CLOSED_DIR (a developer's clone) or ./.figure-closed (where the deploy
 # job checks it out with its deploy key). Without one this fails: nothing is built from the stand-ins by mistake.
 #
 #   scripts/figure-closed.sh                 swap figure/ for the closed bundle
@@ -22,12 +22,12 @@ fail() {
 
 rev=$(tr -d ' \n' < "$root/figure.closed")
 # One full commit: a branch or tag name would build from wherever it has moved to.
-printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$' || fail "figure.closed must hold one full merope-figure commit (40 hex characters), not '$rev'"
+printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$' || fail "figure.closed must hold one full merope-figure-kit commit (40 hex characters), not '$rev'"
 src=${FIGURE_CLOSED_DIR:-$root/.figure-closed}
-[ -e "$src/.git" ] || fail "no merope-figure checkout at $src: set FIGURE_CLOSED_DIR to a clone (developer), or give the deploy job FIGURE_CLOSED_DEPLOY_KEY"
+[ -e "$src/.git" ] || fail "no merope-figure-kit checkout at $src: set FIGURE_CLOSED_DIR to a clone (developer), or give the deploy job FIGURE_CLOSED_DEPLOY_KEY"
 
 git -C "$src" cat-file -e "$rev^{commit}" 2>/dev/null || git -C "$src" fetch --quiet origin "$rev" \
-  || fail "merope-figure has no commit $rev (figure.closed)"
+  || fail "merope-figure-kit has no commit $rev (figure.closed)"
 
 work=$(mktemp -d)
 cleanup() {
@@ -44,7 +44,7 @@ else
   closed=$work/merope
 fi
 
-[ "$(git -C "$closed" rev-parse HEAD)" = "$rev" ] || fail "the merope-figure checkout is not at $rev"
+[ "$(git -C "$closed" rev-parse HEAD)" = "$rev" ] || fail "the merope-figure-kit checkout is not at $rev"
 node "$closed/scripts/closed-bundle.mjs" "$work/bundle" --mechanism "$root/figure"
 grep -qx "closed $rev" "$work/bundle/CLOSED_BUNDLE" || fail "the bundle was not built from $rev"
 

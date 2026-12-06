@@ -1,12 +1,12 @@
 name: Closed figure
 description: >-
   Puts the closed figure bundle (the public mechanism figure/ pins, with Myriad's direction and rig tools) in figure/,
-  from merope-figure at the commit figure.closed names, with the read-only deploy key. Without the key, a check
+  from merope-figure-kit at the commit figure.closed names, with the read-only deploy key. Without the key, a check
   (required false) keeps the public figure/ and says so in the job summary; a release build (required true) fails.
 
 inputs:
   deploy-key:
-    description: The private half of merope-figure's read-only deploy key (secrets.FIGURE_CLOSED_DEPLOY_KEY)
+    description: The private half of merope-figure-kit's read-only deploy key (secrets.FIGURE_CLOSED_DEPLOY_KEY)
     required: false
     default: ''
   required:
@@ -31,7 +31,7 @@ runs:
       run: |
         rev=$(tr -d ' \n' < figure.closed)
         if ! printf '%s' "$rev" | grep -Eq '^[0-9a-f]{40}$'; then
-          echo "::error::figure.closed must hold one full merope-figure commit (40 hex characters), not '$rev'"
+          echo "::error::figure.closed must hold one full merope-figure-kit commit (40 hex characters), not '$rev'"
           exit 1
         fi
         if [ -n "$KEY" ]; then
@@ -54,7 +54,7 @@ runs:
     - if: steps.key.outputs.closed == 'true'
       uses: actions/checkout@v5
       with:
-        repository: Myriad-You/merope-figure
+        repository: Myriad-You/merope-figure-kit
         ref: ${{ steps.key.outputs.rev }}
         ssh-key: ${{ inputs.deploy-key }}
         path: .figure-closed

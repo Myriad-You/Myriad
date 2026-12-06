@@ -117,18 +117,18 @@ lockfile is the same either way; `scripts/figure-closed.sh` does the swap, in
 the deploy job and on a developer machine with access to the bundle.
 
 The closed bundle is built from the private
-[merope-figure](https://github.com/Myriad-You/merope-figure) at the commit
+[merope-figure-kit](https://github.com/Myriad-You/merope-figure-kit) at the commit
 `figure.closed` names, by its `scripts/closed-bundle.mjs`, taking the mechanism
 from `figure/` itself; that commit must pin the same public commit `figure/` is
-at, or the script stops. On a developer machine with a clone of merope-figure:
+at, or the script stops. On a developer machine with a clone of merope-figure-kit:
 
 ```bash
-FIGURE_CLOSED_DIR=~/GitHub/merope-figure scripts/figure-closed.sh
+FIGURE_CLOSED_DIR=~/GitHub/merope-figure-kit scripts/figure-closed.sh
 # ... build or run the site with the full figure ...
 git submodule update --force figure && git -C figure clean -fd   # back to the public figure (this order keeps figure/node_modules)
 ```
 
-In CI, `.github/actions/figure-closed` checks merope-figure out at
+In CI, `.github/actions/figure-closed` checks merope-figure-kit out at
 `figure.closed` with the read-only deploy key in the Actions secret
 `FIGURE_CLOSED_DEPLOY_KEY` and runs the script, before the frontend install.
 The jobs that build the frontend for release (`frontend-assets` in
@@ -417,7 +417,7 @@ direction). `scripts/build-and-pack.ps1` builds the same Dockerfile and needs
 the same.
 
 ```bash
-FIGURE_CLOSED_DIR=~/GitHub/merope-figure scripts/figure-closed.sh   # the closed figure in figure/
+FIGURE_CLOSED_DIR=~/GitHub/merope-figure-kit scripts/figure-closed.sh   # the closed figure in figure/
 docker build -f docker/Dockerfile.backend -t myriad-backend .
 docker build -f docker/Dockerfile.frontend -t myriad-frontend .
 # or the public figure, on purpose: docker build -f docker/Dockerfile.frontend --build-arg FIGURE=public -t myriad-frontend .
