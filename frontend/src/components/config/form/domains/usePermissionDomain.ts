@@ -30,9 +30,9 @@ export function usePermissionDomain(messages: {
     },
     persist: async (draft, saved) => {
       if (!draft) throw new Error(messages.loadConfigFailed)
-      const response = await updatePermissionsConfig(
-        permissionPatch(draft.values, saved?.values),
-      )
+      const patch = permissionPatch(draft.values, saved?.values)
+      if (Object.keys(patch).length === 0) return draft
+      const response = await updatePermissionsConfig(patch)
       if (!response.success)
         throw new Error(response.message || messages.permissionsSaveFailed)
       return draft

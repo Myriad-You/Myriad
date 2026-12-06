@@ -185,9 +185,20 @@ mod tapp_permission_payload_tests {
                 .iter()
                 .flat_map(|row| std::iter::once(row.user_key).chain(row.guest_key))
         };
-        // A site that delegated everything it can, then reset to the defaults.
+        let quota_keys = [
+            "user_ai_daily_calls",
+            "user_ai_daily_tokens",
+            "user_ai_cooldown_seconds",
+            "guest_ai_daily_calls",
+            "guest_ai_daily_tokens",
+            "guest_ai_cooldown_seconds",
+        ];
+        // A site that delegated everything it can and raised every quota, then reset.
         let everything = keys().map(|key| (key.to_string(), json!(true))).collect();
         rows.extend(super::delegation_updates(&everything));
+        for key in quota_keys {
+            rows.insert(key.to_string(), json!(999));
+        }
         let opened = ConfigService::parse_config(rows.clone());
         assert_ne!(
             json!(TappPermissionService::get_permission_config(&opened)),
@@ -197,6 +208,9 @@ mod tapp_permission_payload_tests {
             .map(|key| (key.to_string(), factory_rows[key].clone()))
             .collect();
         rows.extend(super::delegation_updates(&reset));
+        for key in quota_keys {
+            rows.insert(key.to_string(), factory_rows[key].clone());
+        }
         let after = ConfigService::parse_config(rows);
         assert_eq!(
             json!(TappPermissionService::get_permission_config(&after)),

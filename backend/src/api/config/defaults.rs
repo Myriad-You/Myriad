@@ -271,6 +271,17 @@ mod tests {
                 "{}",
                 platform.name
             );
+            for field in platform
+                .config_fields
+                .iter()
+                .filter(|field| field.field_type == "password")
+            {
+                assert_eq!(
+                    section.config_fields[&field.key], "",
+                    "{}.{} resets to no secret",
+                    platform.name, field.key
+                );
+            }
         }
         assert_eq!(defaults.platforms.len(), form.platforms.len());
     }
