@@ -34,7 +34,29 @@
 //!   settle way goes over a private talk so (`MEROPE_MEMORY_BENCH_WAY=
 //!   settle`); noting line by line (the other way) refuses to run with it.
 //!   A group is still noted line by line, with its gate.
+//! - `MEROPE_MEMORY_BENCH_NO_CUES=1`: the step that thinks what to look for
+//!   is left out. Nothing is asked of the judge for it, cues kept by an
+//!   earlier run are not used, and recall has the message alone; so the
+//!   answer given when production would wait for cues (`gated`) is the one
+//!   given without (`wide`).
+//! - `MEROPE_MEMORY_BENCH_MEANING_ONLY=1`: the embedding model alone picks
+//!   what comes to mind for a message (`memory::meaning::bench`): every
+//!   memory is given its vector first, then the closest by cosine, nothing
+//!   by words, spread, priming or recency. Recall without a message goes
+//!   on as it always does. A recall where some memory was left without a
+//!   vector is said on stderr (`MEANING_ONLY_SHORT`).
+//! - `MEROPE_MEMORY_BENCH_FILL_MEANING=1`: takes nothing out. Every memory
+//!   recall goes through is given its vector before it goes on, as the
+//!   site gives them behind its replies (a bench has no process database
+//!   to do that through, so without it they never get one). It changes
+//!   what recall finds, so it is labelled like the rest.
+//! - `MEROPE_MEMORY_EMBEDDING_URL`: not a switch but where meaning comes
+//!   from, a model served on this machine instead of the site's
+//!   (`memory::meaning::bench::served_here`). Labelled the same way
+//!   (`servedEmbedding`), its name beside the report (`embedding`).
 //!
+//! A run with none of the last four on labels nothing new: they are left
+//! out of a label while off, so what an earlier run kept reads as before.
 //! With any of them on, nothing kept by another run is taken up unless it
 //! was written under the same (a background snapshot never is: it does not
 //! say what it was written under).
@@ -42,6 +64,7 @@
 use serde::Serialize;
 
 use super::super::memory_nodes::context::NodeTurn;
+use crate::services::agent::memory::meaning::bench as meaning;
 
 /// Which layers are taken out of this run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -51,6 +74,19 @@ pub(super) struct Ablation {
     pub(super) no_nightly: bool,
     pub(super) no_standing: bool,
     pub(super) no_evidence_gate: bool,
+    #[serde(skip_serializing_if = "is_off")]
+    pub(super) no_cues: bool,
+    #[serde(skip_serializing_if = "is_off")]
+    pub(super) meaning_only: bool,
+    #[serde(skip_serializing_if = "is_off")]
+    pub(super) fill_meaning: bool,
+    #[serde(skip_serializing_if = "is_off")]
+    pub(super) served_embedding: bool,
+}
+
+/// A switch added after a label had a shape, left out of it while off.
+fn is_off(on: &bool) -> bool {
+    !*on
 }
 
 tokio::task_local! {
@@ -67,8 +103,22 @@ pub(super) fn current() -> Ablation {
             no_nightly: on("MEROPE_MEMORY_BENCH_NO_NIGHTLY"),
             no_standing: on("MEROPE_MEMORY_BENCH_NO_STANDING"),
             no_evidence_gate: on("MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE"),
+            no_cues: on("MEROPE_MEMORY_BENCH_NO_CUES"),
+            meaning_only: meaning::meaning_only(),
+            fill_meaning: meaning::fill_meaning(),
+            served_embedding: meaning::served_here().is_some(),
         }
     })
+}
+
+/// The name of the model served on this machine that meaning came from,
+/// for the report: only its name, never where it was reached.
+pub(super) fn served_embedding_name() -> Option<String> {
+    current()
+        .served_embedding
+        .then(meaning::served_here)
+        .flatten()
+        .map(|(_, name)| name)
 }
 
 /// Whether going over a private talk is read without the evidence gate
@@ -121,6 +171,31 @@ impl Ablation {
                 "noEvidenceGate takes the gate out of going over a private talk only: words \
                  passed on and moves of a game still keep nothing, and a group is still noted \
                  line by line with its gate",
+            );
+        }
+        if self.no_cues {
+            notes.push(
+                "noCues leaves out thinking what to look for: recall had the message alone, and \
+                 gated is wide",
+            );
+        }
+        if self.meaning_only {
+            notes.push(
+                "meaningOnly lets the embedding model alone pick, by cosine, among memories each \
+                 given its vector first; a recall where some had none was said on stderr as \
+                 MEANING_ONLY_SHORT",
+            );
+        }
+        if self.fill_meaning {
+            notes.push(
+                "fillMeaning takes nothing out: every memory recall went through had its vector \
+                 first, as the site gives them behind its replies over time",
+            );
+        }
+        if self.served_embedding {
+            notes.push(
+                "servedEmbedding: meaning came from a model served on this machine (named in \
+                 embedding), not the site's embedding model",
             );
         }
         notes
@@ -181,8 +256,9 @@ impl Ablation {
     }
 }
 
-/// Each layer taken out on its own, the evidence gate too.
-pub(super) fn each_alone() -> [Ablation; 4] {
+/// Each layer taken out on its own, the evidence gate too, and each other
+/// switch on its own.
+pub(super) fn each_alone() -> [Ablation; 8] {
     let none = Ablation::default();
     [
         Ablation {
@@ -199,6 +275,22 @@ pub(super) fn each_alone() -> [Ablation; 4] {
         },
         Ablation {
             no_evidence_gate: true,
+            ..none
+        },
+        Ablation {
+            no_cues: true,
+            ..none
+        },
+        Ablation {
+            meaning_only: true,
+            ..none
+        },
+        Ablation {
+            fill_meaning: true,
+            ..none
+        },
+        Ablation {
+            served_embedding: true,
             ..none
         },
     ]
@@ -243,6 +335,36 @@ mod tests {
         assert!(with(gate, async { without_evidence_gate() }).await);
         assert!(!with(standing, async { without_evidence_gate() }).await);
         assert_eq!(gate.label().unwrap()["noEvidenceGate"], true);
+    }
+
+    /// A switch added later is in a label only while on: a label written
+    /// before it was there reads the same, and one with it on reads apart.
+    #[test]
+    fn a_later_switch_is_in_a_label_only_while_on() {
+        let written_before = serde_json::json!({
+            "noNodes": false, "noNightly": false, "noStanding": true, "noEvidenceGate": false
+        });
+        let standing = Ablation {
+            no_standing: true,
+            ..Default::default()
+        };
+        standing.takes_up(Some(&written_before), "an answer");
+        let later = ["noCues", "meaningOnly", "fillMeaning", "servedEmbedding"];
+        for (set, name) in each_alone()[4..].iter().zip(later) {
+            let label = set.label().unwrap();
+            assert_eq!(label[name], true, "{set:?}");
+            assert_eq!(label.as_object().unwrap().len(), 5, "{label}");
+            assert_eq!(set.notes().len(), 1, "{set:?}");
+            let taken = std::panic::catch_unwind(|| set.takes_up(Some(&written_before), "x"));
+            assert!(taken.is_err(), "{set:?}");
+            assert!(std::panic::catch_unwind(|| set.takes_up(None, "x")).is_err());
+        }
+        let both = Ablation {
+            no_cues: true,
+            meaning_only: true,
+            ..Default::default()
+        };
+        assert_eq!(both.label().unwrap().as_object().unwrap().len(), 6);
     }
 
     /// With any layer taken out, the evidence gate too, no background

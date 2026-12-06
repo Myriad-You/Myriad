@@ -175,12 +175,16 @@ RUST_MIN_STACK=8388608 MYRIAD_MEDIA_TEST_DATABASE_URL=… cargo test -p myriad-b
 
 ### 拿掉一层（消融）
 
-每个开关拿掉她记忆里的一层，看这一层值多少。都只在评测里有，默认关；不设或不是 `1` 时，评测照旧调用生产的函数，报告逐字节和以前一样。开着任何一个，报告和每行都多一个 `ablation` 键；拿掉「现在」或证据门时，报告还多一个 `ablationNotes`，把下面对应的说明写在结果里。
+每个开关拿掉她记忆里的一层，看这一层值多少。都只在评测里有，默认关；不设或不是 `1` 时，评测照旧调用生产的函数，报告逐字节和以前一样。开着任何一个，报告和每行都多一个 `ablation` 键；拿掉「现在」或证据门，以及开着下面后四个中的任何一个时，报告还多一个 `ablationNotes`，把对应的说明写在结果里。后四个关着时不写进 `ablation`，所以以前留下的行照旧能接上。
 
 - `MEROPE_MEMORY_BENCH_NO_NODES=1`：什么都不放上她的节点（整理前不切到节点上，整理出来的也不放上去，所以也没有「现在」），节点维护也不做。
 - `MEROPE_MEMORY_BENCH_NO_NIGHTLY=1`：不做夜里的节点整理；没放上节点的照每小时那样归位。
 - `MEROPE_MEMORY_BENCH_NO_STANDING=1`：**只在作答时**拿掉「现在」：读节点作答时去掉它，既不常驻显示，也不当节点里的行显示。聊天过程中「现在」照生产一样建、一样放在节点上，这笔钱照样花，所以这一路的花费和什么都不拿掉一样。它量的是「给她看现在」值多少，不是「建现在」值多少。
 - `MEROPE_MEMORY_BENCH_NO_EVIDENCE_GATE=1`：私聊整理时不再要求事实的原话在对方的话里找得到（证据门）。整理走的还是生产的 `chat_remember::settle_raw::go_over`，每一步都在，只是读整理结果时用核心里不带证据门的读法（`parse_raw_settle_without_evidence_gate`，只在测试构建里有：核心的 `test-ablation` 只由站点的 dev-dependencies 打开）。转述的话（`Who::Passed`）和游戏里的话照旧什么都不留。只有 settle 方式（`MEROPE_MEMORY_BENCH_WAY=settle`）按生产那样整理私聊，逐句记的方式开着它会直接拒跑；群聊仍逐句记，证据门还在。
+- `MEROPE_MEMORY_BENCH_NO_CUES=1`：去掉「先想想要找什么」这一步。不为它问判断模型，之前那次留下的线索也不用，召回只拿到这句话本身；所以生产会等线索的那一路（`gated`）和不等的那一路（`wide`）是同一个答案。
+- `MEROPE_MEMORY_BENCH_MEANING_ONLY=1`：只让嵌入模型挑。召回前先给每条记忆补上向量，然后只按余弦相似度取最近的几条，不看字面、不扩散、不受上一轮影响、不拿最近的补位，也不算作「想起过」。没有提问的召回照旧。哪次召回里还有记忆没有向量，就在 stderr 打一行 `MEANING_ONLY_SHORT <有向量的条数> of <总条数> with a vector`，这一路的数要连同它一起看。等嵌入的时间从回复用的 2 秒放宽到 30 秒（批量补向量 60 秒），因为这一路没有退回字面的余地。
+- `MEROPE_MEMORY_BENCH_FILL_MEANING=1`：不拿掉什么。召回经过的每条记忆，先补上向量再往下走。站点是在回复之后、通过进程里的数据库慢慢补的，评测没有那个数据库，不开它就一直没有向量，按意思召回的那部分量不到。它会改变召回的结果，所以也照开关的规矩标在报告里。
+- `MEROPE_MEMORY_EMBEDDING_URL=<base>`：不是开关，是向量从哪来：换成本机起的一个嵌入模型（`<base>/embeddings`，OpenAI 的格式），不用站点配置的。模型名取 `MEROPE_MEMORY_EMBEDDING_NAME`，不设就是 `served-here`。记一条记忆时按 `<名字>#d` 请求，嵌入提问时按 `<名字>#q` 请求，让服务端给两边各加各的前缀；向量用不带后缀的名字存，和站点的分开。不带密钥，地址只从环境变量读，不写进报告。报告里 `ablation` 记 `servedEmbedding`，顶层多一个 `embedding: {"servedHere": <名字>}`。请求超时 120 秒，等提问的嵌入放宽到 30 秒。只在测试构建里有。
 - 开着任何一个开关，都不接别人留下的东西，除非是在同样的开关下写的：背景快照（`MEROPE_MEMORY_BENCH_SNAPSHOT`、`_RESUME`）一律不接，因为快照不记它是在什么开关下写的；`MEROPE_MEMORY_BENCH_FROM_WRITTEN` 和 `MEROPE_MEMORY_BENCH_ANSWERS_OF` 只接同样开关下的行。
 
 ## 换模型时

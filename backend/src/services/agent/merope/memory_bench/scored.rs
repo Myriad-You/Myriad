@@ -363,6 +363,9 @@ pub(super) fn report(
     if !ablation.notes().is_empty() {
         report["ablationNotes"] = json!(ablation.notes());
     }
+    if let Some(name) = super::ablation::served_embedding_name() {
+        report["embedding"] = json!({"servedHere": name});
+    }
     report
 }
 

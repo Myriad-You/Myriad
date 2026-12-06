@@ -452,8 +452,11 @@ async fn answer_for(
         tag,
     );
     let Written { answering, kept } = written;
-    // As a chat turn does: think what to look for, then recall with it.
+    // As a chat turn does: think what to look for, then recall with it;
+    // with `NO_CUES` (`ablation`), not at all.
+    let no_cues = ablation::current().no_cues;
     let (asked, cues_try) = match asked {
+        _ if no_cues => (None, None),
         Some(asked) => (Some(asked), None),
         None => {
             let (raw, outcome) = ask_cues_once_with(
@@ -515,7 +518,8 @@ async fn answer_for(
     // still scrolls back on empty cues; `WIDE_ONLY=1` runs 1 extra answer+grade
     // whenever `!reaches_back`).
     let reaches_back = myriad_merope::remembering::reaches_back(&question.question);
-    let gated = if reaches_back {
+    let gated = if reaches_back || no_cues {
+        // Without cues there is nothing to wait for: the same answer.
         wide.clone()
     } else if let Some(plain) = &plain {
         plain.clone()

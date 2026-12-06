@@ -28,6 +28,17 @@ use crate::services::retained_cache::RetainedCache;
 
 /// Past this, recall goes by words: a reply does not wait on meaning.
 const ASK_WITHIN: Duration = Duration::from_secs(2);
+/// How long what is asked may take to embed: [`ASK_WITHIN`], but in a
+/// bench longer when a model served on this machine embeds (one process
+/// for every question under way) or meaning alone picks (a slow answer is
+/// waited for, not passed by for words). See [`bench`].
+fn ask_within() -> Duration {
+    #[cfg(test)]
+    if bench::served_here().is_some() || bench::meaning_only() {
+        return Duration::from_secs(30);
+    }
+    ASK_WITHIN
+}
 /// Memories without a vector embedded in one batch.
 const FILL_PER_ASK: usize = 63;
 /// Fewer memories with vectors than this give no sense of the rest.
@@ -36,21 +47,116 @@ use myriad_agent_rules::memory::rank::AT_LEAST;
 /// The embedding model in use, when one is set.
 pub struct Meaning {
     analyzer: AiAnalyzer,
+    /// A model served on this machine for a bench reads what is asked with
+    /// a prefix of its own, so what is asked goes to it through this.
+    #[cfg(test)]
+    asking: Option<AiAnalyzer>,
     model: String,
 }
 
 impl Meaning {
     pub async fn current() -> Option<Self> {
+        #[cfg(test)]
+        if let Some(here) = Self::served_here().await {
+            return Some(here);
+        }
+        // Meaning alone picking in a bench is given the time a whole batch
+        // of memories takes, not a reply's.
+        #[cfg(test)]
+        let within = if bench::meaning_only() {
+            Duration::from_secs(60)
+        } else {
+            ASK_WITHIN
+        };
+        #[cfg(not(test))]
+        let within = ASK_WITHIN;
         let analyzer =
-            crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(ASK_WITHIN))
-                .await?;
+            crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(within)).await?;
         let model = crate::GLOBAL_DYNAMIC_CONFIG
             .read()
             .await
             .aux_embedding_model
             .trim()
             .to_string();
-        Some(Self { analyzer, model })
+        Some(Self {
+            analyzer,
+            #[cfg(test)]
+            asking: None,
+            model,
+        })
+    }
+
+    /// Who embeds what is asked; what is kept goes to `analyzer`.
+    fn asker(&self) -> &AiAnalyzer {
+        #[cfg(test)]
+        if let Some(asking) = &self.asking {
+            return asking;
+        }
+        &self.analyzer
+    }
+
+    /// The model served on this machine for a bench ([`bench::served_here`]):
+    /// asked as `<name>#d` for a memory and `<name>#q` for what is asked, so
+    /// the server can give each its own prefix; vectors are kept under the
+    /// bare name, apart from the site's.
+    #[cfg(test)]
+    async fn served_here() -> Option<Self> {
+        let (url, model) = bench::served_here()?;
+        let reach = |suffix: &'static str| {
+            AiAnalyzer::new_with_timeout(
+                crate::services::analyzer::AiProvider::OpenAI,
+                String::new(),
+                format!("{model}{suffix}"),
+                Some(url.clone()),
+                Duration::from_secs(120),
+            )
+        };
+        Some(Self {
+            analyzer: reach("#d").await,
+            asking: Some(reach("#q").await),
+            model,
+        })
+    }
+}
+
+/// What a memory bench changes here (test builds only; production reads none
+/// of it). The bench labels its report with each
+/// (`merope::memory_bench::ablation`), so a run is never read, or taken up,
+/// as another.
+#[cfg(test)]
+pub(crate) mod bench {
+    fn on(name: &str) -> bool {
+        std::env::var(name).is_ok_and(|value| value.trim() == "1")
+    }
+
+    /// `MEROPE_MEMORY_BENCH_MEANING_ONLY=1`: the embedding model alone picks
+    /// what comes to mind (`unified::recall`).
+    pub(crate) fn meaning_only() -> bool {
+        on("MEROPE_MEMORY_BENCH_MEANING_ONLY")
+    }
+
+    /// `MEROPE_MEMORY_BENCH_FILL_MEANING=1`: every memory recall goes
+    /// through is given its vector before it goes on (`unified::recall`).
+    pub(crate) fn fill_meaning() -> bool {
+        on("MEROPE_MEMORY_BENCH_FILL_MEANING")
+    }
+
+    /// `MEROPE_MEMORY_EMBEDDING_URL`: an embedding model served on this
+    /// machine, an OpenAI-shaped `/embeddings` under that base, instead of
+    /// the site's; named `MEROPE_MEMORY_EMBEDDING_NAME` (`served-here`
+    /// unless given). Its URL and its name.
+    pub(crate) fn served_here() -> Option<(String, String)> {
+        let url = std::env::var("MEROPE_MEMORY_EMBEDDING_URL").ok()?;
+        let url = url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let name = std::env::var("MEROPE_MEMORY_EMBEDDING_NAME")
+            .ok()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "served-here".to_string());
+        Some((url.to_string(), name))
     }
 }
 
@@ -168,7 +274,7 @@ pub async fn warm(texts: &[String]) {
         return;
     }
     // Not answered: counted, no line of its own; the turn asks again.
-    match tokio::time::timeout(ASK_WITHIN, meaning.analyzer.embed(&wanted)).await {
+    match tokio::time::timeout(ask_within(), meaning.asker().embed(&wanted)).await {
         Ok(Ok(vectors)) if !vectors.is_empty() => {
             for (text, vector) in wanted.iter().zip(vectors) {
                 keep(&ASKED, &meaning.model, text, Arc::new(vector));
@@ -330,7 +436,7 @@ pub async fn closeness<C: ConnectionTrait>(
     query: &str,
     fill: usize,
 ) -> HashMap<String, f64> {
-    closeness_within(db, rows, query, fill, ASK_WITHIN, Fill::Behind).await
+    closeness_within(db, rows, query, fill, ask_within(), Fill::Behind).await
 }
 
 /// How memories still without a vector get one.
@@ -492,8 +598,7 @@ async fn closeness_within<C: ConnectionTrait>(
             None => {
                 let started = std::time::Instant::now();
                 let answered =
-                    tokio::time::timeout(within, meaning.analyzer.embed(&[query.to_string()]))
-                        .await;
+                    tokio::time::timeout(within, meaning.asker().embed(&[query.to_string()])).await;
                 Some((answered, started.elapsed()))
             }
         }
@@ -521,7 +626,13 @@ async fn closeness_within<C: ConnectionTrait>(
     let Some(asked) = asked else {
         return HashMap::new();
     };
-    if vectors.len() < AT_LEAST {
+    // Meaning alone picking in a bench needs no crowd to stand out from: the
+    // closest by cosine are what it picks, however few have a vector.
+    #[cfg(test)]
+    let alone = bench::meaning_only() && !vectors.is_empty();
+    #[cfg(not(test))]
+    let alone = false;
+    if vectors.len() < AT_LEAST && !alone {
         return HashMap::new();
     }
     vectors
@@ -573,6 +684,17 @@ pub(crate) async fn embed_to_keep(
             .map(|text| crate::services::channel_group::g0::vector(text.trim()))
             .collect();
         return vectors.map(|vectors| ("g0".to_string(), vectors));
+    }
+    // Served on this machine for a bench: kept under its name, by it.
+    #[cfg(test)]
+    if let Some(here) = Meaning::served_here().await {
+        return match tokio::time::timeout(within, here.analyzer.embed(texts)).await {
+            Ok(Ok(vectors)) if vectors.len() == texts.len() => Some((here.model, vectors)),
+            answered => {
+                unanswered(&KEEPING, &answered);
+                None
+            }
+        };
     }
     let analyzer =
         crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(within)).await?;
@@ -736,7 +858,7 @@ pub async fn embed_asked(query: &str) -> Option<Vec<f32>> {
         return Some(vector.as_ref().clone());
     }
     let started = std::time::Instant::now();
-    match tokio::time::timeout(ASK_WITHIN, meaning.analyzer.embed(&[query.to_string()])).await {
+    match tokio::time::timeout(ask_within(), meaning.asker().embed(&[query.to_string()])).await {
         Ok(Ok(mut embedded)) if !embedded.is_empty() => {
             let vector = Arc::new(embedded.swap_remove(0));
             keep(&ASKED, model, query, vector.clone());
