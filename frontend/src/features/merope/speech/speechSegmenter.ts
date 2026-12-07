@@ -213,14 +213,14 @@ function firstSentenceEndAtLeast(text: string, minChars: number): number {
  * before it; -1 if none. Not a cut: `、` (it only separates the items of a
  * list), a comma between numbers ("1, 2", and one after a number until what
  * follows it is seen), or one inside brackets or quotes not yet closed
- * ("[1, 2]", "（比如，", "「好，", "“好，"). Nor in a table row.
+ * ("[1, 2]", "（比如，", "「好，", "“好，"). None from a table row on.
  */
 function firstCommaCut(text: string): number {
-  // A table row: what is spoken of it changes once the row is closed.
-  if (text.startsWith('|')) return -1
   let open = 0
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!
+    // A table row: what is spoken of it changes once the row is closed.
+    if (ch === '|' && (i === 0 || text[i - 1] === '\n')) return -1
     if (OPENERS.includes(ch)) open += 1
     else if (CLOSERS.includes(ch)) open = Math.max(0, open - 1)
     if (ch !== '，' && ch !== ',') continue

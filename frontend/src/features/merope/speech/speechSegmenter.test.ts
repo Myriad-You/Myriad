@@ -144,6 +144,13 @@ test('a table row is never cut at a comma', () => {
     ]),
     ['上面是我整理好的结果，', '你先看看再说吧。'],
   )
+  assert.deepEqual(
+    streamed([
+      '表：\n| 名称 | 说明，',
+      '备注 |\n|---|---|\n\n上面是我整理好的结果，你先看看吧。',
+    ]),
+    ['表：\n上面是我整理好的结果，', '你先看看吧。'],
+  )
 })
 
 test('with no sentence end, the earlier of a comma and a newline wins', () => {
@@ -162,7 +169,7 @@ test('with no sentence end, the earlier of a comma and a newline wins', () => {
   ])
 })
 
-test('streaming waits; the end still cuts the first segment at a comma', () => {
+test('streaming waits for the comma, then cuts there', () => {
   const splitter = new SpeechSegmenter('msg')
   assert.deepEqual(splitter.push('其实我觉得'), [])
   assert.deepEqual(
