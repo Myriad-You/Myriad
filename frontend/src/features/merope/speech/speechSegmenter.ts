@@ -18,6 +18,12 @@ export interface SpeechSegment {
 const CJK_SENTENCE_END = /[。！？!?…]/
 const MAX_CHARS = 120
 const MIN_CHARS = 4
+/**
+ * How much has to come before a comma for the first segment to end there,
+ * in rough syllables (`spokenWeight`): she starts speaking sooner, but not
+ * with a clipped two-syllable fragment ("Hi,", "好的，").
+ */
+const MIN_COMMA_WEIGHT = 4
 
 export class SpeechSegmenter {
   private raw = ''
@@ -65,7 +71,7 @@ export class SpeechSegmenter {
       this.spokenOffset += 1
     }
     const remaining = spoken.slice(this.spokenOffset)
-    const cut = nextCut(remaining, sealed)
+    const cut = nextCut(remaining, sealed, this.sequence === 0)
     if (cut <= 0) {
       if (force) {
         this.raw = ''
@@ -166,8 +172,15 @@ function openTagStart(raw: string): number {
   return at
 }
 
-function nextCut(text: string, force: boolean): number {
+/** `first`: the message's first segment, which may also end at a comma. */
+function nextCut(text: string, force: boolean, first: boolean): number {
   if (!text) return 0
+  if (first) {
+    const window = text.slice(0, MAX_CHARS)
+    const comma = firstCommaCut(window)
+    const end = firstSentenceEndAtLeast(window, MIN_CHARS)
+    if (comma > 0 && (end < MIN_CHARS || comma < end)) return comma
+  }
   if (text.length >= MAX_CHARS) {
     const window = text.slice(0, MAX_CHARS)
     const end = lastSentenceEnd(window)
@@ -188,6 +201,48 @@ function firstSentenceEndAtLeast(text: string, minChars: number): number {
     if (end >= minChars) return end
   }
   return -1
+}
+
+/**
+ * Just past the first comma (`，`, or `,` already followed by whitespace, so
+ * a streamed "1,000" is never cut) with at least `MIN_COMMA_WEIGHT`
+ * before it, on the first line; -1 if none. Not a cut: `、` (it only
+ * separates the items of a list), a comma between numbers ("1, 2", and
+ * one after a number until what follows it is seen), or
+ * one inside brackets not yet closed ("[1, 2]", "（比如，").
+ */
+function firstCommaCut(text: string): number {
+  let open = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === '\n') return -1
+    if ('([（【'.includes(ch)) open += 1
+    else if (')]）】'.includes(ch)) open = Math.max(0, open - 1)
+    if (ch !== '，' && ch !== ',') continue
+    if (open > 0) continue
+    if (ch === ',' && !/\s/.test(text[i + 1] ?? '')) continue
+    const next = text.slice(i + 1).match(/\S/u)?.[0]
+    // After a number, wait to see that no number follows.
+    if (/\d/.test(text[i - 1] ?? '') && (!next || /\d/.test(next))) continue
+    if (spokenWeight(text.slice(0, i)) < MIN_COMMA_WEIGHT) continue
+    let end = i + 1
+    while (end < text.length && /[”’"')\]]/.test(text[end]!)) end += 1
+    return end
+  }
+  return -1
+}
+
+/**
+ * Rough syllables in `text`: one for each Han or kana character, two for
+ * each run of Latin letters or digits (a word); punctuation and spaces
+ * count nothing.
+ */
+function spokenWeight(text: string): number {
+  const cjk =
+    text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)
+      ?.length ?? 0
+  const words = text.match(/[a-z0-9]+/gi)?.length ?? 0
+  return cjk + 2 * words
 }
 
 function firstNewlineAtLeast(text: string, minChars: number): number {
