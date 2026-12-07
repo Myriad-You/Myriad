@@ -56,16 +56,15 @@ test('an enumeration comma is never a cut', () => {
   ])
 })
 
-test('too little before the comma is no cut', () => {
-  // 3 Han characters, or 1 English word (2), are under 4.
+test('fewer than 4 units before the comma is no cut', () => {
   assert.deepEqual(whole('我想想，再告诉你。'), ['我想想，再告诉你。'])
   assert.deepEqual(whole('好的，我知道了。'), ['好的，我知道了。'])
   assert.deepEqual(whole('Hi, there you are.'), ['Hi, there you are.'])
-  // 2 English words are 4.
-  assert.deepEqual(whole('Hi there, how are you?'), [
-    'Hi there,',
-    'how are you?',
-  ])
+  // 4 units, the comma not counted.
+  assert.deepEqual(whole('我想想看，再告诉你。'), ['我想想看，', '再告诉你。'])
+  assert.deepEqual(whole('Well, let me see.'), ['Well,', 'let me see.'])
+  // A surrogate pair is 2 units.
+  assert.deepEqual(whole('😀😀，好的。'), ['😀😀，', '好的。'])
 })
 
 test('an ASCII comma cuts only once whitespace follows it', () => {
@@ -105,6 +104,12 @@ test('numbers and brackets keep their commas', () => {
   assert.deepEqual(whole('有些东西（比如这个，那个）很好。'), [
     '有些东西（比如这个，那个）很好。',
   ])
+  assert.deepEqual(whole('他说「好吧，那就这样」然后走了。'), [
+    '他说「好吧，那就这样」然后走了。',
+  ])
+  assert.deepEqual(whole('配置 {a: 1, b: 2} 写好了。'), [
+    '配置 {a: 1, b: 2} 写好了。',
+  ])
   assert.deepEqual(whole('括号说完了（嗯），接下来说正事。'), [
     '括号说完了（嗯），',
     '接下来说正事。',
@@ -118,11 +123,29 @@ test('closing quotes stay with the comma', () => {
   ])
 })
 
-test('a newline before the comma cuts first', () => {
+test('with no sentence end, the earlier of a comma and a newline wins', () => {
   assert.deepEqual(whole('第一步准备好素材\n第二步，导入到工作台'), [
     '第一步准备好素材',
     '第二步，导入到工作台',
   ])
+  assert.deepEqual(whole('先说第一件事，\n然后第二件'), [
+    '先说第一件事，',
+    '然后第二件',
+  ])
+  // With a sentence end, only the comma and the sentence end are compared.
+  assert.deepEqual(whole('第一行\n第二行说完，还有。'), [
+    '第一行\n第二行说完，',
+    '还有。',
+  ])
+})
+
+test('streaming waits; the end still cuts the first segment at a comma', () => {
+  const splitter = new SpeechSegmenter('msg')
+  assert.deepEqual(splitter.push('其实我觉得'), [])
+  assert.deepEqual(
+    [...splitter.push('，还行'), ...splitter.end()].map((item) => item.text),
+    ['其实我觉得，', '还行'],
+  )
 })
 
 test('a long first segment still ends at an early comma', () => {
