@@ -111,36 +111,6 @@ pub(crate) fn agent_stream_error_code(error: &str, fallback: &str) -> String {
     }
 }
 
-pub(crate) fn completed_turn_intention_status(
-    response: &ApiResponse,
-) -> crate::services::agent::consciousness::IntentStatus {
-    use crate::services::agent::consciousness::IntentStatus;
-    match response.response_type.as_str() {
-        _ if response
-            .task
-            .as_ref()
-            .is_some_and(|task| task.status == "waiting_for_input") =>
-        {
-            IntentStatus::Waiting
-        }
-        "confirmation_required" => IntentStatus::Waiting,
-        "answer" | "task_completed"
-            if response.success
-                && response
-                    .task
-                    .as_ref()
-                    .is_none_or(|task| task.status == "completed")
-                && !response.data.as_ref().is_some_and(|data| {
-                    data.get("blocked").and_then(Value::as_bool) == Some(true)
-                        || data.get("unsupported").and_then(Value::as_bool) == Some(true)
-                }) =>
-        {
-            IntentStatus::Completed
-        }
-        _ => IntentStatus::Failed,
-    }
-}
-
 /// Save what a Chat turn had said before it was cut off, marked as such, so
 /// the next turn knows where she stopped.
 pub(crate) async fn save_cut_off(
@@ -935,11 +905,11 @@ pub(crate) async fn start(
                     }
                     let response_value = serde_json::to_value(&api_response)
                         .unwrap_or_else(|_| AppError::public_json("serialization failed"));
-                    advance_intention_work(
+                    finish_intention_work(
                         &db_clone,
                         source_intent_id_for_work.as_deref(),
                         user_id,
-                        completed_turn_intention_status(&api_response),
+                        &response_value,
                         Some(api_response.message.clone()),
                     )
                     .await;

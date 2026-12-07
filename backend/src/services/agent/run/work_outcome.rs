@@ -1,0 +1,246 @@
+//! What a Work turn on one of her own proposals came to, and so whether the
+//! proposal is done: only a result in hand is. What she said she would do
+//! (words, no step done) and a request handed on whose result comes later
+//! (submitted, queued) leave it not done, waiting. Judged on what the code
+//! can see of the turn, the response as the API serializes it (the same on
+//! every path: a turn as it ends, an autonomy run, a run waited on after a
+//! restart), never on her words.
+
+use super::*;
+
+/// What a Work turn on one of her proposals came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkOutcome {
+    /// Stopped for someone: a question, a confirmation.
+    Asking,
+    /// Did not go through: an error, blocked, unsupported, a task not
+    /// completed, or no word that it succeeded.
+    Failed,
+    /// Went through without one step done: only what she said.
+    Draft,
+    /// Its last step handed the work on (submitted, queued): what comes of
+    /// it comes later.
+    Requested,
+    /// Steps done, the last with its result in hand.
+    Result,
+}
+
+impl WorkOutcome {
+    /// Where the proposal stands after it: done only with a result.
+    pub(crate) const fn intention_status(self) -> IntentStatus {
+        match self {
+            Self::Asking | Self::Draft | Self::Requested => IntentStatus::Waiting,
+            Self::Failed => IntentStatus::Failed,
+            Self::Result => IntentStatus::Completed,
+        }
+    }
+}
+
+/// What the turn `response` (an `ApiResponse` as serialized) came to.
+pub(crate) fn work_outcome(response: &Value) -> WorkOutcome {
+    let kind = response
+        .get("responseType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let task_status = response.pointer("/task/status").and_then(Value::as_str);
+    if task_status == Some("waiting_for_input") || kind == "confirmation_required" {
+        return WorkOutcome::Asking;
+    }
+    let data = response.get("data");
+    let flagged = |key: &str| {
+        data.and_then(|data| data.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    if response.get("success").and_then(Value::as_bool) != Some(true)
+        || !matches!(kind, "answer" | "task_completed")
+        || task_status.is_some_and(|status| status != "completed")
+        || flagged("blocked")
+        || flagged("unsupported")
+    {
+        return WorkOutcome::Failed;
+    }
+    let steps_done = response
+        .pointer("/task/completedSteps")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if steps_done == 0 {
+        return WorkOutcome::Draft;
+    }
+    if data.is_some_and(handed_on) {
+        return WorkOutcome::Requested;
+    }
+    WorkOutcome::Result
+}
+
+/// Whether a step's output says it only handed the work on: a background
+/// task submitted (`task.submit`), a platform refresh submitted for each
+/// platform it reached (`platform.refresh`), an action queued for the page
+/// (`page.interact`, which does not mean it was done).
+fn handed_on(output: &Value) -> bool {
+    if output.get("status").and_then(Value::as_str) == Some("submitted")
+        || output.get("queued").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    let Some(results) = output.get("results").and_then(Value::as_array) else {
+        return false;
+    };
+    let status = |item: &Value| {
+        item.get("status")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    results
+        .iter()
+        .any(|item| status(item).as_deref() == Some("submitted"))
+        && results
+            .iter()
+            .all(|item| matches!(status(item).as_deref(), Some("submitted" | "failed")))
+}
+
+/// Moves the proposal `intent_id` along by what the turn `response` came to,
+/// with `summary` (what she said of it). One still waiting stays as it is:
+/// a run waited on after a restart is waiting already.
+pub(crate) async fn finish_intention_work(
+    db: &DatabaseConnection,
+    intent_id: Option<&str>,
+    user_id: i32,
+    response: &Value,
+    summary: Option<String>,
+) {
+    let Some(intent_id) = intent_id else {
+        return;
+    };
+    let outcome = work_outcome(response);
+    let status = outcome.intention_status();
+    tracing::info!(
+        intent_id,
+        ?outcome,
+        "[Agent API] what the work on her proposal came to"
+    );
+    if status == IntentStatus::Waiting {
+        match IntentStore::new(db.clone()).find(intent_id, user_id).await {
+            Ok(intent) if intent.status == IntentStatus::Waiting => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, intent_id, "[Agent API] intention not read before it was moved");
+            }
+        }
+    }
+    advance_intention_work(db, Some(intent_id), user_id, status, summary).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(kind: &str, task: Option<Value>, data: Option<Value>) -> Value {
+        let mut response = json!({"success": true, "responseType": kind, "message": ""});
+        if let Some(task) = task {
+            response["task"] = task;
+        }
+        if let Some(data) = data {
+            response["data"] = data;
+        }
+        response
+    }
+
+    fn task(status: &str, steps_done: u64) -> Option<Value> {
+        Some(json!({"taskId": "t", "status": status, "completedSteps": steps_done}))
+    }
+
+    #[test]
+    fn only_a_result_in_hand_completes_her_proposal() {
+        let done = turn("answer", task("completed", 2), Some(json!({"saved": 3})));
+        assert_eq!(work_outcome(&done), WorkOutcome::Result);
+        assert_eq!(
+            WorkOutcome::Result.intention_status(),
+            IntentStatus::Completed
+        );
+    }
+
+    #[test]
+    fn words_alone_are_a_draft_and_leave_it_waiting() {
+        for draft in [
+            turn("answer", None, None),
+            turn(
+                "answer",
+                task("completed", 0),
+                Some(json!({"workPlan": null})),
+            ),
+        ] {
+            assert_eq!(work_outcome(&draft), WorkOutcome::Draft);
+        }
+        assert_eq!(WorkOutcome::Draft.intention_status(), IntentStatus::Waiting);
+    }
+
+    #[test]
+    fn a_request_handed_on_is_not_done() {
+        for output in [
+            json!({"status": "submitted", "taskId": "b1"}),
+            json!({"success": true, "queued": true}),
+            json!({"results": [{"status": "submitted"}, {"status": "failed"}]}),
+        ] {
+            let sent = turn("answer", task("completed", 1), Some(output));
+            assert_eq!(work_outcome(&sent), WorkOutcome::Requested);
+        }
+        assert_eq!(
+            WorkOutcome::Requested.intention_status(),
+            IntentStatus::Waiting
+        );
+        // A platform that answered with its result is a result.
+        let mixed = json!({"results": [{"status": "submitted"}, {"status": "done"}]});
+        let got = turn("answer", task("completed", 1), Some(mixed));
+        assert_eq!(work_outcome(&got), WorkOutcome::Result);
+    }
+
+    #[test]
+    fn asking_waits_and_what_did_not_go_through_failed() {
+        assert_eq!(
+            work_outcome(&turn("confirmation_required", None, None)),
+            WorkOutcome::Asking
+        );
+        assert_eq!(
+            work_outcome(&turn("task_completed", task("waiting_for_input", 1), None)),
+            WorkOutcome::Asking
+        );
+        assert_eq!(
+            work_outcome(&turn("clarification", None, None)),
+            WorkOutcome::Failed
+        );
+        let blocked = turn(
+            "answer",
+            task("completed", 1),
+            Some(json!({"blocked": true})),
+        );
+        assert_eq!(work_outcome(&blocked), WorkOutcome::Failed);
+        let unsupported = turn(
+            "answer",
+            task("completed", 1),
+            Some(json!({"unsupported": true})),
+        );
+        assert_eq!(work_outcome(&unsupported), WorkOutcome::Failed);
+        assert_eq!(
+            work_outcome(&turn("answer", task("failed", 1), None)),
+            WorkOutcome::Failed
+        );
+        let mut refused = turn("answer", task("completed", 1), None);
+        refused["success"] = json!(false);
+        assert_eq!(work_outcome(&refused), WorkOutcome::Failed);
+    }
+
+    /// A run waited on after a restart once took no word of success as
+    /// success; now it did not go through.
+    #[test]
+    fn no_word_of_success_did_not_go_through() {
+        let mut silent = turn("answer", task("completed", 1), None);
+        silent.as_object_mut().unwrap().remove("success");
+        assert_eq!(work_outcome(&silent), WorkOutcome::Failed);
+        let cancelled = json!({
+            "success": false, "responseType": "error", "message": "",
+            "task": {"taskId": "t", "status": "cancelled", "progress": 0}
+        });
+        assert_eq!(work_outcome(&cancelled), WorkOutcome::Failed);
+    }
+}

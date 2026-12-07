@@ -455,19 +455,17 @@ pub(crate) async fn spawn_restored_wait_loop(
                     }
                     continue;
                 }
+                // What the stream says of the run; whether her proposal is
+                // done is judged apart (`finish_intention_work`).
                 let task_success = response_value
                     .get("success")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                advance_intention_work(
+                finish_intention_work(
                     db,
                     source_intent_id.as_deref(),
                     user_id,
-                    if task_success {
-                        crate::services::agent::consciousness::IntentStatus::Completed
-                    } else {
-                        crate::services::agent::consciousness::IntentStatus::Failed
-                    },
+                    &response_value,
                     response_value
                         .get("message")
                         .and_then(Value::as_str)

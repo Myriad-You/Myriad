@@ -351,17 +351,16 @@ async fn finish_autonomy_turn(
     }
 
     drop(lane_guard.take());
-    let status = completed_turn_intention_status(&api_response);
-    advance_intention_work(
+    let response_value = serde_json::to_value(&api_response)
+        .unwrap_or_else(|_| AppError::public_json("serialization failed"));
+    finish_intention_work(
         db,
         Some(intent.id.as_str()),
         intent.user_id,
-        status,
+        &response_value,
         Some(api_response.message.clone()),
     )
     .await;
-    let response_value = serde_json::to_value(&api_response)
-        .unwrap_or_else(|_| AppError::public_json("serialization failed"));
     let _ = progress_tx
         .send(AgentProgressEvent::TaskCompleted {
             task_id,
@@ -378,25 +377,6 @@ pub(crate) fn work_turn_session_metadata(
 ) -> Value {
     let base = serde_json::to_value(api_response).unwrap_or_else(|_| json!({}));
     session_metadata_with_run_identity(Some(base), run_id, task_id)
-}
-
-#[cfg(test)]
-fn intention_status_from_response(response: &AgentResponse) -> IntentStatus {
-    if response
-        .task
-        .as_ref()
-        .is_some_and(|task| task.status == TaskStatus::WaitingForInput)
-    {
-        return IntentStatus::Waiting;
-    }
-    if matches!(
-        response.response_type,
-        AgentResponseType::Answer | AgentResponseType::TaskCompleted
-    ) && response.is_successful_outcome()
-    {
-        return IntentStatus::Completed;
-    }
-    IntentStatus::Failed
 }
 
 #[cfg(test)]
@@ -596,20 +576,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn waiting_for_input_stays_waiting() {
-        let response = AgentResponse {
+    /// Where her proposal stands after a Work turn, judged as every path
+    /// judges it: on the turn as the API serializes it.
+    fn intention_status_from_response(response: AgentResponse) -> IntentStatus {
+        let api: ApiResponse = response.into();
+        work_outcome(&serde_json::to_value(&api).unwrap()).intention_status()
+    }
+
+    fn work_turn(status: TaskStatus, steps: &[(&str, bool, Value)]) -> AgentResponse {
+        let step_results = steps
+            .iter()
+            .map(|(id, success, output)| {
+                (
+                    id.to_string(),
+                    crate::services::agent::StepResult {
+                        step_id: id.to_string(),
+                        success: *success,
+                        output: Some(output.clone()),
+                        error: None,
+                        duration_ms: 1,
+                        retry_count: 0,
+                    },
+                )
+            })
+            .collect();
+        AgentResponse {
             response_type: AgentResponseType::Answer,
             message: "need a date".into(),
-            data: None,
+            data: steps.last().map(|(_, _, output)| output.clone()),
             data_display: None,
             suggestions: vec![],
             task: Some(crate::services::agent::TaskState {
                 task_id: "t1".into(),
                 recipe_id: "r1".into(),
-                status: TaskStatus::WaitingForInput,
+                status,
                 current_step: 0,
-                step_results: Default::default(),
+                step_results,
                 started_at: crate::clock::now(),
                 completed_at: None,
                 error: None,
@@ -622,10 +624,51 @@ mod tests {
             }),
             frontend_action: None,
             performance: None,
-        };
+        }
+    }
+
+    #[test]
+    fn waiting_for_input_stays_waiting() {
         assert_eq!(
-            intention_status_from_response(&response),
+            intention_status_from_response(work_turn(TaskStatus::WaitingForInput, &[])),
             IntentStatus::Waiting
+        );
+    }
+
+    /// Her proposal is done only with a result in hand: a turn with no step
+    /// done, or whose last step only handed the work on, leaves it waiting.
+    #[test]
+    fn her_proposal_is_done_only_with_a_result() {
+        let saved = json!({"saved": 2});
+        assert_eq!(
+            intention_status_from_response(work_turn(
+                TaskStatus::Completed,
+                &[("s1", true, saved)]
+            )),
+            IntentStatus::Completed
+        );
+        assert_eq!(
+            intention_status_from_response(work_turn(TaskStatus::Completed, &[])),
+            IntentStatus::Waiting,
+            "words alone"
+        );
+        let submitted = json!({"status": "submitted", "taskId": "b1"});
+        assert_eq!(
+            intention_status_from_response(work_turn(
+                TaskStatus::Completed,
+                &[("s1", true, submitted)]
+            )),
+            IntentStatus::Waiting,
+            "a request handed on"
+        );
+        let failed = json!({"error": "x"});
+        assert_eq!(
+            intention_status_from_response(work_turn(
+                TaskStatus::Completed,
+                &[("s1", false, failed)]
+            )),
+            IntentStatus::Waiting,
+            "no step done"
         );
     }
 
