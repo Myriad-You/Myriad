@@ -11,10 +11,10 @@ terms and are not covered here.
 Character layering splits a portrait into layers and estimates their depth. The
 backend does not load these models: it sends the portrait to a See-through Space
 on Hugging Face (`backend/src/services/see_through.rs`; `DEFAULT_SPACE` unless
-the site owner names another Space), and the models run there. Read from the
-default Space's code at commit
-[`13bb810`](https://huggingface.co/spaces/SomekawaHitomi/see-through-demo/tree/13bb810e731d26217513dd88a0fb71af0194cb5d),
-it loads at runtime:
+the site owner names another Space), and the models run there. Based on the
+default Space's implementation (built on upstream
+[shitagaki-lab/see-through](https://github.com/shitagaki-lab/see-through); the
+hosted Space's repository is protected), it loads at runtime:
 
 | Model | What the Space loads, and when | Role |
 | --- | --- | --- |
