@@ -46,9 +46,12 @@ test('a short opening sentence merges with the next instead of blocking cuts', (
     for (const item of splitter.push(token)) segments.push(item.text)
   }
   for (const item of splitter.end()) segments.push(item.text)
-  assert.equal(segments.length, 2)
-  assert.equal(segments[0], '嗯。我想想，这个问题其实挺有意思的。')
-  assert.equal(segments[1], '你要不要再说细一点？')
+  // The first segment may end at a comma (speechSegmenter.test.ts).
+  assert.deepEqual(segments, [
+    '嗯。我想想，',
+    '这个问题其实挺有意思的。',
+    '你要不要再说细一点？',
+  ])
 })
 
 test('English periods cut streaming TTS without splitting decimals', () => {
@@ -73,9 +76,9 @@ test('English periods cut streaming TTS without splitting decimals', () => {
 
   const number = new SpeechSegmenter('msg-num')
   assert.deepEqual(number.push('It is 3.5'), [])
-  const ready = number.push(' degrees now, almost ready.')
+  const ready = number.push(' degrees now. Almost')
   assert.equal(ready.length, 1)
-  assert.equal(ready[0]?.text, 'It is 3.5 degrees now, almost ready.')
+  assert.equal(ready[0]?.text, 'It is 3.5 degrees now.')
 })
 
 test('list newlines become streaming cuts after markers are stripped', () => {

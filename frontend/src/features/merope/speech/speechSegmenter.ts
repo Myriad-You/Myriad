@@ -18,6 +18,12 @@ export interface SpeechSegment {
 const CJK_SENTENCE_END = /[。！？!?…]/
 const MAX_CHARS = 120
 const MIN_CHARS = 4
+/**
+ * UTF-16 units that must come before a comma for the first segment to end
+ * there, the comma not counted: she starts speaking sooner, but not with a
+ * clipped "Hi," or "好的，". The same for every language, as `MIN_CHARS` is.
+ */
+const MIN_BEFORE_COMMA = 4
 
 export class SpeechSegmenter {
   private raw = ''
@@ -65,7 +71,7 @@ export class SpeechSegmenter {
       this.spokenOffset += 1
     }
     const remaining = spoken.slice(this.spokenOffset)
-    const cut = nextCut(remaining, sealed)
+    const cut = nextCut(remaining, sealed, this.sequence === 0)
     if (cut <= 0) {
       if (force) {
         this.raw = ''
@@ -166,8 +172,19 @@ function openTagStart(raw: string): number {
   return at
 }
 
-function nextCut(text: string, force: boolean): number {
+/** `first`: the message's first segment, which may also end at a comma. */
+function nextCut(text: string, force: boolean, first: boolean): number {
   if (!text) return 0
+  if (first) {
+    const window = text.slice(0, MAX_CHARS)
+    const comma = firstCommaCut(window)
+    if (comma > 0) {
+      const end = firstSentenceEndAtLeast(window, MIN_CHARS)
+      const newline = firstNewlineAtLeast(window, MIN_CHARS)
+      const before = end >= MIN_CHARS ? end : newline
+      if (before < MIN_CHARS || comma < before) return comma
+    }
+  }
   if (text.length >= MAX_CHARS) {
     const window = text.slice(0, MAX_CHARS)
     const end = lastSentenceEnd(window)
@@ -189,6 +206,39 @@ function firstSentenceEndAtLeast(text: string, minChars: number): number {
   }
   return -1
 }
+
+/**
+ * Just past the first comma (`，`, or `,` already followed by whitespace, so
+ * a streamed "1,000" is never cut; full-width digits count as numbers) with at least `MIN_BEFORE_COMMA` units
+ * before it; -1 if none. Not a cut: `、` (it only separates the items of a
+ * list), a comma between numbers ("1, 2", and one after a number until what
+ * follows it is seen), or one inside brackets or quotes not yet closed
+ * ("[1, 2]", "（比如，", "「好，", "“好，"). None from a table row on.
+ */
+function firstCommaCut(text: string): number {
+  let open = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    // A table row: what is spoken of it changes once the row is closed.
+    if (ch === '|' && (i === 0 || text[i - 1] === '\n')) return -1
+    if (OPENERS.includes(ch)) open += 1
+    else if (CLOSERS.includes(ch)) open = Math.max(0, open - 1)
+    if (ch !== '，' && ch !== ',') continue
+    if (open > 0 || i < MIN_BEFORE_COMMA) continue
+    if (ch === ',' && !/\s/.test(text[i + 1] ?? '')) continue
+    const next = text.slice(i + 1).match(/\S/u)?.[0]
+    // After a number, wait to see that no number follows.
+    if (/\p{Nd}/u.test(text[i - 1] ?? '') && (!next || /\p{Nd}/u.test(next)))
+      continue
+    let end = i + 1
+    while (end < text.length && /[”’"')\]]/.test(text[end]!)) end += 1
+    return end
+  }
+  return -1
+}
+
+const OPENERS = '([{（【「『“‘'
+const CLOSERS = ')]}）】」』”’'
 
 function firstNewlineAtLeast(text: string, minChars: number): number {
   for (let i = 0; i < text.length; i++) {
