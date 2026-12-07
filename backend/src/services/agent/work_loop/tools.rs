@@ -238,7 +238,7 @@ fn who_works(her: Option<String>, speaking: Option<String>) -> (String, &'static
     match her {
         Some(her) => (
             her,
-            "You are in Work mode, doing this yourself, as yourself: the work is your own, and the site's tools only carry out what you do. Get it done by calling tools, inspecting their actual results, and deciding what to do next.",
+            "You are in Work mode. You do this yourself, as yourself: the work is your own, and the site's tools only carry out what you decide. Get it done by calling tools, inspecting their actual results, and deciding what to do next.",
         ),
         None => (
             speaking.unwrap_or_else(|| "You are Agent, Myriad's site assistant.".into()),
@@ -305,6 +305,7 @@ mod tests {
         let (identity, _) = who_works(None, None);
         assert_eq!(identity, "You are Agent, Myriad's site assistant.");
     }
+
     #[tokio::test]
     async fn all_builtin_tools_can_be_discovered_with_bounded_schemas_and_current_grants() {
         let registry = capability::get_registry();
