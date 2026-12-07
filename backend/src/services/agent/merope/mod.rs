@@ -143,6 +143,18 @@ use crate::models::entities::agent_persona;
 
 /// Soul text for user-facing speech: site persona when the flag is on, else SOUL.md.
 pub async fn resolve_speaking_soul() -> Option<String> {
+    if let Some(soul) = her_soul().await {
+        return Some(soul);
+    }
+    crate::services::agent::identity::get_identity()
+        .await
+        .and_then(|id| id.soul)
+}
+
+/// Her own soul, from the site persona: only while she is on here and her
+/// persona has a name and a personality. None: there is no her on this site
+/// to speak or work as, only the plain assistant.
+pub async fn her_soul() -> Option<String> {
     // Not on the site: what speaks here is the plain assistant (H3e-9).
     let (enabled, site) = {
         let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await;
@@ -167,9 +179,7 @@ pub async fn resolve_speaking_soul() -> Option<String> {
             }
         }
     }
-    crate::services::agent::identity::get_identity()
-        .await
-        .and_then(|id| id.soul)
+    None
 }
 
 /// How what was said in a turn is kept as theirs: at work (`true`) or in
