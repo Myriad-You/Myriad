@@ -76,14 +76,19 @@ test('an ASCII comma cuts only once whitespace follows it', () => {
     ),
     ['It costs 1,000 yen in total.'],
   )
-  assert.deepEqual(streamed(['Well I think,', ' it works.']), [
-    'Well I think,',
-    'it works.',
-  ])
+  const waiting = new SpeechSegmenter('msg')
+  assert.deepEqual(waiting.push('Well I think,'), [])
+  assert.deepEqual(
+    [...waiting.push(' it works.'), ...waiting.end()].map((item) => item.text),
+    ['Well I think,', 'it works.'],
+  )
   assert.deepEqual(whole('Well I think,it works.'), ['Well I think,it works.'])
 })
 
 test('numbers and brackets keep their commas', () => {
+  assert.deepEqual(streamed(['我们选的是第１，', '２，３号。']), [
+    '我们选的是第１，２，３号。',
+  ])
   assert.deepEqual(whole('我们一共选了 1, 2, 3 号。'), [
     '我们一共选了 1, 2, 3 号。',
   ])
@@ -116,11 +121,29 @@ test('numbers and brackets keep their commas', () => {
   ])
 })
 
-test('closing quotes stay with the comma', () => {
-  assert.deepEqual(whole('她说“我明白了，”然后走了。'), [
-    '她说“我明白了，”',
-    '然后走了。',
+test('a comma inside quotes is no cut, streamed or whole', () => {
+  assert.deepEqual(streamed(['她说“我明白', '了，', '”然后就走了。']), [
+    '她说“我明白了，”然后就走了。',
   ])
+  assert.deepEqual(streamed(['她说「我已经', '明白了，然后', '就走了」。']), [
+    '她说「我已经明白了，然后就走了」。',
+  ])
+  assert.deepEqual(whole('她说“好的”，然后就走了。'), [
+    '她说“好的”，',
+    '然后就走了。',
+  ])
+})
+
+test('a table row is never cut at a comma', () => {
+  assert.deepEqual(
+    streamed([
+      '| 名称 | 说明，',
+      '备注 |\n',
+      '|---|---|\n',
+      '\n上面是我整理好的结果，你先看看再说吧。',
+    ]),
+    ['上面是我整理好的结果，', '你先看看再说吧。'],
+  )
 })
 
 test('with no sentence end, the earlier of a comma and a newline wins', () => {

@@ -118,9 +118,10 @@ test('English abbreviations do not cut a sentence in the middle', () => {
   ]
   for (const line of lines) {
     const splitter = new SpeechSegmenter('msg-abbr')
-    const segments = [...splitter.push(line), ...splitter.end()].map(
-      (item) => item.text,
-    )
+    const segments = [
+      ...splitter.push(line),
+      ...splitter.end(),
+    ].map((item) => item.text)
     assert.deepEqual(segments, [line], line)
   }
   const ok = new SpeechSegmenter('msg-ok')
@@ -179,9 +180,7 @@ test('prose before a fence streams instead of waiting for the block to close', (
 })
 
 test('an unterminated fence stays unspoken even at the end of the message', () => {
-  assert.deepEqual(stream(['给你代码。\n', '```js\n', 'let a = 1\n']), [
-    '给你代码。',
-  ])
+  assert.deepEqual(stream(['给你代码。\n', '```js\n', 'let a = 1\n']), ['给你代码。'])
 })
 
 test('inline markup does not split a sentence or lose the text around it', () => {
@@ -199,10 +198,9 @@ test('inline markup does not split a sentence or lose the text around it', () =>
       tokens.join(''),
     )
   }
-  assert.deepEqual(
-    stream(['先执行 ', '`npm run ', 'build`', ' 然后看结果。']),
-    ['先执行 然后看结果。'],
-  )
+  assert.deepEqual(stream(['先执行 ', '`npm run ', 'build`', ' 然后看结果。']), [
+    '先执行 然后看结果。',
+  ])
 })
 
 test('brackets and comparisons that are not markup keep streaming', () => {

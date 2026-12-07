@@ -209,13 +209,15 @@ function firstSentenceEndAtLeast(text: string, minChars: number): number {
 
 /**
  * Just past the first comma (`，`, or `,` already followed by whitespace, so
- * a streamed "1,000" is never cut) with at least `MIN_BEFORE_COMMA` units
+ * a streamed "1,000" is never cut; full-width digits count as numbers) with at least `MIN_BEFORE_COMMA` units
  * before it; -1 if none. Not a cut: `、` (it only separates the items of a
  * list), a comma between numbers ("1, 2", and one after a number until what
  * follows it is seen), or one inside brackets or quotes not yet closed
- * ("[1, 2]", "（比如，", "「好，").
+ * ("[1, 2]", "（比如，", "「好，", "“好，"). Nor in a table row.
  */
 function firstCommaCut(text: string): number {
+  // A table row: what is spoken of it changes once the row is closed.
+  if (text.startsWith('|')) return -1
   let open = 0
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!
@@ -226,7 +228,8 @@ function firstCommaCut(text: string): number {
     if (ch === ',' && !/\s/.test(text[i + 1] ?? '')) continue
     const next = text.slice(i + 1).match(/\S/u)?.[0]
     // After a number, wait to see that no number follows.
-    if (/\d/.test(text[i - 1] ?? '') && (!next || /\d/.test(next))) continue
+    if (/\p{Nd}/u.test(text[i - 1] ?? '') && (!next || /\p{Nd}/u.test(next)))
+      continue
     let end = i + 1
     while (end < text.length && /[”’"')\]]/.test(text[end]!)) end += 1
     return end
@@ -234,8 +237,8 @@ function firstCommaCut(text: string): number {
   return -1
 }
 
-const OPENERS = '([{（【「『'
-const CLOSERS = ')]}）】」』'
+const OPENERS = '([{（【「『“‘'
+const CLOSERS = ')]}）】」』”’'
 
 function firstNewlineAtLeast(text: string, minChars: number): number {
   for (let i = 0; i < text.length; i++) {
