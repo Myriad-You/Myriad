@@ -92,7 +92,9 @@ fn handed_on(output: &Value) -> bool {
     let Some(results) = output.get("results").and_then(Value::as_array) else {
         return false;
     };
-    let status = |item: &Value| item.get("status").and_then(Value::as_str);
+    fn status(item: &Value) -> Option<&str> {
+        item.get("status").and_then(Value::as_str)
+    }
     results.iter().any(|item| status(item) == Some("submitted"))
         && results
             .iter()
