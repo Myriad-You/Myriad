@@ -29,6 +29,7 @@ async fn parallel_director_reaches_wire_without_metadata_in_prose_or_global_pose
         task_success: None,
         rig_state: None,
         motion_style: "even".into(),
+        turn_face: None,
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     let (mut delivery, guard) = super::motion_overlay::spawn_chat_motion_refinement_with(

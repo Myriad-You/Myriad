@@ -186,5 +186,6 @@ async fn line_context(
         task_success: None,
         rig_state: crate::services::agent::consciousness::acting_rig_state(user_id),
         motion_style,
+        turn_face: None,
     })
 }
