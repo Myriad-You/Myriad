@@ -1,10 +1,10 @@
 //! What a Work turn on one of her own proposals came to, and so whether the
 //! proposal is done: only a result in hand is. What she said she would do
-//! (words, no step done) and a request handed on whose result comes later
-//! (submitted, queued) leave it not done, waiting. Judged on what the code
-//! can see of the turn, the response as the API serializes it (the same on
-//! every path: a turn as it ends, an autonomy run, a run waited on after a
-//! restart), never on her words.
+//! (words, no step returned anything) and a request handed on whose result
+//! comes later (submitted, queued) leave it not done, waiting. Judged on
+//! what the code can see of the turn, the response as the API serializes it
+//! (the same on every path: a turn as it ends, an autonomy run, a run waited
+//! on after a restart), never on her words.
 
 use super::*;
 
@@ -14,22 +14,25 @@ pub(crate) enum WorkOutcome {
     /// Stopped for someone: a question, a confirmation.
     Asking,
     /// Did not go through: an error, blocked, unsupported, a task not
-    /// completed, or no word that it succeeded.
+    /// completed, a step that said it failed, or no word that it succeeded.
     Failed,
-    /// Went through without one step done: only what she said.
+    /// Went through with no step returning anything: only what she said.
     Draft,
     /// Its last step handed the work on (submitted, queued): what comes of
     /// it comes later.
     Requested,
-    /// Steps done, the last with its result in hand.
+    /// A step returned its result.
     Result,
+    /// Ended without a response to read (a run waited on after a restart
+    /// whose saved response is gone): no result seen.
+    Unseen,
 }
 
 impl WorkOutcome {
     /// Where the proposal stands after it: done only with a result.
     pub(crate) const fn intention_status(self) -> IntentStatus {
         match self {
-            Self::Asking | Self::Draft | Self::Requested => IntentStatus::Waiting,
+            Self::Asking | Self::Draft | Self::Requested | Self::Unseen => IntentStatus::Waiting,
             Self::Failed => IntentStatus::Failed,
             Self::Result => IntentStatus::Completed,
         }
@@ -43,28 +46,31 @@ pub(crate) fn work_outcome(response: &Value) -> WorkOutcome {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let task_status = response.pointer("/task/status").and_then(Value::as_str);
+    // `confirmation_required` is no longer made (`agent_response_type_name`);
+    // a response kept from before is still a question.
     if task_status == Some("waiting_for_input") || kind == "confirmation_required" {
         return WorkOutcome::Asking;
     }
     let data = response.get("data");
-    let flagged = |key: &str| {
-        data.and_then(|data| data.get(key))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    };
+    let flag = |key: &str| data.and_then(|data| data.get(key)).and_then(Value::as_bool);
     if response.get("success").and_then(Value::as_bool) != Some(true)
         || !matches!(kind, "answer" | "task_completed")
         || task_status.is_some_and(|status| status != "completed")
-        || flagged("blocked")
-        || flagged("unsupported")
+        || flag("blocked") == Some(true)
+        || flag("unsupported") == Some(true)
+        || flag("success") == Some(false)
     {
         return WorkOutcome::Failed;
     }
-    let steps_done = response
-        .pointer("/task/completedSteps")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if steps_done == 0 {
+    // What the Work steps returned: a Work turn's `data` is its last step's
+    // successful output, with the plan beside it (`work_loop`
+    // `checkpoint_response`). Her own bookkeeping (discover_tools,
+    // update_plan, read_result…) counts as steps of the task but is never
+    // put there, so `task.completedSteps` cannot tell a draft.
+    let returned = data
+        .and_then(Value::as_object)
+        .is_some_and(|data| data.keys().any(|key| key != "workPlan"));
+    if !returned {
         return WorkOutcome::Draft;
     }
     if data.is_some_and(handed_on) {
@@ -86,22 +92,15 @@ fn handed_on(output: &Value) -> bool {
     let Some(results) = output.get("results").and_then(Value::as_array) else {
         return false;
     };
-    let status = |item: &Value| {
-        item.get("status")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    results
-        .iter()
-        .any(|item| status(item).as_deref() == Some("submitted"))
+    let status = |item: &Value| item.get("status").and_then(Value::as_str);
+    results.iter().any(|item| status(item) == Some("submitted"))
         && results
             .iter()
-            .all(|item| matches!(status(item).as_deref(), Some("submitted" | "failed")))
+            .all(|item| matches!(status(item), Some("submitted" | "failed")))
 }
 
 /// Moves the proposal `intent_id` along by what the turn `response` came to,
-/// with `summary` (what she said of it). One still waiting stays as it is:
-/// a run waited on after a restart is waiting already.
+/// with `summary` (what she said of it).
 pub(crate) async fn finish_intention_work(
     db: &DatabaseConnection,
     intent_id: Option<&str>,
@@ -109,10 +108,23 @@ pub(crate) async fn finish_intention_work(
     response: &Value,
     summary: Option<String>,
 ) {
+    settle_intention_work(db, intent_id, user_id, work_outcome(response), summary).await;
+}
+
+/// Moves the proposal `intent_id` along by `outcome`, with `summary`. One
+/// still waiting stays as it is, what she said of it too: a run waited on
+/// after a restart is waiting already, and the state allows no move from
+/// waiting to waiting.
+pub(crate) async fn settle_intention_work(
+    db: &DatabaseConnection,
+    intent_id: Option<&str>,
+    user_id: i32,
+    outcome: WorkOutcome,
+    summary: Option<String>,
+) {
     let Some(intent_id) = intent_id else {
         return;
     };
-    let outcome = work_outcome(response);
     let status = outcome.intention_status();
     tracing::info!(
         intent_id,
@@ -242,5 +254,33 @@ mod tests {
             "task": {"taskId": "t", "status": "cancelled", "progress": 0}
         });
         assert_eq!(work_outcome(&cancelled), WorkOutcome::Failed);
+    }
+
+    /// Her bookkeeping counts as steps of the task, and puts nothing in
+    /// `data`: a turn of only that, then words, is a draft.
+    #[test]
+    fn bookkeeping_alone_is_a_draft() {
+        let plan = Some(json!({"workPlan": "1. look"}));
+        assert_eq!(
+            work_outcome(&turn("answer", task("completed", 3), plan)),
+            WorkOutcome::Draft
+        );
+    }
+
+    #[test]
+    fn a_step_that_says_it_failed_did_not_go_through() {
+        let all_failed = json!({"success": false, "results": [{"status": "failed"}]});
+        assert_eq!(
+            work_outcome(&turn("answer", task("completed", 1), Some(all_failed))),
+            WorkOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn a_result_never_read_is_not_done() {
+        assert_eq!(
+            WorkOutcome::Unseen.intention_status(),
+            IntentStatus::Waiting
+        );
     }
 }

@@ -603,7 +603,18 @@ mod tests {
         AgentResponse {
             response_type: AgentResponseType::Answer,
             message: "need a date".into(),
-            data: steps.last().map(|(_, _, output)| output.clone()),
+            // As `work_loop` makes it: the last successful step's output,
+            // with the plan.
+            data: Some({
+                let mut data = steps
+                    .iter()
+                    .rev()
+                    .find(|(_, success, _)| *success)
+                    .map(|(_, _, output)| output.clone())
+                    .unwrap_or_else(|| json!({}));
+                data["workPlan"] = json!("1. do it");
+                data
+            }),
             data_display: None,
             suggestions: vec![],
             task: Some(crate::services::agent::TaskState {
