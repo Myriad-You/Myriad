@@ -1,9 +1,10 @@
-//! A node with something on it and no 「现在」 of hers, built at upkeep:
+//! A node with something on it and no 「现在」 of hers, that upkeep built:
 //! one kept before 「现在」 was written, or one no stretch has put a fact
 //! on since, so [`super::standing::after_settled`] never built it. Upkeep
-//! builds each through the same path as a stretch does
+//! built each through the same path as a stretch does
 //! ([`super::standing::build_waiting`]): the same lock, read again before
-//! it is written.
+//! it is written. Stopped on 12-07 (see there): what is below is still
+//! kept as a build writes it, and read by nothing until it is called again.
 //!
 //! A node built to nothing (nothing on it stands, or the answer read as
 //! nothing, or nothing on it held to go by) is still never built, so it
@@ -90,7 +91,9 @@ pub(super) async fn went<C: ConnectionTrait>(
 
 /// Each topic or person of `user_id`'s `audience` that holds no 「现在」
 /// of hers (the core's `build_due`), and is not one built to nothing with
-/// nothing new on it since.
+/// nothing new on it since. Only for [`super::standing::build_waiting`],
+/// which nothing calls since 12-07: kept with it.
+#[allow(dead_code)]
 pub(super) async fn waiting(
     db: &DatabaseConnection,
     user_id: i32,

@@ -12,8 +12,8 @@
 //!   those facts are read; by node, not by talk (the core's `build_due`).
 //!   A rule's 「现在」 (where a session is `now`) is not hers, and the site
 //!   owner's talk holds those from the start. A node no stretch has put a
-//!   fact on since is built at upkeep ([`build_waiting`],
-//!   `super::unbuilt`).
+//!   fact on since stays without one: building it at upkeep
+//!   ([`build_waiting`], `super::unbuilt`) is stopped (12-07).
 //! - **Kept on the site's side** (`Sync::Local`) while a side of the
 //!   owner's would refuse it, written to go once every side reads it
 //!   (`share::sync_for`); what was kept before goes then too
@@ -315,6 +315,12 @@ pub(crate) async fn build(
 /// nothing of hers yet and has something new on it since it was last built
 /// to nothing (`super::unbuilt`), built at upkeep, at most `at_most` calls
 /// when given. How many calls were made.
+///
+/// Called by nothing since 12-07: the site owner stopped upkeep building
+/// these until what it wrote has been looked over (a one-off thing could
+/// come out as how things stand). Kept, with what `super::unbuilt` keeps
+/// for it, so it can be called from upkeep again if that look says so.
+#[allow(dead_code)]
 pub(crate) async fn build_waiting(
     db: &DatabaseConnection,
     user_id: i32,
