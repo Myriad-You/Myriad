@@ -19,7 +19,8 @@
 //! runtime registry ([`super::upkeep_day::DAY_NAMESPACE`]) so a restart does not reset it.
 //! Nothing due and nothing in the inbox: no call, no row. Only private
 //! talks for now; only while her mind is here. A node holding nothing of
-//! hers in 「现在」 yet is built first (`super::unbuilt`).
+//! hers in 「现在」 is not built here (stopped on 12-07, see
+//! `super::standing::build_waiting`).
 //!
 //! An answer cut off at its output limit is not hers to read: nothing is
 //! written, not even the mark, and the node stays due. Cut off twice with
@@ -360,39 +361,14 @@ async fn go_over(db: &DatabaseConnection) -> bool {
                 tracing::info!("[memory-nodes] no upkeep: her mind is on another device");
                 return Ok(0);
             };
-            // A node with something on it and nothing of hers standing
-            // there is built first (`super::unbuilt`): in the site owner's
-            // talk however many wait, in another's within the day's calls.
-            let built = match super::standing::build_waiting(
-                db,
-                user_id,
-                &audience,
-                (!owners).then_some(at_most),
-                &pen,
-            )
-            .await
-            {
-                Ok(built) => built,
-                Err(error) => {
-                    tracing::warn!(%error, "[memory-nodes] how things stand not built at upkeep");
-                    0
-                }
-            };
-            let left = if owners {
-                at_most
-            } else {
-                // Counted before upkeep goes on, so a failure there does
-                // not leave them out of the day's calls.
-                if built > 0 {
-                    count_calls(db, user_id, &audience, built as u32).await?;
-                }
-                at_most.saturating_sub(built)
-            };
-            let calls = run(db, user_id, &audience, left, &pen).await?;
+            // A node with nothing of hers in 「现在」 is not built here: that
+            // stopped on 12-07 (`super::standing::build_waiting`); 「现在」
+            // is written only after a stretch is gone over.
+            let calls = run(db, user_id, &audience, at_most, &pen).await?;
             if !owners && calls > 0 {
                 count_calls(db, user_id, &audience, calls as u32).await?;
             }
-            Ok::<usize, Error>(built + calls)
+            Ok::<usize, Error>(calls)
         }
         .await;
         match result {

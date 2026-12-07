@@ -1,5 +1,6 @@
-//! A node with something on it and no 「现在」 of hers, built at upkeep
-//! (`unbuilt`), on a database of its own, as `talk_tests`.
+//! A node with something on it and no 「现在」 of hers (`unbuilt`): no
+//! longer built at upkeep since 12-07, and what built it kept; on a
+//! database of its own, as `talk_tests`.
 
 use sea_orm::ConnectionTrait;
 
@@ -89,10 +90,11 @@ fn calls() -> (usize, usize) {
     (of("memory_standing_build"), of("memory_node_upkeep"))
 }
 
-/// A node kept before 「现在」 was written is built at the next upkeep, and
-/// not asked again once something of hers stands there.
+/// A node kept before 「现在」 was written is not built at upkeep: that
+/// stopped on 12-07, and nothing of hers is written there, nor counted in
+/// the day's calls.
 #[tokio::test]
-async fn a_node_kept_before_now_is_built_at_upkeep_once() {
+async fn upkeep_no_longer_builds_a_node_kept_before_now() {
     let Some(schema) = schema("memory_nodes_unbuilt").await else {
         return;
     };
@@ -107,13 +109,40 @@ async fn a_node_kept_before_now_is_built_at_upkeep_once() {
     // Read in the world's day, before it is left.
     let spent = upkeep::calls_today(db, OTHER, &talk()).await.unwrap() as usize;
     let (built, kept_up) = calls();
-    assert_eq!(built, 1);
-    assert_eq!(hers(db).await, 1);
+    assert_eq!(built, 0, "not built at upkeep");
+    assert_eq!(hers(db).await, 0);
     assert_eq!(kept_empty(db).await, 0);
-    // Not the site owner's talk: the build is one of the day's calls.
-    assert_eq!(spent, built + kept_up);
+    // Only upkeep's own calls are the day's.
+    assert_eq!(spent, kept_up);
+    schema.drop().await;
+}
+
+/// What upkeep built, kept to be called again: a node it finds waiting is
+/// built once, and not asked again once something of hers stands there.
+#[tokio::test]
+async fn a_node_kept_before_now_is_built_once_when_asked_for() {
+    let Some(schema) = schema("memory_nodes_unbuilt_once").await else {
+        return;
+    };
+    let db = &schema.db;
+    held(db, &["m1"]).await;
+    topic(db, "夜跑", &[("m1", "每周三晚上夜跑")]).await;
+    answering(&[(
+        "memory_standing_build",
+        r#"{"items":[{"whose":"them","text":"每周三晚上夜跑","because":[1]}]}"#,
+    )]);
+    let pen = pen::think().unwrap();
+    let asked_for = standing::build_waiting(db, OTHER, &talk(), Some(1), &pen)
+        .await
+        .unwrap();
+    assert_eq!(asked_for, 1);
+    assert_eq!(asked("memory_standing_build"), 1);
+    assert_eq!((hers(db).await, kept_empty(db).await), (1, 0));
     answering(&[]);
-    upkeep::tick(db).await;
+    let again = standing::build_waiting(db, OTHER, &talk(), None, &pen)
+        .await
+        .unwrap();
+    assert_eq!(again, 0);
     assert_eq!(asked("memory_standing_build"), 0, "built: not asked again");
     schema.drop().await;
 }
@@ -128,17 +157,20 @@ async fn a_node_built_to_nothing_waits_for_something_new() {
     let db = &schema.db;
     held(db, &["m1"]).await;
     let node = topic(db, "体检", &[("m1", "上周做了体检")]).await;
+    let pen = pen::think().unwrap();
+    let audience = talk();
+    let waiting = || standing::build_waiting(db, OTHER, &audience, None, &pen);
     answering(&[("memory_standing_build", r#"{"items":[]}"#)]);
-    upkeep::tick(db).await;
+    waiting().await.unwrap();
     assert_eq!(asked("memory_standing_build"), 1);
     assert_eq!((hers(db).await, kept_empty(db).await), (0, 1));
     answering(&[]);
-    upkeep::tick(db).await;
+    waiting().await.unwrap();
     assert_eq!(asked("memory_standing_build"), 0, "nothing new on it");
     held(db, &["m2"]).await;
     one_more(db, &node, "m2", "体检说要复查").await;
     answering(&[("memory_standing_build", r#"{"items":[]}"#)]);
-    upkeep::tick(db).await;
+    waiting().await.unwrap();
     assert_eq!(
         asked("memory_standing_build"),
         1,
