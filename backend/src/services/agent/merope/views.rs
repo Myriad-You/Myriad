@@ -5,7 +5,10 @@
 //! add up to a view of her own (about an artist, a kind of song, a subject)
 //! she writes it down in a sentence; where something changed her mind she
 //! says so, and the old view is kept as what she used to think. The model
-//! judges all of it; nothing counts plays or scores tastes.
+//! judges all of it. She is told, as a fact, how many different works,
+//! artists or authors, and sites the experiences come from, and each one's
+//! site (`myriad_merope::views::where_from`); nothing sets a bar on it,
+//! counts plays or scores tastes.
 //!
 //! A view is about public things and grew out of her own time, so every
 //! conversation may hear it. When their words touch one she has it at hand
@@ -22,7 +25,7 @@ use serde_json::{Value, json};
 use crate::models::entities::agent_memories;
 use crate::services::agent::memory::unified::{self, Concept};
 use myriad_merope::views::{
-    GREW_FROM, MAX_CHANGES, SCHEMA_NAME, parse, same_subject, schema, spread, system,
+    GREW_FROM, MAX_CHANGES, SCHEMA_NAME, parse, same_subject, schema, spread, system, where_from,
 };
 
 const LOOK_BACK: chrono::Duration = chrono::Duration::days(14);
@@ -110,25 +113,7 @@ pub async fn go_over(db: &DatabaseConnection, owner: i32) {
         .take(HELD_IN_PROMPT)
         .filter_map(|row| view_of(row).map(|(about, view)| (row.id.clone(), about, view)))
         .collect();
-    let input = json!({
-        "experiences": experiences
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                Some(json!({
-                    "index": index,
-                    "what": super::doing::experience_line(row)?,
-                    "stayed": row.content,
-                }))
-            })
-            .collect::<Vec<_>>(),
-        "views": shown
-            .iter()
-            .enumerate()
-            .map(|(i, (_, about, view))| json!({ "i": i, "about": about, "view": view }))
-            .collect::<Vec<_>>(),
-    })
-    .to_string();
+    let input = going_over_input(&experiences, &shown);
     let soul: String = crate::services::agent::identity::get_speaking_soul()
         .await
         .unwrap_or_default();
@@ -239,6 +224,46 @@ pub async fn go_over(db: &DatabaseConnection, owner: i32) {
         }
     }
     tracing::info!(kept, "[Merope] went over her own time");
+}
+
+/// What a going-over is given: her experiences, each with its site where it
+/// names one, how many different works, artists or authors, and sites they
+/// come from in all, and the views shown, numbered.
+fn going_over_input(
+    experiences: &[agent_memories::Model],
+    shown: &[(String, String, String)],
+) -> String {
+    // Where they came from, as a fact for her to weigh: each one's site, and
+    // how many different works, artists or authors, and sites in all.
+    let evidence: Vec<Option<&str>> = experiences
+        .iter()
+        .map(|row| row.evidence.as_deref())
+        .collect();
+    let came_from = where_from(&evidence);
+    json!({
+        "experiences": experiences
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let mut experience = json!({
+                    "index": index,
+                    "what": super::doing::experience_line(row)?,
+                    "stayed": row.content,
+                });
+                if let Some(Some(site)) = came_from.sites.get(index) {
+                    experience["site"] = json!(site);
+                }
+                Some(experience)
+            })
+            .collect::<Vec<_>>(),
+        "apart": came_from.apart,
+        "views": shown
+            .iter()
+            .enumerate()
+            .map(|(i, (_, about, view))| json!({ "i": i, "about": about, "view": view }))
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
 }
 
 /// Her own time older than a month fades once its views are drawn; faded
@@ -355,6 +380,46 @@ mod tests {
         );
         let first = view_row(json!({ "about": "ヨルシカ", "was": null }));
         assert_eq!(grown_view(&first).unwrap().1, "ヨルシカ的歌越往后越有劲");
+    }
+
+    #[test]
+    fn a_going_over_is_told_where_its_experiences_came_from() {
+        let experience = |id: &str, thing: Value| agent_memories::Model {
+            id: id.into(),
+            source: unified::OWN_EXPERIENCE.into(),
+            content: "stayed".into(),
+            evidence: Some(json!({ "key": id, "thing": thing }).to_string()),
+            ..view_row(json!({}))
+        };
+        let song = |name: &str, artist: &str| {
+            json!({
+                "kind": "song", "id": name, "source": "netease", "name": name,
+                "artist": artist, "album": "", "cover": "", "durationMs": 200000,
+            })
+        };
+        let experiences = vec![
+            experience("a", song("晴天", "周杰伦")),
+            experience("b", song("晴天", "周杰伦")),
+            experience("c", song("夜に駆ける", "YOASOBI")),
+            experience(
+                "d",
+                json!({
+                    "kind": "chapter", "serial": "pg-2852", "title": "The Hound",
+                    "author": "Arthur Conan Doyle", "index": 2, "total": 30,
+                }),
+            ),
+        ];
+        let shown = vec![("v".into(), "周杰伦".into(), "他的歌很暖".into())];
+        let input: Value = serde_json::from_str(&going_over_input(&experiences, &shown)).unwrap();
+        assert_eq!(
+            input["apart"],
+            json!({ "works": 3, "makers": 3, "sites": 2 })
+        );
+        assert_eq!(input["experiences"][0]["site"], "netease");
+        assert_eq!(input["experiences"][3]["site"], "gutenberg.org");
+        assert_eq!(input["experiences"].as_array().unwrap().len(), 4);
+        assert_eq!(input["views"][0]["about"], "周杰伦");
+        assert!(system("你是小灯。").contains("apart says how many different works"));
     }
 
     #[test]
