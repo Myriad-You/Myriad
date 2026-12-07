@@ -8,11 +8,11 @@
 //!
 //! A node built to nothing (nothing on it stands, or the answer read as
 //! nothing, or nothing on it held to go by) is still never built, so it
-//! would be asked again at every upkeep. Which entries it held then is
+//! would be asked again each time [`waiting`] is read. Which entries it held then is
 //! kept ([`NAMESPACE`], one record per node: a digest of their row ids,
 //! nothing of their words): it is asked again once they change, an entry
 //! put on it or brought by a merge. An answer that never came (the provider) is
-//! asked again at the next upkeep. The record goes with the node:
+//! asked again the next time. The record goes with the node:
 //! forgotten, taken back, folded into another, left empty or gone
 //! ([`went`]).
 //!
@@ -50,7 +50,7 @@ pub(super) fn seen(folded: &serde_json::Value) -> String {
 }
 
 /// Keeps that `node` was built to nothing holding the entries `seen`. What fails
-/// is logged: the node is asked again at the next upkeep.
+/// is logged: the node is asked again the next time.
 pub(super) async fn built_empty(
     db: &DatabaseConnection,
     user_id: i32,

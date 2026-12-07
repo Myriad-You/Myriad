@@ -249,7 +249,8 @@ pub(super) async fn ask(
 /// Writes `read`'s rows, a node at a time: a node that cannot take its rows
 /// leaves the others. A node's first building (`building`) is left out on
 /// a node one of hers stands on by the time it is written: a stretch and
-/// upkeep may build the same node at once. How many were written.
+/// [`build_waiting`], when it is called, may build the same node at once.
+/// How many were written.
 pub(super) async fn write_rows(
     db: &DatabaseConnection,
     owner: i32,
@@ -313,8 +314,8 @@ pub(crate) async fn build(
 
 /// Each topic or person of `user_id`'s `audience` (their own) that holds
 /// nothing of hers yet and has something new on it since it was last built
-/// to nothing (`super::unbuilt`), built at upkeep, at most `at_most` calls
-/// when given. How many calls were made.
+/// to nothing (`super::unbuilt`), built as upkeep built them, at most
+/// `at_most` calls when given. How many calls were made.
 ///
 /// Called by nothing since 12-07: the site owner stopped upkeep building
 /// these until what it wrote has been looked over (a one-off thing could
@@ -420,8 +421,8 @@ async fn build_on(
         };
         let prepared = stands::build_prepare(input.clone())?;
         if prepared.skip {
-            // Nothing to go by (nothing on it held): not read again at each
-            // upkeep until something on it changes. Not when a stretch left
+            // Nothing to go by (nothing on it held): not read again by
+            // `build_waiting` until something on it changes. Not when a stretch left
             // its facts out: the step after reads those.
             if leave_out.is_empty() {
                 super::unbuilt::built_empty(db, owner, audience, &head.node_id, &seen).await;
