@@ -1128,6 +1128,25 @@ pub(crate) fn tables() -> Vec<TableDef> {
             ],
         },
         TableDef {
+            name: "agent_name_readings".to_string(),
+            columns: vec![
+                ColumnDef::new("id", "integer"),
+                ColumnDef::new("user_id", "integer").not_null(),
+                ColumnDef::new("written", "text").not_null(),
+                ColumnDef::new("lang", "character varying").not_null(),
+                ColumnDef::new("reading", "text").not_null(),
+                ColumnDef::new("common_word", "boolean")
+                    .not_null()
+                    .default_value("false"),
+                ColumnDef::new("source", "character varying").not_null(),
+                ColumnDef::new("learned_from", "integer"),
+                ColumnDef::new("learned_in", "character varying").not_null(),
+                ColumnDef::new("updated_at", "timestamp with time zone")
+                    .not_null()
+                    .default_value("now()"),
+            ],
+        },
+        TableDef {
             name: "agent_memory_cues".to_string(),
             columns: vec![
                 ColumnDef::new("memory_id", "character varying").not_null(),

@@ -123,6 +123,14 @@ export function takeHeardVoice(text: string): string | undefined {
   return heard && heard.text === text.trim() ? heard.token : undefined
 }
 
+/**
+ * Whether this panel will say a reply in `mode` aloud (read aloud, or in her
+ * own voice): the turn tells the server so (`customData.spoken`).
+ */
+export function turnWillSpeak(mode: AgentPanelMode): boolean {
+  return faceSpeechGate.decide(mode) === 'speak' && getSpeechPipeline().available
+}
+
 /** Tokens of the turns that asked for her own voice, by reply. */
 const turnVoiceTokens = new Map<string, string>()
 

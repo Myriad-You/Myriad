@@ -883,6 +883,39 @@
         "notFound": "無法找到這個節點。",
         "other": "無法完成操作。"
       }
+    },
+    "readings": {
+      "title": "名字怎麼念",
+      "desc": "她從聊天裡學到、或者自己查到的名字讀法。只在她出聲時按這裡念，螢幕上的字不變。",
+      "error": "讀法清單載入失敗。",
+      "lang": {
+        "zh": "中文聲音",
+        "ja": "日語聲音",
+        "en": "英語聲音"
+      },
+      "source": {
+        "told": "有人告訴她",
+        "corrected": "有人糾正了她",
+        "looked_up": "她自己查的"
+      },
+      "place": {
+        "own_private": "你的私聊",
+        "others_private": "別人的私聊",
+        "group": "群組裡",
+        "web": "網路上"
+      },
+      "toldBy": "{place}，{name} 說的",
+      "commonWord": "也是常用詞",
+      "forget": "刪除",
+      "forgetTitle": "刪除這個讀法",
+      "forgetMessage": "刪除後，她念「{name}」時會照原文念。",
+      "confirm": "確認刪除",
+      "cancel": "取消",
+      "failed": {
+        "away": "無法刪除：角色目前不在這個站點上。",
+        "notFound": "這個讀法已經不在了。",
+        "other": "無法完成操作。"
+      }
     }
   },
   "fullBody": {

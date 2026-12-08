@@ -260,6 +260,7 @@ pub(super) async fn serve_with(
         acts: false,
         calls: false,
         wardrobe: None,
+        readings: None,
         live: None,
         host: false,
         sync: false,
@@ -392,6 +393,9 @@ struct Link {
     /// Her wardrobe as the child was last told it, once it said it takes
     /// `wardrobe.list`.
     wardrobe: Option<Vec<Value>>,
+    /// How names are read aloud, as the child was last told it (both listed
+    /// `streams`).
+    readings: Option<Vec<crate::services::agent::merope::readings::Reading>>,
     /// Her conversations as the child was last told them, once it said it
     /// takes `conversations.live`.
     live: Option<Live>,
@@ -675,6 +679,23 @@ impl Link {
 
     fn reply(&mut self, outgoing: Outgoing) {
         self.queue.push(outgoing);
+    }
+
+    /// How names are read aloud (`names.readings`), when it is not what the
+    /// child was last told: a list too long for a frame is not sent, and
+    /// what was last sent stands.
+    async fn tell_readings(&mut self) {
+        let Some(now) = super::name_readings::current(&self.db).await else {
+            return;
+        };
+        if self.readings.as_ref() == Some(&now) {
+            return;
+        }
+        // Too long, it is not tried again until the list changes.
+        if let Some(frame) = super::name_readings::frame(&now) {
+            self.reply(frame);
+        }
+        self.readings = Some(now);
     }
 
     /// A frame of her log, her lease or a lent chat while she syncs: what
@@ -1290,6 +1311,10 @@ impl Link {
                 self.reply(super::outfit::list_frame(listed.clone()));
                 self.wardrobe = Some(listed);
             }
+        }
+        // How names are read aloud, for what it sends to its own voice.
+        if self.streams {
+            self.tell_readings().await;
         }
         // Her recent conversations, for the app to show (they stay here).
         if capabilities
@@ -2503,6 +2528,10 @@ impl Link {
                 self.reply(super::outfit::list_frame(listed.clone()));
                 self.wardrobe = Some(listed);
             }
+        }
+        // How names are read changed on the host.
+        if self.streams {
+            self.tell_readings().await;
         }
         // Her proposals changed (a new one, or one answered elsewhere).
         self.tell_proposals(false).await;

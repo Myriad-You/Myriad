@@ -22,8 +22,9 @@ use serde_json::json;
 use super::call::{self, Voice};
 use crate::services::agent::memory::unified;
 use myriad_merope::curiosity::{
-    DIGEST_SCHEMA, FoundOut, MAX_QUERY_CHARS, WONDER_SCHEMA, Wonder, clip, digest_schema,
-    digest_system, wonder_schema, wonder_system,
+    DIGEST_SCHEMA, FoundOut, FoundOutReading, MAX_QUERY_CHARS, WONDER_SCHEMA, Wonder, clip,
+    digest_reading_schema, digest_reading_system, digest_schema, digest_system, wonder_schema,
+    wonder_schema_with_readings, wonder_system, wonder_system_with_readings,
 };
 #[cfg(test)]
 use serde_json::Value;
@@ -130,10 +131,19 @@ async fn wonder_and_find_out(
         .await
         .unwrap_or_default();
     let myself = super::self_state::current(&db).await.facts_view();
+    // How a name is read is only hers to find out where she is heard.
+    let (system, schema) = if turn.aloud {
+        (
+            wonder_system_with_readings(&soul),
+            wonder_schema_with_readings(),
+        )
+    } else {
+        (wonder_system(&soul), wonder_schema())
+    };
     let Ok(wonder) = call::Ask::new(Voice::Judge, user_id, "wonder")
         .within(CALL_TIMEOUT)
         .json::<Wonder>(
-            &wonder_system(&soul),
+            &system,
             &json!({
                 "userText": user_text.chars().take(1000).collect::<String>(),
                 "reply": super::ingest::compact_summary(reply),
@@ -142,12 +152,14 @@ async fn wonder_and_find_out(
             })
             .to_string(),
             WONDER_SCHEMA,
-            &wonder_schema(),
+            &schema,
         )
         .await
     else {
         return;
     };
+    // Never both; a name's reading is looked up as one, not as a term.
+    let reading = turn.aloud && wonder.reading;
     let Some(query) = wonder
         .query
         .map(|query| {
@@ -187,7 +199,7 @@ async fn wonder_and_find_out(
         }
     }
     tracing::info!(user_id, "[Merope] curious enough to look something up");
-    let Some((text, found_at)) = look_up(&query, wonder.slang).await else {
+    let Some((text, found_at)) = look_up(&query, wonder.slang && !reading).await else {
         tracing::info!(user_id, "[Merope] lookup turned up nothing");
         return;
     };
@@ -195,18 +207,43 @@ async fn wonder_and_find_out(
         return;
     }
     let why = wonder.why.unwrap_or_default();
-    let Ok(found) = call::Ask::new(Voice::Hers, user_id, "found_out")
-        .within(CALL_TIMEOUT)
-        .json::<FoundOut>(
+    let results = myriad_agent_rules::untrusted_block("search_results", &text);
+    let ask = call::Ask::new(Voice::Hers, user_id, "found_out").within(CALL_TIMEOUT);
+    let found = if reading {
+        ask.json::<FoundOutReading>(
+            &digest_reading_system(&soul, why.trim()),
+            &results,
+            DIGEST_SCHEMA,
+            &digest_reading_schema(),
+        )
+        .await
+        .map(|found| {
+            let read = found.reading();
+            (
+                FoundOut {
+                    learned: found.learned,
+                    concepts: found.concepts,
+                    tell: found.tell,
+                },
+                read,
+            )
+        })
+    } else {
+        ask.json::<FoundOut>(
             &digest_system(&soul, why.trim()),
-            &myriad_agent_rules::untrusted_block("search_results", &text),
+            &results,
             DIGEST_SCHEMA,
             &digest_schema(),
         )
         .await
-    else {
+        .map(|found| (found, None))
+    };
+    let Ok((found, read)) = found else {
         return;
     };
+    if let Some(read) = read {
+        remember_reading(&db, read).await;
+    }
     let learned = super::ingest::compact_summary(&found.learned);
     if learned.is_empty() {
         return;
@@ -236,6 +273,28 @@ async fn wonder_and_find_out(
             FOUND_OUT_EVENT,
             format!("你刚才自己去查了「{query}」，了解到：{learned}"),
         );
+    }
+}
+
+/// How a name is read, as she looked it up: written for the site.
+async fn remember_reading(
+    db: &sea_orm::DatabaseConnection,
+    read: myriad_merope::curiosity::FoundReading,
+) {
+    let Ok(Some(site_owner)) = crate::services::principal::site_owner_id(db).await else {
+        return;
+    };
+    let heard = myriad_merope::name_readings::Heard {
+        written: read.written,
+        reading: read.reading,
+        lang: read.lang,
+        corrected: false,
+        common_word: false,
+    };
+    if let Err(error) =
+        super::readings::save(db, site_owner, &heard, "looked_up", None, "web").await
+    {
+        tracing::warn!(%error, "[Merope] how a name is read, looked up, not written");
     }
 }
 

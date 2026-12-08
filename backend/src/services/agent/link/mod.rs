@@ -63,6 +63,7 @@ mod experience;
 mod held_up;
 mod moment;
 mod moment_repeats;
+mod name_readings;
 mod nodes;
 mod notices;
 mod now;

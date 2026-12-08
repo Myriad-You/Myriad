@@ -759,6 +759,11 @@ impl Agent {
         {
             parts.push((Part::SinceTheyWrote, block));
         }
+        // Her reply is to be heard: a name she is not sure how to say, she
+        // may ask them (what they answer is learned once the talk is over).
+        if crate::services::agent::merope::aloud(request.context.as_ref()) {
+            parts.push((Part::Aloud, myriad_merope::name_readings::ALOUD.to_string()));
+        }
         if on_call(request) {
             parts.push((
                 Part::OnCall,

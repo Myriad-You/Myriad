@@ -17,6 +17,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useI18n } from '../../../contexts/I18nContext'
 import { agentService } from '../../../services/agent'
 import { SegmentedControl, SettingsButton } from '../../settings'
+import AgentNameReadings from './AgentNameReadings'
 import AgentNodesPanel from './AgentNodesPanel'
 import { fill, Fold, History, newestFirst, Section, shortDate, Tag } from './mindParts'
 import './AgentMindPanel.css'
@@ -652,6 +653,7 @@ export default function AgentMindPanel() {
           {section(copy.her.vitals, her.vitals?.length ?? 0, () => vitalsView(her.vitals!), { note: copy.vitals.desc })}
           {section(copy.her.pace, her.pace ? 1 : 0, () => paceView(her.pace!), { note: copy.pace.desc })}
           {section(copy.her.voice, her.voice.length, () => voice(her.voice), { note: copy.voice.desc })}
+          <AgentNameReadings />
         </div>
       )}
 

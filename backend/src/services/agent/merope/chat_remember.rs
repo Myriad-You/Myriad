@@ -1137,6 +1137,7 @@ mod tests {
             scene: Some("They are listening to 晴天.".into()),
             in_game: true,
             images: 0,
+            aloud: false,
         };
         let input: serde_json::Value =
             serde_json::from_str(&probe_input("橘猫吧", "好品味", &turn)).unwrap();

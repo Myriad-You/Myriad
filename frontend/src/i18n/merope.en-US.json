@@ -883,6 +883,39 @@
         "notFound": "Can’t find this node.",
         "other": "Can’t complete the action."
       }
+    },
+    "readings": {
+      "title": "How she says names",
+      "desc": "How names are read aloud, as she learned in chats or looked up. Used only when she speaks; the text on screen stays as written.",
+      "error": "Could not load the list.",
+      "lang": {
+        "zh": "Chinese voice",
+        "ja": "Japanese voice",
+        "en": "English voice"
+      },
+      "source": {
+        "told": "Someone told her",
+        "corrected": "Someone corrected her",
+        "looked_up": "She looked it up"
+      },
+      "place": {
+        "own_private": "Your private chat",
+        "others_private": "Someone else's private chat",
+        "group": "A group",
+        "web": "The web"
+      },
+      "toldBy": "{place}, from {name}",
+      "commonWord": "Also an everyday word",
+      "forget": "Delete",
+      "forgetTitle": "Delete this reading",
+      "forgetMessage": "Once deleted, she reads “{name}” as written.",
+      "confirm": "Delete",
+      "cancel": "Cancel",
+      "failed": {
+        "away": "Can't delete: the character is not on this site right now.",
+        "notFound": "This reading is no longer there.",
+        "other": "Could not complete the action."
+      }
     }
   },
   "fullBody": {

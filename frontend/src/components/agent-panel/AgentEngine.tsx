@@ -65,6 +65,7 @@ import {
   takeHeardVoice,
   takeTurnVoiceToken,
   turnSpeechAlreadyFed,
+  turnWillSpeak,
 } from '../../features/merope/presence/engineFace'
 import { playbackDirection, startPlaybackDirection } from '../../features/merope/presence/playbackDirectionHost'
 import { sampleTurnTraceLeaks } from '../../features/merope/presence/turnTraceSample'
@@ -1632,6 +1633,9 @@ export const AgentEngine: React.FC = () => {
         const onProgress = createProgressHandler(assistantMsgId, mode, chatGeneration, 'local', undefined, subject)
         const voiceOut = takeTurnVoiceToken(assistantMsgId)
         if (voiceOut) customData.voiceOut = voiceOut
+        // Her reply is to be heard here: a name she is unsure how to say,
+        // she may ask about.
+        if (turnWillSpeak(mode)) customData.spoken = true
         // Said aloud: she hears the recording itself, not only its words.
         const voiceIn = takeHeardVoice(requestText)
         if (voiceIn && voiceOut) customData.voiceIn = voiceIn

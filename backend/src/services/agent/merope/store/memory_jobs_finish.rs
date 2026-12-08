@@ -308,6 +308,11 @@ pub(in crate::services::agent::merope) async fn finish(
         judge_lines(&tx, &claim.job).await?;
     }
     tx.commit().await?;
+    // A stretch gone over is looked at next for how names are read aloud,
+    // apart from her memory and its queue.
+    if over && outcome != "stale" {
+        super::super::super::readings::learn_later(&claim.job);
+    }
     // What they took back here (or before, with no answer yet) is looked at
     // again, now that letting it go is committed.
     if outcome != "paused"

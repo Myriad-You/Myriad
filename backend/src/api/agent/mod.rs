@@ -57,6 +57,7 @@ mod intentions;
 mod link;
 mod memory_migration;
 mod memory_nodes;
+mod name_readings;
 pub(crate) mod mind;
 mod notifications;
 mod onebot_pairing;
