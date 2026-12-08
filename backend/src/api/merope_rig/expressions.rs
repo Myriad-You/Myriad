@@ -37,10 +37,15 @@ fn expression_prompt(kind: &str) -> Option<String> {
 the inner ends, eyes slightly narrowed and glossy with tears, a few tear drops on the lower \
 lids, mouth a small wavering frown."
         }
+        // 用力挤眼 >_<，用角色自己的睫毛线。只改眼睛：眉毛是单独一层，重画的眉会和原眉叠成两道；
+        // 挪动的发丝会在切口留下碎边。
         "squeeze" => {
-            "Edit only the facial expression: a gentle happy closed-eye smile — both eyes \
-closed into soft upward-curved arcs with the lashes along the arc, eyebrows relaxed, mouth \
-unchanged."
+            "Edit only the eyes: squeeze both eyes tightly shut (like >_<). Each shut eye is \
+two tapered strokes meeting at a point toward the nose, drawn in this artist's own hand: the \
+same line weight, taper and colour as the character's upper lash line, and the outer ends keep \
+the few distinctive lash flicks of the open eyes. Keep it light — no full lash fringe, no heavy \
+texture, no eyelid creases — and within the area of the open eye. Eyebrows, hair and every \
+strand over the eyes, and mouth exactly unchanged."
         }
         // 眨眼时的闭眼：替换拆层工具附带的通用闭眼，须是平静的下弯，不能带笑。
         "close" => {

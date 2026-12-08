@@ -47,6 +47,7 @@ pub(super) fn motion_context(
         task_success,
         rig_state: request_rig_state(request),
         motion_style,
+        turn_face: None,
     }
 }
 
@@ -413,6 +414,15 @@ where
                     }
                     let issued = performance.phrases.clone();
                     let agreed = agreed_faces(&performance);
+                    // The face this reply puts on her, so a later window unsure
+                    // of it keeps it rather than dropping her to her plain face.
+                    // Her reaction's face above is not carried: it answers what
+                    // they said, not the reply.
+                    let face = performance
+                        .plan
+                        .baseline
+                        .as_ref()
+                        .map(|baseline| baseline.face.clone());
                     let sent = if let Some(live) = &live {
                         live.publish(performance)
                     } else {
@@ -420,6 +430,9 @@ where
                     };
                     if sent {
                         played.extend(agreed);
+                        if let Some(face) = face {
+                            context.turn_face = face;
+                        }
                         for phrase in issued {
                             context
                                 .previous_phrases
@@ -671,6 +684,102 @@ pub(super) mod motion_refinement_tests {
         guard.stop().await;
     }
 
+    #[tokio::test]
+    async fn the_face_her_reply_put_on_stays_for_later_windows_but_her_reaction_does_not() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let live = super::super::playback_direction::PlaybackDirection::default();
+        let (seen, mut moments) = tokio::sync::mpsc::unbounded_channel();
+        let replies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (mut delivery, guard) = spawn_refinement(
+            context(),
+            tx.clone(),
+            move |context| {
+                let seen = seen.clone();
+                let replies = replies.clone();
+                async move {
+                    let moment = context.moment();
+                    let _ = seen.send((
+                        moment.phase,
+                        moment.turn_face.clone(),
+                        serde_json::to_value(&moment).unwrap(),
+                    ));
+                    let mut performance =
+                        crate::services::agent::merope::local_directive(&context).unwrap();
+                    let mut baseline = myriad_merope::parse_performance_plan(
+                        r#"{"baseline":{"expression":"warm","posture":"open"}}"#,
+                    )
+                    .unwrap()
+                    .baseline
+                    .unwrap();
+                    // Her reaction startles; the reply's first window puts on
+                    // a face and the next is sure she wears none.
+                    baseline.face = match context.phase {
+                        MotionPhase::Reaction => Some("startled".into()),
+                        _ => match replies.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                            0 => Some("excited".into()),
+                            _ => None,
+                        },
+                    };
+                    performance.plan.baseline = Some(baseline);
+                    Some(performance)
+                }
+            },
+            Some(live.clone()),
+            async { true },
+        );
+        async fn recv<T>(moments: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
+            tokio::time::timeout(Duration::from_secs(1), moments.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        let (phase, face, _) = recv(&mut moments).await;
+        assert_eq!((phase, face), (MotionPhase::Reaction, None));
+        let reaction = tokio::time::timeout(Duration::from_secs(1), live.read_after(0))
+            .await
+            .unwrap();
+        let played = reaction.performance.unwrap().plan.baseline.unwrap();
+        assert_eq!(
+            played.face.as_deref(),
+            Some("startled"),
+            "her reaction's face is played"
+        );
+        delivery.observe("我在听你说。", &tx);
+        let (phase, face, sent) = recv(&mut moments).await;
+        assert_eq!(phase, MotionPhase::Delivery);
+        assert_eq!(face, None, "her reaction's face is not kept for the reply");
+        assert!(sent.get("turnFace").is_none());
+        let first = tokio::time::timeout(Duration::from_secs(1), live.read_after(reaction.version))
+            .await
+            .unwrap();
+        assert!(first.performance.is_some(), "the first window is played");
+        delivery.observe("我在听你说。然后呢？", &tx);
+        let (phase, face, sent) = recv(&mut moments).await;
+        assert_eq!(phase, MotionPhase::Delivery);
+        assert_eq!(
+            face.as_deref(),
+            Some("excited"),
+            "the next window keeps the face the reply put on"
+        );
+        assert_eq!(sent["turnFace"], "excited", "and the core is told so");
+        let second = tokio::time::timeout(Duration::from_secs(1), live.read_after(first.version))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.performance.unwrap().plan.baseline.unwrap().face,
+            None,
+            "the second window takes the face off"
+        );
+        delivery.observe("我在听你说。然后呢？好的。", &tx);
+        let (phase, face, sent) = recv(&mut moments).await;
+        assert_eq!(phase, MotionPhase::Delivery);
+        assert_eq!(face, None, "a face surely taken off is not put back on");
+        assert!(sent.get("turnFace").is_none());
+        live.close();
+        drop(delivery);
+        guard.stop().await;
+    }
+
     pub(in crate::services::agent) fn context() -> MotionContext {
         MotionContext {
             user_id: 1,
@@ -693,6 +802,7 @@ pub(super) mod motion_refinement_tests {
             task_success: None,
             rig_state: None,
             motion_style: "even".into(),
+            turn_face: None,
         }
     }
 

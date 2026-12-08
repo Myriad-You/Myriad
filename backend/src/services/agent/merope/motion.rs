@@ -51,6 +51,11 @@ pub struct MotionContext {
     pub rig_state: Option<RigStateSummary>,
     /// Resolved once per Chat/Work round. Client style is only a fallback.
     pub motion_style: String,
+    /// The look this turn's reply has already put on her face (`face` of the
+    /// last reply directive published this turn); a later window unsure of
+    /// her face keeps it. Her reaction's face is not kept: it answers what
+    /// they said, not the reply.
+    pub turn_face: Option<String>,
 }
 
 impl MotionContext {
@@ -67,6 +72,7 @@ impl MotionContext {
             task_success: self.task_success,
             rig_state: self.rig_state.clone(),
             motion_style: self.motion_style.clone(),
+            turn_face: self.turn_face.clone(),
         }
     }
 }
@@ -290,6 +296,7 @@ pub(super) mod live_probe {
             task_success: None,
             rig_state: Some(rig.clone()),
             motion_style: "even".into(),
+            turn_face: None,
         }
         .moment()
     }

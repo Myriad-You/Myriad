@@ -199,6 +199,7 @@ async fn redeem_speak_intent(
                         intent.user_id,
                     ),
                     motion_style,
+                    turn_face: None,
                 };
                 let performance = if decision.live {
                     // Touch already has a local embodied response; do not reset its face.

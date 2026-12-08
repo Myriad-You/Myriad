@@ -96,6 +96,7 @@ pub async fn standing_direction(
         task_success: None,
         rig_state,
         motion_style,
+        turn_face: None,
     };
     let directed = refine_motion(context.clone())
         .await

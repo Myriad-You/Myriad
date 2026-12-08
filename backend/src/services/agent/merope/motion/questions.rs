@@ -247,6 +247,7 @@ mod tests {
             task_success: None,
             rig_state: None,
             motion_style: "even".into(),
+            turn_face: None,
         }
         .moment()
     }
