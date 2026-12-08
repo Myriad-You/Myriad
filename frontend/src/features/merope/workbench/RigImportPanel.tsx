@@ -296,34 +296,7 @@ export function RigImportPanel({
       {enhancing ? (
         <section className="merope-motion-rig__path">
           {seeThroughSetup}
-          <CheckboxItem
-            itemKey="rig-enhance-turn"
-            label={labels.rigEnhanceTurn}
-            description={figure === 'bust' ? labels.rigEnhanceTurnHint : labels.rigEnhanceTurnFullBodyHint}
-            value={rig.enhanceTurn}
-            onChange={rig.setEnhanceTurn}
-            disabled={importing}
-          />
-          {rig.bodyKeysOffered ? (
-            <CheckboxItem
-              itemKey="rig-enhance-body"
-              label={labels.rigEnhanceBody}
-              description={labels.rigEnhanceBodyHint}
-              value={rig.enhanceBody}
-              onChange={rig.setEnhanceBody}
-              disabled={importing}
-            />
-          ) : null}
-          {rig.expressionsOffered ? (
-            <CheckboxItem
-              itemKey="rig-enhance-expressions"
-              label={labels.rigEnhanceExpressions}
-              description={labels.rigEnhanceExpressionsHint}
-              value={rig.enhanceExpressions}
-              onChange={rig.setEnhanceExpressions}
-              disabled={importing}
-            />
-          ) : null}
+          {/* The turn, the body's keys and the redrawn expressions always come with it; only the gesture arms are a choice. */}
           {/* Being drawn shows even unchosen: begun before a reload, or in another tab. */}
           {rig.expressionsOffered && (rig.enhanceExpressions || rig.aiExpressionsBusy) ? (
             <p className="merope-motion-rig__hint" role={rig.aiExpressionsBusy ? 'status' : undefined}>
