@@ -79,6 +79,19 @@ pub(crate) fn work_outcome(response: &Value) -> WorkOutcome {
     WorkOutcome::Result
 }
 
+/// What the Work on her proposal came to when no one was there as its turn
+/// ended (a run waited on after a restart, one found ended at boot): its
+/// saved response (`saved`, an `ApiResponse` as serialized) judged as every
+/// other end is; without it, no result seen if the task completed
+/// (`task_completed`), failed if it did not.
+pub(crate) fn ended_work_outcome(saved: Option<&Value>, task_completed: bool) -> WorkOutcome {
+    match saved {
+        Some(response) => work_outcome(response),
+        None if task_completed => WorkOutcome::Unseen,
+        None => WorkOutcome::Failed,
+    }
+}
+
 /// Whether a step's output says it only handed the work on: a background
 /// task submitted (`task.submit`), a platform refresh submitted for each
 /// platform it reached (`platform.refresh`), an action queued for the page
@@ -275,6 +288,36 @@ mod tests {
         assert_eq!(
             work_outcome(&turn("answer", task("completed", 1), Some(all_failed))),
             WorkOutcome::Failed
+        );
+    }
+
+    /// A Work that ended with no one there (found at boot, or waited on
+    /// after a restart) is judged by its saved response, never as done
+    /// only because its task completed.
+    #[test]
+    fn work_ended_unwatched_is_judged_by_what_it_saved() {
+        let draft = turn(
+            "answer",
+            task("completed", 2),
+            Some(json!({"workPlan": "1. look"})),
+        );
+        assert_eq!(ended_work_outcome(Some(&draft), true), WorkOutcome::Draft);
+        let handed_on = turn(
+            "answer",
+            task("completed", 1),
+            Some(json!({"taskId": "steam_1", "status": "submitted"})),
+        );
+        assert_eq!(
+            ended_work_outcome(Some(&handed_on), true),
+            WorkOutcome::Requested
+        );
+        let result = turn("answer", task("completed", 1), Some(json!({"items": [1]})));
+        assert_eq!(ended_work_outcome(Some(&result), true), WorkOutcome::Result);
+        assert_eq!(ended_work_outcome(None, true), WorkOutcome::Unseen);
+        assert_eq!(ended_work_outcome(None, false), WorkOutcome::Failed);
+        assert_eq!(
+            ended_work_outcome(None, true).intention_status(),
+            IntentStatus::Waiting
         );
     }
 
