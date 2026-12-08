@@ -23,8 +23,9 @@ use super::call::{self, Voice};
 use crate::services::agent::memory::unified;
 use myriad_merope::curiosity::{
     DIGEST_SCHEMA, FoundOut, FoundOutReading, MAX_QUERY_CHARS, WONDER_SCHEMA, Wonder, clip,
-    digest_reading_schema, digest_reading_system, digest_schema, digest_system, wonder_schema,
-    wonder_schema_with_readings, wonder_system, wonder_system_with_readings,
+    digest_reading_input, digest_reading_schema, digest_reading_system, digest_schema,
+    digest_system, wonder_schema, wonder_schema_with_readings, wonder_system,
+    wonder_system_with_readings,
 };
 #[cfg(test)]
 use serde_json::Value;
@@ -212,7 +213,8 @@ async fn wonder_and_find_out(
     let found = if reading {
         ask.json::<FoundOutReading>(
             &digest_reading_system(&soul, why.trim()),
-            &results,
+            // The language her voice speaks now, as when she learns from talk.
+            &digest_reading_input(&super::readings::voice_lang(&db).await, &results),
             DIGEST_SCHEMA,
             &digest_reading_schema(),
         )
