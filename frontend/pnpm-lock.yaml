@@ -161,8 +161,8 @@ importers:
   ../figure:
     dependencies:
       '@myriad-you/figure-player':
-        specifier: 0.2.1
-        version: 0.2.1
+        specifier: 0.4.0
+        version: 0.4.0
       ag-psd:
         specifier: ^31.0.3
         version: 31.0.3
@@ -980,8 +980,8 @@ packages:
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
 
-  '@myriad-you/figure-player@0.2.1':
-    resolution: {integrity: sha512-8N3oF0FOzBmAKx//CJDncBpx6hjjyck/r8Fwtw1F6CKOacqLF0k64lTNab+suGcVZQnXnLISlhovZszoa3kPOQ==}
+  '@myriad-you/figure-player@0.4.0':
+    resolution: {integrity: sha512-eV0kQPstGWUbGUtN+C/0Qb8detnO3IqFwe8+0OQZ+k0hBWNCuFnGGnz+cnVNXuG+2NKOVOKcHJ0o8ua4cHWsng==}
 
   '@nodelib/fs.scandir@2.1.5':
     resolution: {integrity: sha512-vq24Bq3ym5HEQm2NKCr3yXDwjc7vTsEThRDnkp2DK9p1uqLR+DHurm/NOTo0KG7HYHU7eppKZj3MyqYuMBf62g==}
@@ -4405,7 +4405,7 @@ snapshots:
 
   '@keyv/serialize@1.1.1': {}
 
-  '@myriad-you/figure-player@0.2.1': {}
+  '@myriad-you/figure-player@0.4.0': {}
 
   '@nodelib/fs.scandir@2.1.5':
     dependencies:
