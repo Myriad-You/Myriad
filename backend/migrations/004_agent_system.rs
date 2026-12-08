@@ -658,6 +658,13 @@ CREATE TABLE IF NOT EXISTS agent_memory_embeddings (
             .execute_unprepared(include_str!("speech_said.sql"))
             .await?;
 
+        // 名字怎么念：她从聊天里学到、自己查到的读法，只在送去语音的文字里替换。
+        // schema_check::ensure_name_readings_table 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("name_readings.sql"))
+            .await?;
+
         // 她把记下的事挂在哪个话题下：话题节点和记忆的指向。
         // schema_check::ensure_topic_nodes_tables 跑同一份文件。
         manager

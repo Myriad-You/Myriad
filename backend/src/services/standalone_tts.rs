@@ -207,6 +207,19 @@ pub async fn synthesize_standalone_tts(request: &TtsApiRequest) -> Result<TtsApi
     if request.text.trim().is_empty() {
         return Err("Speech text is empty".to_string());
     }
+    // Names read as she learned them, only in what the voice is given
+    // (`merope::readings`): what is shown stays as written.
+    let said = crate::services::agent::merope::readings::read_aloud(&request.text).await;
+    let read_as_learned;
+    let request = if said == request.text {
+        request
+    } else {
+        read_as_learned = TtsApiRequest {
+            text: said,
+            ..request.clone()
+        };
+        &read_as_learned
+    };
 
     let codec = request.codec.as_deref().unwrap_or("mp3");
     validate_tts_codec(codec)?;

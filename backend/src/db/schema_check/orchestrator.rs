@@ -171,7 +171,9 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 2026.12.1.2：`rig_jobs` 加 `not_before`（放回去的任务在这之前不接手：退避）和 `lapse_resumes`（因租约过期放回去的次数）
 /// （`rig_jobs.sql`，旧库走同一份文件里的 ADD COLUMN IF NOT EXISTS 和通用 ADD）。旧二进制不认识它们也照常启动，
 /// 但接手时不等退避、也不限租约过期后的重跑次数。
-pub const SCHEMA_VERSION: &str = "2026.12.1.2";
+/// 2026.12.8.1：名字怎么念 `agent_name_readings`（她从聊天里学到、自己查到的读法，只在送去语音的文字里替换；
+/// `name_readings.sql`，随 004 与 `ensure_name_readings_table` 一起建）。旧二进制不认识它也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.12.8.1";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -439,6 +441,7 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
     ensure_forgotten_table(db).await?;
     ensure_agent_nodes_tables(db).await?;
     ensure_speech_said_table(db).await?;
+    ensure_name_readings_table(db).await?;
     ensure_topic_nodes_tables(db).await?;
     ensure_memory_nodes_tables(db).await?;
     ensure_rig_jobs_tables(db).await?;

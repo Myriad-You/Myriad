@@ -24,6 +24,9 @@ export type {
   MemoryNodeSpan,
 } from './memoryNodesApi'
 
+export { nameReadingsApi } from './nameReadingsApi'
+export type { NameReading } from './nameReadingsApi'
+
 /** Quota rejections use error.code. */
 export { AgentStreamError } from './sseTransport'
 export type {

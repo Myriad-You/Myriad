@@ -125,6 +125,14 @@ pub(crate) async fn ensure_speech_said_table(db: &DatabaseConnection) -> Result<
     Ok(())
 }
 
+/// How names are read aloud (`migrations/name_readings.sql`), for databases
+/// that ran 004 before it was in it. Same file as 004.
+pub(crate) async fn ensure_name_readings_table(db: &DatabaseConnection) -> Result<(), DbErr> {
+    db.execute_unprepared(include_str!("../../../migrations/name_readings.sql"))
+        .await?;
+    Ok(())
+}
+
 /// When each memory would come to mind (`migrations/memory_cues.sql`), for
 /// databases that ran 004 before it was in it. Same file as 004.
 pub(crate) async fn ensure_memory_cues_table(db: &DatabaseConnection) -> Result<(), DbErr> {

@@ -883,6 +883,39 @@
         "notFound": "Nœud introuvable.",
         "other": "Action impossible."
       }
+    },
+    "readings": {
+      "title": "Comment elle prononce les noms",
+      "desc": "La prononciation des noms, apprise dans les discussions ou cherchée par elle-même. Utilisée seulement quand elle parle ; le texte à l’écran reste tel quel.",
+      "error": "Impossible de charger la liste.",
+      "lang": {
+        "zh": "Voix chinoise",
+        "ja": "Voix japonaise",
+        "en": "Voix anglaise"
+      },
+      "source": {
+        "told": "Quelqu’un le lui a dit",
+        "corrected": "Quelqu’un l’a corrigée",
+        "looked_up": "Elle a cherché"
+      },
+      "place": {
+        "own_private": "Votre discussion privée",
+        "others_private": "La discussion privée de quelqu’un d’autre",
+        "group": "Un groupe",
+        "web": "Le web"
+      },
+      "toldBy": "{place}, par {name}",
+      "commonWord": "Aussi un mot courant",
+      "forget": "Supprimer",
+      "forgetTitle": "Supprimer cette prononciation",
+      "forgetMessage": "Une fois supprimée, elle lira « {name} » tel qu’il est écrit.",
+      "confirm": "Supprimer",
+      "cancel": "Annuler",
+      "failed": {
+        "away": "Suppression impossible : le personnage n’est pas sur ce site en ce moment.",
+        "notFound": "Cette prononciation n’existe plus.",
+        "other": "Impossible de terminer l’action."
+      }
     }
   },
   "fullBody": {

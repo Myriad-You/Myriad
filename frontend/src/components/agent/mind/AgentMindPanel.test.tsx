@@ -115,7 +115,18 @@ test('her mind shows herself, each person and each group, with how each changed'
       }
     }
     if (path.endsWith('/I18nContext')) return { useI18n: () => ({ t: { merope }, locale: 'zh-CN' }) }
-    if (path.endsWith('/services/agent')) return { agentService: { getMind: async () => { loads++; return snapshot } } }
+    if (path.endsWith('/services/agent')) {
+      return {
+        agentService: { getMind: async () => { loads++; return snapshot } },
+        nameReadingsApi: {
+          list: async () => [{
+            id: 1, written: '葵', lang: 'zh', reading: '阿欧伊', commonWord: true, source: 'corrected',
+            learnedIn: 'group', toldBy: '阿明', updatedAt: '2026-12-08T03:00:00Z',
+          }],
+          forget: async () => {},
+        },
+      }
+    }
     return require(path)
   }
   const module = { exports: {} as typeof import('./AgentMindPanel') }
@@ -160,6 +171,10 @@ test('her mind shows herself, each person and each group, with how each changed'
       assert.ok(text().includes('72% 的回复以问句收尾'))
       assert.ok(text().includes('这一周主动发了 6 条，只有 1 条有回应') && text().includes('3 条，1 条有回应'))
       assert.ok(text().includes(`${merope.mind.vitals.learned}0`) && text().includes('连着 2 天没学到任何新东西'))
+      // How she says names: what, how, where, and that it is an everyday word too.
+      assert.ok(text().includes(merope.mind.readings.title) && text().includes('阿欧伊'))
+      assert.ok(text().includes(merope.mind.readings.source.corrected) && text().includes(merope.mind.readings.commonWord))
+      assert.ok(text().includes(merope.mind.readings.toldBy.replace('{place}', merope.mind.readings.place.group).replace('{name}', '阿明')))
     }
     await tab('people')
     // What stopped holding is folded away; open all of it.

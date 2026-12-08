@@ -984,6 +984,10 @@ async fn a_child_is_told_only_what_the_site_takes_and_its_dropped_frames_are_cou
         welcome["body"]["capabilities"],
         json!(["calls", "streams", "touch"])
     );
+    // Both listed streams: how names are read aloud, the whole list.
+    let readings = child.expect("stream.state").await;
+    assert_eq!(readings["body"]["name"], "names.readings");
+    assert_eq!(readings["body"]["value"], json!({ "readings": [] }));
     child
         .send(
             "stream.event",
@@ -1033,6 +1037,7 @@ async fn a_line_the_app_acked_but_could_not_read_is_counted_and_not_said_there_a
     let (mac, token) = device(&site.db, "Mac").await;
     let mut child = Child::open(&site, &token).await;
     child.hello_with(&["rig", "say", "streams"]).await;
+    child.expect("stream.state").await;
     let line = |id: &str| super::Say {
         id: id.into(),
         kind: SayKind::Proactive,

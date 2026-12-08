@@ -54,6 +54,7 @@ pub(crate) mod past;
 pub(in crate::services::agent) mod playing;
 mod priming;
 pub(in crate::services::agent) mod reach;
+pub(crate) mod readings;
 pub(in crate::services::agent) mod recognizing;
 pub(in crate::services::agent) mod remembering;
 pub(in crate::services::agent) mod report_dna;
@@ -283,6 +284,21 @@ pub struct TurnContext {
     pub scene: Option<String>,
     pub in_game: bool,
     pub images: usize,
+    /// Her reply is to be heard (`aloud`).
+    #[serde(default)]
+    pub aloud: bool,
+}
+
+/// Whether her reply to `context` is to be heard: on a live voice call, in
+/// her own voice, or read aloud by the panel that asked (`customData.spoken`).
+pub(crate) fn aloud(context: Option<&crate::services::agent::RequestContext>) -> bool {
+    context
+        .and_then(|context| context.custom_data.as_ref())
+        .is_some_and(|data| {
+            data.get("voice").and_then(serde_json::Value::as_str) == Some("realtime")
+                || data.get("voiceOut").is_some()
+                || data.get("spoken").and_then(serde_json::Value::as_bool) == Some(true)
+        })
 }
 
 pub fn turn_context(request: &crate::services::agent::UserRequest) -> TurnContext {
@@ -313,6 +329,7 @@ pub fn turn_context(request: &crate::services::agent::UserRequest) -> TurnContex
         scene: (!scene.trim().is_empty()).then(|| scene.chars().take(600).collect()),
         in_game: soup::in_game(request),
         images: context.map(|context| context.images.len()).unwrap_or(0),
+        aloud: aloud(context),
     }
 }
 
@@ -325,6 +342,7 @@ pub async fn replay_kept_for_her(db: sea_orm::DatabaseConnection) {
 }
 
 pub fn forget_in_memory() {
+    readings::forget_held();
     doing::forget();
     soup::forget();
     inner::forget();

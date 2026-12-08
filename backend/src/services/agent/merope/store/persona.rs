@@ -427,6 +427,12 @@ where
         .await?;
     db.execute_unprepared("DELETE FROM agent_speech_said")
         .await?;
+    // How names are read aloud: hers, learned or looked up. What her voice
+    // holds of it goes with `forget_in_memory` once this is committed (and
+    // within a minute anyway, where no caller does).
+    db.execute_unprepared("DELETE FROM agent_name_readings")
+        .await?;
+    super::super::readings::forget_held();
     agent_diary::Entity::delete_many().exec(db).await?;
     // Everything the persona learned or lived goes with her: what she heard
     // in conversation, what she looked up, played, saw them play, her days,

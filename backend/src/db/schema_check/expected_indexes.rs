@@ -729,6 +729,13 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             columns: vec!["thing".into(), "at".into()],
             is_unique: false,
         },
+        // 名字怎么念：一个写法、一种语言一条
+        IndexDef {
+            name: "idx_agent_name_readings_written".into(),
+            table: "agent_name_readings".into(),
+            columns: vec!["user_id".into(), "written".into(), "lang".into()],
+            is_unique: true,
+        },
         // 记忆挂在哪个话题下
         IndexDef {
             name: "idx_agent_memory_topics_topic".into(),

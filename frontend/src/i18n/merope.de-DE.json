@@ -883,6 +883,39 @@
         "notFound": "Knoten nicht gefunden.",
         "other": "Aktion nicht möglich."
       }
+    },
+    "readings": {
+      "title": "Wie sie Namen ausspricht",
+      "desc": "Aussprachen von Namen, die sie in Chats gelernt oder selbst nachgeschlagen hat. Nur wenn sie spricht; der Text auf dem Bildschirm bleibt, wie er ist.",
+      "error": "Die Liste konnte nicht geladen werden.",
+      "lang": {
+        "zh": "Chinesische Stimme",
+        "ja": "Japanische Stimme",
+        "en": "Englische Stimme"
+      },
+      "source": {
+        "told": "Jemand hat es ihr gesagt",
+        "corrected": "Jemand hat sie korrigiert",
+        "looked_up": "Selbst nachgeschlagen"
+      },
+      "place": {
+        "own_private": "Dein privater Chat",
+        "others_private": "Privater Chat einer anderen Person",
+        "group": "Eine Gruppe",
+        "web": "Das Web"
+      },
+      "toldBy": "{place}, von {name}",
+      "commonWord": "Auch ein Alltagswort",
+      "forget": "Löschen",
+      "forgetTitle": "Diese Aussprache löschen",
+      "forgetMessage": "Danach liest sie „{name}“ so, wie es geschrieben ist.",
+      "confirm": "Löschen",
+      "cancel": "Abbrechen",
+      "failed": {
+        "away": "Löschen nicht möglich: Die Figur ist gerade nicht auf dieser Website.",
+        "notFound": "Diese Aussprache gibt es nicht mehr.",
+        "other": "Die Aktion konnte nicht abgeschlossen werden."
+      }
     }
   },
   "fullBody": {

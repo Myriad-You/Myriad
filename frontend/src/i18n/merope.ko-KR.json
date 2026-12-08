@@ -883,6 +883,39 @@
         "notFound": "이 노드를 찾을 수 없습니다.",
         "other": "작업을 완료할 수 없습니다."
       }
+    },
+    "readings": {
+      "title": "이름 읽는 법",
+      "desc": "대화에서 배우거나 직접 찾아본 이름 읽는 법입니다. 목소리로 말할 때만 쓰고, 화면의 글자는 그대로입니다.",
+      "error": "목록을 불러오지 못했습니다.",
+      "lang": {
+        "zh": "중국어 목소리",
+        "ja": "일본어 목소리",
+        "en": "영어 목소리"
+      },
+      "source": {
+        "told": "누군가 알려 줌",
+        "corrected": "누군가 바로잡아 줌",
+        "looked_up": "직접 찾아봄"
+      },
+      "place": {
+        "own_private": "당신과의 개인 채팅",
+        "others_private": "다른 사람의 개인 채팅",
+        "group": "그룹",
+        "web": "웹"
+      },
+      "toldBy": "{place}, {name} 님",
+      "commonWord": "일상 단어이기도 함",
+      "forget": "삭제",
+      "forgetTitle": "이 읽는 법 삭제",
+      "forgetMessage": "삭제하면 「{name}」을(를) 적힌 대로 읽습니다.",
+      "confirm": "삭제",
+      "cancel": "취소",
+      "failed": {
+        "away": "삭제할 수 없습니다: 캐릭터가 지금 이 사이트에 없습니다.",
+        "notFound": "이 읽는 법은 더 이상 없습니다.",
+        "other": "작업을 완료하지 못했습니다."
+      }
     }
   },
   "fullBody": {
