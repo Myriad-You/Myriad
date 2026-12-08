@@ -296,30 +296,36 @@ pub async fn reclaim_stranded_running_intentions(db: &DatabaseConnection) {
             RunningRecovery::RestoreWaiting | RunningRecovery::KeepRunningWork => continue,
             RunningRecovery::RestoreCompletedWork => {
                 let task = persisted_task.as_ref().unwrap();
-                let response =
+                let saved =
                     crate::services::agent::work_loop::saved_response(db, &task.id, intent.user_id)
                         .await
-                        .ok();
-                let message = response
+                        .ok()
+                        .and_then(|response| {
+                            serde_json::to_value(ApiResponse::from(response)).ok()
+                        });
+                let message = saved
                     .as_ref()
-                    .map(|r| r.message.clone())
-                    .unwrap_or_else(|| "The task finished".into());
-                if let (Some(session_id), Some(response)) = (&session_id, response) {
-                    let metadata = serde_json::to_value(ApiResponse::from(response)).ok();
+                    .and_then(|saved| saved.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("The task finished")
+                    .to_string();
+                if let (Some(session_id), Some(saved)) = (&session_id, &saved) {
                     let _ = persist_assistant_message(
                         db,
                         session_id,
                         Some(&task.id),
                         &message,
-                        metadata,
+                        Some(saved.clone()),
                     )
                     .await;
                 }
-                advance_intention_work(
+                // The task completed while the site was down: what it came
+                // to is judged as every other end of her proposal's Work is.
+                settle_intention_work(
                     db,
                     Some(&intent.id),
                     intent.user_id,
-                    crate::services::agent::consciousness::IntentStatus::Completed,
+                    ended_work_outcome(saved.as_ref(), true),
                     Some(message),
                 )
                 .await;
@@ -455,19 +461,17 @@ pub(crate) async fn spawn_restored_wait_loop(
                     }
                     continue;
                 }
+                // What the stream says of the run; whether her proposal is
+                // done is judged apart (`finish_intention_work`).
                 let task_success = response_value
                     .get("success")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                advance_intention_work(
+                finish_intention_work(
                     db,
                     source_intent_id.as_deref(),
                     user_id,
-                    if task_success {
-                        crate::services::agent::consciousness::IntentStatus::Completed
-                    } else {
-                        crate::services::agent::consciousness::IntentStatus::Failed
-                    },
+                    &response_value,
                     response_value
                         .get("message")
                         .and_then(Value::as_str)
@@ -606,7 +610,7 @@ pub(crate) async fn spawn_restored_wait_loop(
                     continue;
                 }
 
-                let (response_value, task_success) = if let Some(task) = current_task {
+                let (response_value, task_success, saved_read) = if let Some(task) = current_task {
                     let task_success =
                         task.status == crate::services::agent::types::TaskStatus::Completed;
                     let message = task.error.clone().unwrap_or_else(|| {
@@ -630,11 +634,13 @@ pub(crate) async fn spawn_restored_wait_loop(
                     } else {
                         None
                     };
+                    let saved_read = saved.is_some();
                     (
                         saved.unwrap_or_else(
                             || json!({ "success": task_success, "message": message, "task": task }),
                         ),
                         task_success,
+                        saved_read,
                     )
                 } else {
                     (
@@ -645,17 +651,16 @@ pub(crate) async fn spawn_restored_wait_loop(
                             "task": { "taskId": task_id, "status": "failed" }
                         }),
                         false,
+                        false,
                     )
                 };
-                advance_intention_work(
+                let outcome =
+                    ended_work_outcome(saved_read.then_some(&response_value), task_success);
+                settle_intention_work(
                     db,
                     source_intent_id.as_deref(),
                     user_id,
-                    if task_success {
-                        crate::services::agent::consciousness::IntentStatus::Completed
-                    } else {
-                        crate::services::agent::consciousness::IntentStatus::Failed
-                    },
+                    outcome,
                     response_value
                         .get("message")
                         .and_then(Value::as_str)

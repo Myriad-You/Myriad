@@ -25,6 +25,7 @@ mod request;
 mod start;
 mod types;
 mod waiting;
+mod work_outcome;
 
 pub use autonomy_dispatch::*;
 pub use boot::*;
@@ -34,3 +35,4 @@ pub(crate) use request::*;
 pub(crate) use start::*;
 pub use types::*;
 pub(crate) use waiting::*;
+pub(crate) use work_outcome::*;

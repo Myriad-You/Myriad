@@ -447,10 +447,9 @@ pub async fn health() -> Json<Value> {
 
 #[cfg(test)]
 mod quota_error_tests {
-    use super::{
-        ApiResponse, agent_stream_error_code, completed_turn_intention_status, quota_code,
-    };
+    use super::{ApiResponse, agent_stream_error_code, quota_code};
     use crate::services::agent::consciousness::IntentStatus;
+    use crate::services::agent::run::work_outcome;
     use serde_json::json;
 
     fn response(response_type: &str) -> ApiResponse {
@@ -565,15 +564,21 @@ mod quota_error_tests {
         assert_eq!(quota_code(": leading colon"), "AI_QUOTA_EXCEEDED");
     }
 
+    fn completed_turn_intention_status(response: &ApiResponse) -> IntentStatus {
+        work_outcome(&serde_json::to_value(response).unwrap()).intention_status()
+    }
+
     #[test]
     fn confirmation_is_waiting_even_when_transport_succeeded() {
         assert_eq!(
             completed_turn_intention_status(&response("confirmation_required")),
             IntentStatus::Waiting
         );
+        // An answer with no step done is what she said she would do, not
+        // done: her proposal waits.
         assert_eq!(
             completed_turn_intention_status(&response("answer")),
-            IntentStatus::Completed
+            IntentStatus::Waiting
         );
         assert_eq!(
             completed_turn_intention_status(&response("clarification")),
