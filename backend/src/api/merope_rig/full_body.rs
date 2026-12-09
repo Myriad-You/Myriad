@@ -533,7 +533,7 @@ pub async fn import_full_body_rig(
         &outfit_id,
         &imported.asset_id,
         &imported.master,
-        None,
+        imported.replaced.as_deref(),
     )
     .await?;
     spawn_part_inventory(&db, &imported, Some(outfit_id.clone()));

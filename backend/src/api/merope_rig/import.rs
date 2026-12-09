@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{
-    ApiError, ApiResult, bad_request,
+    ApiError, ApiResult, bad_request, edits,
     full_body::bind_full_body_rig,
     internal_error,
     master::{MasterProvenance, MasterSlot, require_master_match, valid_generation_fingerprint},
@@ -455,7 +455,7 @@ pub async fn import_site_rig(
         imported.user_id,
         &imported.asset_id,
         &imported.master,
-        None,
+        imported.replaced.as_deref(),
     )
     .await?;
     spawn_part_inventory(&db, &imported, None);
@@ -472,11 +472,7 @@ pub(super) fn spawn_part_inventory(
     imported: &ImportedRig,
     outfit: Option<String>,
 ) {
-    let found = imported
-        .manifest
-        .anime25d_playback
-        .as_ref()
-        .is_some_and(rig_part_analysis::has_inventory);
+    let found = imported.parts_found;
     let Some(reference) = imported.analysis_reference.clone().filter(|_| !found) else {
         return;
     };
@@ -593,6 +589,11 @@ pub(super) struct ImportedRig {
     pub(super) master: MasterProvenance,
     pub(super) manifest: RigManifest,
     pub(super) asset_id: String,
+    /// The slot's package it replaces, when that carried an edit record now applied to it: bound
+    /// only while that is still the slot's.
+    pub(super) replaced: Option<String>,
+    /// Whether the import brought its moving parts along (before any edit record).
+    pub(super) parts_found: bool,
     /// The rig at rest as the page composed it, when sent: what the vision model looks at.
     pub(super) analysis_reference: Option<Vec<u8>>,
     /// The search for its moving parts its preview began, when still looking.
@@ -634,11 +635,23 @@ pub(super) async fn import_rig(
     merope_rig::persist_package(&asset_id, &atlas_bytes, &json)
         .await
         .map_err(internal_error)?;
+    let parts_found = manifest
+        .anime25d_playback
+        .as_ref()
+        .is_some_and(rig_part_analysis::has_inventory);
+    // Built again for the same portrait: the record the slot's package carries goes on first.
+    let (replaced, manifest, asset_id) =
+        match edits::replay_on_import(db, slot, &asset_id, &manifest).await? {
+            Some((replaced, edited)) => (Some(replaced), edited.manifest, edited.asset_id),
+            None => (None, manifest, asset_id),
+        };
     Ok(ImportedRig {
         user_id,
         master,
         manifest,
         asset_id,
+        replaced,
+        parts_found,
         analysis_reference: analysis_reference_bytes,
         staged_parts,
     })
