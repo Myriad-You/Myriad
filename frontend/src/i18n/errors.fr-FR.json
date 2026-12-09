@@ -547,6 +547,7 @@
     "rig_asset_changed": "Le rig porté a changé. Actualisez avant d’enregistrer vos corrections.",
     "edit_base_missing": "Cette figure a été modifiée ailleurs et son paquet d’origine n’est pas ici. Recréez-la pour la modifier ici.",
     "edit_record_basis_changed": "Ces modifications ont été faites sur un autre portrait et ne s’appliquent pas à cette figure. Actualisez et recommencez.",
+    "rig_version_unavailable": "Cette version n’appartient plus à cette figure (son image vient peut-être de changer). Rechargez et choisissez à nouveau.",
     "merope_rig_failed": "Impossible de mettre à jour le rig du personnage. Réessayez.",
     "ai_billing_owner": "L’usage de l’IA ne peut pas être comptabilisé : le propriétaire du site n’est pas configuré.",
     "allow_skip_versions_unsupported": "Ce service de mise à jour ne peut pas sauter de versions. Mettez à jour une version à la fois.",

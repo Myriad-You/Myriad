@@ -38,6 +38,7 @@ mod portrait_upload;
 mod pose;
 mod skeleton;
 mod staged_parts;
+mod studio;
 mod style_source;
 #[cfg(test)]
 mod style_source_tests;
@@ -73,6 +74,7 @@ pub(crate) use turn_keyforms::tenant_gone::remove_rows as remove_rig_api_tenant_
 pub(crate) use turn_keyforms::tenant_gone::remove_tenant as remove_rig_api_tenant;
 mod turns;
 mod upright;
+mod versions;
 
 pub(crate) use package::{cleanup_verified_packages, wardrobe_outfit_face};
 pub(crate) use staged_parts::sweep as cleanup_staged_parts;
@@ -272,6 +274,21 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
         .route(
             "/full-body/{outfit_id}/edits",
             patch(edits::save_full_body_edits).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/versions", get(versions::list_versions))
+        .route("/versions/use", post(versions::use_version))
+        .route(
+            "/full-body/{outfit_id}/versions",
+            get(versions::list_full_body_versions),
+        )
+        .route(
+            "/full-body/{outfit_id}/versions/use",
+            post(versions::use_full_body_version),
+        )
+        .route("/studio/figures", get(studio::studio_figures))
+        .route(
+            "/studio/packages/{asset_id}/manifest",
+            get(studio::studio_manifest),
         )
         .route(
             "/import",

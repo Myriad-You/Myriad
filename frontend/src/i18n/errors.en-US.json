@@ -547,6 +547,7 @@
     "rig_asset_changed": "The worn rig changed. Reload before saving your corrections.",
     "edit_base_missing": "This figure was edited elsewhere and the package it was made from is not here. Build it again to edit it here.",
     "edit_record_basis_changed": "These edits were made on another portrait and cannot be used on this figure. Reload and edit again.",
+    "rig_version_unavailable": "That version no longer belongs to this figure (its picture may have just changed). Reload and choose again.",
     "merope_rig_failed": "Couldn’t update the character rig. Please try again.",
     "ai_billing_owner": "AI usage can’t be billed because the site owner isn’t set up. Finish setup and try again.",
     "allow_skip_versions_unsupported": "This update service can’t skip versions. Update one version at a time.",
