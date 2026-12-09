@@ -37,6 +37,7 @@ import { OutfitDetail } from './OutfitDetail'
 import OutfitWardrobe from './OutfitWardrobe'
 import PersonaFieldHistory from './PersonaFieldHistory'
 import PersonaZoneField from './PersonaZoneField'
+import { PiecesPanel } from './pieces/PiecesPanel'
 import { portraitUploads } from './portraitUploads'
 import { activeRigMode } from './rigMode'
 import { useAddressee } from './useAddressee'
@@ -576,6 +577,9 @@ export default function SiteMotionWorkbench({
           wardrobeLead={closetCard}
           outfitLead={outfitCard}
           outfitRig={wearingManaged}
+          outfitPieces={rigManifest && rigAssetId ? (
+            <PiecesPanel slot={{ kind: 'bust' }} manifest={rigManifest} assetId={rigAssetId} onChanged={async () => { await loadFace(); await reload(); notifyFaceUpdated() }} />
+          ) : null}
           characterRef={rigCharacterRef}
           sourceMasterAssetId={portraitUrl || ''}
           sourceGenerationFingerprint={generationFingerprint || undefined}

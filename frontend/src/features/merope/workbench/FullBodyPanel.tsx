@@ -19,6 +19,7 @@ import {
 import { commitFullBodyPsdAsset, preflightFullBodyPsdAsset } from '../assets/pipeline'
 import { decomposeWithTurnKeyforms, resumeTurnKeyforms } from '../turnKeyformsApi'
 import { FaceTabs } from './FaceTabs'
+import { PiecesPanel } from './pieces/PiecesPanel'
 import { RigImportPanel, RigModeTags } from './RigImportPanel'
 import { activeRigMode } from './rigMode'
 import { requestUprightCheck, useUprightRequested } from './uprightRequests'
@@ -306,6 +307,17 @@ export function FullBodyPanel({
         </p>
       ) : null}
       {trailing}
+      {face?.manifest && face.assetId ? (
+        <PiecesPanel
+          slot={{ kind: 'fullBody', outfitId }}
+          manifest={face.manifest}
+          assetId={face.assetId}
+          onChanged={async () => {
+            await reload()
+            onChanged?.()
+          }}
+        />
+      ) : null}
       {portrait ? (
         <SettingGroup
           title={labels.rigGroup}

@@ -29,6 +29,8 @@ interface Props extends RigImportSource {
   wardrobeLead?: ReactNode
   outfitLead?: ReactNode
   outfitRig?: boolean
+  /** The worn bust's pieces (「这套的配件」), shown with its rig. */
+  outfitPieces?: ReactNode
   personaLead?: ReactNode
   /** Sits beside the persona page's title. */
   personaTitleExtra?: ReactNode
@@ -59,6 +61,7 @@ export default function Anime25DWorkbench({
   wardrobeLead = null,
   outfitLead = null,
   outfitRig = true,
+  outfitPieces = null,
   personaLead = null,
   personaTitleExtra = null,
   mindLead = null,
@@ -150,6 +153,7 @@ export default function Anime25DWorkbench({
         </SettingGroup>
       ) : null}
       {panel === 'wardrobe' && outfitLead ? outfitLead : null}
+      {panel === 'wardrobe' && outfitLead && outfitRig ? outfitPieces : null}
       {panel === 'wardrobe' && outfitLead && outfitRig ? (
         <SettingGroup
           title={labels.rigGroup}
