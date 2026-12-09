@@ -1692,6 +1692,8 @@
     "remote_inbox_missing",
     "report_settings_save_failed",
     "rig_asset_changed",
+    "edit_base_missing",
+    "edit_record_basis_changed",
     "schedule_invalid",
     "schema_ensure_failed",
     "see_through_invalid_input",

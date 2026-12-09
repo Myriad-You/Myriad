@@ -545,6 +545,8 @@
     "persona_field_required": "請指明人設裡的哪一項。",
     "character_asset_provenance_changed": "角色或服裝剛剛有變動。請重新整理後重試。",
     "rig_asset_changed": "目前穿戴的骨骼模型已變動。請重新整理後再儲存修改。",
+    "edit_base_missing": "這套形象是在別處改過的，這裡沒有它的原包。重新生成一次後才能在這裡改。",
+    "edit_record_basis_changed": "這份修改是依另一張原畫做的，不能用在現在的形象上。請重新整理後再修改。",
     "merope_rig_failed": "角色骨骼模型更新失敗。請重試。",
     "ai_billing_owner": "站點擁有者尚未設定，無法記帳 AI 用量。請完成設定後重試。",
     "allow_skip_versions_unsupported": "目前更新服務不支援跳版本升級。請逐一版本更新。",
