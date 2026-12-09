@@ -187,7 +187,10 @@ pub(super) async fn rewrite_playback(
     let Some((base, record)) = edits::carried(&manifest)? else {
         return rewrite_stored_playback(previous, manifest, edit).await;
     };
-    let base_manifest = load_stored_manifest(&base).await?;
+    // A base not here (the figure came from another host): the change goes on the package itself.
+    let Ok(base_manifest) = load_stored_manifest(&base).await else {
+        return rewrite_stored_playback(previous, manifest, edit).await;
+    };
     if !manifest_matches_master(&base_manifest, master)
         || !package_identity_matches(&base, &base_manifest).await?
     {

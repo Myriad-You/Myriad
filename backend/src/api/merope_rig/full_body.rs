@@ -526,16 +526,9 @@ pub async fn import_full_body_rig(
     Path(outfit_id): Path<String>,
     multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
-    let imported = import_rig(&db, &claims, multipart, MasterSlot::FullBody(&outfit_id)).await?;
-    bind_full_body_rig(
-        &db,
-        imported.user_id,
-        &outfit_id,
-        &imported.asset_id,
-        &imported.master,
-        imported.replaced.as_deref(),
-    )
-    .await?;
+    let mut imported =
+        import_rig(&db, &claims, multipart, MasterSlot::FullBody(&outfit_id)).await?;
+    super::edits::bind_imported(&db, &mut imported, MasterSlot::FullBody(&outfit_id)).await?;
     spawn_part_inventory(&db, &imported, Some(outfit_id.clone()));
     Ok(Json(
         json!({ "manifest": imported.manifest, "assetId": imported.asset_id }),

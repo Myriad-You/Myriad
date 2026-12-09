@@ -85,7 +85,8 @@ async fn compile_imported_rig(
             semantic_anchors: source.semantic_anchors,
             semantics: source.semantics,
             spatial_profile: source.spatial_profile,
-            anime25d_playback: source.anime25d_playback,
+            // What an edit record made is the server's to write (edits.rs), never an upload's.
+            anime25d_playback: source.anime25d_playback.map(edits::without_edit_fields),
         })
     })
     .await
@@ -449,15 +450,8 @@ pub async fn import_site_rig(
     Extension(claims): Extension<Claims>,
     multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
-    let imported = import_rig(&db, &claims, multipart, MasterSlot::WornBust).await?;
-    bind_and_activate_outfit_rig(
-        &db,
-        imported.user_id,
-        &imported.asset_id,
-        &imported.master,
-        imported.replaced.as_deref(),
-    )
-    .await?;
+    let mut imported = import_rig(&db, &claims, multipart, MasterSlot::WornBust).await?;
+    edits::bind_imported(&db, &mut imported, MasterSlot::WornBust).await?;
     spawn_part_inventory(&db, &imported, None);
     Ok(Json(
         json!({ "manifest": imported.manifest, "assetId": imported.asset_id }),
@@ -527,6 +521,14 @@ pub(super) async fn find_moving_parts(
     let Ok(manifest) = load_stored_manifest(&asset_id).await else {
         return;
     };
+    // An edited package's parts are found, and saved (rewrite_playback), on its base.
+    let manifest = match edits::carried(&manifest) {
+        Ok(Some((base, _))) => match load_stored_manifest(&base).await {
+            Ok(base) => base,
+            Err(_) => manifest,
+        },
+        _ => manifest,
+    };
     let Some(playback) = manifest.anime25d_playback.as_ref() else {
         return;
     };
@@ -589,9 +591,6 @@ pub(super) struct ImportedRig {
     pub(super) master: MasterProvenance,
     pub(super) manifest: RigManifest,
     pub(super) asset_id: String,
-    /// The slot's package it replaces, when that carried an edit record now applied to it: bound
-    /// only while that is still the slot's.
-    pub(super) replaced: Option<String>,
     /// Whether the import brought its moving parts along (before any edit record).
     pub(super) parts_found: bool,
     /// The rig at rest as the page composed it, when sent: what the vision model looks at.
@@ -639,18 +638,11 @@ pub(super) async fn import_rig(
         .anime25d_playback
         .as_ref()
         .is_some_and(rig_part_analysis::has_inventory);
-    // Built again for the same portrait: the record the slot's package carries goes on first.
-    let (replaced, manifest, asset_id) =
-        match edits::replay_on_import(db, slot, &asset_id, &manifest).await? {
-            Some((replaced, edited)) => (Some(replaced), edited.manifest, edited.asset_id),
-            None => (None, manifest, asset_id),
-        };
     Ok(ImportedRig {
         user_id,
         master,
         manifest,
         asset_id,
-        replaced,
         parts_found,
         analysis_reference: analysis_reference_bytes,
         staged_parts,
