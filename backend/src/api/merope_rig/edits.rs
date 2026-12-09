@@ -283,8 +283,12 @@ pub(super) async fn bind_imported(
             }
         };
         match bound {
-            Err((status, _))
-                if status == StatusCode::CONFLICT && expected.is_some() && tries < 3 =>
+            // Only another package taking the slot is worth another go; a changed portrait is not.
+            Err((status, Json(body)))
+                if status == StatusCode::CONFLICT
+                    && body["code"] == "rig_asset_changed"
+                    && expected.is_some()
+                    && tries < 3 =>
             {
                 continue;
             }
