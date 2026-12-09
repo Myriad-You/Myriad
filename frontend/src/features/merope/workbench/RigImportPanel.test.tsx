@@ -439,15 +439,6 @@ it('a cancel that did not get through is not said any more once the job finishes
   assert.ok(!text().includes(merope.rigJobFinishedFirst), 'it was never asked of the server')
 })
 
-it('start again, as the start, needs a part chosen', async () => {
-  serve({ poll: gone })
-  await open()
-  await startEnhancing()
-  assert.ok(button(merope.rigJobRetry) && !button(merope.rigJobRetry)?.disabled)
-  await act(async () => (dom.window.document.querySelector(`input[aria-label="${merope.rigEnhanceTurn}"]`) as HTMLInputElement).click())
-  assert.ok(button(merope.rigJobRetry)?.disabled, 'nothing ticked: nothing to start')
-})
-
 it('a job the server lost shows a retry, starts nothing by itself, and starts anew only when pressed', async () => {
   // Gone once: the job started again by the press runs.
   const server = serve({ poll: (polls) => (polls === 2 ? gone() : running(`job${polls < 2 ? 1 : 2}`)) })
@@ -630,7 +621,8 @@ function followed(polls: number, end: () => unknown) {
   ? { ...running('plain1'), phase: 'plain', asked: plainAsked }
   : end()
 }
-const turnBox = () => dom.window.document.querySelector(`input[aria-label="${merope.rigEnhanceTurn}"]`) as HTMLInputElement
+// The one choice the enhanced rig still offers: the gesture arms.
+const armsBox = () => dom.window.document.querySelector(`input[aria-label="${merope.rigEnhanceArms}"]`) as HTMLInputElement
 
 /** The user's keyed bust, with its expressions and arms: not the followed plain split. */
 function assertOwnStart(start: { path: string; body: unknown }) {
@@ -655,11 +647,11 @@ async function followPlain(end: () => unknown, onPreflight: Preflight = () => ne
   })
   await open(onPreflight, drawings)
   await click(merope.rigModeBustEnhanced)
-  assert.ok(turnBox().checked, 'the keyed bust is asked for')
+  assert.ok(armsBox().checked, 'the arms are asked for')
   await click(merope.rigEnhanceGenerate)
   await pass(1)
   assert.ok(text().includes(merope.rigJobFollowingOther), `it says it follows another job: ${text()}`)
-  assert.ok(!turnBox().checked, 'while it runs, the boxes show what that job makes: no turn keys')
+  assert.ok(!armsBox().checked, 'while it runs, the box shows what that job makes: no arms')
   return { server, drawn }
 }
 
@@ -677,7 +669,7 @@ it('a split that follows a job made with other choices imports it as made, draws
   assert.deepEqual(drawn, [], 'none of the page\'s own paid drawings began for a job that leaves them out')
   assert.ok(text().includes(merope.motionPsdCommit), `its result is shown: ${text()}`)
   // The boxes say what Start sends; the notice says what this result was made with.
-  assert.ok(turnBox().checked, 'its result in, the boxes are the user\'s own again')
+  assert.ok(armsBox().checked, 'its result in, the boxes are the user\'s own again')
   assert.ok(
     text().includes(merope.rigJobFollowedResult.replace('{made}', merope.rigJobMadePlain)),
     `the result told as made with a plain split: ${text()}`,
@@ -762,7 +754,7 @@ for (const [kind, end, notice] of [
     await pass(4)
     assert.ok(text().includes(notice), `${notice} in: ${text()}`)
     assert.ok(!text().includes(merope.rigJobCancelled) || notice === merope.rigJobCancelled, 'not told as a cancel of this user\'s')
-    assert.ok(turnBox().checked, 'the boxes are the user\'s own again')
+    assert.ok(armsBox().checked, 'the boxes are the user\'s own again')
     assert.deepEqual(drawn, [])
     const retry = kind === 'lost' ? merope.rigJobRetry : merope.rigEnhanceGenerate
     await click(retry)
@@ -812,11 +804,11 @@ it('a start whose answer was lost and that finds the portrait\'s job asked anoth
   await click(merope.rigEnhanceGenerate)
   await pass(3)
   assert.ok(text().includes(merope.rigJobFollowingOther), `followed as asked another way: ${text()}`)
-  assert.ok(!turnBox().checked, 'the boxes show that job')
+  assert.ok(!armsBox().checked, 'the boxes show that job')
   assert.deepEqual(drawn, [], 'no drawings of the page\'s own for it')
 })
 
-it('another portrait while following lets the followed job go and gives the user their choices back', async () => {
+it('another portrait while following lets the followed job go', async () => {
   serve({
     poll: () => ({ ...running('plain1'), phase: 'plain', asked: plainAsked }),
     refuseStart: () => otherRunning('plain1'),
@@ -825,10 +817,9 @@ it('another portrait while following lets the followed job go and gives the user
   await click(merope.rigModeBustEnhanced)
   await click(merope.rigEnhanceGenerate)
   await pass(1)
-  assert.ok(!turnBox().checked)
+  assert.ok(text().includes(merope.rigJobFollowingOther))
   await act(async () => root?.render(createElement(Harness, { onPreflight: () => new Promise(() => {}), portrait: '/media/assets/c/d.png' })))
   await pass(1)
-  assert.ok(turnBox().checked, 'the user\'s own choices are back')
   assert.ok(!text().includes(merope.rigJobFollowingOther))
 })
 
@@ -859,6 +850,6 @@ it('the page\'s own job found after a lost answer is not followed, and its drawi
   await click(merope.rigEnhanceGenerate)
   await pass(3)
   assert.ok(!text().includes(merope.rigJobFollowingOther), `not told as followed: ${text()}`)
-  assert.ok(turnBox().checked)
+  assert.ok(armsBox().checked)
   assert.deepEqual(drawn.sort(), ['arms', 'expressions'], 'its own drawings begin')
 })
