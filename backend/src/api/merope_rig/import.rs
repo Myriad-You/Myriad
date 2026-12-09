@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::{
-    ApiError, ApiResult, bad_request,
+    ApiError, ApiResult, bad_request, edits,
     full_body::bind_full_body_rig,
     internal_error,
     master::{MasterProvenance, MasterSlot, require_master_match, valid_generation_fingerprint},
@@ -85,7 +85,8 @@ async fn compile_imported_rig(
             semantic_anchors: source.semantic_anchors,
             semantics: source.semantics,
             spatial_profile: source.spatial_profile,
-            anime25d_playback: source.anime25d_playback,
+            // What an edit record made is the server's to write (edits.rs), never an upload's.
+            anime25d_playback: source.anime25d_playback.map(edits::without_edit_fields),
         })
     })
     .await
@@ -449,15 +450,8 @@ pub async fn import_site_rig(
     Extension(claims): Extension<Claims>,
     multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
-    let imported = import_rig(&db, &claims, multipart, MasterSlot::WornBust).await?;
-    bind_and_activate_outfit_rig(
-        &db,
-        imported.user_id,
-        &imported.asset_id,
-        &imported.master,
-        None,
-    )
-    .await?;
+    let mut imported = import_rig(&db, &claims, multipart, MasterSlot::WornBust).await?;
+    edits::bind_imported(&db, &mut imported, MasterSlot::WornBust).await?;
     spawn_part_inventory(&db, &imported, None);
     Ok(Json(
         json!({ "manifest": imported.manifest, "assetId": imported.asset_id }),
@@ -472,11 +466,7 @@ pub(super) fn spawn_part_inventory(
     imported: &ImportedRig,
     outfit: Option<String>,
 ) {
-    let found = imported
-        .manifest
-        .anime25d_playback
-        .as_ref()
-        .is_some_and(rig_part_analysis::has_inventory);
+    let found = imported.parts_found;
     let Some(reference) = imported.analysis_reference.clone().filter(|_| !found) else {
         return;
     };
@@ -530,6 +520,14 @@ pub(super) async fn find_moving_parts(
     };
     let Ok(manifest) = load_stored_manifest(&asset_id).await else {
         return;
+    };
+    // An edited package's parts are found, and saved (rewrite_playback), on its base.
+    let manifest = match edits::carried(&manifest) {
+        Ok(Some((base, _))) => match load_stored_manifest(&base).await {
+            Ok(base) => base,
+            Err(_) => manifest,
+        },
+        _ => manifest,
     };
     let Some(playback) = manifest.anime25d_playback.as_ref() else {
         return;
@@ -593,6 +591,8 @@ pub(super) struct ImportedRig {
     pub(super) master: MasterProvenance,
     pub(super) manifest: RigManifest,
     pub(super) asset_id: String,
+    /// Whether the import brought its moving parts along (before any edit record).
+    pub(super) parts_found: bool,
     /// The rig at rest as the page composed it, when sent: what the vision model looks at.
     pub(super) analysis_reference: Option<Vec<u8>>,
     /// The search for its moving parts its preview began, when still looking.
@@ -634,11 +634,16 @@ pub(super) async fn import_rig(
     merope_rig::persist_package(&asset_id, &atlas_bytes, &json)
         .await
         .map_err(internal_error)?;
+    let parts_found = manifest
+        .anime25d_playback
+        .as_ref()
+        .is_some_and(rig_part_analysis::has_inventory);
     Ok(ImportedRig {
         user_id,
         master,
         manifest,
         asset_id,
+        parts_found,
         analysis_reference: analysis_reference_bytes,
         staged_parts,
     })

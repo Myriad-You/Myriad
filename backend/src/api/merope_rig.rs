@@ -24,6 +24,7 @@ use crate::{
 mod arm_variants;
 mod avatar;
 mod decompose;
+mod edits;
 mod expressions;
 mod full_body;
 mod import;
@@ -263,6 +264,14 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
         .route(
             "/pose-corrections",
             patch(pose::save_pose_corrections).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/edits",
+            patch(edits::save_edits).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/full-body/{outfit_id}/edits",
+            patch(edits::save_full_body_edits).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
             "/import",

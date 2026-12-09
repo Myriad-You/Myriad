@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ApiResult, bad_request,
+    ApiResult, bad_request, edits,
     full_body::{bind_full_body_rig, full_body_set},
     internal_error,
     master::{
@@ -170,18 +170,42 @@ pub async fn save_full_body_stance(
     Ok(Json(json!({ "manifest": manifest, "assetId": asset_id })))
 }
 
-/// The stored package with its playback edited, saved as a new package.
+/// The stored package with its playback edited, saved as a new package. A package an edit
+/// record made has the change made on its base, then the record applied again (edits.rs), so
+/// neither undoes the other.
 pub(super) async fn rewrite_playback(
     previous: &str,
     master: &MasterProvenance,
     edit: impl FnOnce(&mut Value) -> ApiResult<()>,
 ) -> ApiResult<(RigManifest, String)> {
-    let mut manifest = load_stored_manifest(previous).await?;
+    let manifest = load_stored_manifest(previous).await?;
     if !manifest_matches_master(&manifest, master)
         || !package_identity_matches(previous, &manifest).await?
     {
         return Err(rig_revision_conflict());
     }
+    let Some((base, record)) = edits::carried(&manifest)? else {
+        return rewrite_stored_playback(previous, manifest, edit).await;
+    };
+    // A base not here (the figure came from another host): the change goes on the package itself.
+    let Ok(base_manifest) = load_stored_manifest(&base).await else {
+        return rewrite_stored_playback(previous, manifest, edit).await;
+    };
+    if !manifest_matches_master(&base_manifest, master)
+        || !package_identity_matches(&base, &base_manifest).await?
+    {
+        return Err(internal_error("an edited rig's base does not match it"));
+    }
+    let (base_manifest, base) = rewrite_stored_playback(&base, base_manifest, edit).await?;
+    let edited = edits::apply_and_store(&base, base_manifest, record).await?;
+    Ok((edited.manifest, edited.asset_id))
+}
+
+async fn rewrite_stored_playback(
+    previous: &str,
+    mut manifest: RigManifest,
+    edit: impl FnOnce(&mut Value) -> ApiResult<()>,
+) -> ApiResult<(RigManifest, String)> {
     let playback = manifest
         .anime25d_playback
         .as_mut()
