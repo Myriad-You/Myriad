@@ -547,6 +547,7 @@
     "rig_asset_changed": "Das getragene Rig hat sich geändert. Laden Sie neu, bevor Sie speichern.",
     "edit_base_missing": "Diese Figur wurde anderswo bearbeitet, und ihr Ausgangspaket ist nicht hier. Erstellen Sie sie neu, um sie hier zu bearbeiten.",
     "edit_record_basis_changed": "Diese Änderungen wurden an einem anderen Porträt vorgenommen und passen nicht zu dieser Figur. Laden Sie neu und bearbeiten Sie erneut.",
+    "rig_version_unavailable": "Diese Version gehört nicht mehr zu dieser Figur (das Bild wurde wohl gerade geändert). Laden Sie neu und wählen Sie erneut.",
     "merope_rig_failed": "Das Figuren-Rig konnte nicht aktualisiert werden. Bitte erneut versuchen.",
     "ai_billing_owner": "Die KI-Nutzung kann nicht verbucht werden, weil kein Seitenbesitzer eingerichtet ist.",
     "allow_skip_versions_unsupported": "Dieser Update-Dienst kann keine Versionen überspringen. Aktualisieren Sie schrittweise.",

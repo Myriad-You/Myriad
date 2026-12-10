@@ -1694,6 +1694,7 @@
     "rig_asset_changed",
     "edit_base_missing",
     "edit_record_basis_changed",
+    "rig_version_unavailable",
     "schedule_invalid",
     "schema_ensure_failed",
     "see_through_invalid_input",

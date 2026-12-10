@@ -1,0 +1,182 @@
+/* 「这套的配件」: the still on the left, the pieces and their controls on the right. */
+
+.merope-pieces {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+@media (width <= 720px) {
+  .merope-pieces {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .merope-pieces__stage {
+    position: static;
+  }
+}
+
+.merope-pieces__stage {
+  position: sticky;
+  top: 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.merope-pieces__still {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 72vh;
+  margin-inline: auto;
+  border: 1px solid var(--ob-liq-border, var(--merope-line, #d8dbe6));
+  border-radius: 18px;
+  background: color-mix(in srgb, rgb(var(--merope-surface-rgb, 255 255 255) / 70%), transparent);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.merope-pieces__side {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.merope-pieces__list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.merope-pieces__piece {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--merope-line, #d8dbe6);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--merope-ink, inherit);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.merope-pieces__piece:hover {
+  border-color: var(--merope-accent, currentColor);
+}
+
+.merope-pieces__piece.is-chosen {
+  border-color: var(--merope-accent, currentColor);
+  box-shadow: inset 0 0 0 1px var(--merope-accent, currentColor);
+}
+
+.merope-pieces__piece:focus-visible {
+  outline: 2px solid var(--merope-accent, currentColor);
+  outline-offset: 2px;
+}
+
+.merope-pieces__name {
+  font-weight: 600;
+}
+
+.merope-pieces__name.is-gone {
+  text-decoration: line-through;
+  color: var(--merope-muted, inherit);
+}
+
+.merope-pieces__host {
+  color: var(--merope-muted, inherit);
+  font-size: 0.86em;
+}
+
+.merope-pieces__tag {
+  margin-inline-start: auto;
+  color: var(--merope-accent-ink, var(--merope-accent, inherit));
+  font-size: 0.8em;
+}
+
+.merope-pieces__editor {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--merope-line, #d8dbe6);
+  border-radius: 14px;
+}
+
+.merope-pieces__editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.merope-pieces__fieldset {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.merope-pieces__fieldset > legend {
+  padding: 0;
+  margin-bottom: 4px;
+  color: var(--merope-muted, inherit);
+  font-size: 0.86em;
+}
+
+.merope-pieces__stiffness {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.merope-pieces__versions {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.merope-pieces__versions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.merope-pieces__version-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.merope-pieces__version {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  min-height: 36px;
+}
+
+.merope-pieces__version-what {
+  flex: 1;
+  color: var(--merope-muted, inherit);
+  font-size: 0.86em;
+}
+
+.merope-pieces__stiffness > span {
+  flex-basis: 100%;
+  color: var(--merope-muted, inherit);
+  font-size: 0.86em;
+}
