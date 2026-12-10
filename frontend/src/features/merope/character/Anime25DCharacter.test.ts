@@ -247,16 +247,17 @@ test('the reduced-animation levels put her light out, and the standard level giv
   const { dom, restore } = installDom()
   // The light the figure made her in: a weak rim and glow, as the closed figure's.
   const chosen = { ...UNLIT, rimStrength: 0.2, rimWidth: 0.006, rimWrap: 0.1, glowStrength: 0.05, glowRadius: 0.02 }
-  const asked: unknown[][] = []
-  let ticksBeforeOut = -1
-  let ticks = 0
+  /** Each player made: what it was asked to light, and how many frames it had drawn when it was first put out. */
+  const players: { asked: unknown[][], ticks: number, ticksBeforeOut: number }[] = []
   class Player {
-    replaceLivePackage() { return new Promise<void>(() => {}) }
+    log = { asked: [] as unknown[][], ticks: 0, ticksBeforeOut: -1 }
+    constructor() { players.push(this.log) }
+    replaceLivePackage() { return Promise.resolve() }
     getMotionCapabilities() { return [] }
     light() { return chosen }
     setLight(light: unknown, options: unknown) {
-      asked.push([light, options])
-      if (light === null && ticksBeforeOut < 0) ticksBeforeOut = ticks
+      this.log.asked.push([light, options])
+      if (light === null && this.log.ticksBeforeOut < 0) this.log.ticksBeforeOut = this.log.ticks
     }
 
     setSpeechActive() {}
@@ -267,7 +268,7 @@ test('the reduced-animation levels put her light out, and the standard level giv
     setBearing() {}
     setScore() {}
     resize() {}
-    tick() { ticks += 1 }
+    tick() { this.log.ticks += 1 }
     dispose() {}
   }
   const Character = await loadCharacter({
@@ -279,7 +280,6 @@ test('the reduced-animation levels put her light out, and the standard level giv
     dom.window.localStorage.setItem('animation-preference', level)
     root.render(createElement(Character, { activity: 'idle', mood: 0, manualControl: true, manifest: {}, playback: {}, atlasUrl: 'atlas' }))
   }
-  const lastAsked = () => asked.at(-1)
   const given = {
     angle: 135,
     key: { strength: 0, color: [1, 0.9, 0.75], shadow: 0, shadowColor: [0.45, 0.45, 0.8], spread: 1.4, round: 0.9, cel: 0 },
@@ -294,21 +294,32 @@ test('the reduced-animation levels put her light out, and the standard level giv
     assert.ok(Math.abs(light.angle - given.angle) < 1e-9, `angle ${light.angle}`)
     assert.deepEqual({ ...light, angle: given.angle }, given)
   }
+  const reducedPlayer = (log: typeof players[number], at: string) => {
+    assert.deepEqual(log.asked[0], [null, { immediate: true }], at)
+    assert.equal(log.ticksBeforeOut, 0, `${at}: put out before its first frame`)
+    assert.ok(log.ticks > 0, `${at}: it drew`)
+    assert.ok(log.asked.every(([light]) => light === null), `${at}: never lit while the animation is reduced`)
+  }
   try {
-    // Made in the light level: put out before anything is drawn, so the light's frame copy is never made.
+    // Made in the light level: put out before its first frame, so the light's frame copy is never made.
     await act(async () => render('light'))
-    assert.deepEqual(asked[0], [null, { immediate: true }])
-    assert.equal(ticksBeforeOut, 0)
-    assert.ok(asked.every(([light]) => light === null), 'never lit while the animation is reduced')
+    reducedPlayer(players[0]!, 'made reduced')
+    // The GPU lost and the player made anew, still reduced: the new one is put out as it is made too.
+    await act(async () => {
+      dom.window.document.querySelector('canvas').dispatchEvent(new dom.window.Event('webglcontextlost', { cancelable: true }))
+    })
+    assert.equal(players.length, 2)
+    reducedPlayer(players[1]!, 'made again after the GPU was lost')
+    const { asked } = players[1]!
     // The standard level gives back the light it was made in, at once.
     await act(async () => render('standard'))
-    near(lastAsked()![0])
-    assert.deepEqual(lastAsked()![1], { immediate: true })
+    near(asked.at(-1)![0])
+    assert.deepEqual(asked.at(-1)![1], { immediate: true })
     // And the light level puts it out again.
     const before = asked.length
     await act(async () => render('light'))
     assert.equal(asked.length, before + 1)
-    assert.deepEqual(lastAsked(), [null, { immediate: true }])
+    assert.deepEqual(asked.at(-1), [null, { immediate: true }])
     // A render at the same level asks nothing.
     await act(async () => render('light'))
     assert.equal(asked.length, before + 1)

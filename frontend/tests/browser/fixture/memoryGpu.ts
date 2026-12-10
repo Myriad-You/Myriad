@@ -239,6 +239,7 @@ function currentCharacterResources() {
   const counts = { Buffer: 0, Texture: 0, Program: 0, Shader: 0, VertexArray: 0 }
   const bytes = { buffers: 0, textures: 0 }
   let stored = 0
+  let storedPeak = 0
   for (const tracked of contextTrackers.values()) {
     const live = tracked.counts()
     for (const key of Object.keys(counts) as Array<keyof typeof counts>) counts[key] += live[key]
@@ -246,8 +247,9 @@ function currentCharacterResources() {
     bytes.buffers += payload.buffers
     bytes.textures += payload.textures
     stored += tracked.stored()
+    storedPeak += tracked.peak().stored
   }
-  return { contexts: contextTrackers.size, counts, bytes, stored }
+  return { contexts: contextTrackers.size, counts, bytes, stored, storedPeak }
 }
 let lastCharacterResources = currentCharacterResources()
 let character: { host: HTMLDivElement; root: ReturnType<typeof createRoot>; restoreContextFactory: () => void } | null = null
