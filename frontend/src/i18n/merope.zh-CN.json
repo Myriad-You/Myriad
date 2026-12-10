@@ -1029,7 +1029,13 @@
       "reference-missing": "找不到要比前后的那一件",
       "would-empty": "去掉后什么都不剩了",
       "out-of-range": "前后位置超出范围",
-      "too-many-parts": "会动的部件太多了"
+      "too-many-parts": "会动的部件太多了",
+      "exists": "已经有一件叫这个名字的配件了",
+      "mount-missing": "找不到它要戴在哪一处",
+      "atlas-full": "贴图集已经放不下新的图案了",
+      "too-many-layers": "层太多了，加不进新的一层",
+      "mask-empty": "涂的范围里没有那一层能分出来的像素",
+      "too-many-pieces": "配件数量达到上限，再加不进了"
     },
     "roles": {
       "headwear": "头饰",

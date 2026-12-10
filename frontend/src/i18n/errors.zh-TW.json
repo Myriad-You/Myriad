@@ -551,6 +551,8 @@
     "studio_package_unknown": "這個包已經不是站點現在的形象了。請重新整理清單後再選。",
     "edit_image_missing": "這份修改用到的圖還沒傳到站點上。請先上傳再儲存。",
     "edit_image_invalid": "這張圖不能用在修改裡。請用帶透明的 PNG，每邊不超過 8192 像素。",
+    "edit_record_invalid": "這份修改讀不出來。請重新整理後重新修改。",
+    "edit_result_invalid": "照這份修改做出來的形象沒辦法用，所以沒有儲存。請撤回最後一處改動再試。",
     "rig_version_unavailable": "這一版已經不是現在這套形象的了（原畫可能剛換過）。請重新整理後再選。",
     "merope_rig_failed": "角色骨骼模型更新失敗。請重試。",
     "ai_billing_owner": "站點擁有者尚未設定，無法記帳 AI 用量。請完成設定後重試。",

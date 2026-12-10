@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::{
     ApiError, ApiResult, bad_request,
-    edit_images::{StoredImages, image_invalid, images_missing, missing_images},
+    edit_images::{StoredImages, image_invalid, images_missing},
     full_body::{bind_full_body_rig, full_body_set},
     import::ImportedRig,
     internal_error,
@@ -187,10 +187,6 @@ pub(super) async fn apply_and_store(
             outcomes: Vec::new(),
         });
     }
-    let missing = missing_images(&record).await;
-    if !missing.is_empty() {
-        return Err(images_missing(missing));
-    }
     let source = serde_json::to_vec(&manifest).map_err(internal_error)?;
     let atlas = merope_rig::read_atlas_bytes(base)
         .await
@@ -198,22 +194,22 @@ pub(super) async fn apply_and_store(
     let base_id = base.to_owned();
     // Decoding, shifting and encoding a large atlas takes a while: off the async workers.
     let (edited, atlas) = tokio::task::spawn_blocking(move || {
-        let edited = myriad_figure_edit::apply_with_images(
-            &source,
-            &atlas,
-            &record,
-            &base_id,
-            &StoredImages,
-        );
+        let edited = apply_record(&source, &atlas, &record, &base_id, &StoredImages::site());
         (edited, atlas)
     })
     .await
     .map_err(internal_error)?;
-    let edited = edited.map_err(edit_refused)?;
+    let edited = edited?;
     let manifest: RigManifest = serde_json::from_slice(&edited.manifest).map_err(internal_error)?;
     if let Err(error) = manifest.validate() {
         tracing::warn!(?error, "an edit record made an invalid rig");
-        return Err(bad_request("The edited figure is not a valid package"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "The edited figure is not a valid package",
+                "code": "edit_result_invalid"
+            })),
+        ));
     }
     let atlas = edited.atlas.unwrap_or(atlas);
     let asset_id =
@@ -242,6 +238,34 @@ fn base_missing() -> ApiError {
     )
 }
 
+/// Applies `record` with the images kept in `images`. The record and its basis are checked before
+/// any image is read, so an image is only asked for by a record that could otherwise be applied;
+/// and only one a step that is not skipped uses.
+fn apply_record(
+    source: &[u8],
+    atlas: &[u8],
+    record: &EditRecord,
+    base: &str,
+    images: &StoredImages,
+) -> ApiResult<myriad_figure_edit::Edited> {
+    myriad_figure_edit::apply_with_images(source, atlas, record, base, images).map_err(|error| {
+        let EditError::Image(why) = error else {
+            return edit_refused(error);
+        };
+        // Every image the record names that is not here, to be sent before saving again; when
+        // all are, the one the edit program refused.
+        let missing = images.missing(record);
+        if missing.is_empty() {
+            let named = why
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .find(|word| word.len() == 64);
+            image_invalid(named, &why)
+        } else {
+            images_missing(missing)
+        }
+    })
+}
+
 fn edit_refused(error: EditError) -> ApiError {
     match error {
         EditError::Basis => (
@@ -251,8 +275,14 @@ fn edit_refused(error: EditError) -> ApiError {
                 "code": "edit_record_basis_changed"
             })),
         ),
-        EditError::Record(message) => bad_request(&format!("Invalid edit record: {message}")),
-        EditError::Image(message) => image_invalid(&message),
+        EditError::Record(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Invalid edit record: {message}"),
+                "code": "edit_record_invalid"
+            })),
+        ),
+        EditError::Image(message) => image_invalid(None, &message),
         EditError::Manifest(_) | EditError::Atlas(_) | EditError::Edited => internal_error(error),
     }
 }
@@ -353,7 +383,7 @@ async fn record_to_replay(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::edit_images::tests::TempStore, *};
 
     #[test]
     fn a_save_names_the_package_and_gives_a_whole_record() {
@@ -374,14 +404,59 @@ mod tests {
         assert!(request(json!({ "record": { "recordVersion": 1, "steps": [] } })).is_err());
     }
 
+    /// A PNG of `w` × `h` pixels, all `rgba`.
+    fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    /// A small version 9 package: a 32×16 atlas, front hair cut from its left half.
+    fn package() -> (Vec<u8>, Vec<u8>) {
+        let manifest = json!({
+            "schemaVersion": 1,
+            "sourceMasterAssetId": "m",
+            "textures": [{ "id": "atlas", "url": "asset://atlas/atlas", "width": 32, "height": 16 }],
+            "anime25dPlayback": {
+                "version": 9,
+                "pixelCanvas": { "width": 100, "height": 100 },
+                "layers": [{
+                    "name": "front-hair", "role": "front-hair", "z": 0, "depth": 1.0, "group": "head",
+                    "phys": null, "fade": null, "side": null, "x": 40, "y": 10, "w": 16, "h": 16,
+                    "strands": [], "atlas": { "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0 }
+                }],
+                "anchors": {}
+            }
+        });
+        (
+            serde_json::to_vec(&manifest).unwrap(),
+            png(32, 16, [70, 45, 35, 255]),
+        )
+    }
+
+    fn record(steps: Value) -> EditRecord {
+        serde_json::from_value(
+            json!({ "recordVersion": 1, "basis": { "sourceMasterAssetId": "m" }, "steps": steps }),
+        )
+        .unwrap()
+    }
+
+    fn add(image: &str) -> Value {
+        json!({ "op": "add", "target": "headwear:clip-star@l", "label": "星星发夹", "image": image,
+                "x": 44, "y": 12, "mount": "front-hair", "above": "front-hair" })
+    }
+
+    const BASE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
     fn a_save_takes_added_pieces_assigned_pixels_and_moved_joints() {
         let (image, mask) = ("a".repeat(64), "b".repeat(64));
         let body = json!({
             "assetId": "a".repeat(64),
             "record": { "recordVersion": 1, "basis": { "sourceMasterAssetId": "m" }, "steps": [
-                { "op": "add", "target": "headwear:clip-star@l", "label": "星星发夹", "image": image,
-                  "x": 12, "y": 30, "mount": "front-hair", "above": "front-hair" },
+                add(&image),
                 { "op": "assign", "target": "objects:brooch", "label": "胸针", "from": "topwear",
                   "mask": mask, "x": 380, "y": 520, "mount": "torso" },
                 { "op": "joint", "target": "elbowL", "x": 212.5, "y": 640 }
@@ -390,6 +465,71 @@ mod tests {
         let request: SaveEditsRequest = serde_json::from_value(body).unwrap();
         assert_eq!(request.record.steps.len(), 3);
         assert_eq!(request.record.images(), [image.as_str(), mask.as_str()]);
+    }
+
+    #[test]
+    fn an_added_piece_is_drawn_from_the_image_kept_here() {
+        let store = TempStore::new();
+        let star = store.keep(&png(4, 4, [240, 200, 40, 255]));
+        let (source, atlas) = package();
+        let edited = apply_record(
+            &source,
+            &atlas,
+            &record(json!([add(&star)])),
+            BASE,
+            &store.0,
+        )
+        .unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+        assert_eq!(edited.outcomes, [Outcome::Done]);
+        assert!(edited.atlas.is_some(), "its pixels are put into the atlas");
+        let manifest: Value = serde_json::from_slice(&edited.manifest).unwrap();
+        let layers = manifest["anime25dPlayback"]["layers"].as_array().unwrap();
+        let star_layer = layers.last().unwrap();
+        assert_eq!(star_layer["name"], "headwear:clip-star@l");
+        assert_eq!(star_layer["piece"], "headwear:clip-star@l");
+        assert_eq!([&star_layer["w"], &star_layer["h"]], [&json!(4), &json!(4)]);
+    }
+
+    #[test]
+    fn an_image_not_here_is_asked_for_after_the_record_and_its_basis_are_checked() {
+        let store = TempStore::new();
+        let kept = store.keep(&png(4, 4, [240, 200, 40, 255]));
+        let absent = "c".repeat(64);
+        let (source, atlas) = package();
+        let refused = |record: &EditRecord, base: &str| {
+            let Err((status, body)) = apply_record(&source, &atlas, record, base, &store.0) else {
+                panic!("applied");
+            };
+            (status, body.0)
+        };
+        // Every image the record names that is not here, not only the first a step reads.
+        let assign = json!({ "op": "assign", "target": "objects:brooch", "label": "胸针",
+                             "from": "front-hair", "mask": "d".repeat(64), "x": 40, "y": 10 });
+        let mut moon = add(&kept);
+        moon["target"] = json!("headwear:moon");
+        let (status, body) = refused(&record(json!([add(&absent), moon, assign])), BASE);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "edit_image_missing");
+        assert_eq!(body["images"], json!([absent, "d".repeat(64)]));
+        // A record that is not well formed, or made on another portrait, says so first.
+        let (status, body) = refused(&record(json!([add(&absent)])), "not a package id");
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("edit_record_invalid"))
+        );
+        let mut other = record(json!([add(&absent)]));
+        other.basis.source_master_asset_id = "another".into();
+        let (status, body) = refused(&other, BASE);
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::CONFLICT, Some("edit_record_basis_changed"))
+        );
+        // An image here that the edit program cannot read is refused by name.
+        let broken = store.keep(b"\x89PNG\r\n\x1a\n not one");
+        let (status, body) = refused(&record(json!([add(&broken)])), BASE);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "edit_image_invalid");
+        assert_eq!(body["images"], json!([broken]));
     }
 
     #[test]

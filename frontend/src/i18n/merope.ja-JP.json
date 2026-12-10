@@ -1029,7 +1029,13 @@
       "reference-missing": "前後を比べる相手のパーツが見つかりません",
       "would-empty": "外すと何も残りません",
       "out-of-range": "前後の位置が範囲を超えています",
-      "too-many-parts": "動くパーツが多すぎます"
+      "too-many-parts": "動くパーツが多すぎます",
+      "exists": "この名前のパーツはもうあります",
+      "mount-missing": "付ける先の場所が見つかりません",
+      "atlas-full": "アトラスに新しい絵を入れる空きがありません",
+      "too-many-layers": "レイヤーが多すぎて、これ以上増やせません",
+      "mask-empty": "塗った範囲にそのレイヤーから切り分けられるピクセルがありません",
+      "too-many-pieces": "パーツの数が上限に達しています"
     },
     "roles": {
       "headwear": "髪飾り・帽子",

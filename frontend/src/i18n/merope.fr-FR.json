@@ -1029,7 +1029,13 @@
       "reference-missing": "la pièce devant ou derrière laquelle la placer est introuvable",
       "would-empty": "il ne resterait rien",
       "out-of-range": "la position est hors limites",
-      "too-many-parts": "trop de parties bougeraient"
+      "too-many-parts": "trop de parties bougeraient",
+      "exists": "une pièce de ce nom existe déjà",
+      "mount-missing": "ce sur quoi elle se porte n’est pas dans la figure",
+      "atlas-full": "l’atlas n’a plus de place pour une nouvelle pièce",
+      "too-many-layers": "trop de calques pour en ajouter un autre",
+      "mask-empty": "rien de ce calque n’est sous la zone peinte",
+      "too-many-pieces": "trop de pièces dans la figure"
     },
     "roles": {
       "headwear": "Coiffe",

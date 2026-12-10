@@ -1029,7 +1029,13 @@
       "reference-missing": "das Teil, vor oder hinter das es soll, ist nicht da",
       "would-empty": "es bliebe nichts übrig",
       "out-of-range": "die Position liegt außerhalb des Bereichs",
-      "too-many-parts": "es würden sich zu viele Teile bewegen"
+      "too-many-parts": "es würden sich zu viele Teile bewegen",
+      "exists": "ein Teil mit diesem Namen gibt es schon",
+      "mount-missing": "woran es getragen wird, ist nicht in der Figur",
+      "atlas-full": "im Atlas ist kein Platz mehr für ein neues Teil",
+      "too-many-layers": "zu viele Ebenen, um eine weitere hinzuzufügen",
+      "mask-empty": "unter dem Gemalten liegt nichts von dieser Ebene",
+      "too-many-pieces": "zu viele Teile in der Figur"
     },
     "roles": {
       "headwear": "Kopfschmuck",

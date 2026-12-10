@@ -551,6 +551,8 @@
     "studio_package_unknown": "Dieses Paket gehört nicht mehr zu den Figuren der Website. Laden Sie die Liste neu und wählen Sie erneut.",
     "edit_image_missing": "Die Bilder, die diese Änderungen verwenden, sind noch nicht auf der Website. Laden Sie sie hoch und speichern Sie erneut.",
     "edit_image_invalid": "Dieses Bild kann für Änderungen nicht verwendet werden. Verwenden Sie ein PNG mit Transparenz, höchstens 8192 Pixel pro Seite.",
+    "edit_record_invalid": "Die Änderungen konnten nicht gelesen werden. Laden Sie neu und nehmen Sie sie erneut vor.",
+    "edit_result_invalid": "Mit diesen Änderungen wäre die Figur unbrauchbar, daher wurden sie nicht gespeichert. Machen Sie die letzte Änderung rückgängig und versuchen Sie es erneut.",
     "rig_version_unavailable": "Diese Version gehört nicht mehr zu dieser Figur (das Bild wurde wohl gerade geändert). Laden Sie neu und wählen Sie erneut.",
     "merope_rig_failed": "Das Figuren-Rig konnte nicht aktualisiert werden. Bitte erneut versuchen.",
     "ai_billing_owner": "Die KI-Nutzung kann nicht verbucht werden, weil kein Seitenbesitzer eingerichtet ist.",

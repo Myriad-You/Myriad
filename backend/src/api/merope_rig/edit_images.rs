@@ -2,7 +2,7 @@
 //!
 //! 记录里只写图的 SHA-256（docs/edit-record.md §1），图本身先单独传上来，按内容存在
 //! `merope/edit-images/<hash>.png`，和桌面工作室的 `images/` 一样从不删除：保存时照记录做要用，
-//! 重建形象时把记录作用到新包上（`edits::bind_imported`）也要用。保存前缺哪张图，回 409
+//! 重建形象时把记录作用到新包上（`edits::bind_imported`）也要用。照记录做时缺哪张图，回 409
 //! `edit_image_missing` 并列出缺的；传上来的不是那张图或不是能用的 PNG，回 400 `edit_image_invalid`。
 
 use std::{borrow::Cow, path::PathBuf};
@@ -30,10 +30,6 @@ const MAX_SIDE: u32 = 8192;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-fn images_root() -> PathBuf {
-    data_paths::paths().root.join("merope/edit-images")
-}
-
 /// An image's hash as the record names it: 64 lowercase hex digits, nothing a path could be made of.
 fn is_hash(hash: &str) -> bool {
     hash.len() == 64
@@ -42,34 +38,65 @@ fn is_hash(hash: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn image_path(hash: &str) -> Option<PathBuf> {
-    is_hash(hash).then(|| images_root().join(format!("{hash}.png")))
+/// The images kept for the records, in a directory of their own, each as `<hash>.png`.
+pub(super) struct StoredImages {
+    root: PathBuf,
 }
 
-/// The images kept here, as the edit program reads them.
-pub(super) struct StoredImages;
+impl StoredImages {
+    /// The site's.
+    pub(super) fn site() -> Self {
+        Self::at(data_paths::paths().root.join("merope/edit-images"))
+    }
+
+    fn at(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn path(&self, hash: &str) -> Option<PathBuf> {
+        is_hash(hash).then(|| self.root.join(format!("{hash}.png")))
+    }
+
+    /// The image named `hash`, when it is kept whole (a file cut short is not that image).
+    fn read(&self, hash: &str) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.path(hash)?).ok()?;
+        (image_id(&bytes) == hash).then_some(bytes)
+    }
+
+    /// The images `record` names that are not kept here. Read off the async workers: each is
+    /// hashed whole.
+    pub(super) fn missing(&self, record: &EditRecord) -> Vec<String> {
+        record
+            .images()
+            .into_iter()
+            .filter(|hash| self.read(hash).is_none())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Keeps `png` as the image named `hash` (checked by the caller). One kept already, whole,
+    /// is left as it is.
+    fn keep(&self, hash: &str, png: &[u8]) -> std::io::Result<()> {
+        let path = self.path(hash).ok_or(std::io::ErrorKind::InvalidInput)?;
+        if self.read(hash).is_some() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.root)?;
+        let partial = self
+            .root
+            .join(format!(".{hash}.{}.partial", Uuid::new_v4().simple()));
+        let written = std::fs::write(&partial, png).and_then(|()| std::fs::rename(&partial, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        written
+    }
+}
 
 impl Images for StoredImages {
     fn png(&self, hash: &str) -> Option<Cow<'_, [u8]>> {
-        std::fs::read(image_path(hash)?).ok().map(Cow::Owned)
+        std::fs::read(self.path(hash)?).ok().map(Cow::Owned)
     }
-}
-
-/// The images `record` names that are not kept here (or not whole: a file that is not its hash).
-pub(super) async fn missing_images(record: &EditRecord) -> Vec<String> {
-    let mut missing = Vec::new();
-    for hash in record.images() {
-        let kept = match image_path(hash) {
-            Some(path) => tokio::fs::read(path)
-                .await
-                .is_ok_and(|bytes| image_id(&bytes) == hash),
-            None => false,
-        };
-        if !kept {
-            missing.push(hash.to_owned());
-        }
-    }
-    missing
 }
 
 pub(super) fn images_missing(missing: Vec<String>) -> ApiError {
@@ -83,23 +110,28 @@ pub(super) fn images_missing(missing: Vec<String>) -> ApiError {
     )
 }
 
-pub(super) fn image_invalid(message: &str) -> ApiError {
-    tracing::warn!(message, "an edit image was refused");
+/// An image refused, by its hash where it is known; why is only logged.
+pub(super) fn image_invalid(hash: Option<&str>, why: &str) -> ApiError {
+    tracing::warn!(hash, why, "an edit image was refused");
     (
         StatusCode::BAD_REQUEST,
-        Json(
-            json!({ "error": "The image is not one an edit record can name", "code": "edit_image_invalid" }),
-        ),
+        Json(json!({
+            "error": "The image is not one an edit record can name",
+            "code": "edit_image_invalid",
+            "images": hash.filter(|hash| is_hash(hash)).into_iter().collect::<Vec<_>>(),
+        })),
     )
 }
 
-/// What is wrong with `png` as the image named `hash`, if anything: it must be that image, a PNG of 8-bit RGBA
-/// (straight alpha), 1 to 8192 pixels a side. Its pixels are read when a record is applied with it.
+/// What is wrong with `png` as the image named `hash`, if anything: it must be that image, a PNG
+/// of 8-bit RGBA (straight alpha), not interlaced, 1 to 8192 pixels a side, as the edit program
+/// reads one. Its pixels are read when a record is applied with it.
 fn check_image(hash: &str, png: &[u8]) -> Result<(), &'static str> {
     if image_id(png) != hash {
         return Err("the bytes are another image than the hash names");
     }
-    // The signature, then IHDR first: length 13, width, height, bit depth, colour type, compression, filter, interlace.
+    // The signature, then IHDR first: length 13, width, height, bit depth, colour type,
+    // compression, filter, interlace.
     let header = png.get(..PNG_SIGNATURE.len() + 8 + 13).ok_or("not a PNG")?;
     if !header.starts_with(PNG_SIGNATURE) || &header[8..16] != b"\0\0\0\x0dIHDR" {
         return Err("not a PNG");
@@ -109,8 +141,8 @@ fn check_image(hash: &str, png: &[u8]) -> Result<(), &'static str> {
     if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
         return Err("not 1 to 8192 pixels a side");
     }
-    if header[24..27] != [8, 6, 0] {
-        return Err("not 8-bit RGBA");
+    if header[24..29] != [8, 6, 0, 0, 0] {
+        return Err("not 8-bit RGBA, not interlaced");
     }
     Ok(())
 }
@@ -124,31 +156,21 @@ pub async fn put_edit_image(
 ) -> ApiResult<Json<Value>> {
     require_merope_enabled().await?;
     require_owner(&claims, &db).await?;
-    let path = image_path(&hash)
-        .ok_or_else(|| image_invalid("the hash is not 64 lowercase hex digits"))?;
-    check_image(&hash, &body).map_err(image_invalid)?;
-    // A file already there is kept only when it is this image: one cut short would leave every record naming it
-    // unable to be applied.
-    if tokio::fs::read(&path)
-        .await
-        .is_ok_and(|kept| image_id(&kept) == hash)
-    {
-        return Ok(Json(json!({ "image": hash })));
+    if !is_hash(&hash) {
+        return Err(image_invalid(
+            None,
+            "the hash is not 64 lowercase hex digits",
+        ));
     }
-    let root = images_root();
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(internal_error)?;
-    let partial = root.join(format!(".{hash}.{}.partial", Uuid::new_v4().simple()));
-    let written = async {
-        tokio::fs::write(&partial, &body).await?;
-        tokio::fs::rename(&partial, &path).await
-    }
-    .await;
-    if let Err(error) = written {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(internal_error(error));
-    }
+    let kept = hash.clone();
+    tokio::task::spawn_blocking(move || {
+        check_image(&kept, &body).map_err(|why| image_invalid(Some(&kept), why))?;
+        StoredImages::site()
+            .keep(&kept, &body)
+            .map_err(internal_error)
+    })
+    .await
+    .map_err(internal_error)??;
     Ok(Json(json!({ "image": hash })))
 }
 
@@ -160,20 +182,24 @@ pub async fn get_edit_image(
 ) -> ApiResult<Response> {
     require_merope_enabled().await?;
     require_owner(&claims, &db).await?;
-    let missing = || {
-        (
-            StatusCode::NOT_FOUND,
-            Json(
-                json!({ "error": "The site does not have this image", "code": "edit_image_missing" }),
-            ),
-        )
-    };
-    let path = image_path(&hash)
-        .ok_or_else(|| image_invalid("the hash is not 64 lowercase hex digits"))?;
-    let bytes = tokio::fs::read(&path).await.map_err(|_| missing())?;
-    if image_id(&bytes) != hash {
-        return Err(missing());
+    if !is_hash(&hash) {
+        return Err(image_invalid(
+            None,
+            "the hash is not 64 lowercase hex digits",
+        ));
     }
+    let wanted = hash.clone();
+    let bytes = tokio::task::spawn_blocking(move || StoredImages::site().read(&wanted))
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(
+                    json!({ "error": "The site does not have this image", "code": "edit_image_missing" }),
+                ),
+            )
+        })?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))
@@ -186,32 +212,56 @@ pub async fn get_edit_image(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A PNG's first bytes: the signature and IHDR (its CRC and the rest are not read here).
-    fn png(width: u32, height: u32, depth: u8, colour: u8) -> Vec<u8> {
+    fn header(width: u32, height: u32, depth: u8, colour: u8, interlace: u8) -> Vec<u8> {
         let mut bytes = PNG_SIGNATURE.to_vec();
         bytes.extend_from_slice(b"\0\0\0\x0dIHDR");
         bytes.extend_from_slice(&width.to_be_bytes());
         bytes.extend_from_slice(&height.to_be_bytes());
-        bytes.extend_from_slice(&[depth, colour, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[depth, colour, 0, 0, interlace, 0, 0, 0, 0]);
         bytes
+    }
+
+    /// A store in a directory of its own under the system's temporary one, removed when dropped.
+    pub(in crate::api::merope_rig) struct TempStore(pub(in crate::api::merope_rig) StoredImages);
+
+    impl TempStore {
+        pub(in crate::api::merope_rig) fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("myriad-edit-images-{}", Uuid::new_v4().simple()));
+            Self(StoredImages::at(root))
+        }
+
+        pub(in crate::api::merope_rig) fn keep(&self, png: &[u8]) -> String {
+            let hash = image_id(png);
+            self.0.keep(&hash, png).unwrap();
+            hash
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0.root);
+        }
     }
 
     #[test]
     fn an_image_is_named_by_its_hash_and_must_be_rgba_of_a_size_a_record_takes() {
-        let good = png(3, 2, 8, 6);
+        let good = header(3, 2, 8, 6, 0);
         assert_eq!(check_image(&image_id(&good), &good), Ok(()));
         assert!(
             check_image(&"0".repeat(64), &good).is_err(),
             "another image's hash"
         );
         for bad in [
-            png(0, 2, 8, 6),
-            png(8193, 2, 8, 6),
-            png(3, 2, 16, 6),
-            png(3, 2, 8, 2),
+            header(0, 2, 8, 6, 0),
+            header(8193, 2, 8, 6, 0),
+            header(3, 2, 16, 6, 0),
+            header(3, 2, 8, 2, 0),
+            header(3, 2, 8, 6, 1),
             b"GIF89a".to_vec(),
         ] {
             assert!(check_image(&image_id(&bad), &bad).is_err());
@@ -220,14 +270,33 @@ mod tests {
 
     #[test]
     fn only_a_hash_names_a_file() {
-        assert!(image_path(&"a".repeat(64)).is_some());
+        let store = StoredImages::at(PathBuf::from("/nowhere"));
+        assert!(store.path(&"a".repeat(64)).is_some());
         for hash in [
             "A".repeat(64),
             "a".repeat(63),
             format!("../{}", "a".repeat(61)),
             "g".repeat(64),
         ] {
-            assert!(image_path(&hash).is_none(), "{hash}");
+            assert!(store.path(&hash).is_none(), "{hash}");
         }
+    }
+
+    #[test]
+    fn an_image_is_kept_once_and_one_cut_short_is_not_kept() {
+        let store = TempStore::new();
+        let png = header(3, 2, 8, 6, 0);
+        let hash = store.keep(&png);
+        assert_eq!(store.0.read(&hash).as_deref(), Some(png.as_slice()));
+        // Kept again: the same file, nothing else left beside it.
+        store.0.keep(&hash, &png).unwrap();
+        let files: Vec<_> = std::fs::read_dir(&store.0.root).unwrap().collect();
+        assert_eq!(files.len(), 1);
+        // A file cut short is not the image, and keeping it again makes it whole.
+        let path = store.0.path(&hash).unwrap();
+        std::fs::write(&path, &png[..10]).unwrap();
+        assert_eq!(store.0.read(&hash), None);
+        store.0.keep(&hash, &png).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), png);
     }
 }
