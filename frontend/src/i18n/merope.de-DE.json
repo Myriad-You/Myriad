@@ -1006,6 +1006,7 @@
     "motionDangle": "Hängt und pendelt",
     "motionFlutter": "Flattert",
     "motionRigid": "Bewegt sich mit dem Körper, ohne zu schwingen",
+    "mixedParts": "Dieses Teil hat mehrere bewegliche Bereiche, die an verschiedenen Stellen hängen: belasse sie wie bisher oder stelle sie alle ruhig.",
     "stiffness": "Steifheit: {n} (0 am weichsten, 100 am steifsten)",
     "tooSoft": "Zu weich",
     "tooStiff": "Zu steif",

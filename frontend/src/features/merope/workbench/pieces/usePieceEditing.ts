@@ -4,7 +4,7 @@
 import type { MeropeRigManifest } from '@myriad/figure/rig'
 import type { Change, Draft, EditRecord, PieceRow, Playback } from './edits'
 import type { FigureSlot, FigureVersion, Outcome, SavedFigure } from './piecesApi'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../../contexts/I18nContext'
 import { userFacingError } from '../../../../utils/userFacingError'
 import { draftFrom, pieceRows, recordFrom, sameDraft, withChange } from './edits'
@@ -80,6 +80,11 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
 
   const [versions, setVersions] = useState<FigureVersion[] | null>(null)
   const slotKey = slot.kind === 'bust' ? 'bust' : `full:${slot.outfitId}`
+  const scopeRef = useRef({ slotKey, mounted: true, inFlight: false })
+  scopeRef.current.slotKey = slotKey
+  useEffect(() => () => {
+    scopeRef.current.mounted = false
+  }, [])
   useEffect(() => {
     let cancelled = false
     listFigureVersions(slot).then(
@@ -97,15 +102,21 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
   }, [slotKey, assetId])
 
   const run = useCallback(async (work: () => Promise<string[]>, fallback: string) => {
+    if (scopeRef.current.inFlight) return
+    const startedSlot = scopeRef.current.slotKey
+    const sameSlot = () => scopeRef.current.mounted && scopeRef.current.slotKey === startedSlot
+    scopeRef.current.inFlight = true
     setBusy(true)
     setError(null)
     setNotes([])
     try {
-      setNotes(await work())
+      const outcome = await work()
+      if (sameSlot()) setNotes(outcome)
     } catch (reason) {
-      setError(userFacingError(reason, fallback))
+      if (sameSlot()) setError(userFacingError(reason, fallback))
     } finally {
-      setBusy(false)
+      scopeRef.current.inFlight = false
+      if (scopeRef.current.mounted) setBusy(false)
     }
   }, [])
 

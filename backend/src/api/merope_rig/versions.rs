@@ -160,6 +160,9 @@ fn stored_packages(root: &FsPath) -> Vec<(String, Summary)> {
         else {
             continue;
         };
+        if !entry.path().join(merope_rig::ATLAS_FILENAME).is_file() {
+            continue;
+        }
         if let Some(summary) = summaries()
             .lock()
             .ok()
@@ -296,7 +299,7 @@ async fn use_on(
         .await
         .map_err(|_| version_unavailable())?;
     if !manifest_matches_master(&manifest, &figure.master)
-        || !package_identity_matches(&version, &manifest).await?
+        || !matches!(package_identity_matches(&version, &manifest).await, Ok(true))
     {
         return Err(version_unavailable());
     }

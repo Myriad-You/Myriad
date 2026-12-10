@@ -31,6 +31,20 @@ export function PieceEditor({ row, name, change, references, disabled, onChange 
   const setColor = (key: keyof Recolor, value: number) => onChange({ ...change, recolor: { ...recolor, [key]: value } })
   const order = change?.order
   const place = order === undefined ? '' : 'above' in order ? `above:${order.above}` : `below:${order.below}`
+  const placeLabel = (target: string, isAbove: boolean) => (isAbove ? words.above : words.below).replace('{name}', target)
+  const placeOptions = [
+    { value: '', label: words.placeNone },
+    ...references.flatMap(reference => [
+      { value: `above:${reference.target}`, label: placeLabel(reference.name, true) },
+      { value: `below:${reference.target}`, label: placeLabel(reference.name, false) },
+    ]),
+  ]
+  if (order) {
+    const missing = 'above' in order ? order.above : order.below
+    if (!references.some(reference => reference.target === missing)) {
+      placeOptions.push({ value: place, label: placeLabel(missing, 'above' in order) })
+    }
+  }
   // How it moves after this draft: the draft's choice, else what the package gives it.
   const moving = change?.motion !== undefined ? change.motion : (row.motion ?? null)
   const motionChoice = change?.motion === undefined ? '' : change.motion === null ? 'none' : change.motion.motion
@@ -60,13 +74,7 @@ export function PieceEditor({ row, name, change, references, disabled, onChange 
               label={words.place}
               value={place}
               disabled={disabled}
-              options={[
-                { value: '', label: words.placeNone },
-                ...references.flatMap(reference => [
-                  { value: `above:${reference.target}`, label: words.above.replace('{name}', reference.name) },
-                  { value: `below:${reference.target}`, label: words.below.replace('{name}', reference.name) },
-                ]),
-              ]}
+              options={placeOptions}
               onChange={(value) => {
                 const target = value.slice(6)
                 onChange({ ...change, order: value === '' ? undefined : value.startsWith('above:') ? { above: target } : { below: target } })
@@ -81,18 +89,24 @@ export function PieceEditor({ row, name, change, references, disabled, onChange 
               description={words.motionNow.replace('{what}', now)}
               value={motionChoice}
               disabled={disabled}
-              options={[
-                { value: '', label: words.motionKeep },
-                { value: 'none', label: words.motionNone },
-                ...OFFERED.map(kind => ({ value: kind, label: kindWords[kind] })),
-                ...(row.motion?.motion === 'rigid' ? [{ value: 'rigid', label: kindWords.rigid }] : []),
-              ]}
+              options={row.mixedParts
+                ? [
+                    { value: '', label: words.motionKeep },
+                    { value: 'none', label: words.motionNone },
+                  ]
+                : [
+                    { value: '', label: words.motionKeep },
+                    { value: 'none', label: words.motionNone },
+                    ...OFFERED.map(kind => ({ value: kind, label: kindWords[kind] })),
+                    ...(row.motion?.motion === 'rigid' ? [{ value: 'rigid', label: kindWords.rigid }] : []),
+                  ]}
               onChange={(value) => {
-                const motion = value === '' ? undefined : value === 'none' ? null : change?.motion?.motion === value ? change.motion : motionFor(row, value as MotionKind)
+                const motion = value === '' ? undefined : value === 'none' ? null : change?.motion?.motion === value ? change.motion : motionFor(row, value as MotionKind, change?.motion ?? row.motion)
                 onChange({ ...change, motion })
               }}
             />
-            {moving ? (
+            {row.mixedParts ? <p className="merope-motion-rig__hint">{words.mixedParts}</p> : null}
+            {moving && !row.mixedParts ? (
               <div className="merope-pieces__stiffness">
                 <span>{words.stiffness.replace('{n}', String(Math.round(moving.stiffness * 100)))}</span>
                 <SettingsButton type="button" size="sm" disabled={disabled || moving.stiffness >= 1} onClick={() => onChange({ ...change, motion: stiffer(moving, 1) })}>

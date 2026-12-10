@@ -7,9 +7,13 @@
   align-items: start;
 }
 
-@media (max-width: 720px) {
+@media (width <= 720px) {
   .merope-pieces {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .merope-pieces__stage {
+    position: static;
   }
 }
 

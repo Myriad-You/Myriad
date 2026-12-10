@@ -39,6 +39,8 @@ test('a pick finds the front-most piece drawn there, through what is not a piece
   assert.equal(pickAt(layers, 20, 30, solid, pieces, ['bow']), 'earring')
   assert.equal(pickAt(layers, 20, 30, { ...solid, alphaAt: () => 0 }, pieces, []), null)
   assert.equal(pickAt(layers, 0, 0, solid, pieces, []), null)
+  assert.equal(pickAt(layers, Number.NaN, Number.NaN, solid, pieces, []), null)
+  assert.equal(atlasPointOf(layer('a'), Number.NaN, 20, 1000, 500), null)
 })
 
 test('a colour turns as the edit program turns it; a grey only gets lighter or darker', () => {

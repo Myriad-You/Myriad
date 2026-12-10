@@ -1,5 +1,5 @@
 import type { FigureVersion } from './piecesApi'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { SettingsButton, SettingTitleTag } from '../../../../components/settings'
 import { useI18n } from '../../../../contexts/I18nContext'
 
@@ -25,7 +25,7 @@ export function PieceVersions({ versions, current, busy, dirty, onUse }: Props) 
   // One back is the version made before the one playing.
   const previous = at >= 0 ? versions[at + 1] : undefined
   const shown = open ? versions : versions.filter((version, index) => index < FIRST || version.assetId === current)
-  const when = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' })
+  const when = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }), [locale])
   const confirm = dirty ? words.versionDiscards : undefined
   return (
     <section className="merope-pieces__versions" aria-label={words.versions}>

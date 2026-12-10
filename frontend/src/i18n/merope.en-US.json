@@ -1006,6 +1006,7 @@
     "motionDangle": "Hangs and swings",
     "motionFlutter": "Floats",
     "motionRigid": "Moves with the body, no swing",
+    "mixedParts": "This piece has several moving parts that hang from different places: keep them as they are, or make them all still.",
     "stiffness": "Stiffness: {n} (0 softest, 100 stiffest)",
     "tooSoft": "Too soft",
     "tooStiff": "Too stiff",

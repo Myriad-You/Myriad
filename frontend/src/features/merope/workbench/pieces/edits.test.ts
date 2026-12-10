@@ -142,16 +142,41 @@ test('picking a motion keeps the part\'s own anchor and bone; a new one hangs fr
     layers: [
       { name: 'recovered-earwear', role: 'earwear', x: 100, y: 200, w: 40, h: 80 },
       { name: 'neckwear', role: 'neckwear', x: 10, y: 20, w: 30, h: 10 },
+      { name: 'footwear-l', role: 'footwear', side: 'L', x: 40, y: 800, w: 30, h: 40 },
     ],
-    partProfile: { parts: [{ layer: 'recovered-earwear', motion: 'dangle', anchor: [120, 205], bone: 'head', material: 'metal', stiffness: 0.7, weight: 0.6 }] },
+    partProfile: { parts: [
+      { layer: 'recovered-earwear', motion: 'other' as never },
+      { layer: 'recovered-earwear', motion: 'dangle', anchor: [120, 205], bone: 'head', material: 'metal', stiffness: 0.7, weight: 0.6 },
+    ] },
   })
-  const [ear, neck] = rows
+  const [ear, neck, shoe] = rows
   assert.equal(ear.motion?.motion, 'dangle')
   assert.deepEqual(motionFor(ear, 'dangle'), ear.motion, 'the same kind keeps its springs')
   assert.deepEqual(motionFor(ear, 'flutter'), { motion: 'flutter', anchor: [120, 205], bone: 'head', material: 'metal', stiffness: 0.2, weight: 0.25 })
-  assert.deepEqual(motionFor(neck, 'sway'), { motion: 'sway', anchor: [25, 20], bone: 'neck', material: 'cloth', stiffness: 0.5, weight: 0.5 })
+  assert.deepEqual(motionFor(neck, 'sway'), { motion: 'sway', anchor: [25, 20], bone: 'chest', material: 'cloth', stiffness: 0.5, weight: 0.5 })
+  assert.equal(motionFor(shoe, 'sway').bone, 'footL')
   assert.equal(stiffer(motionFor(neck, 'sway'), 1).stiffness, 0.65)
   assert.equal(stiffer({ ...sway, stiffness: 0.1 }, -1).stiffness, 0)
+})
+
+test('a piece with parts on different bones marks mixedParts and unknown ops stay unmatched', () => {
+  const rows = pieceRows({
+    version: 9,
+    layers: [
+      { name: 'topwear:a', role: 'topwear', piece: 'topwear:a', x: 10, y: 20, w: 40, h: 40 },
+      { name: 'topwear:a.b', role: 'topwear', piece: 'topwear:a', x: 30, y: 50, w: 20, h: 20 },
+    ],
+    partProfile: { parts: [
+      { layer: 'topwear:a', motion: 'sway', anchor: [30, 20], bone: 'chest', material: 'cloth', stiffness: 0.5, weight: 0.5 },
+      { layer: 'topwear:a.b', motion: 'sway', anchor: [40, 50], bone: 'upperArmL', material: 'cloth', stiffness: 0.5, weight: 0.5 },
+    ] },
+  })
+  assert.equal(rows[0]?.mixedParts, true)
+  assert.deepEqual(rows[0]?.hangsFrom, [30, 20])
+  const assign = { op: 'assign', target: 'topwear:a', from: 'topwear:a', mask: '0'.repeat(64), x: 0, y: 0 } as unknown as NonNullable<Playback['editRecord']>['steps'][number]
+  const draft = draftFrom({ recordVersion: 1, basis: { sourceMasterAssetId: 'p' }, steps: [assign] }, rows)
+  assert.deepEqual(draft.changes, {})
+  assert.deepEqual(draft.unmatched, [assign])
 })
 
 test('pieces of one kind without labels are numbered', () => {

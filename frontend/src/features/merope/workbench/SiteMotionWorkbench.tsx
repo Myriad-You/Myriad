@@ -489,29 +489,18 @@ export default function SiteMotionWorkbench({
     : undefined
   const outfitCard = managingOutfit ? (
     <OutfitDetail
+      key={managingOutfit.id}
       outfit={managingOutfit}
       wearing={wearingNow}
       reference={
         !managingOutfit.referenceOutfitId
           ? t.merope.fullBody.referenceNoneNote
-          : managingReference &&
-              (managingReference.portraitAssetId ||
-                managingReference.id === activeOutfitId)
-            ? format(t.merope.fullBody.referenceOf, {
-                name: wardrobeItemLabel(
-                  managingReference,
-                  o.clothingStyle,
-                  t.merope.wardrobeDefault,
-                ),
-              })
+          : managingReference && (managingReference.portraitAssetId || managingReference.id === activeOutfitId)
+            ? format(t.merope.fullBody.referenceOf, { name: wardrobeItemLabel(managingReference, o.clothingStyle, t.merope.wardrobeDefault) })
             : t.merope.fullBody.referenceGone
       }
-      identity={
-        visualIdentity ? applyOutfit(visualIdentity, managingOutfit) : null
-      }
-      picture={
-        managingOutfit.portraitAssetId || (wearingManaged ? portraitUrl : null)
-      }
+      identity={visualIdentity ? applyOutfit(visualIdentity, managingOutfit) : null}
+      picture={managingOutfit.portraitAssetId || (wearingManaged ? portraitUrl : null)}
       generating={generating}
       canDress={Boolean(visualIdentity)}
       visualLabels={visualLabels}
@@ -578,7 +567,7 @@ export default function SiteMotionWorkbench({
           outfitLead={outfitCard}
           outfitRig={wearingManaged}
           outfitPieces={rigManifest && rigAssetId ? (
-            <PiecesPanel slot={{ kind: 'bust' }} manifest={rigManifest} assetId={rigAssetId} onChanged={async () => { await loadFace(); await reload(); notifyFaceUpdated() }} />
+            <PiecesPanel key="bust" slot={{ kind: 'bust' }} manifest={rigManifest} assetId={rigAssetId} onChanged={async () => { await loadFace(); await reload(); notifyFaceUpdated() }} />
           ) : null}
           characterRef={rigCharacterRef}
           sourceMasterAssetId={portraitUrl || ''}

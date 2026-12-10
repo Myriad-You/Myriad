@@ -1006,6 +1006,7 @@
     "motionDangle": "垂着晃",
     "motionFlutter": "飘",
     "motionRigid": "跟着身子，不另外晃",
+    "mixedParts": "这件里有几个各自挂在不同地方的会动部件，只能照原样或让它们都不动。",
     "stiffness": "软硬：{n}（0 最软，100 最硬）",
     "tooSoft": "太软了",
     "tooStiff": "太硬了",

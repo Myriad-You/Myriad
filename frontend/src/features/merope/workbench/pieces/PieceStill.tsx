@@ -23,8 +23,16 @@ interface Atlas {
 function useAtlas(url: string): Atlas | null {
   const [atlas, setAtlas] = useState<{ url: string, atlas: Atlas } | null>(null)
   useEffect(() => {
+    if (!url) return
     let cancelled = false
     const image = new Image()
+    try {
+      if (!/^(?:data|blob):/i.test(url) && typeof window !== 'undefined' && new URL(url, window.location.href).origin !== window.location.origin) {
+        image.crossOrigin = 'anonymous'
+      }
+    } catch {
+      // Invalid URL: let the image load path handle it without setting crossOrigin.
+    }
     image.decoding = 'async'
     image.onload = () => {
       if (cancelled) return
@@ -36,9 +44,14 @@ function useAtlas(url: string): Atlas | null {
       context.drawImage(image, 0, 0)
       setAtlas({ url, atlas: { image: canvas, context } })
     }
+    image.onerror = () => {
+      if (!cancelled) setAtlas(null)
+    }
     image.src = url
     return () => {
       cancelled = true
+      image.onload = null
+      image.onerror = null
     }
   }, [url])
   return atlas?.url === url ? atlas.atlas : null
@@ -57,6 +70,9 @@ export function PieceStill({ still, atlasUrl, preview, pickable, onPick, label }
   useEffect(() => {
     shifted.current.clear()
   }, [atlas])
+  useEffect(() => () => {
+    shifted.current.clear()
+  }, [])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -110,6 +126,7 @@ export function PieceStill({ still, atlasUrl, preview, pickable, onPick, label }
     const canvas = canvasRef.current
     if (!canvas || !atlas) return
     const box = canvas.getBoundingClientRect()
+    if (box.width <= 0 || box.height <= 0) return
     const px = ((event.clientX - box.left) / box.width) * canvas.width
     const py = ((event.clientY - box.top) / box.height) * canvas.height
     const alphaAt = (x: number, y: number) => atlas.context.getImageData(x, y, 1, 1).data[3]

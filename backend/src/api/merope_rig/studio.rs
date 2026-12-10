@@ -124,18 +124,21 @@ async fn playing(slot: &Slot<'_>) -> ApiResult<Option<(String, String)>> {
         return Ok(None);
     };
     if !manifest_matches_master(&manifest, &slot.master)
-        || !package_identity_matches(&asset_id, &manifest).await?
+        || !matches!(package_identity_matches(&asset_id, &manifest).await, Ok(true))
     {
         return Ok(None);
     }
-    let base = carried(&manifest)?.map_or_else(|| asset_id.clone(), |(base, _)| base);
+    let Ok(found) = carried(&manifest) else {
+        return Ok(None);
+    };
+    let base = found.map_or_else(|| asset_id.clone(), |(base, _)| base);
     Ok(Some((asset_id, base)))
 }
 
 fn routes(slot: MasterSlot<'_>) -> (String, String) {
     let prefix = match slot {
         MasterSlot::WornBust => "/api/merope/rig".to_owned(),
-        MasterSlot::FullBody(id) => format!("/api/merope/rig/full-body/{id}"),
+        MasterSlot::FullBody(id) => format!("/api/merope/rig/full-body/{}", urlencoding::encode(id)),
     };
     (format!("{prefix}/edits"), format!("{prefix}/versions"))
 }
@@ -193,7 +196,7 @@ pub async fn studio_manifest(
             .iter()
             .any(|slot| manifest_matches_master(&manifest, &slot.master))
     });
-    if !ours || !package_identity_matches(&asset_id, &manifest).await? {
+    if !ours || !matches!(package_identity_matches(&asset_id, &manifest).await, Ok(true)) {
         return Err(missing());
     }
     let bytes = served_manifest_bytes(manifest, &asset_id).map_err(internal_error)?;
@@ -313,5 +316,23 @@ mod tests {
         // The file as the site stores it hashes otherwise: what served bytes are for.
         let stored = serde_json::to_string_pretty(&manifest).unwrap();
         assert_ne!(id_of_file(&atlas, stored.as_bytes()), listed);
+    }
+
+    #[test]
+    fn full_body_routes_encode_outfit_id() {
+        assert_eq!(
+            routes(MasterSlot::WornBust),
+            (
+                "/api/merope/rig/edits".to_owned(),
+                "/api/merope/rig/versions".to_owned(),
+            )
+        );
+        assert_eq!(
+            routes(MasterSlot::FullBody("a/b c?")),
+            (
+                "/api/merope/rig/full-body/a%2Fb%20c%3F/edits".to_owned(),
+                "/api/merope/rig/full-body/a%2Fb%20c%3F/versions".to_owned(),
+            )
+        );
     }
 }

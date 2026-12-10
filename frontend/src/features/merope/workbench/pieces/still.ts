@@ -76,7 +76,7 @@ export function cutOf(layer: StillLayer, atlasWidth: number, atlasHeight: number
  * it.
  */
 export function atlasPointOf(layer: StillLayer, px: number, py: number, atlasWidth: number, atlasHeight: number) {
-  if (px < layer.x || py < layer.y || px >= layer.x + layer.w || py >= layer.y + layer.h) return null
+  if (!(px >= layer.x && py >= layer.y && px < layer.x + layer.w && py < layer.y + layer.h)) return null
   const cut = cutOf(layer, atlasWidth, atlasHeight)
   return {
     x: Math.min(cut.x + cut.w - 1, Math.floor(cut.x + ((px - layer.x) / layer.w) * cut.w)),

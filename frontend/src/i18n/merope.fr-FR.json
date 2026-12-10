@@ -1006,6 +1006,7 @@
     "motionDangle": "Pend et oscille",
     "motionFlutter": "Flotte",
     "motionRigid": "Suit le corps, sans se balancer",
+    "mixedParts": "Cette pièce comporte plusieurs parties mobiles suspendues à différents endroits : gardez-les telles quelles ou rendez-les toutes immobiles.",
     "stiffness": "Raideur : {n} (0 la plus souple, 100 la plus raide)",
     "tooSoft": "Trop souple",
     "tooStiff": "Trop raide",

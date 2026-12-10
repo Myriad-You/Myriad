@@ -309,6 +309,7 @@ export function FullBodyPanel({
       {trailing}
       {face?.manifest && face.assetId ? (
         <PiecesPanel
+          key={`full:${outfitId}`}
           slot={{ kind: 'fullBody', outfitId }}
           manifest={face.manifest}
           assetId={face.assetId}

@@ -16,6 +16,7 @@ interface PlaybackLayer {
   name: string
   role?: string
   piece?: string
+  side?: string | null
   x?: number
   y?: number
   w?: number
@@ -63,8 +64,12 @@ export interface PieceRow {
   holdsSkin: boolean
   /** How it moves now: its first moving part, when it has one. */
   motion?: Motion
-  /** Where a new moving part hangs from when it has none: the top middle of its layers. */
+  /** Its moving parts hang from different points or bones: only "as it is" and "still" are offered. */
+  mixedParts: boolean
+  /** Where a new moving part hangs from: the top middle of its first layer. */
   hangsFrom: [number, number]
+  /** Its side on the picture (`L`/`R`), when its first layer has one. */
+  side?: string
 }
 
 export interface Recolor {
@@ -127,7 +132,9 @@ export function pieceRows(playback: Playback): PieceRow[] {
       label: piece === undefined ? undefined : table.get(piece)?.label,
       layers: [layer.name],
       holdsSkin: piece === undefined && HOLDS_SKIN.includes(layer.role),
-      hangsFrom: [0, 0],
+      mixedParts: false,
+      hangsFrom: [Math.round((layer.x ?? 0) + (layer.w ?? 0) / 2), Math.round(layer.y ?? 0)],
+      side: layer.side ?? undefined,
     })
   }
   // On a package split the old way, a target that is a role's own name is the whole coarse class
@@ -141,17 +148,17 @@ export function pieceRows(playback: Playback): PieceRow[] {
     }
   }
   const all = [...rows.values()]
-  const byName = new Map(playback.layers.map(layer => [layer.name, layer]))
-  const parts = playback.partProfile?.parts ?? []
+  const parts = (playback.partProfile?.parts ?? []).filter(isMotion)
   for (const row of all) {
-    const part = parts.find(part => part.layer != null && row.layers.includes(part.layer))
-    if (part && isMotion(part)) row.motion = motionOf(part)
-    const rects = row.layers.map(name => byName.get(name)).filter(layer => layer?.w !== undefined)
-    if (rects.length > 0) {
-      const left = Math.min(...rects.map(layer => layer!.x ?? 0))
-      const right = Math.max(...rects.map(layer => (layer!.x ?? 0) + (layer!.w ?? 0)))
-      row.hangsFrom = [Math.round((left + right) / 2), Math.min(...rects.map(layer => layer!.y ?? 0))]
+    // A merged coarse row: the edit program's first layer is the first in drawing order.
+    const first = playback.layers.find(layer => row.layers.includes(layer.name))
+    if (first) {
+      row.hangsFrom = [Math.round((first.x ?? 0) + (first.w ?? 0) / 2), Math.round(first.y ?? 0)]
+      row.side = first.side ?? undefined
     }
+    const own = parts.filter(part => part.layer != null && row.layers.includes(part.layer))
+    if (own.length > 0) row.motion = motionOf(own[0])
+    row.mixedParts = new Set(own.map(part => `${part.bone}|${part.anchor[0]}|${part.anchor[1]}`)).size > 1
   }
   for (const role of EDITABLE_ROLES) {
     const same = all.filter(row => row.role === role && row.label === undefined)
@@ -162,7 +169,7 @@ export function pieceRows(playback: Playback): PieceRow[] {
 
 const NO_SHIFT: Recolor = { hue: 0, saturation: 0, lightness: 0 }
 
-function isMotion(value: unknown): value is Motion {
+function isMotion<T>(value: T): value is T & Motion {
   const motion = value as Partial<Motion> | null
   return typeof motion === 'object' && motion !== null && (MOTION_KINDS as readonly string[]).includes(motion.motion ?? '')
     && Array.isArray(motion.anchor) && typeof motion.bone === 'string' && typeof motion.material === 'string'
@@ -175,9 +182,15 @@ function motionOf(part: Motion): Motion {
 }
 
 /** The bone a piece of this role hangs from when it has no moving part yet (§5.10). */
-const BONE: Record<EditableRole, string> = {
-  headwear: 'head', earwear: 'head', neckwear: 'neck', topwear: 'chest',
-  bottomwear: 'hips', legwear: 'hips', footwear: 'hips', objects: 'chest',
+function boneOf(row: PieceRow): string {
+  const left = row.side === 'L'
+  switch (row.role) {
+    case 'headwear': case 'earwear': return 'head'
+    case 'bottomwear': return 'hips'
+    case 'legwear': return row.side === undefined ? 'hips' : left ? 'thighL' : 'thighR'
+    case 'footwear': return row.side === undefined ? 'hips' : left ? 'footL' : 'footR'
+    default: return 'chest'
+  }
 }
 
 /** How springy and heavy each kind starts, close to what the vision model gives such parts. */
@@ -188,14 +201,17 @@ const START: Record<MotionKind, { material: string, stiffness: number, weight: n
   flutter: { material: 'ribbon', stiffness: 0.2, weight: 0.25 },
 }
 
-/** The motion a piece gets when one picks `kind` for it: its own part's anchor and bone, kept. */
-export function motionFor(row: PieceRow, kind: MotionKind): Motion {
+/**
+ * The motion a piece gets when one picks `kind` for it, from the motion it has in the draft (`from`)
+ * or in the package: its anchor and bone kept, and its springs when the kind stays the same.
+ */
+export function motionFor(row: PieceRow, kind: MotionKind, from: Motion | undefined = row.motion): Motion {
   const start = START[kind]
-  if (row.motion) {
-    const same = row.motion.motion === kind
-    return { ...row.motion, motion: kind, stiffness: same ? row.motion.stiffness : start.stiffness, weight: same ? row.motion.weight : start.weight }
+  if (from) {
+    const same = from.motion === kind
+    return { ...from, motion: kind, stiffness: same ? from.stiffness : start.stiffness, weight: same ? from.weight : start.weight }
   }
-  return { motion: kind, anchor: row.hangsFrom, bone: BONE[row.role], material: start.material, stiffness: start.stiffness, weight: start.weight }
+  return { motion: kind, anchor: row.hangsFrom, bone: boneOf(row), material: start.material, stiffness: start.stiffness, weight: start.weight }
 }
 
 /** One step softer (`-1`) or stiffer (`1`); shares stay in 0…1. */
@@ -213,7 +229,8 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
   const targets = new Set(rows.map(row => row.target))
   const draft: Draft = { changes: {}, unmatched: [] }
   for (const step of record?.steps ?? []) {
-    if (!targets.has(step.target)) {
+    const known = step.op === 'motion' || step.op === 'remove' || step.op === 'recolor' || (step.op === 'order' && (step.above !== undefined || step.below !== undefined))
+    if (!known || !targets.has(step.target)) {
       draft.unmatched.push(step)
       continue
     }
