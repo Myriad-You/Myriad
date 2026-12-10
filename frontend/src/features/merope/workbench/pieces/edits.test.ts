@@ -187,6 +187,13 @@ test('a piece with parts on different bones marks mixedParts, and the studio\'s 
   // A change made here goes between them: what the studio added still comes first, the joint after.
   const recoloured = withChange(draft, 'topwear:a', { recolor: { hue: 10, saturation: 0, lightness: 0 } })
   assert.deepEqual(recordFrom(recoloured, rows, 'p').steps.map(step => step.op), ['add', 'assign', 'recolor', 'joint'])
+  // As the studio reads them: a joint given twice once, at its last place; an addition placed
+  // against no piece names nothing here.
+  const unplaced = { op: 'add', target: 'headwear:bow', label: 'bow', image: '2'.repeat(64), x: 0, y: 0, mount: 'front-hair' } as unknown as Stored
+  const moved = { ...joint, x: 5 } as Stored
+  const twice = draftFrom({ ...stored, steps: [joint, unplaced, moved] }, rows)
+  assert.deepEqual(twice.joints, [moved])
+  assert.deepEqual(twice.unmatched, [unplaced])
 })
 
 test('pieces of one kind without labels are numbered', () => {

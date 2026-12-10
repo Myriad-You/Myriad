@@ -238,9 +238,24 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
   const targets = new Set(rows.map(row => row.target))
   const draft: Draft = { changes: {}, unmatched: [] }
   for (const step of record?.steps ?? []) {
-    if (step.op === 'add' || step.op === 'assign' || step.op === 'joint') {
-      const kept = step.op === 'add' ? 'added' : step.op === 'assign' ? 'assigned' : 'joints'
-      draft[kept] = [...draft[kept] ?? [], step]
+    // As the studio reads them: an addition placed above or below one piece, a joint once (the last
+    // place given stands, where it first came).
+    if (step.op === 'add' && (step.above !== undefined) !== (step.below !== undefined)) {
+      draft.added = [...draft.added ?? [], step]
+      continue
+    }
+    if (step.op === 'assign') {
+      draft.assigned = [...draft.assigned ?? [], step]
+      continue
+    }
+    if (step.op === 'joint') {
+      const joints = draft.joints ?? []
+      const at = joints.findIndex(joint => joint.target === step.target)
+      draft.joints = at < 0 ? [...joints, step] : joints.map((joint, index) => (index === at ? step : joint))
+      continue
+    }
+    if (step.op === 'add') {
+      draft.unmatched.push(step)
       continue
     }
     const known = step.op === 'motion' || step.op === 'remove' || step.op === 'recolor' || (step.op === 'order' && (step.above !== undefined || step.below !== undefined))

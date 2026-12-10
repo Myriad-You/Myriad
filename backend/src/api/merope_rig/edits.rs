@@ -239,8 +239,9 @@ fn base_missing() -> ApiError {
 }
 
 /// Applies `record` with the images kept in `images`. The record and its basis are checked before
-/// any image is read, so an image is only asked for by a record that could otherwise be applied;
-/// and only one a step that is not skipped uses.
+/// any image is read, so an image is only asked for by a record that could otherwise be applied.
+/// Every image the record names must be here, a step skipped or not: `add` and `assign` read
+/// theirs first.
 fn apply_record(
     source: &[u8],
     atlas: &[u8],
