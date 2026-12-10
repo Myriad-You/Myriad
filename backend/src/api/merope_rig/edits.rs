@@ -1,6 +1,7 @@
-//! 编辑记录：删、换色、调前后、改动法，照记录改形象包，另存为新包并换上。
+//! 编辑记录：删、换色、调前后、改动法、加件、把像素划给件、挪关节，照记录改形象包，另存为新包并换上。
 //!
-//! 改包程序是播放器仓库里的 `myriad-figure-edit`（docs/edit-record.md），各端共用这一份。记录总是整份作用在
+//! 改包程序是播放器仓库里的 `myriad-figure-edit`（docs/edit-record.md），各端共用这一份。加件的图和划像素的
+//! 遮罩按内容另存（`edit_images.rs`），记录里只写它们的 hash。记录总是整份作用在
 //! 底包（建好时的包）上；做出来的包带着记录和底包 id（`editRecord`、`editBase`），所以：保存＝整份记录作用在
 //! 底包上；重建形象＝把被替换的包带的记录作用到新包上（`bind_imported`）；记录以外的改动（姿势修形、找部件、
 //! 站姿）先改底包再照记录做（`pose::rewrite_playback`）。
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::{
     ApiError, ApiResult, bad_request,
+    edit_images::{StoredImages, image_invalid, images_missing, missing_images},
     full_body::{bind_full_body_rig, full_body_set},
     import::ImportedRig,
     internal_error,
@@ -169,8 +171,9 @@ async fn edit_on_base(
     apply_and_store(&base, manifest, record).await
 }
 
-/// Applies `record` to the stored package `base` (its manifest given), checks the result as any
-/// package and stores it. A record with no step gives the base back as it is.
+/// Applies `record` to the stored package `base` (its manifest given), with the images it names
+/// as kept here, checks the result as any package and stores it. A record with no step gives the
+/// base back as it is.
 pub(super) async fn apply_and_store(
     base: &str,
     manifest: RigManifest,
@@ -184,6 +187,10 @@ pub(super) async fn apply_and_store(
             outcomes: Vec::new(),
         });
     }
+    let missing = missing_images(&record).await;
+    if !missing.is_empty() {
+        return Err(images_missing(missing));
+    }
     let source = serde_json::to_vec(&manifest).map_err(internal_error)?;
     let atlas = merope_rig::read_atlas_bytes(base)
         .await
@@ -191,7 +198,13 @@ pub(super) async fn apply_and_store(
     let base_id = base.to_owned();
     // Decoding, shifting and encoding a large atlas takes a while: off the async workers.
     let (edited, atlas) = tokio::task::spawn_blocking(move || {
-        let edited = myriad_figure_edit::apply(&source, &atlas, &record, &base_id);
+        let edited = myriad_figure_edit::apply_with_images(
+            &source,
+            &atlas,
+            &record,
+            &base_id,
+            &StoredImages,
+        );
         (edited, atlas)
     })
     .await
@@ -239,6 +252,7 @@ fn edit_refused(error: EditError) -> ApiError {
             })),
         ),
         EditError::Record(message) => bad_request(&format!("Invalid edit record: {message}")),
+        EditError::Image(message) => image_invalid(&message),
         EditError::Manifest(_) | EditError::Atlas(_) | EditError::Edited => internal_error(error),
     }
 }
@@ -358,6 +372,24 @@ mod tests {
         assert!(request(json!({})).is_ok());
         assert!(request(json!({ "corrections": [] })).is_err());
         assert!(request(json!({ "record": { "recordVersion": 1, "steps": [] } })).is_err());
+    }
+
+    #[test]
+    fn a_save_takes_added_pieces_assigned_pixels_and_moved_joints() {
+        let (image, mask) = ("a".repeat(64), "b".repeat(64));
+        let body = json!({
+            "assetId": "a".repeat(64),
+            "record": { "recordVersion": 1, "basis": { "sourceMasterAssetId": "m" }, "steps": [
+                { "op": "add", "target": "headwear:clip-star@l", "label": "星星发夹", "image": image,
+                  "x": 12, "y": 30, "mount": "front-hair", "above": "front-hair" },
+                { "op": "assign", "target": "objects:brooch", "label": "胸针", "from": "topwear",
+                  "mask": mask, "x": 380, "y": 520, "mount": "torso" },
+                { "op": "joint", "target": "elbowL", "x": 212.5, "y": 640 }
+            ] }
+        });
+        let request: SaveEditsRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(request.record.steps.len(), 3);
+        assert_eq!(request.record.images(), [image.as_str(), mask.as_str()]);
     }
 
     #[test]
