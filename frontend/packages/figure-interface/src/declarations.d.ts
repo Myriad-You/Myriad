@@ -1,6 +1,6 @@
 // Every declaration the entries name, with what they refer to. Behaviour types keep only the
 // members the site uses; data types are whole. Rendering types come from @myriad-you/figure-player.
-import type { Anime25DDriver, Anime25DPlaybackDocument, Anime25DTouchRegion, Anime25DDebugSnapshot as StageDebugSnapshot, VisibleTouchHit } from '@myriad-you/figure-player'
+import type { Anime25DDriver, Anime25DPlaybackDocument, Anime25DTouchRegion, FigureLight, ResolvedFigureLight, Anime25DDebugSnapshot as StageDebugSnapshot, VisibleTouchHit } from '@myriad-you/figure-player'
 import type { AuthoredExpressionKind, BodyControl, BodyPose, CharacterAssetProfile, MeropeActivity, MeropePerformanceEventDetail, MeropeRigImportSource, MeropeRigManifest, PerformanceBaseline, PerformanceCue, PerformanceDirective, RigBehaviorFunction, RigBehaviorPhase, RigMotionStyle, RigPoint, RigSize, RigStateSummary, ScoreMove } from '@myriad-you/figure-player/contract'
 import type { Anime25DTurnKeyforms, ArmVariantGesture } from '@myriad-you/figure-player/internals'
 import type { PoseCorrection, PoseCorrectionStagePick, PoseCorrectionStageSource, PoseCorrectionSurface } from '@myriad-you/figure-player/workbench'
@@ -21,6 +21,10 @@ export declare class Anime25DPlayer {
   /** Workbench-only: what correction picking reads of the live frame; null once disposed. */
   poseStage(): PoseCorrectionStageSource | null
   hitTestTouch(clientX: number, clientY: number): VisibleTouchHit | null
+  /** The light it draws in (null for none); the figure picks one as it is made. */
+  setLight(light: FigureLight | null, options?: { immediate?: boolean }): void
+  /** The light drawn now, every default filled in: the stage's own, changed in place as a light eases. */
+  light(): Readonly<ResolvedFigureLight>
   getMotionCapabilities(): readonly string[]
   setTarget(partial: Partial<Anime25DDriver>): void
   replaceTarget(driver: Anime25DDriver): void

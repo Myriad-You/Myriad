@@ -7,6 +7,14 @@ const noBytes = { buffers: 0, textures: 0 }
 test.describe.configure({ timeout: 90_000 })
 
 test.beforeEach(async ({ page }) => {
+  // The site's standard animation level, whatever machine runs this: her light is put out in the reduced levels.
+  await page.addInitScript(() => {
+    Object.defineProperties(navigator, {
+      hardwareConcurrency: { get: () => 16 },
+      deviceMemory: { get: () => 8 },
+    })
+    localStorage.setItem('animation-preference', 'standard')
+  })
   await page.goto('/memoryGpu.html')
   await page.waitForFunction(() => Boolean(window.memoryGpu))
   // Each measurement plays a rig the figure's rig tools postprocess from its synthetic PSD. The public figure has none
@@ -137,6 +145,35 @@ test('the character as the site mounts it is drawn in her light, and lets the li
   const final = await page.evaluate(() => window.memoryGpu.characterResources())
   expect(final.stored).toBe(0)
   expect(final.bytes).toEqual(noBytes)
+})
+
+test('in the reduced animation level her light is out and its copy never made; back at standard she is lit as made, and reduced again lets the copy go', async ({ page }) => {
+  const made = await page.evaluate(() => window.memoryGpu.madeLight())
+  expect(made.rimStrength).toBeGreaterThan(0)
+  const settle = async () => {
+    const start = await page.evaluate(() => window.memoryGpu.ticks())
+    await expect.poll(() => page.evaluate(() => window.memoryGpu.ticks())).toBeGreaterThan(start + 2)
+  }
+  // Reduced motion is the site's lowest level (exlight).
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.evaluate(() => window.memoryGpu.mountCharacter())
+  await settle()
+  expect((await page.evaluate(() => window.memoryGpu.characterLight()))!.rimStrength).toBe(0)
+  expect((await page.evaluate(() => window.memoryGpu.characterResources())).stored).toBe(0)
+  // Back to the standard level: the light the figure made her in, at once.
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await expect.poll(async () => (await page.evaluate(() => window.memoryGpu.characterResources())).stored).toBeGreaterThan(0)
+  const lit = (await page.evaluate(() => window.memoryGpu.characterLight()))!
+  for (const [name, value] of Object.entries(made)) {
+    if (typeof value === 'number') expect(lit[name as keyof typeof lit] as number, name).toBeCloseTo(value, 9)
+    else expect(lit[name as keyof typeof lit], name).toEqual(value)
+  }
+  // Reduced again: out, and its copy let go at the next frame drawn.
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await expect.poll(async () => (await page.evaluate(() => window.memoryGpu.characterResources())).stored).toBe(0)
+  expect((await page.evaluate(() => window.memoryGpu.characterLight()))!.rimStrength).toBe(0)
+  await page.evaluate(() => window.memoryGpu.unmountCharacter())
+  expect((await page.evaluate(() => window.memoryGpu.characterResources())).bytes).toEqual(noBytes)
 })
 
 test('the mounted character stops offscreen, resumes, recovers context loss and stops on unmount', async ({ page }, testInfo) => {

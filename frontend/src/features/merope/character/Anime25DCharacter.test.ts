@@ -11,12 +11,28 @@ const { JSDOM } = require(require.resolve('jsdom', {
 }))
 const { build } = createRequire(import.meta.resolve('tsx/package.json'))('esbuild')
 
+/** A light as a player draws it: none (what the public figure starts in). */
+const UNLIT = {
+  towardX: -Math.SQRT1_2, towardY: -Math.SQRT1_2,
+  keyStrength: 0, keyColor: [1, 0.9, 0.75], keyShadow: 0, keyShadowColor: [0.45, 0.45, 0.8], keySpread: 1.4, keyRound: 0.9, keyCel: 0,
+  castStrength: 0, castReach: 0.02, castRise: 0.1, castHair: 0, castHairReach: 0.011, castHairColor: [0.9, 0.68, 0.7],
+  rimStrength: 0, rimWidth: 0.004, rimWrap: 0.3, rimColor: [1, 0.96, 0.9],
+  glowStrength: 0, glowRadius: 0.015, glowColor: [1, 0.96, 0.9],
+  gradeAmount: 0, gradeColor: [1, 1, 1],
+  bokeh: 0, dust: 0, atmosphereColor: [1, 0.75, 0.4], atmosphereAccent: [0.72, 0.58, 1], seed: 1,
+}
+
 /** A visual DOM installed as the globals React and the component read. */
 function installDom() {
-  const dom = new JSDOM('<div id="root"></div>', { pretendToBeVisual: true })
+  const dom = new JSDOM('<div id="root"></div>', { pretendToBeVisual: true, url: 'http://localhost/' })
+  // The site's animation level, read as the site reads it (useAnimationLevel): a chosen level, not one sampled.
+  dom.window.localStorage.setItem('animation-preference', 'standard')
+  // No media query matches: not reduced motion, not a phone.
+  dom.window.matchMedia = (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} })
   const globals = {
     window: dom.window,
     document: dom.window.document,
+    localStorage: dom.window.localStorage,
     ResizeObserver: class { observe() {} disconnect() {} },
     IS_REACT_ACT_ENVIRONMENT: true,
   }
@@ -89,6 +105,8 @@ test('outfit and callback changes keep the React player; stale loads cannot repo
     }
 
     getMotionCapabilities() { return this.capabilities }
+    light() { return UNLIT }
+    setLight() {}
     setSpeechActive() {}
     setSpeechProsody() {}
     setSinging() {}
@@ -179,6 +197,8 @@ test('signing in or out cancels a held touch; a released binding no longer hears
   class Player {
     replaceLivePackage() { return new Promise<void>(resolve => loads.push(resolve)) }
     getMotionCapabilities() { return [] }
+    light() { return UNLIT }
+    setLight() {}
     getMotionPolicy() { return { expression: 'idle', mouth: 'idle' } }
     getPresentedTouch() { return null }
     hitTestTouch() { return null }
@@ -217,6 +237,115 @@ test('signing in or out cancels a held touch; a released binding no longer hears
     assert.equal(log.unbinds, 1)
     await act(async () => signIn())
     assert.equal(log.cancels, 1, 'an unbound surface no longer listens for sign-in changes')
+  } finally {
+    await act(async () => root.unmount())
+    restore()
+  }
+})
+
+test('the reduced-animation levels put her light out, and the standard level gives back the light the figure chose', async () => {
+  const { dom, restore } = installDom()
+  // The light the figure made her in: a weak rim and glow, as the closed figure's.
+  const chosen = { ...UNLIT, rimStrength: 0.2, rimWidth: 0.006, rimWrap: 0.1, glowStrength: 0.05, glowRadius: 0.02 }
+  const asked: unknown[][] = []
+  let ticksBeforeOut = -1
+  let ticks = 0
+  class Player {
+    replaceLivePackage() { return new Promise<void>(() => {}) }
+    getMotionCapabilities() { return [] }
+    light() { return chosen }
+    setLight(light: unknown, options: unknown) {
+      asked.push([light, options])
+      if (light === null && ticksBeforeOut < 0) ticksBeforeOut = ticks
+    }
+
+    setSpeechActive() {}
+    setSpeechProsody() {}
+    setSinging() {}
+    setSingingTrack() {}
+    setMusicSignal() {}
+    setBearing() {}
+    setScore() {}
+    resize() {}
+    tick() { ticks += 1 }
+    dispose() {}
+  }
+  const Character = await loadCharacter({
+    touch: 'export function bindCharacterTouch() { return { cancel() {}, unbind() {} } }',
+    hosts: 'export function createTouchAppraisal() {} export function getProductionMotionRuntime() {}',
+  }, { TestPlayer: Player })
+  const root = createRoot(dom.window.document.getElementById('root'))
+  const render = (level: 'standard' | 'light') => {
+    dom.window.localStorage.setItem('animation-preference', level)
+    root.render(createElement(Character, { activity: 'idle', mood: 0, manualControl: true, manifest: {}, playback: {}, atlasUrl: 'atlas' }))
+  }
+  const lastAsked = () => asked.at(-1)
+  const given = {
+    angle: 135,
+    key: { strength: 0, color: [1, 0.9, 0.75], shadow: 0, shadowColor: [0.45, 0.45, 0.8], spread: 1.4, round: 0.9, cel: 0 },
+    cast: { strength: 0, reach: 0.02, rise: 0.1, hair: 0, hairReach: 0.011, hairColor: [0.9, 0.68, 0.7] },
+    rim: { strength: 0.2, width: 0.006, wrap: 0.1, color: [1, 0.96, 0.9] },
+    glow: { strength: 0.05, radius: 0.02, color: [1, 0.96, 0.9] },
+    grade: { amount: 0, color: [1, 1, 1] },
+    atmosphere: { bokeh: 0, dust: 0, color: [1, 0.75, 0.4], accent: [0.72, 0.58, 1], seed: 1 },
+  }
+  const near = (actual: unknown) => {
+    const light = actual as typeof given
+    assert.ok(Math.abs(light.angle - given.angle) < 1e-9, `angle ${light.angle}`)
+    assert.deepEqual({ ...light, angle: given.angle }, given)
+  }
+  try {
+    // Made in the light level: put out before anything is drawn, so the light's frame copy is never made.
+    await act(async () => render('light'))
+    assert.deepEqual(asked[0], [null, { immediate: true }])
+    assert.equal(ticksBeforeOut, 0)
+    assert.ok(asked.every(([light]) => light === null), 'never lit while the animation is reduced')
+    // The standard level gives back the light it was made in, at once.
+    await act(async () => render('standard'))
+    near(lastAsked()![0])
+    assert.deepEqual(lastAsked()![1], { immediate: true })
+    // And the light level puts it out again.
+    const before = asked.length
+    await act(async () => render('light'))
+    assert.equal(asked.length, before + 1)
+    assert.deepEqual(lastAsked(), [null, { immediate: true }])
+    // A render at the same level asks nothing.
+    await act(async () => render('light'))
+    assert.equal(asked.length, before + 1)
+  } finally {
+    await act(async () => root.unmount())
+    restore()
+  }
+})
+
+test('made in the standard level, her light is left as the figure chose it', async () => {
+  const { dom, restore } = installDom()
+  const asked: unknown[] = []
+  class Player {
+    replaceLivePackage() { return new Promise<void>(() => {}) }
+    getMotionCapabilities() { return [] }
+    light() { return { ...UNLIT, rimStrength: 0.2 } }
+    setLight(light: unknown) { asked.push(light) }
+    setSpeechActive() {}
+    setSpeechProsody() {}
+    setSinging() {}
+    setSingingTrack() {}
+    setMusicSignal() {}
+    setBearing() {}
+    setScore() {}
+    resize() {}
+    tick() {}
+    dispose() {}
+  }
+  const Character = await loadCharacter({
+    touch: 'export function bindCharacterTouch() { return { cancel() {}, unbind() {} } }',
+    hosts: 'export function createTouchAppraisal() {} export function getProductionMotionRuntime() {}',
+  }, { TestPlayer: Player })
+  const root = createRoot(dom.window.document.getElementById('root'))
+  try {
+    await act(async () => root.render(createElement(Character, { activity: 'idle', mood: 0, manualControl: true, manifest: {}, playback: {}, atlasUrl: 'atlas' })))
+    assert.ok(asked.every(light => light !== null), 'never put out')
+    for (const light of asked) assert.equal((light as { rim: { strength: number } }).rim.strength, 0.2)
   } finally {
     await act(async () => root.unmount())
     restore()

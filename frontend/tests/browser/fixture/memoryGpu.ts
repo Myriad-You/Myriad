@@ -252,8 +252,22 @@ function currentCharacterResources() {
 let lastCharacterResources = currentCharacterResources()
 let character: { host: HTMLDivElement; root: ReturnType<typeof createRoot>; restoreContextFactory: () => void } | null = null
 let ticks = 0
+// Weakly: the heap measurement must not see a player kept alive by this.
+let lastTicked: WeakRef<Anime25DPlayer> | null = null
 const originalTick = Anime25DPlayer.prototype.tick
-Anime25DPlayer.prototype.tick = function (dt) { ticks++; return originalTick.call(this, dt) }
+Anime25DPlayer.prototype.tick = function (dt) { ticks++; lastTicked = new WeakRef(this); return originalTick.call(this, dt) }
+
+/** The light the figure makes a player in: a player made and let go at once, before it draws. */
+async function madeLight() {
+  const { playback } = await assets
+  const canvas = document.createElement('canvas')
+  const player = new Anime25DPlayer(canvas, playback)
+  try { return structuredClone(player.light()) }
+  finally {
+    player.dispose()
+    canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()
+  }
+}
 const style = document.createElement('style')
 style.textContent = '.merope-rig { display: block; width: 256px; height: 300px; }'
 document.head.append(style)
@@ -294,6 +308,12 @@ const api = {
   rigToolsAbsent,
   gpuCycles, glassCycles, mountCharacter, unmountCharacter,
   ticks: () => ticks,
+  madeLight,
+  /** The light the mounted character's player draws now. */
+  characterLight: () => {
+    const player = lastTicked?.deref()
+    return player ? structuredClone(player.light()) : null
+  },
   characterResources: () => character ? currentCharacterResources() : lastCharacterResources,
   offscreen: (hidden: boolean) => { character!.host.style.transform = hidden ? 'translateY(-10000px)' : '' },
 }
