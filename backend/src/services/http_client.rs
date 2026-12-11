@@ -736,7 +736,10 @@ mod tests {
                 .clone(),
         );
         drop(turn);
-        let base = waiting.await.unwrap();
+        let base = waiting.await;
+        // `proxy_bypass` is left changed from the spawned turn to this one; a test in a turn
+        // between reads it with the proxy off, as every test has it. Both fields are put back
+        // here, before anything is checked: also where the spawned task panicked.
         let after = {
             let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
             let mut config = GLOBAL_DYNAMIC_CONFIG.write().await;
@@ -744,11 +747,12 @@ mod tests {
                 config.github_api_base_url.clone(),
                 config.proxy_bypass.clone(),
             );
+            config.github_api_base_url = base_before.clone();
             config.proxy_bypass = bypass_before;
             after
         };
         assert_eq!(in_another_turn, (false, base_before.clone()));
-        assert_eq!(base, "https://waiting.example");
+        assert_eq!(base.unwrap(), "https://waiting.example");
         assert_eq!(after, (base_before, Some("meanwhile.invalid".to_string())));
     }
 
