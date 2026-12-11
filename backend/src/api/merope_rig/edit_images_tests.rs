@@ -77,19 +77,20 @@ fn claims(sub: i32) -> Claims {
 struct Site {
     db: DatabaseConnection,
     root: PathBuf,
-    settings: Option<crate::config::DynamicConfig>,
+    /// `merope_enabled` and `pro_enabled` as they were, until put back (`done`).
+    switches: Option<(bool, bool)>,
     _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Site {
     async fn new() -> Self {
         let turn = super::DYNAMIC_CONFIG_TURN.lock().await;
-        let settings = {
+        let switches = {
             let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-            let settings = config.clone();
+            let switches = (config.merope_enabled, config.pro_enabled);
             config.merope_enabled = true;
             config.pro_enabled = true;
-            settings
+            switches
         };
         let db = Database::connect_proxy(DbBackend::Postgres, Arc::new(Box::new(OwnerOnly)))
             .await
@@ -99,7 +100,7 @@ impl Site {
         Self {
             db,
             root,
-            settings: Some(settings),
+            switches: Some(switches),
             _turn: turn,
         }
     }
@@ -175,14 +176,27 @@ impl Site {
     }
 }
 
+impl Site {
+    /// The test is over: her switches put back as they were, the turn still held.
+    async fn done(mut self) {
+        if let Some((merope, pro)) = self.switches.take() {
+            let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+            config.merope_enabled = merope;
+            config.pro_enabled = pro;
+        }
+    }
+}
+
 impl Drop for Site {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
-        // The turn is still held (fields drop after this), so nothing else holds the lock.
-        if let Some(settings) = self.settings.take()
+        // Only where the test did not put them back itself (it panicked), as `ConfigPutBack`
+        // does: the turn is still held (fields drop after this).
+        if let Some((merope, pro)) = self.switches.take()
             && let Ok(mut config) = crate::GLOBAL_DYNAMIC_CONFIG.try_write()
         {
-            *config = settings;
+            config.merope_enabled = merope;
+            config.pro_enabled = pro;
         }
     }
 }
@@ -238,6 +252,7 @@ async fn only_the_site_owner_puts_or_gets_an_image() {
     assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
     // The owner is let through.
     assert_eq!(site.put(OWNER, &hash, &image).await.0, StatusCode::OK);
+    site.done().await;
 }
 
 #[tokio::test]
@@ -269,6 +284,7 @@ async fn an_image_is_kept_only_under_its_own_hash() {
         );
     }
     assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
+    site.done().await;
 }
 
 #[tokio::test]
@@ -311,6 +327,7 @@ async fn a_body_past_the_limit_is_refused_with_its_code_and_nothing_is_left() {
         (StatusCode::BAD_REQUEST, &json!("edit_image_invalid")),
         "{body}"
     );
+    site.done().await;
 }
 
 #[tokio::test]
@@ -330,6 +347,7 @@ async fn a_body_cut_off_while_it_is_sent_is_refused_and_nothing_is_left() {
         "{body}"
     );
     assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
+    site.done().await;
 }
 
 /// Time stands still but for the read's deadline: a body that never comes is given up on.
@@ -338,13 +356,23 @@ async fn a_body_not_sent_in_time_is_refused_and_nothing_is_left() {
     let site = Site::new().await;
     let hash = image_id(&png(3, 2, 0));
     let stalled = Body::from_stream(futures::stream::pending::<Result<Vec<u8>, std::io::Error>>());
-    let (status, body, _, _) = site.call(OWNER, Method::PUT, &hash, stalled).await;
+    let (status, body, _, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(61),
+        site.call(OWNER, Method::PUT, &hash, stalled),
+    )
+    .await
+    .expect("the read's own deadline answers first");
     assert_eq!(
-        (status, &body["code"]),
-        (StatusCode::BAD_REQUEST, &json!("media_upload_unreadable")),
+        (status, &body["code"], &body["seconds"]),
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            &json!("edit_image_timed_out"),
+            &json!(60)
+        ),
         "{body}"
     );
     assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
+    site.done().await;
 }
 
 #[tokio::test]
@@ -361,6 +389,7 @@ async fn sending_an_image_twice_keeps_one_and_it_is_read_back() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(content_type.as_deref(), Some("image/png"));
     assert_eq!(bytes, image);
+    site.done().await;
 }
 
 #[tokio::test]
@@ -396,4 +425,5 @@ async fn an_image_not_kept_is_not_found() {
         (StatusCode::BAD_REQUEST, &json!("edit_image_invalid")),
         "{body}"
     );
+    site.done().await;
 }

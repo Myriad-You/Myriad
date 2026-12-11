@@ -4,8 +4,8 @@
 //! `merope/edit-images/<hash>.png`，和桌面工作室的 `images/` 一样从不删除：保存时照记录做要用，
 //! 重建形象时把记录作用到新包上（`edits::bind_imported`）也要用。照记录做时缺哪张图，回 409
 //! `edit_image_missing` 并列出缺的；传上来的不是那张图或不是能用的 PNG，回 400 `edit_image_invalid`；
-//! 超过 `EDIT_IMAGE_MAX` 的，回 413 `edit_image_too_large`；请求体中途断掉或超时没传完的，回 400
-//! `media_upload_unreadable`。
+//! 超过 `EDIT_IMAGE_MAX` 的，回 413 `edit_image_too_large`；请求体中途断掉的，回 400
+//! `media_upload_unreadable`；`READ_WITHIN` 内没传完的，回 408 `edit_image_timed_out`。
 //!
 //! 写图先写同目录的 `.<hash>.<随机>.partial` 再 rename；写失败当场删掉它。进程在写到一半时
 //! 死掉留下的，由定期清扫（`sweep_partials`，挂在 `memory_cleanup`）在 `PARTIAL_STALE` 之后删掉。
@@ -284,13 +284,14 @@ fn image_too_large() -> ApiError {
 }
 
 /// How long an image's whole body may take to come, as a rig API picture's
-/// (`turn_keyforms::tenant_upload::READ_WITHIN`).
+/// (`turn_keyforms::tenant_upload::READ_WITHIN`). The copy of `edit_image_timed_out` says 60
+/// seconds: change it with this.
 const READ_WITHIN: Duration = Duration::from_secs(60);
 
-/// An image's body not read whole (cut off while it was sent, or not sent within `READ_WITHIN`):
-/// nothing is wrong with the image, so it is the upload's code, not `edit_image_invalid`.
-fn body_unread(why: &str) -> ApiError {
-    tracing::warn!(why, "an edit image's body could not be read whole");
+/// An image's body cut off while it was sent: nothing is wrong with the image, so it is the
+/// upload's code, not `edit_image_invalid`. A client that went away is no news: not a warning.
+fn body_cut_off(error: &dyn std::fmt::Display) -> ApiError {
+    tracing::debug!(%error, "an edit image's body was cut off");
     (
         StatusCode::BAD_REQUEST,
         Json(json!({
@@ -300,9 +301,23 @@ fn body_unread(why: &str) -> ApiError {
     )
 }
 
+/// An image's body not sent within `READ_WITHIN`, as a rig API picture's is answered 408
+/// (`rig_api_picture_timed_out`).
+fn body_timed_out() -> ApiError {
+    tracing::info!("an edit image's body was not sent in time");
+    (
+        StatusCode::REQUEST_TIMEOUT,
+        Json(json!({
+            "error": "The image was not sent in time",
+            "code": "edit_image_timed_out",
+            "seconds": READ_WITHIN.as_secs(),
+        })),
+    )
+}
+
 /// `body` whole, within `EDIT_IMAGE_MAX` and `READ_WITHIN`: one said or found to be longer is
-/// answered 413 `edit_image_too_large` (read no further), one cut off or too slow 400
-/// `media_upload_unreadable`.
+/// answered 413 `edit_image_too_large` (read no further), one cut off 400
+/// `media_upload_unreadable`, one too slow 408 `edit_image_timed_out`.
 async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
     use http_body_util::{BodyExt, LengthLimitError, Limited};
     let said = headers
@@ -312,10 +327,10 @@ async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
         return Err(image_too_large());
     }
     match tokio::time::timeout(READ_WITHIN, Limited::new(body, EDIT_IMAGE_MAX).collect()).await {
-        Err(_) => Err(body_unread("not sent in time")),
+        Err(_) => Err(body_timed_out()),
         Ok(Ok(collected)) => Ok(collected.to_bytes()),
         Ok(Err(error)) if error.is::<LengthLimitError>() => Err(image_too_large()),
-        Ok(Err(error)) => Err(body_unread(&error.to_string())),
+        Ok(Err(error)) => Err(body_cut_off(&error)),
     }
 }
 
