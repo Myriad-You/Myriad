@@ -116,5 +116,26 @@ export function herItems({
       })
     : []
 
-  return [...puzzles, ...wants, ...lately]
+  return distinct([...puzzles, ...wants, ...lately])
+}
+
+/**
+ * 行的 id 只当 React key 用。接口不给这几样带 id，只能拿文字拼，可她可能出过两道
+ * 字面一样的汤：撞了的从第二条起按出现顺序补 `#2`、`#3`（补出来的也不跟别的撞），
+ * 不撞的 id 原样不动。
+ */
+function distinct(items: ManagedListItem[]): ManagedListItem[] {
+  const taken = new Set(items.map((item) => item.id))
+  const seen = new Set<ManagedListItem['id']>()
+  return items.map((item) => {
+    if (!seen.has(item.id)) {
+      seen.add(item.id)
+      return item
+    }
+    let n = 2
+    while (taken.has(`${item.id}#${n}`)) n++
+    const id = `${item.id}#${n}`
+    taken.add(id)
+    return { ...item, id }
+  })
 }
