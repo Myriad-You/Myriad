@@ -3,16 +3,25 @@
 //! 记录里只写图的 SHA-256（docs/edit-record.md §1），图本身先单独传上来，按内容存在
 //! `merope/edit-images/<hash>.png`，和桌面工作室的 `images/` 一样从不删除：保存时照记录做要用，
 //! 重建形象时把记录作用到新包上（`edits::bind_imported`）也要用。照记录做时缺哪张图，回 409
-//! `edit_image_missing` 并列出缺的；传上来的不是那张图或不是能用的 PNG，回 400 `edit_image_invalid`。
+//! `edit_image_missing` 并列出缺的；传上来的不是那张图或不是能用的 PNG，回 400 `edit_image_invalid`；
+//! 超过 `EDIT_IMAGE_MAX` 的，回 413 `edit_image_too_large`。
+//!
+//! 写图先写同目录的 `.<hash>.<随机>.partial` 再 rename；写失败当场删掉它。进程在写到一半时
+//! 死掉留下的，由定期清扫（`sweep_partials`，挂在 `memory_cleanup`）在 `PARTIAL_STALE` 之后删掉。
 
-use std::{borrow::Cow, path::PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path as FsPath, PathBuf},
+    time::Duration,
+};
 
 use axum::{
     Extension, Json,
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, FromRef, Path, State, rejection::BytesRejection},
     http::{HeaderValue, StatusCode, header},
     response::Response,
+    routing::{MethodRouter, put},
 };
 use myriad_figure_edit::{EditRecord, Images, image_id};
 use sea_orm::DatabaseConnection;
@@ -30,6 +39,67 @@ const MAX_SIDE: u32 = 8192;
 
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+/// Where the images are kept, under the site's data directory.
+const EDIT_IMAGES_DIR: &str = "merope/edit-images";
+
+/// How long a temporary file a write was filling may be left before the periodic sweep removes
+/// it: one only a process that died while writing leaves (a failed write removes its own at
+/// once), far past any write of `EDIT_IMAGE_MAX` bytes. Its age is its modification time, as
+/// for the turn keys archives' (`turn_keyforms::archive::PARTIAL_STALE`).
+const PARTIAL_STALE: Duration = Duration::from_secs(60 * 60);
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The directory the test whose request this is keeps its images in, for its request only
+    /// (a router called in place runs in the test's task).
+    pub(super) static TEST_ROOT: PathBuf;
+}
+
+/// `PUT` and `GET /edit-images/{hash}`, `PUT` taking at most `EDIT_IMAGE_MAX` bytes.
+pub(super) fn routes<S>() -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    DatabaseConnection: FromRef<S>,
+{
+    put(put_edit_image)
+        .layer(DefaultBodyLimit::max(EDIT_IMAGE_MAX))
+        .get(get_edit_image)
+}
+
+/// Whether `name` is a temporary file a write fills (`.<hash>.<random>.partial`).
+fn is_partial(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".partial")
+}
+
+/// A temporary file a write fills, removed when dropped unless it was moved into place.
+struct Partial(Option<PathBuf>);
+
+impl Partial {
+    fn path(&self) -> &FsPath {
+        self.0
+            .as_deref()
+            .expect("a partial not yet moved into place")
+    }
+
+    /// Moves it to `path`: it is no longer this process's to remove.
+    fn rename_to(mut self, path: &FsPath) -> std::io::Result<()> {
+        std::fs::rename(self.path(), path)?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, partial = %path.display(), "a half-written edit image could not be removed");
+        }
+    }
+}
+
 /// An image's hash as the record names it: 64 lowercase hex digits, nothing a path could be made of.
 fn is_hash(hash: &str) -> bool {
     hash.len() == 64
@@ -44,9 +114,14 @@ pub(super) struct StoredImages {
 }
 
 impl StoredImages {
-    /// The site's.
+    /// The site's. Under test, a request's own while its test sets one (`TEST_ROOT`): resolve it
+    /// before going off the async workers.
     pub(super) fn site() -> Self {
-        Self::at(data_paths::paths().root.join("merope/edit-images"))
+        #[cfg(test)]
+        if let Ok(root) = TEST_ROOT.try_with(Clone::clone) {
+            return Self::at(root);
+        }
+        Self::at(data_paths::paths().root.join(EDIT_IMAGES_DIR))
     }
 
     fn at(root: PathBuf) -> Self {
@@ -82,14 +157,49 @@ impl StoredImages {
             return Ok(());
         }
         std::fs::create_dir_all(&self.root)?;
-        let partial = self
-            .root
-            .join(format!(".{hash}.{}.partial", Uuid::new_v4().simple()));
-        let written = std::fs::write(&partial, png).and_then(|()| std::fs::rename(&partial, &path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&partial);
+        let partial = Partial(Some(
+            self.root
+                .join(format!(".{hash}.{}.partial", Uuid::new_v4().simple())),
+        ));
+        std::fs::write(partial.path(), png)?;
+        partial.rename_to(&path)
+    }
+
+    /// Removes the temporary files writes left past `PARTIAL_STALE` (their writer died). The
+    /// images are never touched.
+    fn sweep_partials(&self, stale: Duration) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| is_partial(name)) else {
+                continue;
+            };
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|elapsed| elapsed > stale);
+            if old
+                && let Err(error) = std::fs::remove_file(entry.path())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(%error, partial = name, "a half-written edit image could not be removed");
+            }
         }
-        written
+    }
+}
+
+/// The temporary files edit image writes left past `PARTIAL_STALE`, removed: for the process's
+/// periodic cleanup, which also runs soon after the process starts.
+pub(crate) async fn sweep_partials() {
+    let images = StoredImages::site();
+    if let Err(error) =
+        tokio::task::spawn_blocking(move || images.sweep_partials(PARTIAL_STALE)).await
+    {
+        tracing::warn!(%error, "the edit image partial sweep failed");
     }
 }
 
@@ -147,12 +257,25 @@ fn check_image(hash: &str, png: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn image_too_large() -> ApiError {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({
+            "error": "The image is larger than an edit image may be",
+            "code": "edit_image_too_large",
+            "maxBytes": EDIT_IMAGE_MAX,
+        })),
+    )
+}
+
 /// Keeps an image a record will name, by its hash. Sending one that is kept already changes nothing.
+/// A body past `EDIT_IMAGE_MAX` (`routes`) is answered 413 `edit_image_too_large`, after the
+/// caller is known to be the owner; one that could not be read whole, 400 `edit_image_invalid`.
 pub async fn put_edit_image(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(hash): Path<String>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<Value>> {
     require_merope_enabled().await?;
     require_owner(&claims, &db).await?;
@@ -162,12 +285,21 @@ pub async fn put_edit_image(
             "the hash is not 64 lowercase hex digits",
         ));
     }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(image_too_large());
+        }
+        Err(rejection) => {
+            tracing::warn!(%rejection, "an edit image's body could not be read");
+            return Err(image_invalid(Some(&hash), "the body could not be read"));
+        }
+    };
     let kept = hash.clone();
+    let images = StoredImages::site();
     tokio::task::spawn_blocking(move || {
         check_image(&kept, &body).map_err(|why| image_invalid(Some(&kept), why))?;
-        StoredImages::site()
-            .keep(&kept, &body)
-            .map_err(internal_error)
+        images.keep(&kept, &body).map_err(internal_error)
     })
     .await
     .map_err(internal_error)??;
@@ -189,7 +321,8 @@ pub async fn get_edit_image(
         ));
     }
     let wanted = hash.clone();
-    let bytes = tokio::task::spawn_blocking(move || StoredImages::site().read(&wanted))
+    let images = StoredImages::site();
+    let bytes = tokio::task::spawn_blocking(move || images.read(&wanted))
         .await
         .map_err(internal_error)?
         .ok_or_else(|| {
@@ -298,5 +431,52 @@ pub(super) mod tests {
         assert_eq!(store.0.read(&hash), None);
         store.0.keep(&hash, &png).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), png);
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_no_partial() {
+        let store = TempStore::new();
+        let png = header(3, 2, 8, 6, 0);
+        let hash = image_id(&png);
+        // The image's place is taken by a directory: the rename into it fails.
+        std::fs::create_dir_all(store.0.path(&hash).unwrap()).unwrap();
+        assert!(store.0.keep(&hash, &png).is_err());
+        let files: Vec<_> = std::fs::read_dir(&store.0.root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec![format!("{hash}.png")]);
+    }
+
+    #[test]
+    fn the_sweep_removes_only_partials_left_long_ago() {
+        let store = TempStore::new();
+        let png = header(3, 2, 8, 6, 0);
+        let hash = store.keep(&png);
+        let crashed = store.0.root.join(format!(".{hash}.crashed.partial"));
+        let writing = store.0.root.join(format!(".{hash}.writing.partial"));
+        for partial in [&crashed, &writing] {
+            std::fs::write(partial, &png[..10]).unwrap();
+        }
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for old in [&crashed, &store.0.path(&hash).unwrap()] {
+            std::fs::File::options()
+                .write(true)
+                .open(old)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        store.0.sweep_partials(PARTIAL_STALE);
+        assert!(!crashed.exists(), "left by a writer that died: gone");
+        assert!(writing.exists(), "still being written: kept");
+        assert_eq!(
+            store.0.read(&hash).as_deref(),
+            Some(png.as_slice()),
+            "an image is never swept, however old"
+        );
+        // A store never written to has nothing to sweep.
+        TempStore::new().0.sweep_partials(PARTIAL_STALE);
     }
 }

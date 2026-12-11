@@ -31,6 +31,7 @@ async fn reclaim() {
     agent::memory::meaning::cleanup_embedding_caches();
     crate::services::oauth::state::cleanup_used_nonces().await;
     crate::api::merope_rig::cleanup_verified_packages().await;
+    crate::api::merope_rig::prune_edit_image_partials().await;
     if tokio::time::timeout(
         Duration::from_secs(30),
         agent::executor::task_store::cleanup_retained_state(),

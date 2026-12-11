@@ -1699,6 +1699,7 @@
     "edit_record_basis_changed",
     "edit_image_missing",
     "edit_image_invalid",
+    "edit_image_too_large",
     "edit_record_invalid",
     "edit_result_invalid",
     "rig_version_unavailable",

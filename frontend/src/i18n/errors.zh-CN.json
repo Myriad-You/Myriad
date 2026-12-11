@@ -551,6 +551,7 @@
     "studio_package_unknown": "这个包已经不是站点现在的形象了。请刷新列表后重新选择。",
     "edit_image_missing": "这份修改用到的图还没传到站点上。请先上传再保存。",
     "edit_image_invalid": "这张图不能用在修改里。请用带透明的 PNG，每边不超过 8192 像素。",
+    "edit_image_too_large": "这张图超过 9 MB，太大了，不能用在修改里。请换一张小一点的图。",
     "edit_record_invalid": "这份修改读不出来。请刷新后重新修改。",
     "edit_result_invalid": "照这份修改做出来的形象没法用，所以没有保存。请撤回最后一处改动再试。",
     "rig_version_unavailable": "这一版已经不是现在这套形象的了（原画可能刚换过）。请刷新后再选。",
