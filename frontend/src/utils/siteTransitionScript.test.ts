@@ -242,6 +242,8 @@ describe('跳过的过渡', () => {
     )
   })
 
+  // 真实浏览器里 skipTransition() 只给 AbortError，InvalidStateError 来自浏览器自己放弃；
+  // 这里借 skipTransition 让 ready 拒绝，只为看非 AbortError 不会被吞掉。
   it('不是被跳过的拒绝照旧冒出来', async () => {
     const { leaked } = await skippedReady(
       'pagereveal',

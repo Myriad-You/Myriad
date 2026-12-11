@@ -75,9 +75,10 @@ export function siteTransitionInlineScript(): string {
         pseudoElement: '::view-transition-group(myriad-nav-current)',
       });
     };
-    // 过渡被跳过时（这里跳的、兜底跳的、浏览器自己跳的）ready 会以 AbortError
-    //「Transition was skipped」拒绝，这是正常情况，先接住，免得记成未处理的拒绝。
-    // 别的拒绝（比如 view-transition-name 重名）照旧冒出来。
+    // 用 skipTransition() 跳过的过渡（这里跳的、5 秒兜底跳的、pageLoader 跳的）ready 会以
+    // AbortError「Transition was skipped」拒绝，这是正常情况，先接住，免得记成未处理的拒绝。
+    // 浏览器自己放弃的（切到后台、尺寸变了、view-transition-name 重名等）给的是
+    // InvalidStateError，照旧冒出来。
     var settle = function (transition) {
       if (transition.ready) {
         transition.ready.catch(function (error) {
@@ -123,6 +124,7 @@ export function siteTransitionInlineScript(): string {
       };
       transition.finished.then(done, done);
       // 主站在后台预渲染好了的话自己的导航岛已经在，两边的选中项由浏览器配成一对滑过去。
+      // 第二个参数不能省：省了这条 then 派生出的 promise 会在跳过时以 AbortError 拒绝且没人接。
       if (!document.querySelector('.nav-item__mark') && transition.ready) {
         transition.ready.then(slideMark, function () {});
       }
