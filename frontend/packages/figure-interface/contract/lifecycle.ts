@@ -112,6 +112,29 @@ export function lifecycleContract(figure: FigureEntries): void {
     }
   })
 
+  test('figure contract: the player is made in its light at once, keeps it as it ticks, and puts it out at once', async () => {
+    const page = installHeadlessPage()
+    try {
+      const manifest = bustManifest()
+      const player = new anime25drig.Anime25DPlayer(page.canvas as unknown as HTMLCanvasElement, manifest.anime25dPlayback, manifest as never)
+      // The site keeps the light a player is made in to give back later (Anime25DCharacter): it must be the light
+      // itself, not one eased toward.
+      const made = structuredClone(player.light())
+      await player.replaceLivePackage(manifest.anime25dPlayback, manifest as never, manifest.textures[0].url as string)
+      player.resize(300, 400, 1)
+      for (let frame = 0; frame < 3; frame += 1) player.tick(1 / 30)
+      assert.deepEqual(player.light(), made, 'the light it is made in is not eased into')
+      player.setLight(null, { immediate: true })
+      const out = player.light()
+      for (const value of [out.keyStrength, out.keyShadow, out.castStrength, out.rimStrength, out.glowStrength, out.gradeAmount, out.bokeh, out.dust])
+        assert.equal(value, 0)
+      player.dispose()
+    }
+    finally {
+      page.restore()
+    }
+  })
+
   test('figure contract: the player draws as it ticks, keeps its outfit when a new one fails, and lets go of the GPU', async () => {
     const page = installHeadlessPage()
     try {

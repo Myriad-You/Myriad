@@ -47,8 +47,16 @@ function instrument(gl: WebGL2RenderingContext) {
     buffers: Array.from(bufferBytes.values()).reduce((a, b) => a + b, 0),
     textures: Array.from(textureBytes.values()).reduce((sum, levels) => sum + Array.from(levels.values()).reduce((a, b) => a + b, 0), 0),
   })
-  const peak = { buffers: 0, textures: 0 }
-  const measurePeak = () => { const current = bytes(); peak.buffers = Math.max(peak.buffers, current.buffers); peak.textures = Math.max(peak.textures, current.textures) }
+  // Textures given all their levels at once (texStorage2D): the light's copy of the frame, with its mips.
+  const stored = new Set<unknown>()
+  const storedBytes = () => Array.from(stored).reduce<number>((sum, texture) => sum + Array.from(textureBytes.get(texture)?.values() ?? []).reduce((a, b) => a + b, 0), 0)
+  const peak = { buffers: 0, textures: 0, stored: 0 }
+  const measurePeak = () => {
+    const current = bytes()
+    peak.buffers = Math.max(peak.buffers, current.buffers)
+    peak.textures = Math.max(peak.textures, current.textures)
+    peak.stored = Math.max(peak.stored, storedBytes())
+  }
   const wrap = (key: string, after: (args: unknown[]) => void) => {
     const target = gl as unknown as Record<string, (...args: unknown[]) => unknown>
     const original = target[key]
@@ -82,6 +90,17 @@ function instrument(gl: WebGL2RenderingContext) {
     textureBytes.set(texture, levels)
     measurePeak()
   })
+  wrap('texStorage2D', ([target, levels, format, width, height]) => {
+    const texture = boundTextures.get(`${textureUnit}:${target}`)
+    if (!texture) return
+    if (format !== gl.RGBA8) throw new Error('GPU byte probe needs a format accounting update')
+    const sizes = new Map<number, number>()
+    for (let level = 0; level < Number(levels); level++)
+      sizes.set(level, Math.max(1, Number(width) >> level) * Math.max(1, Number(height) >> level) * 4)
+    textureBytes.set(texture, sizes)
+    stored.add(texture)
+    measurePeak()
+  })
   for (const kind of kinds) {
     for (const action of ['create', 'delete'] as const) {
       const key = `${action}${kind}`
@@ -93,7 +112,7 @@ function instrument(gl: WebGL2RenderingContext) {
         if (action === 'delete') {
           live[kind].delete(args[0])
           if (kind === 'Buffer') bufferBytes.delete(args[0])
-          if (kind === 'Texture') textureBytes.delete(args[0])
+          if (kind === 'Texture') { textureBytes.delete(args[0]); stored.delete(args[0]) }
         }
         return result
       }
@@ -103,6 +122,7 @@ function instrument(gl: WebGL2RenderingContext) {
   return {
     counts: () => Object.fromEntries(kinds.map(k => [k, live[k].size])),
     bytes,
+    stored: storedBytes,
     peak: () => ({ ...peak }),
     restore: () => restore.forEach(fn => fn()),
   }
@@ -184,7 +204,7 @@ async function gpuCycles(cycles: number, failure = '', atlasSize = 0) {
     return {
       snapshots, final: tracked.counts(), rejected, unchanged, glError: gl.getError(),
       finalBytes: tracked.bytes(), peakBytes: tracked.peak(), drawingBufferBytes, renderer,
-      byteMetric: 'Requested RGBA8 texels and bufferData payload bytes; excludes driver overhead, framebuffers, decoded images, CPU copies and physical residency',
+      byteMetric: 'Requested RGBA8 texels (every level texStorage2D asks for) and bufferData payload bytes; excludes driver overhead, framebuffers and renderbuffers, decoded images, CPU copies and physical residency',
     }
   } finally {
     tracked.restore()
@@ -218,20 +238,38 @@ const contextTrackers = new Map<WebGL2RenderingContext, ReturnType<typeof instru
 function currentCharacterResources() {
   const counts = { Buffer: 0, Texture: 0, Program: 0, Shader: 0, VertexArray: 0 }
   const bytes = { buffers: 0, textures: 0 }
+  let stored = 0
+  let storedPeak = 0
   for (const tracked of contextTrackers.values()) {
     const live = tracked.counts()
     for (const key of Object.keys(counts) as Array<keyof typeof counts>) counts[key] += live[key]
     const payload = tracked.bytes()
     bytes.buffers += payload.buffers
     bytes.textures += payload.textures
+    stored += tracked.stored()
+    storedPeak += tracked.peak().stored
   }
-  return { contexts: contextTrackers.size, counts, bytes }
+  return { contexts: contextTrackers.size, counts, bytes, stored, storedPeak }
 }
 let lastCharacterResources = currentCharacterResources()
 let character: { host: HTMLDivElement; root: ReturnType<typeof createRoot>; restoreContextFactory: () => void } | null = null
 let ticks = 0
+// Weakly: the heap measurement must not see a player kept alive by this.
+let lastTicked: WeakRef<Anime25DPlayer> | null = null
 const originalTick = Anime25DPlayer.prototype.tick
-Anime25DPlayer.prototype.tick = function (dt) { ticks++; return originalTick.call(this, dt) }
+Anime25DPlayer.prototype.tick = function (dt) { ticks++; lastTicked = new WeakRef(this); return originalTick.call(this, dt) }
+
+/** The light the figure makes a player in: a player made and let go at once, before it draws. */
+async function madeLight() {
+  const { playback } = await assets
+  const canvas = document.createElement('canvas')
+  const player = new Anime25DPlayer(canvas, playback)
+  try { return structuredClone(player.light()) }
+  finally {
+    player.dispose()
+    canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()
+  }
+}
 const style = document.createElement('style')
 style.textContent = '.merope-rig { display: block; width: 256px; height: 300px; }'
 document.head.append(style)
@@ -272,6 +310,12 @@ const api = {
   rigToolsAbsent,
   gpuCycles, glassCycles, mountCharacter, unmountCharacter,
   ticks: () => ticks,
+  madeLight,
+  /** The light the mounted character's player draws now. */
+  characterLight: () => {
+    const player = lastTicked?.deref()
+    return player ? structuredClone(player.light()) : null
+  },
   characterResources: () => character ? currentCharacterResources() : lastCharacterResources,
   offscreen: (hidden: boolean) => { character!.host.style.transform = hidden ? 'translateY(-10000px)' : '' },
 }
