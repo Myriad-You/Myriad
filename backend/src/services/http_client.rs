@@ -540,20 +540,22 @@ impl GeminiApiUrl {
 mod tests {
     use super::*;
     use crate::GLOBAL_DYNAMIC_CONFIG;
+    use crate::config::settings_turn::SettingsTurn;
 
     /// What `read` gives with the process's `github_api_base_url` set to `base`. Taken in turn
-    /// with every test that changes the process's settings (`DYNAMIC_CONFIG_TURN`), and only
-    /// that field put back, awaited, before the turn is let go: a switch another test set for
-    /// itself is never written over.
+    /// with every test that changes the process's settings (`SettingsTurn`), and only that field
+    /// put back, awaited (or, should `read` panic, when the turn is dropped), before the turn is
+    /// let go: a switch another test set for itself is never written over.
     async fn with_github_api_base<T>(base: &str, read: impl std::future::Future<Output = T>) -> T {
-        let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
-        let before = GLOBAL_DYNAMIC_CONFIG
-            .write()
-            .await
-            .github_api_base_url
-            .replace(base.to_string());
+        let mut settings = SettingsTurn::take().await;
+        settings
+            .set(
+                |config| &mut config.github_api_base_url,
+                Some(base.to_string()),
+            )
+            .await;
         let read = read.await;
-        GLOBAL_DYNAMIC_CONFIG.write().await.github_api_base_url = before;
+        settings.put_back().await;
         read
     }
 
@@ -711,7 +713,7 @@ mod tests {
     /// changed.
     #[tokio::test]
     async fn the_github_base_waits_its_turn_and_puts_back_only_its_own_field() {
-        let turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+        let turn = SettingsTurn::take().await;
         let (base_before, bypass_before) = {
             let config = GLOBAL_DYNAMIC_CONFIG.read().await;
             (
@@ -741,7 +743,7 @@ mod tests {
         // between reads it with the proxy off, as every test has it. Both fields are put back
         // here, before anything is checked: also where the spawned task panicked.
         let after = {
-            let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+            let _turn = SettingsTurn::take().await;
             let mut config = GLOBAL_DYNAMIC_CONFIG.write().await;
             let after = (
                 config.github_api_base_url.clone(),
