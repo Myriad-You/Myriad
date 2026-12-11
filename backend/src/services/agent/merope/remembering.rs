@@ -23,14 +23,11 @@ pub const LOOK_BACK_THOROUGH: usize = 8;
 /// Past this she answers from what their words alone brought back. Only
 /// words that reach back to something before wait for it at all.
 const THINK_WITHIN: Duration = Duration::from_secs(6);
-/// What she goes through when answering needs all of it.
-pub const THOROUGH: usize = 24;
-/// Not going through all of it, the lines each try brings of its own
-/// before the rest are ranked together, so each thing their words ask
-/// about has a few; and what a turn asking of several goes through, at
-/// most. One cue beside their words is the turn's eight as ever.
-const EACH_TRY: usize = 4;
-const SEVERAL: usize = 16;
+/// How many lines she goes through, each try brings and a turn asking of
+/// several holds are hers: they live in the core
+/// (`myriad_merope::remembering`).
+pub use myriad_merope::remembering::THOROUGH;
+use myriad_merope::remembering::{EACH_TRY, room as room_for};
 
 /// What each try to remember came to since the site started: cues, none,
 /// an answer that does not read, no answer.
@@ -675,7 +672,7 @@ pub async fn ranked_with(
             limit.saturating_sub(first.brought_to_mind.len()).max(1),
         )
     } else {
-        let room = (EACH_TRY * tries.len()).clamp(limit, SEVERAL.max(limit));
+        let room = room_for(tries.len(), limit);
         shared_out(
             &tries,
             &found,
@@ -774,6 +771,7 @@ mod tests {
     }
 
     use super::*;
+    use myriad_merope::remembering::REMEMBERED;
 
     fn lines(prefix: &str, n: usize) -> Vec<String> {
         (0..n).map(|i| format!("{prefix}{i}")).collect()
@@ -783,7 +781,7 @@ mod tests {
     fn each_thing_asked_about_has_lines_of_its_own() {
         let tries = vec![lines("m", 8), lines("a", 8), lines("b", 8), lines("c", 8)];
         let found: Vec<String> = tries.concat();
-        let room = (EACH_TRY * tries.len()).clamp(8, SEVERAL);
+        let room = room_for(tries.len(), REMEMBERED);
         let named = shared_out(&tries, &found, EACH_TRY, room);
         assert_eq!(named.len(), 16);
         for prefix in ["m", "a", "b", "c"] {
@@ -800,7 +798,7 @@ mod tests {
         let tries = vec![lines("m", 8), vec!["m0".into(), "x0".into(), "x1".into()]];
         // x1 only filled its try: it has no room of its own.
         let found: Vec<String> = lines("m", 8).into_iter().chain(["x0".into()]).collect();
-        let room = (EACH_TRY * tries.len()).clamp(8, SEVERAL);
+        let room = room_for(tries.len(), REMEMBERED);
         let named = shared_out(&tries, &found, EACH_TRY, room);
         assert_eq!(named.len(), 8);
         assert_eq!(named[0], "m0");
