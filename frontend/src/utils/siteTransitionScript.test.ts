@@ -177,3 +177,48 @@ describe('主站打开时', () => {
     assert.equal(boot().run('pagereveal'), true)
   })
 })
+
+describe('跳过的过渡', () => {
+  /** 跳过时 ready 跟浏览器一样以 AbortError 拒绝；交回 ready 有没有被接住。 */
+  const skippedReadyHandled = async (type: 'pageswap' | 'pagereveal', options: BootOptions, event: Record<string, unknown> = {}) => {
+    let reject!: (reason: unknown) => void
+    const real = new Promise<void>((_, no) => { reject = no })
+    let handled = false
+    const ready = {
+      then: (ok?: (value: void) => unknown, no?: (reason: unknown) => unknown) => {
+        if (no) handled = true
+        return real.then(ok, no)
+      },
+      catch: (no: (reason: unknown) => unknown) => {
+        handled = true
+        return real.catch(no)
+      },
+    }
+    const page = boot(options)
+    page.fire(type, {
+      ...event,
+      viewTransition: {
+        skipTransition: () => reject(new DOMException('Transition was skipped', 'AbortError')),
+        finished: new Promise(() => {}),
+        ready,
+      },
+    })
+    page.timers.forEach((timer) => timer())
+    // 断言看 handled；这里补接一次，免得没接住时测试进程另外报未处理的拒绝。
+    real.catch(() => {})
+    await new Promise((resolve) => setImmediate(resolve))
+    return handled
+  }
+
+  it('登录回跳这类直接换页的，被跳过的 ready 已接住', async () => {
+    assert.equal(await skippedReadyHandled('pageswap', {}, swapTo('https://site.test/')), true)
+    assert.equal(await skippedReadyHandled('pagereveal', { activationFrom: 'https://site.test/login' }), true)
+  })
+
+  it('从博客回来、主站已画好选中项、最后兜底跳过时也接住', async () => {
+    assert.equal(
+      await skippedReadyHandled('pagereveal', { activationFrom: 'https://site.test/blog/', ownMark: true }),
+      true,
+    )
+  })
+})
