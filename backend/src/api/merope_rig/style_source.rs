@@ -118,16 +118,19 @@ pub async fn update_persona_style(
         .update_configs(updates)
         .await
         .map_err(internal_error)?;
-    let dynamic = {
-        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-        if let Some(url) = url {
-            config.merope_persona_url = Some(url).filter(|url| !url.is_empty());
-        }
-        if let Some(token) = token {
-            config.merope_persona_token = Some(token).filter(|token| !token.is_empty());
-        }
-        config.clone()
-    };
+    let dynamic = crate::services::config_service::update_installed(
+        &crate::GLOBAL_DYNAMIC_CONFIG,
+        |config| {
+            if let Some(url) = url {
+                config.merope_persona_url = Some(url).filter(|url| !url.is_empty());
+            }
+            if let Some(token) = token {
+                config.merope_persona_token = Some(token).filter(|token| !token.is_empty());
+            }
+            config.clone()
+        },
+    )
+    .await;
     persona_style::forget_answers();
     Ok(Json(persona_style::status(&dynamic)))
 }

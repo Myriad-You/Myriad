@@ -391,12 +391,8 @@ pub async fn set_defaults(
             tracing::error!("[rig-api] could not save the default limits: {error:#}");
             HttpError(AppError::internal("Database error"))
         })?;
-        match service.load_config().await {
-            Ok(config) => {
-                crate::services::config_service::install_dynamic_config(&dynamic_config, config)
-                    .await
-            }
-            Err(error) => tracing::warn!("[rig-api] settings saved but not reloaded: {error:#}"),
+        if let Err(error) = service.reload_into(&dynamic_config).await {
+            tracing::warn!("[rig-api] settings saved but not reloaded: {error:#}");
         }
     }
     tracing::info!("[rig-api] default limits set");

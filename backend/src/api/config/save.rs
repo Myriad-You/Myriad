@@ -73,10 +73,8 @@ pub async fn update_config(
     };
 
     // 3. 更新全局动态配置缓存
-    match config_service.load_config().await {
-        Ok(new_config) => {
-            crate::services::config_service::install_dynamic_config(&dynamic_config, new_config)
-                .await;
+    match config_service.reload_into(&dynamic_config).await {
+        Ok(()) => {
             crate::services::ai_config::invalidate_ai_config_cache().await;
             tracing::info!("✅ Dynamic configuration cache updated");
 

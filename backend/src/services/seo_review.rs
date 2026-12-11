@@ -93,17 +93,8 @@ pub async fn apply_site_seo_fields(
             "Failed to save site SEO fields in configurations: {error}"
         ));
     }
-    match service.load_config().await {
-        Ok(config) => {
-            crate::services::config_service::install_dynamic_config(
-                &crate::GLOBAL_DYNAMIC_CONFIG,
-                config,
-            )
-            .await;
-        }
-        Err(error) => {
-            tracing::warn!(%error, "seo apply saved but could not reload dynamic config");
-        }
+    if let Err(error) = service.reload_into(&crate::GLOBAL_DYNAMIC_CONFIG).await {
+        tracing::warn!(%error, "seo apply saved but could not reload dynamic config");
     }
     Ok(saved)
 }

@@ -169,11 +169,14 @@ pub async fn update_see_through_token(
         .update_config("see_through_hf_token", json!(token.clone()))
         .await
         .map_err(internal_error)?;
-    crate::GLOBAL_DYNAMIC_CONFIG
-        .write()
-        .await
-        .see_through_hf_token = Some(token);
-    let space = see_through::configured_space(&*crate::GLOBAL_DYNAMIC_CONFIG.read().await);
+    let space = crate::services::config_service::update_installed(
+        &crate::GLOBAL_DYNAMIC_CONFIG,
+        |config| {
+            config.see_through_hf_token = Some(token);
+            see_through::configured_space(config)
+        },
+    )
+    .await;
     let mut status = space_status(&space);
     status["tokenConfigured"] = json!(true);
     Ok(Json(status))
@@ -203,14 +206,17 @@ pub async fn update_see_through_space(
         )
         .await
         .map_err(internal_error)?;
-    let (token_configured, space) = {
-        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-        config.see_through_space = stored;
-        (
-            see_through::configured_hf_token(&config).is_some(),
-            see_through::configured_space(&config),
-        )
-    };
+    let (token_configured, space) = crate::services::config_service::update_installed(
+        &crate::GLOBAL_DYNAMIC_CONFIG,
+        |config| {
+            config.see_through_space = stored;
+            (
+                see_through::configured_hf_token(config).is_some(),
+                see_through::configured_space(config),
+            )
+        },
+    )
+    .await;
     let mut status = space_status(&space);
     status["tokenConfigured"] = json!(token_configured);
     Ok(Json(status))

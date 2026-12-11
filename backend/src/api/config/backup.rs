@@ -893,9 +893,19 @@ pub async fn restore_settings(
         }
     };
 
-    // The configuration just proven to load inside the committed transaction.
     // Same Arc as AppState.dynamic_config after from_shared — write via State.
-    crate::services::config_service::install_dynamic_config(&dynamic_config, new_config).await;
+    // Read again in the install turn: what the transaction read can be older
+    // than a field set since. Should that read fail, the configuration proven
+    // to load inside the committed transaction is installed instead.
+    if let Err(error) =
+        crate::services::config_service::reload_dynamic_config(&dynamic_config, &db).await
+    {
+        tracing::warn!(
+            %error,
+            "restored settings did not load again; installing what the restore read"
+        );
+        crate::services::config_service::install_in_turn(&dynamic_config, new_config).await;
+    }
     crate::services::http_client::reload_global_client().await;
     crate::services::oauth::registry::REGISTRY.reload().await;
 

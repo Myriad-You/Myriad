@@ -357,13 +357,8 @@ async fn reload_config_if_requested() {
                 tracing::info!("♻️ Database target unchanged; skipping reconnect");
                 if let Ok(db) = services::process_db::database() {
                     let config_service = ConfigService::new(db);
-                    match config_service.load_config().await {
-                        Ok(dynamic_config) => {
-                            services::config_service::install_dynamic_config(
-                                &GLOBAL_DYNAMIC_CONFIG,
-                                dynamic_config,
-                            )
-                            .await;
+                    match config_service.reload_into(&GLOBAL_DYNAMIC_CONFIG).await {
+                        Ok(()) => {
                             tracing::info!("✅ Dynamic configuration reloaded from database");
                         }
                         Err(e) => {
@@ -394,13 +389,8 @@ async fn reload_config_if_requested() {
 
                         // Reload dynamic configuration from database
                         let config_service = ConfigService::new(db);
-                        match config_service.load_config().await {
-                            Ok(dynamic_config) => {
-                                services::config_service::install_dynamic_config(
-                                    &GLOBAL_DYNAMIC_CONFIG,
-                                    dynamic_config,
-                                )
-                                .await;
+                        match config_service.reload_into(&GLOBAL_DYNAMIC_CONFIG).await {
+                            Ok(()) => {
                                 tracing::info!("✅ Dynamic configuration reloaded from database");
                             }
                             Err(e) => {
