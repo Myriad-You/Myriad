@@ -4,6 +4,7 @@ import type { MeropeActivity } from '@myriad/figure/performance'
 import type { MeropeRigManifest, RigMotionPort } from '@myriad/figure/rig'
 import type { MusicMotionSignal } from '@myriad/figure/singing'
 import type { SpeechProsodyPlan } from '@myriad/figure/speech'
+import type { FigureLightRequest } from './figureLight'
 import { activityExpressionDriverPatch, Anime25DPlayer, idleSpeechDriverPatch, intersectionKeepsAnime25DVisible, realizeAnime25DBehaviorPlan, shouldAnimateAnime25D, speechArticulationDriverPatch, speechEnergyDriverPatch } from '@myriad/figure/anime25drig'
 import { bindCharacterTouch } from '@myriad/figure/interaction'
 import { clientDeltaToPoseCorrection, pickPoseCorrectionAtClient, poseCorrectionStageRect, projectPoseCorrectionToClient } from '@myriad/figure/workbench'
@@ -14,10 +15,12 @@ import {
   useRef,
   useState,
 } from 'react'
+import { isReducedAnimation, useAnimationLevel } from '../../../hooks/useAnimationLevel'
 import { safeRandomUUID } from '../../../utils/uuid'
 import { figureChannel } from '../figureChannel'
 import { getProductionMotionRuntime } from '../motion/runtimeHost'
 import { createTouchAppraisal } from '../presence/touchAppraisalHost'
+import { figureLightOf } from './figureLight'
 
 interface Props {
   activity: MeropeActivity
@@ -69,6 +72,11 @@ const Anime25DCharacter = forwardRef<Anime25DCharacterHandle, Props>(
     const [ready, setReady] = useState(false)
     const [gpuEpoch, setGpuEpoch] = useState(0)
     const wrapperRef = useRef<HTMLSpanElement>(null)
+    // 「减少动画」档（light、exlight）不打光：光照每帧多一遍整帧处理和一张整帧拷贝。
+    // 用哪种光由形象定，站点只在这一档把它关掉、回到正常档时原样还给它。
+    const lightOff = isReducedAnimation(useAnimationLevel())
+    const lightOffRef = useRef(lightOff)
+    const figureLightRef = useRef<FigureLightRequest | null>(null)
     useEffect(() => {
       const canvas = canvasRef.current
       const player = playerRef.current
@@ -328,6 +336,9 @@ const Anime25DCharacter = forwardRef<Anime25DCharacterHandle, Props>(
         return undefined
       }
       playerRef.current = player
+      // 形象构造时就定好了光（闭源从第一帧起打光，公开版不打）；记下来，关了之后好还原。
+      figureLightRef.current = figureLightOf(player.light())
+      if (lightOffRef.current) player.setLight(null, { immediate: true })
       player.setSpeechActive(speechActiveRef.current)
       player.setSpeechProsody(speechProsodyRef.current)
       player.setSinging(singingActiveRef.current)
@@ -449,6 +460,14 @@ const Anime25DCharacter = forwardRef<Anime25DCharacterHandle, Props>(
         setReady(false)
       }
     }, [gpuEpoch])
+
+    useEffect(() => {
+      lightOffRef.current = lightOff
+      const player = playerRef.current
+      const figureLight = figureLightRef.current
+      if (!player || !figureLight) return
+      player.setLight(lightOff ? null : figureLight, { immediate: true })
+    }, [lightOff])
 
     useEffect(() => {
       const player = playerRef.current

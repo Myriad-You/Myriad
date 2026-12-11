@@ -7,6 +7,15 @@ const noBytes = { buffers: 0, textures: 0 }
 test.describe.configure({ timeout: 90_000 })
 
 test.beforeEach(async ({ page }) => {
+  // The site's standard animation level on the runners (Linux) and Apple-silicon Macs, whatever their cores and memory
+  // (an Intel Mac is read as low-end and gets the light level): her light is put out in the reduced levels.
+  await page.addInitScript(() => {
+    Object.defineProperties(navigator, {
+      hardwareConcurrency: { get: () => 16 },
+      deviceMemory: { get: () => 8 },
+    })
+    localStorage.setItem('animation-preference', 'standard')
+  })
   await page.goto('/memoryGpu.html')
   await page.waitForFunction(() => Boolean(window.memoryGpu))
   // Each measurement plays a rig the figure's rig tools postprocess from its synthetic PSD. The public figure has none
@@ -70,17 +79,22 @@ test('4096px atlas replacement bounds estimated upload bytes and releases them',
   // Iris draw keeps one RGBA eye-mask target the size of the backing store.
   // Replacement may hold both atlases plus that mask, but not a third atlas.
   const maskBytes = result.drawingBufferBytes
+  // Her light (the closed figure lights her from her first frame) copies the frame into a texture of its own, given
+  // all its mip levels at once: at least the backing store's bytes, and less than a third more for its mips.
+  const lightBytes = result.peakBytes.stored
   expect(result.renderer.maxTextureSize).toBeGreaterThanOrEqual(4096)
   expect(result.glError).toBe(0)
   expect(result.final).toEqual(empty)
   expect(result.finalBytes).toEqual(noBytes)
   expect(maskBytes).toBeGreaterThan(0)
   expect(maskBytes).toBeLessThan(atlasBytes)
-  expect(result.peakBytes.textures).toBe(2 * atlasBytes + maskBytes)
+  expect(lightBytes).toBeGreaterThanOrEqual(maskBytes)
+  expect(lightBytes).toBeLessThan(maskBytes * 4 / 3 + 64)
+  expect(result.peakBytes.textures).toBe(2 * atlasBytes + maskBytes + lightBytes)
   let steadyBuffers = 0
   for (const snapshot of result.snapshots) {
     if (!('active' in snapshot)) continue
-    expect(snapshot.activeBytes.textures).toBe(atlasBytes + maskBytes)
+    expect(snapshot.activeBytes.textures).toBe(atlasBytes + maskBytes + lightBytes)
     expect(snapshot.afterReplacementBytes).toEqual(snapshot.activeBytes)
     steadyBuffers = Math.max(steadyBuffers, snapshot.activeBytes.buffers)
   }
@@ -119,6 +133,53 @@ test('Chromium-only collected heap stabilizes after repeated lifecycles', async 
   expect(samples[3].dom.jsEventListeners).toBe(samples[1].dom.jsEventListeners)
   // A broad retained-growth guard after warm-up, not a platform-independent heap budget.
   expect(samples[3].heap.usedSize - samples[1].heap.usedSize).toBeLessThan(1024 * 1024)
+})
+
+test('the character as the site mounts it is drawn in her light, and lets the light\'s copy go on unmount', async ({ page }) => {
+  await page.evaluate(() => window.memoryGpu.mountCharacter())
+  const start = await page.evaluate(() => window.memoryGpu.ticks())
+  await expect.poll(() => page.evaluate(() => window.memoryGpu.ticks())).toBeGreaterThan(start + 2)
+  // Only a stage drawn in a light copies its frame (texStorage2D, with mips) for the light to read.
+  const shown = await page.evaluate(() => window.memoryGpu.characterResources())
+  expect(shown.stored).toBeGreaterThan(0)
+  await page.evaluate(() => window.memoryGpu.unmountCharacter())
+  const final = await page.evaluate(() => window.memoryGpu.characterResources())
+  expect(final.stored).toBe(0)
+  expect(final.bytes).toEqual(noBytes)
+})
+
+test.describe('in the reduced animation level', () => {
+  // Reduced motion (the site's lowest level, exlight) from before the page loads: the site reads it as it starts, and
+  // follows it changing from when the character mounts.
+  test.use({ reducedMotion: 'reduce' })
+
+  test('her light is out and its copy never made; back at standard she is lit as made, and reduced again lets the copy go', async ({ page }) => {
+    const made = await page.evaluate(() => window.memoryGpu.madeLight())
+    expect(made.rimStrength).toBeGreaterThan(0)
+    const settle = async () => {
+      const start = await page.evaluate(() => window.memoryGpu.ticks())
+      await expect.poll(() => page.evaluate(() => window.memoryGpu.ticks())).toBeGreaterThan(start + 2)
+    }
+    await page.evaluate(() => window.memoryGpu.mountCharacter())
+    await settle()
+    expect((await page.evaluate(() => window.memoryGpu.characterLight()))!.rimStrength).toBe(0)
+    // Its peak, not just now: a copy made for a frame and let go would show here.
+    expect((await page.evaluate(() => window.memoryGpu.characterResources())).storedPeak).toBe(0)
+    // Back to the standard level: the light the figure made her in, at once.
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await expect.poll(async () => (await page.evaluate(() => window.memoryGpu.characterResources())).stored).toBeGreaterThan(0)
+    const lit = (await page.evaluate(() => window.memoryGpu.characterLight()))!
+    for (const [name, value] of Object.entries(made)) {
+      if (typeof value === 'number') expect(lit[name as keyof typeof lit] as number, name).toBeCloseTo(value, 9)
+      else expect(lit[name as keyof typeof lit], name).toEqual(value)
+    }
+    // Reduced again: out, and its copy let go at the next frame drawn.
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await expect.poll(async () => (await page.evaluate(() => window.memoryGpu.characterResources())).stored).toBe(0)
+    expect((await page.evaluate(() => window.memoryGpu.characterLight()))!.rimStrength).toBe(0)
+    await page.evaluate(() => window.memoryGpu.unmountCharacter())
+    expect((await page.evaluate(() => window.memoryGpu.characterResources())).bytes).toEqual(noBytes)
+  })
 })
 
 test('the mounted character stops offscreen, resumes, recovers context loss and stops on unmount', async ({ page }, testInfo) => {
