@@ -4,7 +4,8 @@
 //! `merope/edit-images/<hash>.png`，和桌面工作室的 `images/` 一样从不删除：保存时照记录做要用，
 //! 重建形象时把记录作用到新包上（`edits::bind_imported`）也要用。照记录做时缺哪张图，回 409
 //! `edit_image_missing` 并列出缺的；传上来的不是那张图或不是能用的 PNG，回 400 `edit_image_invalid`；
-//! 超过 `EDIT_IMAGE_MAX` 的，回 413 `edit_image_too_large`。
+//! 超过 `EDIT_IMAGE_MAX` 的，回 413 `edit_image_too_large`；请求体中途断掉或超时没传完的，回 400
+//! `media_upload_unreadable`。
 //!
 //! 写图先写同目录的 `.<hash>.<随机>.partial` 再 rename；写失败当场删掉它。进程在写到一半时
 //! 死掉留下的，由定期清扫（`sweep_partials`，挂在 `memory_cleanup`）在 `PARTIAL_STALE` 之后删掉。
@@ -282,9 +283,26 @@ fn image_too_large() -> ApiError {
     )
 }
 
-/// `body` whole, within `EDIT_IMAGE_MAX`: one said or found to be longer is answered 413
-/// `edit_image_too_large` (read no further), one cut off while it is sent 400
-/// `edit_image_invalid`.
+/// How long an image's whole body may take to come, as a rig API picture's
+/// (`turn_keyforms::tenant_upload::READ_WITHIN`).
+const READ_WITHIN: Duration = Duration::from_secs(60);
+
+/// An image's body not read whole (cut off while it was sent, or not sent within `READ_WITHIN`):
+/// nothing is wrong with the image, so it is the upload's code, not `edit_image_invalid`.
+fn body_unread(why: &str) -> ApiError {
+    tracing::warn!(why, "an edit image's body could not be read whole");
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "The image's body could not be read whole",
+            "code": "media_upload_unreadable",
+        })),
+    )
+}
+
+/// `body` whole, within `EDIT_IMAGE_MAX` and `READ_WITHIN`: one said or found to be longer is
+/// answered 413 `edit_image_too_large` (read no further), one cut off or too slow 400
+/// `media_upload_unreadable`.
 async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
     use http_body_util::{BodyExt, LengthLimitError, Limited};
     let said = headers
@@ -293,10 +311,11 @@ async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
     if said.is_some_and(|length| length > EDIT_IMAGE_MAX as u64) {
         return Err(image_too_large());
     }
-    match Limited::new(body, EDIT_IMAGE_MAX).collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(error) if error.is::<LengthLimitError>() => Err(image_too_large()),
-        Err(_) => Err(image_invalid(None, "the body could not be read whole")),
+    match tokio::time::timeout(READ_WITHIN, Limited::new(body, EDIT_IMAGE_MAX).collect()).await {
+        Err(_) => Err(body_unread("not sent in time")),
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(error)) if error.is::<LengthLimitError>() => Err(image_too_large()),
+        Ok(Err(error)) => Err(body_unread(&error.to_string())),
     }
 }
 

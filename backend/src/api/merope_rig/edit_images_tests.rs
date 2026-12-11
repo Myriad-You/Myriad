@@ -72,21 +72,25 @@ fn claims(sub: i32) -> Claims {
 }
 
 /// The routes over a directory of the test's own, removed when dropped; her switch on for the
-/// test (`DYNAMIC_CONFIG_TURN` held while it lives).
+/// test (`DYNAMIC_CONFIG_TURN` held while it lives) and the site's settings put back as they were
+/// after it.
 struct Site {
     db: DatabaseConnection,
     root: PathBuf,
+    settings: Option<crate::config::DynamicConfig>,
     _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Site {
     async fn new() -> Self {
         let turn = super::DYNAMIC_CONFIG_TURN.lock().await;
-        {
+        let settings = {
             let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+            let settings = config.clone();
             config.merope_enabled = true;
             config.pro_enabled = true;
-        }
+            settings
+        };
         let db = Database::connect_proxy(DbBackend::Postgres, Arc::new(Box::new(OwnerOnly)))
             .await
             .unwrap();
@@ -95,6 +99,7 @@ impl Site {
         Self {
             db,
             root,
+            settings: Some(settings),
             _turn: turn,
         }
     }
@@ -173,16 +178,22 @@ impl Site {
 impl Drop for Site {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+        // The turn is still held (fields drop after this), so nothing else holds the lock.
+        if let Some(settings) = self.settings.take()
+            && let Ok(mut config) = crate::GLOBAL_DYNAMIC_CONFIG.try_write()
+        {
+            *config = settings;
+        }
     }
 }
 
 /// A PNG's first bytes as an edit image's must be: the signature and IHDR of 8-bit RGBA, not
-/// interlaced. `salt` makes another image of the same size.
-fn png(width: u32, height: u32, salt: u8) -> Vec<u8> {
+/// interlaced. `variant` makes another image of the same size.
+fn png(width: u32, height: u32, variant: u8) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
     bytes.extend_from_slice(&width.to_be_bytes());
     bytes.extend_from_slice(&height.to_be_bytes());
-    bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, salt]);
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, variant]);
     bytes
 }
 
@@ -315,7 +326,22 @@ async fn a_body_cut_off_while_it_is_sent_is_refused_and_nothing_is_left() {
     let (status, body, _, _) = site.call(OWNER, Method::PUT, &hash, cut_off).await;
     assert_eq!(
         (status, &body["code"]),
-        (StatusCode::BAD_REQUEST, &json!("edit_image_invalid")),
+        (StatusCode::BAD_REQUEST, &json!("media_upload_unreadable")),
+        "{body}"
+    );
+    assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
+}
+
+/// Time stands still but for the read's deadline: a body that never comes is given up on.
+#[tokio::test(start_paused = true)]
+async fn a_body_not_sent_in_time_is_refused_and_nothing_is_left() {
+    let site = Site::new().await;
+    let hash = image_id(&png(3, 2, 0));
+    let stalled = Body::from_stream(futures::stream::pending::<Result<Vec<u8>, std::io::Error>>());
+    let (status, body, _, _) = site.call(OWNER, Method::PUT, &hash, stalled).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::BAD_REQUEST, &json!("media_upload_unreadable")),
         "{body}"
     );
     assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
