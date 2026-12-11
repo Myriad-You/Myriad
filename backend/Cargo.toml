@@ -53,7 +53,7 @@ myriad-mcp = { path = "../crates/myriad-mcp" }
 myriad-merope = { path = "../core/crates/myriad-merope" }
 # The one program that applies a figure's edit record (MIT, in the player's repository): every
 # host makes the same package from the same record. Pinned to a commit; raised with the player.
-myriad-figure-edit = { git = "https://github.com/Myriad-You/myriad-figure-player", rev = "c40920a7e4e81f080abc69eb7fda40f9ffa2faa4" }
+myriad-figure-edit = { git = "https://github.com/Myriad-You/myriad-figure-player", rev = "28e7759f74b5b41ae7294f62c427989b695ad128" }
 myriad-phantasi = { path = "../crates/myriad-phantasi" }
 myriad-image-proxy = { path = "../crates/myriad-image-proxy" }
 myriad-json-schema = { path = "../crates/myriad-json-schema" }

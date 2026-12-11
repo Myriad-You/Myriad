@@ -159,7 +159,7 @@ test('picking a motion keeps the part\'s own anchor and bone; a new one hangs fr
   assert.equal(stiffer({ ...sway, stiffness: 0.1 }, -1).stiffness, 0)
 })
 
-test('a piece with parts on different bones marks mixedParts and unknown ops stay unmatched', () => {
+test('a piece with parts on different bones marks mixedParts, and the studio\'s steps are kept where it puts them', () => {
   const rows = pieceRows({
     version: 9,
     layers: [
@@ -173,10 +173,27 @@ test('a piece with parts on different bones marks mixedParts and unknown ops sta
   })
   assert.equal(rows[0]?.mixedParts, true)
   assert.deepEqual(rows[0]?.hangsFrom, [30, 20])
-  const assign = { op: 'assign', target: 'topwear:a', from: 'topwear:a', mask: '0'.repeat(64), x: 0, y: 0 } as unknown as NonNullable<Playback['editRecord']>['steps'][number]
-  const draft = draftFrom({ recordVersion: 1, basis: { sourceMasterAssetId: 'p' }, steps: [assign] }, rows)
-  assert.deepEqual(draft.changes, {})
-  assert.deepEqual(draft.unmatched, [assign])
+  type Stored = NonNullable<Playback['editRecord']>['steps'][number]
+  const assign = { op: 'assign', target: 'objects:brooch', label: 'brooch', from: 'topwear:a', mask: '0'.repeat(64), x: 0, y: 0 } as unknown as Stored
+  const add = { op: 'add', target: 'headwear:star', label: 'star', image: '1'.repeat(64), x: 1, y: 2, mount: 'front-hair', above: 'topwear:a' } as unknown as Stored
+  const joint = { op: 'joint', target: 'elbowL', x: 3, y: 4 } as unknown as Stored
+  const removeA = { op: 'remove', target: 'topwear:a' } as Stored
+  // As the studio saves them: pixels moved out of the top before it is taken off, a joint last.
+  const stored = { recordVersion: 1, basis: { sourceMasterAssetId: 'p' }, steps: [add, assign, removeA, joint] }
+  const draft = draftFrom(stored, rows)
+  assert.deepEqual(draft.changes, { 'topwear:a': { removed: true } })
+  assert.deepEqual(draft.unmatched, [])
+  assert.deepEqual(recordFrom(draft, rows, 'p'), stored, 'saved again as loaded')
+  // A change made here goes between them: what the studio added still comes first, the joint after.
+  const recoloured = withChange(draft, 'topwear:a', { recolor: { hue: 10, saturation: 0, lightness: 0 } })
+  assert.deepEqual(recordFrom(recoloured, rows, 'p').steps.map(step => step.op), ['add', 'assign', 'recolor', 'joint'])
+  // As the studio reads them: a joint given twice once, at its last place; an addition placed
+  // against no piece names nothing here.
+  const unplaced = { op: 'add', target: 'headwear:bow', label: 'bow', image: '2'.repeat(64), x: 0, y: 0, mount: 'front-hair' } as unknown as Stored
+  const moved = { ...joint, x: 5 } as Stored
+  const twice = draftFrom({ ...stored, steps: [joint, unplaced, moved] }, rows)
+  assert.deepEqual(twice.joints, [moved])
+  assert.deepEqual(twice.unmatched, [unplaced])
 })
 
 test('pieces of one kind without labels are numbered', () => {

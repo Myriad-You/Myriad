@@ -86,10 +86,17 @@ export interface Change {
   motion?: Motion | null
 }
 
-/** The changes made, by target, and the steps of a loaded record that name nothing here. */
+/**
+ * The changes made, by target, and the steps of a loaded record that name nothing here. The steps
+ * only the desktop studio makes (`add`, `assign`, `joint`) are kept as they were, in the places the
+ * studio's record puts them: this page does not change them.
+ */
 export interface Draft {
   changes: Record<string, Change>
   unmatched: Step[]
+  added?: Step[]
+  assigned?: Step[]
+  joints?: Step[]
 }
 
 export type Step =
@@ -97,6 +104,8 @@ export type Step =
   | { op: 'recolor', target: string, hue: number, saturation: number, lightness: number }
   | { op: 'order', target: string, above?: string, below?: string }
   | { op: 'motion', target: string, motion: Motion | null }
+  /** Made in the desktop studio (docs/edit-record.md §4.5–§4.7); kept here as they are. */
+  | { op: 'add' | 'assign' | 'joint', target: string, [field: string]: unknown }
 
 export interface EditRecord {
   recordVersion: 1
@@ -229,6 +238,26 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
   const targets = new Set(rows.map(row => row.target))
   const draft: Draft = { changes: {}, unmatched: [] }
   for (const step of record?.steps ?? []) {
+    // As the studio reads them: an addition placed above or below one piece, a joint once (the last
+    // place given stands, where it first came).
+    if (step.op === 'add' && (step.above !== undefined) !== (step.below !== undefined)) {
+      draft.added = [...draft.added ?? [], step]
+      continue
+    }
+    if (step.op === 'assign') {
+      draft.assigned = [...draft.assigned ?? [], step]
+      continue
+    }
+    if (step.op === 'joint') {
+      const joints = draft.joints ?? []
+      const at = joints.findIndex(joint => joint.target === step.target)
+      draft.joints = at < 0 ? [...joints, step] : joints.map((joint, index) => (index === at ? step : joint))
+      continue
+    }
+    if (step.op === 'add') {
+      draft.unmatched.push(step)
+      continue
+    }
     const known = step.op === 'motion' || step.op === 'remove' || step.op === 'recolor' || (step.op === 'order' && (step.above !== undefined || step.below !== undefined))
     if (!known || !targets.has(step.target)) {
       draft.unmatched.push(step)
@@ -245,10 +274,11 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
 }
 
 /**
- * The whole record a draft is: colours first, then places, then how pieces move, then what is
- * taken off (so a place or motion given against a piece taken off still finds it), then the steps
- * kept from the loaded record that name nothing here. A target has at most one step of each kind
- * (§4.2).
+ * The whole record a draft is, in the desktop studio's order: pieces added and pixels moved into
+ * pieces first (kept as loaded), then colours, then places, then how pieces move, then what is
+ * taken off (so a place or motion given against a piece taken off still finds it), then joints
+ * moved (kept as loaded), then the steps kept from the loaded record that name nothing here. A
+ * target has at most one step of each kind (§4.2).
  */
 export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMasterAssetId: string): EditRecord {
   const recolors: Step[] = []
@@ -266,7 +296,8 @@ export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMaster
     if (change.order) orders.push({ op: 'order', target, ...change.order })
     if (change.motion !== undefined) motions.push({ op: 'motion', target, motion: change.motion })
   }
-  return { recordVersion: 1, basis: { sourceMasterAssetId }, steps: [...recolors, ...orders, ...motions, ...removes, ...draft.unmatched] }
+  const steps = [...draft.added ?? [], ...draft.assigned ?? [], ...recolors, ...orders, ...motions, ...removes, ...draft.joints ?? [], ...draft.unmatched]
+  return { recordVersion: 1, basis: { sourceMasterAssetId }, steps }
 }
 
 /** What the player draws for a draft before it is saved (`Anime25DStage.previewEdits`). */

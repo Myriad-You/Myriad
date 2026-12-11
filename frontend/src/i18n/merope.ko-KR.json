@@ -1029,7 +1029,13 @@
       "reference-missing": "앞뒤를 비교할 파츠를 찾을 수 없어요",
       "would-empty": "빼면 아무것도 남지 않아요",
       "out-of-range": "앞뒤 위치가 범위를 벗어났어요",
-      "too-many-parts": "움직이는 파츠가 너무 많아요"
+      "too-many-parts": "움직이는 파츠가 너무 많아요",
+      "exists": "이 이름의 파츠가 이미 있어요",
+      "mount-missing": "달 위치를 찾을 수 없어요",
+      "atlas-full": "아틀라스에 새 그림을 넣을 공간이 없어요",
+      "too-many-layers": "레이어가 너무 많아서 더 추가할 수 없어요",
+      "mask-empty": "칠한 범위에 그 레이어에서 떼어낼 픽셀이 없어요",
+      "too-many-pieces": "파츠 수가 한도에 도달했어요"
     },
     "roles": {
       "headwear": "머리 장식",

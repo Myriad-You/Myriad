@@ -1029,7 +1029,13 @@
       "reference-missing": "the piece to go in front of or behind isn’t there",
       "would-empty": "nothing would be left",
       "out-of-range": "the place is out of range",
-      "too-many-parts": "too many parts would move"
+      "too-many-parts": "too many parts would move",
+      "exists": "a piece with that name is already there",
+      "mount-missing": "what it is worn on is not in the figure",
+      "atlas-full": "the atlas has no room left for a new piece",
+      "too-many-layers": "too many layers to add another",
+      "mask-empty": "nothing of that layer is under what was painted",
+      "too-many-pieces": "too many pieces in the figure"
     },
     "roles": {
       "headwear": "Headwear",
