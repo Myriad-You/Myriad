@@ -152,6 +152,25 @@ pub async fn create_lite_embedding_analyzer_with_timeout(
     lite_analyzer(resolved, request_timeout).await
 }
 
+/// The embedding source, asked for `model` (the embedding model with a
+/// suffix of its own, as `<name>#q`): a model served by kind of text
+/// ([`crate::services::agent::memory::meaning`]) is asked under that name,
+/// its vectors kept under the bare one.
+pub async fn create_lite_embedding_analyzer_as(
+    request_timeout: Option<std::time::Duration>,
+    model: String,
+) -> Option<AiAnalyzer> {
+    let resolved = GLOBAL_DYNAMIC_CONFIG
+        .read()
+        .await
+        .resolve_lite_embedding_ai_config()?;
+    lite_analyzer(
+        crate::config::ResolvedAiConfig { model, ..resolved },
+        request_timeout,
+    )
+    .await
+}
+
 async fn lite_analyzer(
     resolved: crate::config::ResolvedAiConfig,
     request_timeout: Option<std::time::Duration>,
