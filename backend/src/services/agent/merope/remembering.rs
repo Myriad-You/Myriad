@@ -779,12 +779,19 @@ mod tests {
 
     #[test]
     fn each_thing_asked_about_has_lines_of_its_own() {
-        let tries = vec![lines("m", 8), lines("a", 8), lines("b", 8), lines("c", 8)];
+        // Their words and four cues, the most a turn tries: four lines each.
+        let tries = vec![
+            lines("m", 16),
+            lines("a", 16),
+            lines("b", 16),
+            lines("c", 16),
+            lines("d", 16),
+        ];
         let found: Vec<String> = tries.concat();
         let room = room_for(tries.len(), REMEMBERED);
         let named = shared_out(&tries, &found, EACH_TRY, room);
-        assert_eq!(named.len(), 16);
-        for prefix in ["m", "a", "b", "c"] {
+        assert_eq!(named.len(), 20);
+        for prefix in ["m", "a", "b", "c", "d"] {
             assert_eq!(
                 named.iter().filter(|line| line.starts_with(prefix)).count(),
                 4,
@@ -794,13 +801,13 @@ mod tests {
     }
 
     #[test]
-    fn one_cue_beside_their_words_is_eight_and_fillers_only_fill() {
-        let tries = vec![lines("m", 8), vec!["m0".into(), "x0".into(), "x1".into()]];
+    fn one_cue_beside_their_words_is_sixteen_and_fillers_only_fill() {
+        let tries = vec![lines("m", 16), vec!["m0".into(), "x0".into(), "x1".into()]];
         // x1 only filled its try: it has no room of its own.
-        let found: Vec<String> = lines("m", 8).into_iter().chain(["x0".into()]).collect();
+        let found: Vec<String> = lines("m", 16).into_iter().chain(["x0".into()]).collect();
         let room = room_for(tries.len(), REMEMBERED);
         let named = shared_out(&tries, &found, EACH_TRY, room);
-        assert_eq!(named.len(), 8);
+        assert_eq!(named.len(), 16);
         assert_eq!(named[0], "m0");
         assert!(named.contains(&"x0".to_string()));
         assert!(named[..5].iter().all(|line| line != "x1"));
