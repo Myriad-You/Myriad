@@ -191,6 +191,9 @@ impl Meaning {
 #[path = "meaning_bench.rs"]
 pub(crate) mod bench;
 #[cfg(test)]
+#[path = "meaning_fill_tests.rs"]
+mod fill_tests;
+#[cfg(test)]
 pub use bench::fill;
 #[cfg(test)]
 pub(crate) use bench::{FILLING_FOR_TEST, closeness_alone, current_fill_timeout};
@@ -459,6 +462,64 @@ fn asked_unanswered<T>(at: &'static str, answered: &Answered<T>, took: std::time
         took_ms = took.as_millis() as u64,
         "embedding what was asked failed or timed out; recalling by words"
     );
+}
+
+/// Most pieces one run of [`fill_every`] goes through: a run ends, the next
+/// upkeep goes on.
+const FILL_EVERY_PIECES: usize = 400;
+
+/// Every memory in use given a vector under the model in use, newest first,
+/// a piece at a time: what a change of model leaves to be done all at once
+/// rather than a batch behind each reply. The text is what recall embeds,
+/// the memory with its cues, so the vector is found again by its digest.
+/// Stops at a piece not all given one (the model did not answer, or a
+/// memory cannot be embedded): the next upkeep tries again. How many were
+/// given one.
+pub(crate) async fn fill_every(db: &sea_orm::DatabaseConnection) -> usize {
+    use sea_orm::FromQueryResult;
+    let Some(meaning) = Meaning::keeping(FILL_BEHIND_WITHIN).await else {
+        return 0;
+    };
+    let piece = piece_for(&meaning.model, FILL_PER_ASK);
+    let mut given = 0;
+    let mut last: Vec<String> = Vec::new();
+    for _ in 0..FILL_EVERY_PIECES {
+        let rows = agent_memories::Model::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT m.* FROM agent_memories m \
+             WHERE m.invalid_at IS NULL AND btrim(m.content) <> '' \
+             AND NOT EXISTS (SELECT 1 FROM agent_memory_embeddings e \
+                             WHERE e.memory_id = m.id AND e.model = $1) \
+             ORDER BY m.created_at DESC, m.id LIMIT $2",
+            [meaning.model.clone().into(), (piece as i64).into()],
+        ))
+        .all(db)
+        .await;
+        let rows = match rows {
+            Ok(rows) if !rows.is_empty() => rows,
+            Ok(_) => break,
+            Err(error) => {
+                tracing::warn!(%error, "memories still without a vector could not be read");
+                break;
+            }
+        };
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        // The same again: they were given one that was not kept.
+        if ids == last {
+            break;
+        }
+        let (rows, _) = super::unified::with_cues(db, rows).await;
+        let kept = embed_and_keep(db, &meaning, &rows, FILL_BEHIND_WITHIN).await;
+        given += kept.len();
+        if kept.len() < ids.len() {
+            break;
+        }
+        last = ids;
+    }
+    if given > 0 {
+        tracing::info!(given, model = %meaning.model, "memories given vectors");
+    }
+    given
 }
 
 /// How close each of `rows` is to `query` in meaning, by memory id; empty

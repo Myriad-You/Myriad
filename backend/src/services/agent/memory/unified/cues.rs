@@ -79,7 +79,7 @@ pub async fn cues_of<C: ConnectionTrait>(db: &C, ids: &[String]) -> HashMap<Stri
 
 /// `rows` as recall reads them, each with its cues after what it says, and
 /// what each of those said, to give back (see [`as_said`]).
-pub(super) async fn with_cues<C: ConnectionTrait>(
+pub(crate) async fn with_cues<C: ConnectionTrait>(
     db: &C,
     rows: Vec<agent_memories::Model>,
 ) -> (Vec<agent_memories::Model>, HashMap<String, String>) {

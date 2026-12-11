@@ -16,6 +16,9 @@
 //! - **Her nodes.** The nodes due are gone over (`memory_nodes::upkeep`).
 //! - **The owner's lines by meaning.** Their private talk without vectors
 //!   is given them, a batch a request (`chat_near::fill_behind`).
+//! - **Every memory by meaning.** Memories in use without a vector under
+//!   the model in use are given one, a piece a request
+//!   (`memory::meaning::fill_every`): after the model changes, all of them.
 
 use std::sync::{LazyLock, Mutex};
 
@@ -35,6 +38,12 @@ pub async fn tick(db: DatabaseConnection) {
         if let Some(owner) = super::call::site_owner().await {
             super::chat_near::fill_behind(db.clone(), owner);
         }
+        // On her managed runner, one at a time: refused, the next upkeep
+        // tries again.
+        let every = db.clone();
+        let _ = super::background::spawn("memories' vectors", async move {
+            crate::services::agent::memory::meaning::fill_every(&every).await;
+        });
     }
     let today = super::clock::today();
     if FOLDED_ON.lock().is_ok_and(|folded| *folded == Some(today)) {
