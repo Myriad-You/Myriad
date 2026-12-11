@@ -2882,7 +2882,6 @@ dependencies = [
  "ipnet",
  "jsonschema",
  "jsonwebtoken",
- "lazy_static",
  "md5",
  "migration",
  "mimalloc",
