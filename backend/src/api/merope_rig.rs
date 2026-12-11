@@ -83,11 +83,9 @@ mod versions;
 pub(crate) use package::{cleanup_verified_packages, wardrobe_outfit_face};
 pub(crate) use staged_parts::sweep as cleanup_staged_parts;
 
-/// Tests that change the process-wide `GLOBAL_DYNAMIC_CONFIG` take turns
-/// here, so one never reads a switch another set for itself. A test that
-/// also takes `turn_keyforms::together::JOB_TESTS` takes that first.
+/// The turn at the process's settings, where the tests here have taken it.
 #[cfg(test)]
-pub(crate) static DYNAMIC_CONFIG_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) use crate::config::settings_turn::DYNAMIC_CONFIG_TURN;
 
 /// The generation fingerprint the worn bust's rigs are checked against, as
 /// the rig endpoints read it; for the entry-level tests of what may write
