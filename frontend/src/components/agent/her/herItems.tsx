@@ -120,9 +120,12 @@ export function herItems({
 }
 
 /**
- * 行的 id 只当 React key 用。接口不给这几样带 id，只能拿文字拼，可她可能出过两道
- * 字面一样的汤：撞了的从第二条起按出现顺序补 `#2`、`#3`（补出来的也不跟别的撞），
- * 不撞的 id 原样不动。
+ * Row ids are only React keys. The endpoint gives none of these an id, so
+ * they are made from the text, and she may have made two puzzles that read
+ * the same: from the second on, a repeated id gets `#2`, `#3` in order (never
+ * one already taken); ids that do not repeat stay as they were. Which of two
+ * same-text rows gets `#2` follows their order, which is fine while rows hold
+ * no state of their own.
  */
 function distinct(items: ManagedListItem[]): ManagedListItem[] {
   const taken = new Set(items.map((item) => item.id))

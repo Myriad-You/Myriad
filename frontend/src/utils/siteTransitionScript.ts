@@ -77,8 +77,13 @@ export function siteTransitionInlineScript(): string {
     };
     // 过渡被跳过时（这里跳的、兜底跳的、浏览器自己跳的）ready 会以 AbortError
     //「Transition was skipped」拒绝，这是正常情况，先接住，免得记成未处理的拒绝。
+    // 别的拒绝（比如 view-transition-name 重名）照旧冒出来。
     var settle = function (transition) {
-      if (transition.ready) transition.ready.catch(function () {});
+      if (transition.ready) {
+        transition.ready.catch(function (error) {
+          if (!error || error.name !== 'AbortError') throw error;
+        });
+      }
     };
     addEventListener('pageswap', function (e) {
       if (!e.viewTransition) return;
