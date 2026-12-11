@@ -1,11 +1,19 @@
-//! `PUT` and `GET /edit-images/{hash}` as the site routes them (`edit_images::routes`, its body
-//! limit included), called in place: only the site owner reaches them, an image is kept only
-//! under its own hash, a body past the limit is answered 413 with its code, sending one twice
-//! keeps one, and asking for one not kept is answered 404. The owner is read from a database
-//! that answers only the owner query (no database is needed); the images go to a directory of
-//! the test's own (`TEST_ROOT`).
+//! `PUT` and `GET /edit-images/{hash}` as the site routes them (`edit_images::routes`), called in
+//! place behind the auth layer: the claims it would have left are given to the handlers here, so
+//! the auth middleware itself is not run. Only the site owner reaches them (and only hers is the
+//! body read), an image is kept only under its own hash, a body past the limit is answered 413
+//! with its code, sending one twice keeps one, and asking for one not kept is answered 404. The
+//! owner is read from a database that answers only the owner query (no database is needed); the
+//! images go to a directory of the test's own (`TEST_ROOT`).
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use axum::{
     Extension, Router,
@@ -100,16 +108,30 @@ impl Site {
         hash: &str,
         body: impl Into<Body>,
     ) -> (StatusCode, Value, Vec<u8>, Option<String>) {
+        self.call_with(sub, method, hash, &[], body).await
+    }
+
+    /// `call` with these headers besides.
+    async fn call_with(
+        &self,
+        sub: i32,
+        method: Method,
+        hash: &str,
+        headers: &[(header::HeaderName, &str)],
+        body: impl Into<Body>,
+    ) -> (StatusCode, Value, Vec<u8>, Option<String>) {
         let app: Router = Router::new()
             .route("/edit-images/{hash}", routes())
             .layer(Extension(claims(sub)))
             .with_state(self.db.clone());
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(format!("/edit-images/{hash}"))
-            .header(header::CONTENT_TYPE, "image/png")
-            .body(body.into())
-            .unwrap();
+            .header(header::CONTENT_TYPE, "image/png");
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        let request = request.body(body.into()).unwrap();
         let response = TEST_ROOT
             .scope(self.root.clone(), app.oneshot(request))
             .await
@@ -187,9 +209,21 @@ async fn only_the_site_owner_puts_or_gets_an_image() {
             "GET as {sub}: {body}"
         );
     }
-    // Not over the limit either: who may send it is asked first.
+    // Not over the limit either: who may send it is asked first, and another's body is not read.
     let (put, body) = site.put(8, &hash, &vec![0; EDIT_IMAGE_MAX + 1]).await;
     assert_eq!(put, StatusCode::FORBIDDEN, "{body}");
+    let read = Arc::new(AtomicBool::new(false));
+    let watched = {
+        let read = read.clone();
+        let image = image.clone();
+        Body::from_stream(futures::stream::once(async move {
+            read.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(image)
+        }))
+    };
+    let (put, body, _, _) = site.call(8, Method::PUT, &hash, watched).await;
+    assert_eq!(put, StatusCode::FORBIDDEN, "{body}");
+    assert!(!read.load(Ordering::SeqCst), "another's body is not read");
     assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
     // The owner is let through.
     assert_eq!(site.put(OWNER, &hash, &image).await.0, StatusCode::OK);
@@ -241,6 +275,24 @@ async fn a_body_past_the_limit_is_refused_with_its_code_and_nothing_is_left() {
         "{body}"
     );
     assert!(site.files().is_empty(), "nothing kept: {:?}", site.files());
+    // One that says it is longer is refused before it is read.
+    let (status, body, _, _) = site
+        .call_with(
+            OWNER,
+            Method::PUT,
+            &hash,
+            &[(header::CONTENT_LENGTH, &(EDIT_IMAGE_MAX + 1).to_string())],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(
+        (status, &body["code"]),
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!("edit_image_too_large")
+        ),
+        "{body}"
+    );
     // At the limit it is read, and refused only as the image it is not.
     let (status, body) = site.put(OWNER, &hash, &vec![0; EDIT_IMAGE_MAX]).await;
     assert_eq!(
@@ -289,7 +341,10 @@ async fn sending_an_image_twice_keeps_one_and_it_is_read_back() {
 async fn an_image_not_kept_is_not_found() {
     let site = Site::new().await;
     let kept = png(3, 2, 0);
-    site.put(OWNER, &image_id(&kept), &kept).await;
+    assert_eq!(
+        site.put(OWNER, &image_id(&kept), &kept).await.0,
+        StatusCode::OK
+    );
     let (status, body, _, _) = site
         .call(OWNER, Method::GET, &image_id(&png(3, 2, 1)), Vec::new())
         .await;

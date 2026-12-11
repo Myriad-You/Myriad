@@ -18,8 +18,8 @@ use std::{
 use axum::{
     Extension, Json,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, FromRef, Path, State, rejection::BytesRejection},
-    http::{HeaderValue, StatusCode, header},
+    extract::{FromRef, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
     routing::{MethodRouter, put},
 };
@@ -32,6 +32,8 @@ use super::{ApiError, ApiResult, internal_error, require_merope_enabled, require
 use crate::{middleware::auth::Claims, services::data_paths};
 
 /// One image, at most this large: under the reverse proxy's request limit, as an upload piece is.
+/// The copy of `edit_image_too_large` (`frontend/src/i18n/errors.*.json`) says 9 MB: change it with
+/// this.
 pub const EDIT_IMAGE_MAX: usize = 9 * 1024 * 1024;
 
 /// The largest side an image of a record may have (docs/edit-record.md §1).
@@ -41,6 +43,10 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// Where the images are kept, under the site's data directory.
 const EDIT_IMAGES_DIR: &str = "merope/edit-images";
+
+/// How often the periodic cleanup looks for them (`sweep_partials`), as for the rig's own
+/// (`turn_keyforms::supplied::SWEEP_EVERY`): the directory only grows.
+const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// How long a temporary file a write was filling may be left before the periodic sweep removes
 /// it: one only a process that died while writing leaves (a failed write removes its own at
@@ -55,15 +61,14 @@ tokio::task_local! {
     pub(super) static TEST_ROOT: PathBuf;
 }
 
-/// `PUT` and `GET /edit-images/{hash}`, `PUT` taking at most `EDIT_IMAGE_MAX` bytes.
+/// `PUT` and `GET /edit-images/{hash}`. `PUT` reads its body itself, within `EDIT_IMAGE_MAX`, once
+/// the caller is known to be the owner (`put_edit_image`).
 pub(super) fn routes<S>() -> MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
     DatabaseConnection: FromRef<S>,
 {
-    put(put_edit_image)
-        .layer(DefaultBodyLimit::max(EDIT_IMAGE_MAX))
-        .get(get_edit_image)
+    put(put_edit_image).get(get_edit_image)
 }
 
 /// Whether `name` is a temporary file a write fills (`.<hash>.<random>.partial`).
@@ -192,9 +197,18 @@ impl StoredImages {
     }
 }
 
-/// The temporary files edit image writes left past `PARTIAL_STALE`, removed: for the process's
-/// periodic cleanup, which also runs soon after the process starts.
+/// The temporary files edit image writes left past `PARTIAL_STALE`, removed, at most once every
+/// `SWEEP_EVERY`: for the process's periodic cleanup, which also runs soon after the process
+/// starts (and bounds how long it waits for this).
 pub(crate) async fn sweep_partials() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_some_and(|at| at.elapsed() < SWEEP_EVERY) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
     let images = StoredImages::site();
     if let Err(error) =
         tokio::task::spawn_blocking(move || images.sweep_partials(PARTIAL_STALE)).await
@@ -268,14 +282,33 @@ fn image_too_large() -> ApiError {
     )
 }
 
+/// `body` whole, within `EDIT_IMAGE_MAX`: one said or found to be longer is answered 413
+/// `edit_image_too_large` (read no further), one cut off while it is sent 400
+/// `edit_image_invalid`.
+async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
+    use http_body_util::{BodyExt, LengthLimitError, Limited};
+    let said = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+    if said.is_some_and(|length| length > EDIT_IMAGE_MAX as u64) {
+        return Err(image_too_large());
+    }
+    match Limited::new(body, EDIT_IMAGE_MAX).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(error) if error.is::<LengthLimitError>() => Err(image_too_large()),
+        Err(_) => Err(image_invalid(None, "the body could not be read whole")),
+    }
+}
+
 /// Keeps an image a record will name, by its hash. Sending one that is kept already changes nothing.
-/// A body past `EDIT_IMAGE_MAX` (`routes`) is answered 413 `edit_image_too_large`, after the
-/// caller is known to be the owner; one that could not be read whole, 400 `edit_image_invalid`.
+/// The body is read only once the caller is known to be the owner and the hash is one
+/// (`read_body`).
 pub async fn put_edit_image(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
     Path(hash): Path<String>,
-    body: Result<Bytes, BytesRejection>,
+    headers: HeaderMap,
+    body: Body,
 ) -> ApiResult<Json<Value>> {
     require_merope_enabled().await?;
     require_owner(&claims, &db).await?;
@@ -285,16 +318,7 @@ pub async fn put_edit_image(
             "the hash is not 64 lowercase hex digits",
         ));
     }
-    let body = match body {
-        Ok(body) => body,
-        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            return Err(image_too_large());
-        }
-        Err(rejection) => {
-            tracing::warn!(%rejection, "an edit image's body could not be read");
-            return Err(image_invalid(Some(&hash), "the body could not be read"));
-        }
-    };
+    let body = read_body(&headers, body).await?;
     let kept = hash.clone();
     let images = StoredImages::site();
     tokio::task::spawn_blocking(move || {
