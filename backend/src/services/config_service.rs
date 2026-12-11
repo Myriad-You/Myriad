@@ -60,15 +60,29 @@ async fn reload_with(
 /// Store rows of settings and change the installed fields they hold, both in
 /// one turn: no reload reads or installs in between, so whichever of them, or
 /// of another writer that stores in its turn, comes last, the installed
-/// fields and the stored rows agree.
-pub async fn store_and_update_installed<R, E>(
+/// fields and the stored rows agree. What is stored is decided by `store` on
+/// the config installed when the turn begins (what it decides is handed to
+/// `change`), so a decision weighed on a value another writer has since
+/// changed is never stored.
+pub async fn store_and_update_installed<D, R, E, Stored>(
     target: &tokio::sync::RwLock<DynamicConfig>,
-    store: impl std::future::Future<Output = std::result::Result<(), E>>,
-    change: impl FnOnce(&mut DynamicConfig) -> R,
-) -> std::result::Result<R, E> {
+    store: impl FnOnce(&DynamicConfig) -> Stored,
+    change: impl FnOnce(&mut DynamicConfig, D) -> R,
+) -> std::result::Result<R, E>
+where
+    Stored: std::future::Future<Output = std::result::Result<D, E>>,
+{
     let _turn = INSTALL_TURN.lock().await;
-    store.await?;
-    Ok(change(&mut *target.write().await))
+    let stored = store(&*target.read().await);
+    let decided = stored.await?;
+    Ok(change(&mut *target.write().await, decided))
+}
+
+/// The turn writers of the installed config take, held by a test as another
+/// writer would hold it.
+#[cfg(test)]
+pub(crate) async fn hold_install_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    INSTALL_TURN.lock().await
 }
 
 /// Change installed fields whose rows the caller has already stored (in a
@@ -1072,7 +1086,8 @@ mod tests {
         use crate::services::{memory_profile, outbound_security};
         use std::sync::Arc;
 
-        // The install applies process-wide policies; as the test below.
+        // The install applies process-wide policies, as in
+        // `installing_dynamic_config_updates_and_revokes_process_policies`.
         let _guard = memory_profile::test_profile_lock();
         let previous_profile = memory_profile::active_profile();
         let previous_outbound = outbound_security::fake_ip_ranges();
@@ -1153,13 +1168,13 @@ mod tests {
                 async move {
                     super::store_and_update_installed(
                         &target,
-                        async move {
+                        |_| async move {
                             storing.send(()).unwrap();
                             released.await.unwrap();
                             *stored.lock().unwrap() = Some("owner/space".into());
                             Ok::<_, ()>(())
                         },
-                        |config| config.see_through_space = Some("owner/space".into()),
+                        |config, ()| config.see_through_space = Some("owner/space".into()),
                     )
                     .await
                 }
@@ -1192,6 +1207,41 @@ mod tests {
 
         assert!(waited, "the reload waits for the turn of the store");
         assert_eq!(space.as_deref(), Some("owner/space"));
+    }
+
+    /// What is stored is decided on the config installed once the turn is
+    /// this writer's: a field another writer changed while it waited is the
+    /// one it weighs.
+    #[tokio::test]
+    async fn a_store_decides_on_what_is_installed_when_its_turn_comes() {
+        use std::sync::Arc;
+
+        let target = Arc::new(tokio::sync::RwLock::new(crate::config::DynamicConfig {
+            merope_persona_url: Some("https://before.example".into()),
+            ..Default::default()
+        }));
+        let other_writer = super::hold_install_turn().await;
+        let writing = tokio::spawn({
+            let target = target.clone();
+            async move {
+                super::store_and_update_installed(
+                    &target,
+                    |installed| {
+                        let seen = installed.merope_persona_url.clone();
+                        async move { Ok::<_, ()>(seen) }
+                    },
+                    |_, seen| seen,
+                )
+                .await
+            }
+        });
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        target.write().await.merope_persona_url = Some("https://meanwhile.example".into());
+        drop(other_writer);
+        let seen = writing.await.unwrap().unwrap();
+        assert_eq!(seen.as_deref(), Some("https://meanwhile.example"));
     }
 
     #[test]

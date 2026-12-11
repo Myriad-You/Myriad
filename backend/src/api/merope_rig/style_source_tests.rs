@@ -234,6 +234,68 @@ async fn only_the_owner_reads_and_sets_the_style_source_and_no_answer_carries_th
     schema.drop().await;
 }
 
+/// Whether a new URL keeps the stored token is weighed on the URL installed
+/// when the PATCH's turn comes. Here another writer, in its turn while the
+/// PATCH waits, puts in a URL of another origin with a token for it; the
+/// PATCH's URL is of the origin the first URL had, and it brings no token.
+/// Weighed on that first URL, the other origin's token would stay; weighed on
+/// the other writer's, it is cleared.
+#[tokio::test]
+async fn a_url_change_is_weighed_against_the_url_installed_when_its_turn_comes() {
+    let mut settings = SettingsTurn::take().await;
+    let Some(schema) = site("persona_style_turn").await else {
+        return;
+    };
+    let db = &schema.db;
+    configure(
+        &mut settings,
+        Some("https://persona.example.com".into()),
+        Some(TOKEN),
+    )
+    .await;
+    let other_writer = crate::services::config_service::hold_install_turn().await;
+    let patching = tokio::spawn({
+        let db = db.clone();
+        async move {
+            patch(
+                &db,
+                OWNER,
+                json!({ "url": "https://persona.example.com/v2" }),
+            )
+            .await
+        }
+    });
+    // The PATCH gets as far as the turn (its owner check reads the database).
+    // Should it not have yet, it reads the other writer's URL anyway, and this
+    // passes whichever way the URL is weighed: it never fails for being slow.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let elsewhere_token = "elsewhere-token-0123456789";
+    crate::services::config_service::ConfigService::new(db.clone())
+        .update_configs(std::collections::HashMap::from([
+            (
+                "merope_persona_url".to_string(),
+                json!("https://elsewhere.example.com"),
+            ),
+            ("merope_persona_token".to_string(), json!(elsewhere_token)),
+        ]))
+        .await
+        .unwrap();
+    {
+        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+        config.merope_persona_url = Some("https://elsewhere.example.com".into());
+        config.merope_persona_token = Some(elsewhere_token.into());
+    }
+    drop(other_writer);
+    let shown = patching.await.unwrap();
+    let style = stored_style().await;
+    let row = stored_row(db, "merope_persona_token").await;
+    settings.put_back().await;
+    schema.drop().await;
+    assert!(shown.is_ok(), "{shown:?}");
+    assert_eq!(style, (Some("https://persona.example.com/v2".into()), None));
+    assert_eq!(row, Some(json!("")));
+}
+
 /// An image provider that counts what it is asked; its base URL.
 async fn provider() -> (String, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));

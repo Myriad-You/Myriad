@@ -100,24 +100,33 @@ pub async fn update_persona_style(
             Some(token)
         }
     };
-    let current = crate::GLOBAL_DYNAMIC_CONFIG
-        .read()
-        .await
-        .merope_persona_url
-        .clone();
-    let token =
-        persona_style::token_after_url_change(current.as_deref(), url.as_deref(), token.as_deref());
-    let mut updates = HashMap::new();
-    if let Some(url) = &url {
-        updates.insert("merope_persona_url".to_string(), json!(url));
-    }
-    if let Some(token) = &token {
-        updates.insert("merope_persona_token".to_string(), json!(token));
-    }
+    // Whether the stored token goes with the URL is weighed on the URL
+    // installed when this writer's turn comes: one weighed on a URL another
+    // writer has replaced since could keep a token for another origin.
+    let given = url.clone();
     let dynamic = crate::services::config_service::store_and_update_installed(
         &crate::GLOBAL_DYNAMIC_CONFIG,
-        ConfigService::new(db).update_configs(updates),
-        |config| {
+        |installed| {
+            let token = persona_style::token_after_url_change(
+                installed.merope_persona_url.as_deref(),
+                given.as_deref(),
+                token.as_deref(),
+            );
+            let mut updates = HashMap::new();
+            if let Some(url) = &given {
+                updates.insert("merope_persona_url".to_string(), json!(url));
+            }
+            if let Some(token) = &token {
+                updates.insert("merope_persona_token".to_string(), json!(token));
+            }
+            async move {
+                ConfigService::new(db)
+                    .update_configs(updates)
+                    .await
+                    .map(|()| token)
+            }
+        },
+        |config, token| {
             if let Some(url) = url {
                 config.merope_persona_url = Some(url).filter(|url| !url.is_empty());
             }

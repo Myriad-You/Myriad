@@ -165,11 +165,15 @@ pub async fn update_see_through_token(
     require_merope_enabled().await?;
     require_owner(&claims, &db).await?;
     let token = see_through::validate_hf_token(&payload.token).map_err(see_through_error)?;
+    let row = json!(token.clone());
     let space = crate::services::config_service::store_and_update_installed(
         &crate::GLOBAL_DYNAMIC_CONFIG,
-        crate::services::config_service::ConfigService::new(db)
-            .update_config("see_through_hf_token", json!(token.clone())),
-        |config| {
+        |_| async move {
+            crate::services::config_service::ConfigService::new(db)
+                .update_config("see_through_hf_token", row)
+                .await
+        },
+        |config, ()| {
             config.see_through_hf_token = Some(token);
             see_through::configured_space(config)
         },
@@ -198,13 +202,15 @@ pub async fn update_see_through_space(
         .transpose()
         .map_err(see_through_error)?;
     let stored = space.as_ref().map(|space| space.name().to_string());
+    let row = json!(stored.clone().unwrap_or_default());
     let (token_configured, space) = crate::services::config_service::store_and_update_installed(
         &crate::GLOBAL_DYNAMIC_CONFIG,
-        crate::services::config_service::ConfigService::new(db).update_config(
-            "see_through_space",
-            json!(stored.clone().unwrap_or_default()),
-        ),
-        |config| {
+        |_| async move {
+            crate::services::config_service::ConfigService::new(db)
+                .update_config("see_through_space", row)
+                .await
+        },
+        |config, ()| {
             config.see_through_space = stored;
             (
                 see_through::configured_hf_token(config).is_some(),

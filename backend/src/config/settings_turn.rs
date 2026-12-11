@@ -141,6 +141,8 @@ mod tests {
             .await;
         let reading = GLOBAL_DYNAMIC_CONFIG.read().await;
         drop(turn);
+        // The thread cannot put back while this reads: the turn is still its.
+        let let_go_early = DYNAMIC_CONFIG_TURN.try_lock().is_ok();
         drop(reading);
         let dropped_while_read = {
             let _next = SettingsTurn::take().await;
@@ -155,6 +157,10 @@ mod tests {
             (base.clone(), Some("meanwhile.invalid".into()), merope)
         );
         assert_eq!(dropped, base);
+        assert!(
+            !let_go_early,
+            "the turn is let go before the fields are back"
+        );
         assert_eq!(dropped_while_read, base);
     }
 }
