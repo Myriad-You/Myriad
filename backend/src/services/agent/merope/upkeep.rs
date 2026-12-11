@@ -38,8 +38,9 @@ pub async fn tick(db: DatabaseConnection) {
         if let Some(owner) = super::call::site_owner().await {
             super::chat_near::fill_behind(db.clone(), owner);
         }
-        // On her managed runner, one at a time: refused, the next upkeep
-        // tries again.
+        // On her managed runner; a run still under way from the last upkeep
+        // is left to finish (`fill_every` runs one at a time), and one the
+        // runner has no room for waits for the next upkeep.
         let every = db.clone();
         let _ = super::background::spawn("memories' vectors", async move {
             crate::services::agent::memory::meaning::fill_every(&every).await;

@@ -77,6 +77,13 @@ fn piece_for(model: &str, missing: usize) -> usize {
 /// Fewer memories with vectors than this give no sense of the rest.
 use myriad_agent_rules::memory::rank::AT_LEAST;
 
+/// What reaching an embedding model takes ([`Meaning::reached_by`]).
+struct Reached {
+    model: String,
+    keeping: (crate::config::ResolvedAiConfig, String),
+    asking: Option<(crate::config::ResolvedAiConfig, String)>,
+}
+
 /// The embedding model in use, when one is set.
 pub struct Meaning {
     analyzer: AiAnalyzer,
@@ -103,33 +110,46 @@ impl Meaning {
         Self::on_site(within).await
     }
 
-    /// The site's embedding model, each request given `within`.
+    /// The site's embedding model, each request given `within`. What it
+    /// takes is read from the config at once, and the lock let go before
+    /// the model is reached (reaching it reads the config again).
     async fn on_site(within: Duration) -> Option<Self> {
-        let model = crate::GLOBAL_DYNAMIC_CONFIG
-            .read()
-            .await
-            .aux_embedding_model
-            .trim()
-            .to_string();
+        let reached = Self::reached_by(&*crate::GLOBAL_DYNAMIC_CONFIG.read().await)?;
+        Self::reach(reached, within).await
+    }
+
+    /// What reaching the embedding model `config` names takes: the model,
+    /// and its source with the name it is asked under for what is kept and,
+    /// when served by kind of text ([`by_kind`]), for what is asked
+    /// (`<name>#d`, `<name>#q`); any other model is asked under its own name
+    /// for both.
+    fn reached_by(config: &crate::config::DynamicConfig) -> Option<Reached> {
+        let model = config.aux_embedding_model.trim().to_string();
         let (keeping, asking) = asked_as(&model);
-        let Some(asking) = asking else {
-            // Asked under its own name: the request is as it always was.
-            let analyzer =
-                crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(within))
-                    .await?;
-            return Some(Self {
-                analyzer,
-                asking: None,
-                model,
-            });
+        let keeping = (config.resolve_lite_embedding_ai_config()?, keeping);
+        let asking = match asking {
+            Some(name) => Some((config.resolve_lite_embedding_ai_config()?, name)),
+            None => None,
         };
-        let reach = |name: String| {
-            crate::services::ai::create_lite_embedding_analyzer_as(Some(within), name)
+        Some(Reached {
+            model,
+            keeping,
+            asking,
+        })
+    }
+
+    async fn reach(reached: Reached, within: Duration) -> Option<Self> {
+        let at = |(resolved, name): (crate::config::ResolvedAiConfig, String)| {
+            crate::services::ai::create_embedding_analyzer_on(resolved, Some(within), name)
+        };
+        let asking = match reached.asking {
+            Some(asking) => Some(at(asking).await?),
+            None => None,
         };
         Some(Self {
-            analyzer: reach(keeping).await?,
-            asking: Some(reach(asking).await?),
-            model,
+            analyzer: at(reached.keeping).await?,
+            asking,
+            model: reached.model,
         })
     }
 
@@ -182,6 +202,11 @@ impl Meaning {
     }
 }
 
+/// Every memory in use given a vector after a change of model.
+#[path = "meaning_fill.rs"]
+mod fill;
+pub(crate) use fill::fill_every;
+
 /// What a memory bench changes here (test builds only; production reads none
 /// of it), read in this one place: the bench labels its report with each
 /// (`merope::memory_bench::ablation`), so a run is never read, or taken up,
@@ -190,9 +215,6 @@ impl Meaning {
 #[cfg(test)]
 #[path = "meaning_bench.rs"]
 pub(crate) mod bench;
-#[cfg(test)]
-#[path = "meaning_fill_tests.rs"]
-mod fill_tests;
 #[cfg(test)]
 pub use bench::fill;
 #[cfg(test)]
@@ -464,64 +486,6 @@ fn asked_unanswered<T>(at: &'static str, answered: &Answered<T>, took: std::time
     );
 }
 
-/// Most pieces one run of [`fill_every`] goes through: a run ends, the next
-/// upkeep goes on.
-const FILL_EVERY_PIECES: usize = 400;
-
-/// Every memory in use given a vector under the model in use, newest first,
-/// a piece at a time: what a change of model leaves to be done all at once
-/// rather than a batch behind each reply. The text is what recall embeds,
-/// the memory with its cues, so the vector is found again by its digest.
-/// Stops at a piece not all given one (the model did not answer, or a
-/// memory cannot be embedded): the next upkeep tries again. How many were
-/// given one.
-pub(crate) async fn fill_every(db: &sea_orm::DatabaseConnection) -> usize {
-    use sea_orm::FromQueryResult;
-    let Some(meaning) = Meaning::keeping(FILL_BEHIND_WITHIN).await else {
-        return 0;
-    };
-    let piece = piece_for(&meaning.model, FILL_PER_ASK);
-    let mut given = 0;
-    let mut last: Vec<String> = Vec::new();
-    for _ in 0..FILL_EVERY_PIECES {
-        let rows = agent_memories::Model::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT m.* FROM agent_memories m \
-             WHERE m.invalid_at IS NULL AND btrim(m.content) <> '' \
-             AND NOT EXISTS (SELECT 1 FROM agent_memory_embeddings e \
-                             WHERE e.memory_id = m.id AND e.model = $1) \
-             ORDER BY m.created_at DESC, m.id LIMIT $2",
-            [meaning.model.clone().into(), (piece as i64).into()],
-        ))
-        .all(db)
-        .await;
-        let rows = match rows {
-            Ok(rows) if !rows.is_empty() => rows,
-            Ok(_) => break,
-            Err(error) => {
-                tracing::warn!(%error, "memories still without a vector could not be read");
-                break;
-            }
-        };
-        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-        // The same again: they were given one that was not kept.
-        if ids == last {
-            break;
-        }
-        let (rows, _) = super::unified::with_cues(db, rows).await;
-        let kept = embed_and_keep(db, &meaning, &rows, FILL_BEHIND_WITHIN).await;
-        given += kept.len();
-        if kept.len() < ids.len() {
-            break;
-        }
-        last = ids;
-    }
-    if given > 0 {
-        tracing::info!(given, model = %meaning.model, "memories given vectors");
-    }
-    given
-}
-
 /// How close each of `rows` is to `query` in meaning, by memory id; empty
 /// when there is no model, it did not answer in time, or too few memories
 /// have vectors to tell. Embeds up to `fill` memories still without one in
@@ -787,32 +751,6 @@ mod tests {
         assert_eq!(piece_for("perplexity/pplx-embed-v1-0.6b", 63), 63);
         assert_eq!(piece_for("echo-v25-s1-t09", 63), FILL_PIECE_BY_KIND);
         assert_eq!(63_usize.div_ceil(FILL_PIECE_BY_KIND), 2);
-    }
-
-    #[tokio::test]
-    async fn what_is_asked_goes_as_asked_and_what_is_kept_as_kept() {
-        let reach = |name: &str| {
-            AiAnalyzer::new_with_timeout(
-                crate::services::analyzer::AiProvider::OpenAI,
-                String::new(),
-                name.to_string(),
-                Some("http://127.0.0.1:9/v1".to_string()),
-                ASK_WITHIN,
-            )
-        };
-        let served = Meaning {
-            analyzer: reach("echo-x#d").await,
-            asking: Some(reach("echo-x#q").await),
-            model: "echo-x".into(),
-        };
-        assert_eq!(served.asker().model_name(), "echo-x#q");
-        assert_eq!(served.analyzer.model_name(), "echo-x#d");
-        let elsewhere = Meaning {
-            analyzer: reach("pplx").await,
-            asking: None,
-            model: "pplx".into(),
-        };
-        assert_eq!(elsewhere.asker().model_name(), "pplx");
     }
 
     #[tokio::test]
