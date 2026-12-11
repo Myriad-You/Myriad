@@ -114,12 +114,9 @@ pub async fn update_persona_style(
     if let Some(token) = &token {
         updates.insert("merope_persona_token".to_string(), json!(token));
     }
-    ConfigService::new(db)
-        .update_configs(updates)
-        .await
-        .map_err(internal_error)?;
-    let dynamic = crate::services::config_service::update_installed(
+    let dynamic = crate::services::config_service::store_and_update_installed(
         &crate::GLOBAL_DYNAMIC_CONFIG,
+        ConfigService::new(db).update_configs(updates),
         |config| {
             if let Some(url) = url {
                 config.merope_persona_url = Some(url).filter(|url| !url.is_empty());
@@ -130,7 +127,8 @@ pub async fn update_persona_style(
             config.clone()
         },
     )
-    .await;
+    .await
+    .map_err(internal_error)?;
     persona_style::forget_answers();
     Ok(Json(persona_style::status(&dynamic)))
 }

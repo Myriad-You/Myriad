@@ -110,8 +110,9 @@ impl FromRef<AppState> for RigSite {
 /// after [`AppState::from_shared`]).
 ///
 /// **HTTP handlers (full mode):** use `State<Arc<tokio::sync::RwLock<DynamicConfig>>>` /
-/// `AppState` and pass that handle to `config_service::install_dynamic_config`.
-/// Do not call this accessor from request paths.
+/// `AppState` and pass that handle to `ConfigService::reload_into` (or
+/// `config_service::store_and_update_installed` for single fields), never to
+/// `install_dynamic_config` alone. Do not call this accessor from request paths.
 ///
 /// **Allowed callers:** bootstrap (`main` / router reload), CONFIG_MODE setup
 /// routes (no AppState), and non-HTTP background services that still use the

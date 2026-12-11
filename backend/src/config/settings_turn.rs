@@ -90,7 +90,8 @@ mod tests {
 
     /// The fields set go back, the first value of one set twice; one changed
     /// meanwhile and not set through the turn keeps its change. A turn
-    /// dropped without `put_back` puts back as well, before the next turn.
+    /// dropped without `put_back` puts back as well, before the next turn:
+    /// also while a reader holds the settings.
     #[tokio::test]
     async fn a_turn_puts_back_its_own_fields_and_no_other() {
         let mut turn = SettingsTurn::take().await;
@@ -133,10 +134,27 @@ mod tests {
                 .github_api_base_url
                 .clone()
         };
+        // Dropped while a reader holds the settings: put back by the thread,
+        // before the next turn.
+        let mut turn = SettingsTurn::take().await;
+        turn.set(base_field, Some("https://read.invalid".into()))
+            .await;
+        let reading = GLOBAL_DYNAMIC_CONFIG.read().await;
+        drop(turn);
+        drop(reading);
+        let dropped_while_read = {
+            let _next = SettingsTurn::take().await;
+            GLOBAL_DYNAMIC_CONFIG
+                .read()
+                .await
+                .github_api_base_url
+                .clone()
+        };
         assert_eq!(
             put_back,
             (base.clone(), Some("meanwhile.invalid".into()), merope)
         );
         assert_eq!(dropped, base);
+        assert_eq!(dropped_while_read, base);
     }
 }

@@ -165,18 +165,17 @@ pub async fn update_see_through_token(
     require_merope_enabled().await?;
     require_owner(&claims, &db).await?;
     let token = see_through::validate_hf_token(&payload.token).map_err(see_through_error)?;
-    crate::services::config_service::ConfigService::new(db)
-        .update_config("see_through_hf_token", json!(token.clone()))
-        .await
-        .map_err(internal_error)?;
-    let space = crate::services::config_service::update_installed(
+    let space = crate::services::config_service::store_and_update_installed(
         &crate::GLOBAL_DYNAMIC_CONFIG,
+        crate::services::config_service::ConfigService::new(db)
+            .update_config("see_through_hf_token", json!(token.clone())),
         |config| {
             config.see_through_hf_token = Some(token);
             see_through::configured_space(config)
         },
     )
-    .await;
+    .await
+    .map_err(internal_error)?;
     let mut status = space_status(&space);
     status["tokenConfigured"] = json!(true);
     Ok(Json(status))
@@ -199,15 +198,12 @@ pub async fn update_see_through_space(
         .transpose()
         .map_err(see_through_error)?;
     let stored = space.as_ref().map(|space| space.name().to_string());
-    crate::services::config_service::ConfigService::new(db)
-        .update_config(
+    let (token_configured, space) = crate::services::config_service::store_and_update_installed(
+        &crate::GLOBAL_DYNAMIC_CONFIG,
+        crate::services::config_service::ConfigService::new(db).update_config(
             "see_through_space",
             json!(stored.clone().unwrap_or_default()),
-        )
-        .await
-        .map_err(internal_error)?;
-    let (token_configured, space) = crate::services::config_service::update_installed(
-        &crate::GLOBAL_DYNAMIC_CONFIG,
+        ),
         |config| {
             config.see_through_space = stored;
             (
@@ -216,7 +212,8 @@ pub async fn update_see_through_space(
             )
         },
     )
-    .await;
+    .await
+    .map_err(internal_error)?;
     let mut status = space_status(&space);
     status["tokenConfigured"] = json!(token_configured);
     Ok(Json(status))
