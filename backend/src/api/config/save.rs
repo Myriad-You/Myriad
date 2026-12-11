@@ -436,6 +436,10 @@ pub(crate) fn collect_database_updates_with_vendor(
                 JsonValue::String(field.value.clone()),
             ),
             "aux_ai_source" => ("aux_ai_source", JsonValue::String(field.value.clone())),
+            "aux_embedding_source" => (
+                "aux_embedding_source",
+                JsonValue::String(field.value.clone()),
+            ),
             // AI 图片生成配置
             "ai_image_model" => ("ai_image_model", JsonValue::String(field.value.clone())),
             "provider_openai_api_key" => (
@@ -555,6 +559,8 @@ pub(crate) fn collect_database_updates_with_vendor(
                 | "aux_embedding_model"
                 // Cleared: judgments and embeddings go back to Lite's source.
                 | "aux_ai_source"
+                // Cleared: embeddings go back to the judgment source.
+                | "aux_embedding_source"
                 // Cleared: with Pro on, its work goes to Standard.
                 | "pro_ai_model"
                 | "pro_ai_source"

@@ -116,6 +116,7 @@ standard_fields! {
         aux_judge_model,
         aux_embedding_model,
         aux_ai_source,
+        aux_embedding_source,
         pro_ai_source,
         pro_ai_model,
         ai_image_model,

@@ -466,6 +466,11 @@ pub struct DynamicConfig {
     /// while they stay where they are. Blank (never chosen): Lite's source
     /// of now, which is also what the settings page shows chosen.
     pub aux_ai_source: String,
+    /// Where the embedding model runs, when not where the judgment model
+    /// does (a vendor source slug): a model served on this machine, say,
+    /// while judgments stay on a provider. Blank: the judgment and embedding
+    /// source, as ever.
+    pub aux_embedding_source: String,
     // Pro 有开关；开着却没填模型时，Pro 的活交给 Standard。
     pub pro_enabled: bool,
     /// Pro 的服务商源。留空跟 Standard 用同一个。
@@ -895,6 +900,7 @@ impl Default for DynamicConfig {
             aux_judge_model: String::new(),
             aux_embedding_model: String::new(),
             aux_ai_source: String::new(),
+            aux_embedding_source: String::new(),
             pro_enabled: false,
             pro_ai_source: String::new(),
             pro_ai_model: "anthropic/claude-opus-5.5".to_string(),
@@ -1633,6 +1639,12 @@ impl DynamicConfig {
         if model.is_empty() {
             return None;
         }
+        // A source of its own: there or nowhere, never the judgment model's.
+        let own = self.aux_embedding_source.trim();
+        if !own.is_empty() {
+            let resolved = self.resolve_on_source(own, model);
+            return resolved.text_ready().then_some(resolved);
+        }
         if !self.aux_chosen()
             && let Some(lite) = self.resolve_strict_lite_ai_config()
         {
@@ -1657,6 +1669,17 @@ impl DynamicConfig {
             self.tier_source(ModelTier::Lite)
         } else {
             chosen.to_string()
+        }
+    }
+
+    /// The embedding source: its own when chosen, else the judgment and
+    /// embedding source.
+    pub fn embedding_source_slug(&self) -> String {
+        let own = self.aux_embedding_source.trim();
+        if own.is_empty() {
+            self.aux_source_slug()
+        } else {
+            own.to_string()
         }
     }
 
@@ -2341,6 +2364,63 @@ mod tests {
         nothing.ai_vendor_sources[1].enabled = false;
         assert!(nothing.resolve_lite_judge_ai_config().is_none());
         assert!(nothing.resolve_lite_embedding_ai_config().is_none());
+    }
+
+    #[test]
+    fn the_embedding_model_can_run_on_a_source_of_its_own() {
+        let provider = AiVendorSource {
+            slug: "openrouter".into(),
+            kind: "openrouter".into(),
+            enabled: true,
+            credential_mode: "own".into(),
+            api_key: Some("or-key".into()),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            ..AiVendorSource::default()
+        };
+        let here = AiVendorSource {
+            slug: "echo".into(),
+            kind: "custom".into(),
+            display_name: "Echo".into(),
+            enabled: true,
+            credential_mode: "none".into(),
+            base_url: "http://127.0.0.1:1107/v1".into(),
+            ..AiVendorSource::default()
+        };
+        let site = DynamicConfig {
+            aux_ai_source: "openrouter".to_string(),
+            aux_judge_model: "openai/gpt-6-luna".to_string(),
+            aux_embedding_model: "echo-v25-s1-t09".to_string(),
+            aux_embedding_source: "echo".to_string(),
+            ai_vendor_sources: vec![provider, here],
+            ..DynamicConfig::default()
+        };
+        // Embeddings on this machine, no key needed.
+        let embedding = site.resolve_lite_embedding_ai_config().unwrap();
+        assert_eq!(embedding.base_url, "http://127.0.0.1:1107/v1");
+        assert_eq!(embedding.model, "echo-v25-s1-t09");
+        assert_eq!(site.embedding_source_slug(), "echo");
+        // Judgments stay where they were.
+        let judge = site.resolve_lite_judge_ai_config().unwrap();
+        assert!(judge.base_url.contains("openrouter"));
+        assert_eq!(site.aux_source_slug(), "openrouter");
+        // Its source off: recall by words, never on the judgment source.
+        let mut off = site.clone();
+        off.ai_vendor_sources[1].enabled = false;
+        assert!(off.resolve_lite_embedding_ai_config().is_none());
+        // Never chosen: the judgment and embedding source, as before.
+        let blank = DynamicConfig {
+            aux_embedding_source: String::new(),
+            aux_embedding_model: "perplexity/pplx-embed-v1-0.6b".to_string(),
+            ..site
+        };
+        assert!(
+            blank
+                .resolve_lite_embedding_ai_config()
+                .unwrap()
+                .base_url
+                .contains("openrouter")
+        );
+        assert_eq!(blank.embedding_source_slug(), "openrouter");
     }
 
     #[test]
