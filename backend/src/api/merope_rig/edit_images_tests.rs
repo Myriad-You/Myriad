@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::edit_images::{EDIT_IMAGE_MAX, TEST_ROOT, routes};
+use super::edit_images::{EDIT_IMAGE_MAX, TEST_READ_WITHIN, TEST_ROOT, routes};
 use crate::{middleware::auth::Claims, services::principal::SITE_OWNER_ID_SQL};
 
 const OWNER: i32 = 7;
@@ -71,9 +71,9 @@ fn claims(sub: i32) -> Claims {
     }
 }
 
-/// The routes over a directory of the test's own, removed when dropped; her switch on for the
-/// test (`DYNAMIC_CONFIG_TURN` held while it lives) and the site's settings put back as they were
-/// after it.
+/// The routes over a directory of the test's own, removed when dropped; her switches
+/// (`merope_enabled`, `pro_enabled`) on for the test, `DYNAMIC_CONFIG_TURN` held while it lives,
+/// and put back as they were after it (`done`).
 struct Site {
     db: DatabaseConnection,
     root: PathBuf,
@@ -83,6 +83,15 @@ struct Site {
 }
 
 impl Site {
+    /// The test is over: her switches put back as they were, the turn still held.
+    async fn done(mut self) {
+        if let Some((merope, pro)) = self.switches.take() {
+            let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+            config.merope_enabled = merope;
+            config.pro_enabled = pro;
+        }
+    }
+
     async fn new() -> Self {
         let turn = super::DYNAMIC_CONFIG_TURN.lock().await;
         let switches = {
@@ -173,17 +182,6 @@ impl Site {
             .unwrap_or_default();
         names.sort();
         names
-    }
-}
-
-impl Site {
-    /// The test is over: her switches put back as they were, the turn still held.
-    async fn done(mut self) {
-        if let Some((merope, pro)) = self.switches.take() {
-            let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-            config.merope_enabled = merope;
-            config.pro_enabled = pro;
-        }
     }
 }
 
@@ -350,15 +348,20 @@ async fn a_body_cut_off_while_it_is_sent_is_refused_and_nothing_is_left() {
     site.done().await;
 }
 
-/// Time stands still but for the read's deadline: a body that never comes is given up on.
-#[tokio::test(start_paused = true)]
+/// A body that never comes is given up on at the read's deadline: a second for this request
+/// (`TEST_READ_WITHIN`), on the real clock, and the test fails rather than waits should the
+/// deadline be gone.
+#[tokio::test]
 async fn a_body_not_sent_in_time_is_refused_and_nothing_is_left() {
     let site = Site::new().await;
     let hash = image_id(&png(3, 2, 0));
     let stalled = Body::from_stream(futures::stream::pending::<Result<Vec<u8>, std::io::Error>>());
     let (status, body, _, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(61),
-        site.call(OWNER, Method::PUT, &hash, stalled),
+        std::time::Duration::from_secs(30),
+        TEST_READ_WITHIN.scope(
+            std::time::Duration::from_secs(1),
+            site.call(OWNER, Method::PUT, &hash, stalled),
+        ),
     )
     .await
     .expect("the read's own deadline answers first");
@@ -367,7 +370,7 @@ async fn a_body_not_sent_in_time_is_refused_and_nothing_is_left() {
         (
             StatusCode::REQUEST_TIMEOUT,
             &json!("edit_image_timed_out"),
-            &json!(60)
+            &json!(1)
         ),
         "{body}"
     );

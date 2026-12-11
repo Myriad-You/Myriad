@@ -60,6 +60,9 @@ tokio::task_local! {
     /// The directory the test whose request this is keeps its images in, for its request only
     /// (a router called in place runs in the test's task).
     pub(super) static TEST_ROOT: PathBuf;
+    /// How long the body of the test's request may take to come, for its request only, as
+    /// `turn_keyforms::tenant_upload::TEST_READ_DEADLINES`.
+    pub(super) static TEST_READ_WITHIN: Duration;
 }
 
 /// `PUT` and `GET /edit-images/{hash}`. `PUT` reads its body itself, within `EDIT_IMAGE_MAX`, once
@@ -288,6 +291,14 @@ fn image_too_large() -> ApiError {
 /// seconds: change it with this.
 const READ_WITHIN: Duration = Duration::from_secs(60);
 
+fn read_within() -> Duration {
+    #[cfg(test)]
+    if let Ok(within) = TEST_READ_WITHIN.try_with(|within| *within) {
+        return within;
+    }
+    READ_WITHIN
+}
+
 /// An image's body cut off while it was sent: nothing is wrong with the image, so it is the
 /// upload's code, not `edit_image_invalid`. A client that went away is no news: not a warning.
 fn body_cut_off(error: &dyn std::fmt::Display) -> ApiError {
@@ -310,7 +321,7 @@ fn body_timed_out() -> ApiError {
         Json(json!({
             "error": "The image was not sent in time",
             "code": "edit_image_timed_out",
-            "seconds": READ_WITHIN.as_secs(),
+            "seconds": read_within().as_secs(),
         })),
     )
 }
@@ -326,7 +337,7 @@ async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
     if said.is_some_and(|length| length > EDIT_IMAGE_MAX as u64) {
         return Err(image_too_large());
     }
-    match tokio::time::timeout(READ_WITHIN, Limited::new(body, EDIT_IMAGE_MAX).collect()).await {
+    match tokio::time::timeout(read_within(), Limited::new(body, EDIT_IMAGE_MAX).collect()).await {
         Err(_) => Err(body_timed_out()),
         Ok(Ok(collected)) => Ok(collected.to_bytes()),
         Ok(Err(error)) if error.is::<LengthLimitError>() => Err(image_too_large()),
