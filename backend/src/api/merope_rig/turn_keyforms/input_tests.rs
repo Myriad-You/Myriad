@@ -549,8 +549,10 @@ async fn site_configured() -> ConfigPutBack {
 
 #[tokio::test]
 async fn the_sites_start_runs_from_its_record_and_ends_on_the_personas_master() {
-    let _turn = super::super::super::DYNAMIC_CONFIG_TURN.lock().await;
+    // The slot before the turn, as every test that takes both does: one that took them the
+    // other way round would wait on a test that waits on it.
     let _slot = JOB_TESTS.lock().await;
+    let _turn = super::super::super::DYNAMIC_CONFIG_TURN.lock().await;
     let Some(schema) = without_persona("rig_input_site_start").await else {
         return;
     };

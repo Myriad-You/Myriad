@@ -84,7 +84,8 @@ pub(crate) use package::{cleanup_verified_packages, wardrobe_outfit_face};
 pub(crate) use staged_parts::sweep as cleanup_staged_parts;
 
 /// Tests that change the process-wide `GLOBAL_DYNAMIC_CONFIG` take turns
-/// here, so one never reads a switch another set for itself.
+/// here, so one never reads a switch another set for itself. A test that
+/// also takes `turn_keyforms::together::JOB_TESTS` takes that first.
 #[cfg(test)]
 pub(crate) static DYNAMIC_CONFIG_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

@@ -540,11 +540,21 @@ impl GeminiApiUrl {
 mod tests {
     use super::*;
     use crate::GLOBAL_DYNAMIC_CONFIG;
-    use lazy_static::lazy_static;
-    use tokio::sync::Mutex;
 
-    lazy_static! {
-        static ref TEST_MUTEX: Mutex<()> = Mutex::new(());
+    /// What `read` gives with the process's `github_api_base_url` set to `base`. Taken in turn
+    /// with every test that changes the process's settings (`DYNAMIC_CONFIG_TURN`), and only
+    /// that field put back, awaited, before the turn is let go: a switch another test set for
+    /// itself is never written over.
+    async fn with_github_api_base<T>(base: &str, read: impl std::future::Future<Output = T>) -> T {
+        let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+        let before = GLOBAL_DYNAMIC_CONFIG
+            .write()
+            .await
+            .github_api_base_url
+            .replace(base.to_string());
+        let read = read.await;
+        GLOBAL_DYNAMIC_CONFIG.write().await.github_api_base_url = before;
+        read
     }
 
     #[test]
@@ -684,40 +694,66 @@ mod tests {
 
     #[tokio::test]
     async fn github_api_base_url_should_follow_dynamic_config_runtime() {
-        let _guard = TEST_MUTEX.lock().await;
-        let original = { GLOBAL_DYNAMIC_CONFIG.read().await.clone() };
-
-        {
-            let mut config = GLOBAL_DYNAMIC_CONFIG.write().await;
-            config.github_api_base_url = Some("https://mirror.example.com".to_string());
-        }
-
-        let base = GitHubApiUrl::get_api_base().await;
+        let base =
+            with_github_api_base("https://mirror.example.com", GitHubApiUrl::get_api_base()).await;
         assert_eq!(base, "https://mirror.example.com");
-
-        {
-            let mut config = GLOBAL_DYNAMIC_CONFIG.write().await;
-            *config = original;
-        }
     }
 
     #[tokio::test]
     async fn github_api_user_url_should_use_dynamic_base() {
-        let _guard = TEST_MUTEX.lock().await;
-        let original = { GLOBAL_DYNAMIC_CONFIG.read().await.clone() };
-
-        {
-            let mut config = GLOBAL_DYNAMIC_CONFIG.write().await;
-            config.github_api_base_url = Some("https://mirror.local".to_string());
-        }
-
-        let url = GitHubApiUrl::user_url("octocat").await;
+        let url =
+            with_github_api_base("https://mirror.local", GitHubApiUrl::user_url("octocat")).await;
         assert_eq!(url, "https://mirror.local/users/octocat");
+    }
 
-        {
-            let mut config = GLOBAL_DYNAMIC_CONFIG.write().await;
-            *config = original;
+    /// While another test holds the turn, `with_github_api_base` changes nothing; in its own
+    /// turn it puts back its field alone, so another field changed meanwhile stays as it was
+    /// changed.
+    #[tokio::test]
+    async fn the_github_base_waits_its_turn_and_puts_back_only_its_own_field() {
+        let turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+        let (base_before, bypass_before) = {
+            let config = GLOBAL_DYNAMIC_CONFIG.read().await;
+            (
+                config.github_api_base_url.clone(),
+                config.proxy_bypass.clone(),
+            )
+        };
+        let waiting = tokio::spawn(with_github_api_base("https://waiting.example", async {
+            GLOBAL_DYNAMIC_CONFIG.write().await.proxy_bypass = Some("meanwhile.invalid".into());
+            GitHubApiUrl::get_api_base().await
+        }));
+        // A test's runtime has one thread: what was spawned runs only while this test waits.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
         }
+        let in_another_turn = (
+            waiting.is_finished(),
+            GLOBAL_DYNAMIC_CONFIG
+                .read()
+                .await
+                .github_api_base_url
+                .clone(),
+        );
+        drop(turn);
+        let base = waiting.await;
+        // `proxy_bypass` is left changed from the spawned turn to this one; a test in a turn
+        // between reads it with the proxy off, as every test has it. Both fields are put back
+        // here, before anything is checked: also where the spawned task panicked.
+        let after = {
+            let _turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
+            let mut config = GLOBAL_DYNAMIC_CONFIG.write().await;
+            let after = (
+                config.github_api_base_url.clone(),
+                config.proxy_bypass.clone(),
+            );
+            config.github_api_base_url = base_before.clone();
+            config.proxy_bypass = bypass_before;
+            after
+        };
+        assert_eq!(in_another_turn, (false, base_before.clone()));
+        assert_eq!(base.unwrap(), "https://waiting.example");
+        assert_eq!(after, (base_before, Some("meanwhile.invalid".to_string())));
     }
 
     #[test]
