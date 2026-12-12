@@ -192,9 +192,10 @@ pub(super) async fn apply_and_store(
         .await
         .map_err(internal_error)?;
     let base_id = base.to_owned();
+    let images = StoredImages::site();
     // Decoding, shifting and encoding a large atlas takes a while: off the async workers.
     let (edited, atlas) = tokio::task::spawn_blocking(move || {
-        let edited = apply_record(&source, &atlas, &record, &base_id, &StoredImages::site());
+        let edited = apply_record(&source, &atlas, &record, &base_id, &images);
         (edited, atlas)
     })
     .await

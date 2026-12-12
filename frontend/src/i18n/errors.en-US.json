@@ -551,6 +551,8 @@
     "studio_package_unknown": "This package is not one of the site’s figures now. Reload the list and choose again.",
     "edit_image_missing": "The images these edits use are not on the site yet. Upload them and save again.",
     "edit_image_invalid": "That image can’t be used in edits. Use a PNG with transparency, at most 8192 pixels a side.",
+    "edit_image_too_large": "That image is over 9 MB, too large to use in edits. Use a smaller image.",
+    "edit_image_timed_out": "The image took too long to upload (over 60 seconds). Try again on a faster connection.",
     "edit_record_invalid": "The edits could not be read. Refresh and make them again.",
     "edit_result_invalid": "The edits would leave the figure unusable, so they were not saved. Undo the last change and try again.",
     "rig_version_unavailable": "That version no longer belongs to this figure (its picture may have just changed). Reload and choose again.",

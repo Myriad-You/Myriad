@@ -33,6 +33,15 @@ async fn reclaim() {
     crate::api::merope_rig::cleanup_verified_packages().await;
     if tokio::time::timeout(
         Duration::from_secs(30),
+        crate::api::merope_rig::prune_edit_image_partials(),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("edit image partial sweep timed out");
+    }
+    if tokio::time::timeout(
+        Duration::from_secs(30),
         agent::executor::task_store::cleanup_retained_state(),
     )
     .await

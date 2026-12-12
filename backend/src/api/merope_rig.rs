@@ -25,6 +25,8 @@ mod arm_variants;
 mod avatar;
 mod decompose;
 mod edit_images;
+#[cfg(test)]
+mod edit_images_tests;
 mod edits;
 mod expressions;
 mod full_body;
@@ -44,6 +46,7 @@ mod style_source;
 #[cfg(test)]
 mod style_source_tests;
 mod turn_keyforms;
+pub(crate) use edit_images::sweep_partials as prune_edit_image_partials;
 pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
 
 /// How often this process looks for rig jobs waiting for a place.
@@ -277,12 +280,7 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             "/full-body/{outfit_id}/edits",
             patch(edits::save_full_body_edits).layer(DefaultBodyLimit::max(64 * 1024)),
         )
-        .route(
-            "/edit-images/{hash}",
-            put(edit_images::put_edit_image)
-                .layer(DefaultBodyLimit::max(edit_images::EDIT_IMAGE_MAX))
-                .get(edit_images::get_edit_image),
-        )
+        .route("/edit-images/{hash}", edit_images::routes())
         .route("/versions", get(versions::list_versions))
         .route("/versions/use", post(versions::use_version))
         .route(

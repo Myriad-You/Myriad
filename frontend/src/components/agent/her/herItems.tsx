@@ -116,5 +116,29 @@ export function herItems({
       })
     : []
 
-  return [...puzzles, ...wants, ...lately]
+  return distinct([...puzzles, ...wants, ...lately])
+}
+
+/**
+ * Row ids are only React keys. The endpoint gives none of these an id, so
+ * they are made from the text, and she may have made two puzzles that read
+ * the same: from the second on, a repeated id gets `#2`, `#3` in order (never
+ * one already taken); ids that do not repeat stay as they were. Which of two
+ * same-text rows gets `#2` follows their order, which is fine while rows hold
+ * no state of their own.
+ */
+function distinct(items: ManagedListItem[]): ManagedListItem[] {
+  const taken = new Set(items.map((item) => item.id))
+  const seen = new Set<ManagedListItem['id']>()
+  return items.map((item) => {
+    if (!seen.has(item.id)) {
+      seen.add(item.id)
+      return item
+    }
+    let n = 2
+    while (taken.has(`${item.id}#${n}`)) n++
+    const id = `${item.id}#${n}`
+    taken.add(id)
+    return { ...item, id }
+  })
 }

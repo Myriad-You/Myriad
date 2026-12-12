@@ -551,6 +551,8 @@
     "studio_package_unknown": "Dieses Paket gehört nicht mehr zu den Figuren der Website. Laden Sie die Liste neu und wählen Sie erneut.",
     "edit_image_missing": "Die Bilder, die diese Änderungen verwenden, sind noch nicht auf der Website. Laden Sie sie hoch und speichern Sie erneut.",
     "edit_image_invalid": "Dieses Bild kann für Änderungen nicht verwendet werden. Verwenden Sie ein PNG mit Transparenz, höchstens 8192 Pixel pro Seite.",
+    "edit_image_too_large": "Dieses Bild ist größer als 9 MB und zu groß für Änderungen. Verwenden Sie ein kleineres Bild.",
+    "edit_image_timed_out": "Das Hochladen des Bildes hat zu lange gedauert (über 60 Sekunden). Versuchen Sie es mit einer schnelleren Verbindung erneut.",
     "edit_record_invalid": "Die Änderungen konnten nicht gelesen werden. Laden Sie neu und nehmen Sie sie erneut vor.",
     "edit_result_invalid": "Mit diesen Änderungen wäre die Figur unbrauchbar, daher wurden sie nicht gespeichert. Machen Sie die letzte Änderung rückgängig und versuchen Sie es erneut.",
     "rig_version_unavailable": "Diese Version gehört nicht mehr zu dieser Figur (das Bild wurde wohl gerade geändert). Laden Sie neu und wählen Sie erneut.",
