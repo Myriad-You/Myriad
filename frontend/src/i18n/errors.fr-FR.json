@@ -551,6 +551,8 @@
     "studio_package_unknown": "Ce paquet ne fait plus partie des figures du site. Actualisez la liste et choisissez à nouveau.",
     "edit_image_missing": "Les images utilisées par ces modifications ne sont pas encore sur le site. Importez-les puis enregistrez à nouveau.",
     "edit_image_invalid": "Cette image ne peut pas servir aux modifications. Utilisez un PNG avec transparence, d’au plus 8192 pixels de côté.",
+    "edit_image_too_large": "Cette image dépasse 9 Mo, elle est trop grande pour servir aux modifications. Utilisez une image plus petite.",
+    "edit_image_timed_out": "L’envoi de l’image a pris trop de temps (plus de 60 secondes). Réessayez avec une connexion plus rapide.",
     "edit_record_invalid": "Les modifications n’ont pas pu être lues. Actualisez puis refaites-les.",
     "edit_result_invalid": "Ces modifications rendraient la figure inutilisable ; elles n’ont donc pas été enregistrées. Annulez la dernière modification et réessayez.",
     "rig_version_unavailable": "Cette version n’appartient plus à cette figure (son image vient peut-être de changer). Rechargez et choisissez à nouveau.",
