@@ -348,13 +348,9 @@ pub async fn save_settings(
         .update_config(myriad_blog::BLOG_SETTINGS_KEY, stored)
         .await
         .map_err(|_| ("Could not save blog settings", 500))?;
-    if let Ok(loaded) = ConfigService::new(db.clone()).load_config().await {
-        crate::services::config_service::install_dynamic_config(
-            &crate::GLOBAL_DYNAMIC_CONFIG,
-            loaded,
-        )
+    let _ = ConfigService::new(db.clone())
+        .reload_into(&crate::GLOBAL_DYNAMIC_CONFIG)
         .await;
-    }
     request_rebuild();
     Ok(snapshot(db).await)
 }

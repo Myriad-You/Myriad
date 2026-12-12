@@ -522,10 +522,8 @@ pub async fn change_site_domain(
 
     // 4) Refresh dynamic config cache (base_url used by OAuth URL builder etc.).
     // Same Arc as AppState.dynamic_config after from_shared — write via State.
-    match config_service.load_config().await {
-        Ok(new_config) => {
-            crate::services::config_service::install_dynamic_config(&dynamic_config, new_config)
-                .await;
+    match config_service.reload_into(&dynamic_config).await {
+        Ok(()) => {
             tracing::info!("✅ Global dynamic configuration cache updated after domain change");
         }
         Err(e) => {

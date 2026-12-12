@@ -144,13 +144,11 @@ pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> 
             let core = AppConfig::from_env()?;
             crate::middleware::cors_runtime::set_cors_origins(core.cors_origins.clone());
             *crate::GLOBAL_CONFIG.write().await = core;
-            match ConfigService::new(db.clone()).load_config().await {
-                Ok(config) => {
-                    crate::services::config_service::install_dynamic_config(
-                        &crate::GLOBAL_DYNAMIC_CONFIG,
-                        config,
-                    )
-                    .await;
+            match ConfigService::new(db.clone())
+                .reload_into(&crate::GLOBAL_DYNAMIC_CONFIG)
+                .await
+            {
+                Ok(()) => {
                     configured.store(true, Ordering::Release);
                 }
                 Err(error) => {

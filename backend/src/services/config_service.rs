@@ -10,6 +10,10 @@ pub(crate) mod legacy_ai_settings;
 /// Install a complete config and its process-wide policies under the same
 /// write lock. HTTP callers pass the config handle extracted from AppState;
 /// bootstrap and background services pass the process-shared handle.
+///
+/// Once the process serves, install through `reload_dynamic_config` (or
+/// `install_in_turn`), never this alone: a config loaded outside the turn
+/// can be older than a field `update_installed` has set since.
 pub async fn install_dynamic_config(
     target: &tokio::sync::RwLock<DynamicConfig>,
     config: DynamicConfig,
@@ -20,6 +24,77 @@ pub async fn install_dynamic_config(
     *current = config;
     // 整份配置刚从库里重读过（保存、恢复备份之后）：模块可见性也跟着重读。
     crate::services::module_visibility::invalidate_module_visibility_cache(None);
+}
+
+/// Who writes the installed config takes turns here. A reload reads the
+/// stored settings inside its turn; one field set after its row is stored
+/// (`update_installed`) waits for a reload in progress. So a reload that read
+/// before that row was stored installs before the field is set, never after:
+/// it cannot put the field back as it was.
+static INSTALL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The stored settings, read and installed in one turn.
+pub async fn reload_dynamic_config(
+    target: &tokio::sync::RwLock<DynamicConfig>,
+    db: &impl ConnectionTrait,
+) -> Result<()> {
+    reload_with(target, ConfigService::load_config_on(db)).await
+}
+
+/// `config`, installed in a turn: for a config read before the turn that must
+/// be installed even so (a restore whose settings no longer load afterwards).
+pub async fn install_in_turn(target: &tokio::sync::RwLock<DynamicConfig>, config: DynamicConfig) {
+    let _turn = INSTALL_TURN.lock().await;
+    install_dynamic_config(target, config).await;
+}
+
+async fn reload_with(
+    target: &tokio::sync::RwLock<DynamicConfig>,
+    load: impl std::future::Future<Output = Result<DynamicConfig>>,
+) -> Result<()> {
+    let _turn = INSTALL_TURN.lock().await;
+    install_dynamic_config(target, load.await?).await;
+    Ok(())
+}
+
+/// Store rows of settings and change the installed fields they hold, both in
+/// one turn: no reload reads or installs in between, so whichever of them, or
+/// of another writer that stores in its turn, comes last, the installed
+/// fields and the stored rows agree. What is stored is decided by `store` on
+/// the config installed when the turn begins (what it decides is handed to
+/// `change`), so a decision weighed on a value another writer has since
+/// changed is never stored.
+pub async fn store_and_update_installed<D, R, E, Stored>(
+    target: &tokio::sync::RwLock<DynamicConfig>,
+    store: impl FnOnce(&DynamicConfig) -> Stored,
+    change: impl FnOnce(&mut DynamicConfig, D) -> R,
+) -> std::result::Result<R, E>
+where
+    Stored: std::future::Future<Output = std::result::Result<D, E>>,
+{
+    let _turn = INSTALL_TURN.lock().await;
+    let stored = store(&*target.read().await);
+    let decided = stored.await?;
+    Ok(change(&mut *target.write().await, decided))
+}
+
+/// The turn writers of the installed config take, held by a test as another
+/// writer would hold it.
+#[cfg(test)]
+pub(crate) async fn hold_install_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    INSTALL_TURN.lock().await
+}
+
+/// Change installed fields whose rows the caller has already stored (in a
+/// transaction of its own, committed), between reloads (`INSTALL_TURN`). A
+/// reload that read before they were stored installs before this. Where the
+/// rows can be stored in the turn, `store_and_update_installed` instead.
+pub async fn update_installed<R>(
+    target: &tokio::sync::RwLock<DynamicConfig>,
+    change: impl FnOnce(&mut DynamicConfig) -> R,
+) -> R {
+    let _turn = INSTALL_TURN.lock().await;
+    change(&mut *target.write().await)
 }
 
 /// Optional config string: null / "" / whitespace → None.
@@ -348,6 +423,12 @@ impl ConfigService {
     /// 从数据库加载所有配置
     pub async fn load_config(&self) -> Result<DynamicConfig> {
         Self::load_config_on(&self.db).await
+    }
+
+    /// The stored settings, read and installed into `target` in one turn
+    /// (`reload_dynamic_config`).
+    pub async fn reload_into(&self, target: &tokio::sync::RwLock<DynamicConfig>) -> Result<()> {
+        reload_dynamic_config(target, &self.db).await
     }
 
     /// Full configuration as seen by `db`, which may be an open transaction:
@@ -996,6 +1077,173 @@ async fn upsert_configuration(
 
 #[cfg(test)]
 mod tests {
+    /// A field set after its row is stored, while a reload that read the
+    /// stored settings before that is still installing them, waits for that
+    /// reload and keeps its value; set straight into the config it would be
+    /// put back by the reload.
+    #[test]
+    fn a_field_set_while_a_reload_installs_what_it_read_before_is_kept() {
+        use crate::services::{memory_profile, outbound_security};
+        use std::sync::Arc;
+
+        // The install applies process-wide policies, as in
+        // `installing_dynamic_config_updates_and_revokes_process_policies`.
+        let _guard = memory_profile::test_profile_lock();
+        let previous_profile = memory_profile::active_profile();
+        let previous_outbound = outbound_security::fake_ip_ranges();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (waited, space) = runtime.block_on(async {
+            let target = Arc::new(tokio::sync::RwLock::new(
+                crate::config::DynamicConfig::default(),
+            ));
+            let (reading, read_started) = tokio::sync::oneshot::channel::<()>();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            // The reload has read the stored settings: no space in them yet.
+            let reload = tokio::spawn({
+                let target = target.clone();
+                async move {
+                    super::reload_with(&target, async move {
+                        reading.send(()).unwrap();
+                        released.await.unwrap();
+                        Ok(crate::config::DynamicConfig::default())
+                    })
+                    .await
+                }
+            });
+            read_started.await.unwrap();
+            // Its row stored since, the space is set.
+            let update = tokio::spawn({
+                let target = target.clone();
+                async move {
+                    super::update_installed(&target, |config| {
+                        config.see_through_space = Some("owner/space".into());
+                    })
+                    .await;
+                }
+            });
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            let waited = !update.is_finished();
+            release.send(()).unwrap();
+            reload.await.unwrap().unwrap();
+            update.await.unwrap();
+            let space = target.read().await.see_through_space.clone();
+            (waited, space)
+        });
+        memory_profile::apply(previous_profile);
+        outbound_security::set_fake_ip_ranges(&previous_outbound).unwrap();
+
+        assert!(waited, "the field waits for the reload in progress");
+        assert_eq!(space.as_deref(), Some("owner/space"));
+    }
+
+    /// A reload asked for while a row is stored and its field set in one turn
+    /// waits for both, and reads what was stored.
+    #[test]
+    fn a_reload_waits_for_a_row_stored_and_its_field_set_in_one_turn() {
+        use crate::services::{memory_profile, outbound_security};
+        use std::sync::Arc;
+
+        let _guard = memory_profile::test_profile_lock();
+        let previous_profile = memory_profile::active_profile();
+        let previous_outbound = outbound_security::fake_ip_ranges();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (waited, space) = runtime.block_on(async {
+            let target = Arc::new(tokio::sync::RwLock::new(
+                crate::config::DynamicConfig::default(),
+            ));
+            // The stored row, as a reload would read it.
+            let stored = Arc::new(std::sync::Mutex::new(None::<String>));
+            let (storing, store_started) = tokio::sync::oneshot::channel::<()>();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let write = tokio::spawn({
+                let (target, stored) = (target.clone(), stored.clone());
+                async move {
+                    super::store_and_update_installed(
+                        &target,
+                        |_| async move {
+                            storing.send(()).unwrap();
+                            released.await.unwrap();
+                            *stored.lock().unwrap() = Some("owner/space".into());
+                            Ok::<_, ()>(())
+                        },
+                        |config, ()| config.see_through_space = Some("owner/space".into()),
+                    )
+                    .await
+                }
+            });
+            store_started.await.unwrap();
+            let reload = tokio::spawn({
+                let (target, stored) = (target.clone(), stored.clone());
+                async move {
+                    super::reload_with(&target, async move {
+                        Ok(crate::config::DynamicConfig {
+                            see_through_space: stored.lock().unwrap().clone(),
+                            ..Default::default()
+                        })
+                    })
+                    .await
+                }
+            });
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            let waited = !reload.is_finished();
+            release.send(()).unwrap();
+            write.await.unwrap().unwrap();
+            reload.await.unwrap().unwrap();
+            let space = target.read().await.see_through_space.clone();
+            (waited, space)
+        });
+        memory_profile::apply(previous_profile);
+        outbound_security::set_fake_ip_ranges(&previous_outbound).unwrap();
+
+        assert!(waited, "the reload waits for the turn of the store");
+        assert_eq!(space.as_deref(), Some("owner/space"));
+    }
+
+    /// What is stored is decided on the config installed once the turn is
+    /// this writer's: a field another writer changed while it waited is the
+    /// one it weighs.
+    #[tokio::test]
+    async fn a_store_decides_on_what_is_installed_when_its_turn_comes() {
+        use std::sync::Arc;
+
+        let target = Arc::new(tokio::sync::RwLock::new(crate::config::DynamicConfig {
+            merope_persona_url: Some("https://before.example".into()),
+            ..Default::default()
+        }));
+        let other_writer = super::hold_install_turn().await;
+        let writing = tokio::spawn({
+            let target = target.clone();
+            async move {
+                super::store_and_update_installed(
+                    &target,
+                    |installed| {
+                        let seen = installed.merope_persona_url.clone();
+                        async move { Ok::<_, ()>(seen) }
+                    },
+                    |_, seen| seen,
+                )
+                .await
+            }
+        });
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        target.write().await.merope_persona_url = Some("https://meanwhile.example".into());
+        drop(other_writer);
+        let seen = writing.await.unwrap().unwrap();
+        assert_eq!(seen.as_deref(), Some("https://meanwhile.example"));
+    }
+
     #[test]
     fn installing_dynamic_config_updates_and_revokes_process_policies() {
         use crate::services::{memory_profile, outbound_security};

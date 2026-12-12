@@ -5,8 +5,8 @@
 //! schema); skipped without `MYRIAD_MEDIA_TEST_DATABASE_URL`.
 //!
 //! They change the process-wide `GLOBAL_DYNAMIC_CONFIG`, so they take turns
-//! with every test that does (`super::DYNAMIC_CONFIG_TURN`) and set every
-//! field they rely on.
+//! with every test that does (`SettingsTurn`), set every field they rely on
+//! and put those back.
 
 use axum::{
     Extension, Json, Router,
@@ -23,6 +23,7 @@ use std::sync::{
 
 use super::{full_body, portrait, style_source};
 use crate::{
+    config::settings_turn::SettingsTurn,
     db::IsolatedSchema,
     middleware::auth::Claims,
     services::{
@@ -78,13 +79,19 @@ async fn site(prefix: &str) -> Option<IsolatedSchema> {
     Some(schema)
 }
 
-/// Her switch on and the style source as given, nothing else about it.
-async fn configure(url: Option<String>, token: Option<&str>) {
-    let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-    config.merope_enabled = true;
-    config.pro_enabled = true;
-    config.merope_persona_url = url;
-    config.merope_persona_token = token.map(str::to_string);
+/// Her switch on and the style source as given, nothing else about it, until
+/// `settings` ends.
+async fn configure(settings: &mut SettingsTurn, url: Option<String>, token: Option<&str>) {
+    settings.her_on().await;
+    settings
+        .set(|config| &mut config.merope_persona_url, url)
+        .await;
+    settings
+        .set(
+            |config| &mut config.merope_persona_token,
+            token.map(str::to_string),
+        )
+        .await;
 }
 
 async fn stored_style() -> (Option<String>, Option<String>) {
@@ -126,12 +133,12 @@ async fn patch(db: &DatabaseConnection, user: i32, body: Value) -> Result<Value,
 
 #[tokio::test]
 async fn only_the_owner_reads_and_sets_the_style_source_and_no_answer_carries_the_token() {
-    let _turn = super::DYNAMIC_CONFIG_TURN.lock().await;
+    let mut settings = SettingsTurn::take().await;
     let Some(schema) = site("persona_style_patch").await else {
         return;
     };
     let db = &schema.db;
-    configure(None, None).await;
+    configure(&mut settings, None, None).await;
     let service = Fake::answering(
         StatusCode::OK,
         &served_recipe(&house_style(), &[png()], "house-v6"),
@@ -223,8 +230,70 @@ async fn only_the_owner_reads_and_sets_the_style_source_and_no_answer_carries_th
     assert_eq!(shown["source"], "builtin");
     assert_eq!(stored_style().await, (None, None));
 
-    configure(None, None).await;
+    settings.put_back().await;
     schema.drop().await;
+}
+
+/// Whether a new URL keeps the stored token is weighed on the URL installed
+/// when the PATCH's turn comes. Here another writer, in its turn while the
+/// PATCH waits, puts in a URL of another origin with a token for it; the
+/// PATCH's URL is of the origin the first URL had, and it brings no token.
+/// Weighed on that first URL, the other origin's token would stay; weighed on
+/// the other writer's, it is cleared.
+#[tokio::test]
+async fn a_url_change_is_weighed_against_the_url_installed_when_its_turn_comes() {
+    let mut settings = SettingsTurn::take().await;
+    let Some(schema) = site("persona_style_turn").await else {
+        return;
+    };
+    let db = &schema.db;
+    configure(
+        &mut settings,
+        Some("https://persona.example.com".into()),
+        Some(TOKEN),
+    )
+    .await;
+    let other_writer = crate::services::config_service::hold_install_turn().await;
+    let patching = tokio::spawn({
+        let db = db.clone();
+        async move {
+            patch(
+                &db,
+                OWNER,
+                json!({ "url": "https://persona.example.com/v2" }),
+            )
+            .await
+        }
+    });
+    // The PATCH gets as far as the turn (its owner check reads the database).
+    // Should it not have yet, it reads the other writer's URL anyway, and this
+    // passes whichever way the URL is weighed: it never fails for being slow.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let elsewhere_token = "elsewhere-token-0123456789";
+    crate::services::config_service::ConfigService::new(db.clone())
+        .update_configs(std::collections::HashMap::from([
+            (
+                "merope_persona_url".to_string(),
+                json!("https://elsewhere.example.com"),
+            ),
+            ("merope_persona_token".to_string(), json!(elsewhere_token)),
+        ]))
+        .await
+        .unwrap();
+    {
+        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+        config.merope_persona_url = Some("https://elsewhere.example.com".into());
+        config.merope_persona_token = Some(elsewhere_token.into());
+    }
+    drop(other_writer);
+    let shown = patching.await.unwrap();
+    let style = stored_style().await;
+    let row = stored_row(db, "merope_persona_token").await;
+    settings.put_back().await;
+    schema.drop().await;
+    assert!(shown.is_ok(), "{shown:?}");
+    assert_eq!(style, (Some("https://persona.example.com/v2".into()), None));
+    assert_eq!(row, Some(json!("")));
 }
 
 /// An image provider that counts what it is asked; its base URL.
@@ -244,11 +313,20 @@ async fn provider() -> (String, Arc<AtomicUsize>) {
     (format!("http://{addr}/api/v3"), asked)
 }
 
-async fn configure_provider(base_url: &str) {
-    let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-    config.ai_image_source = "persona-test-images".into();
-    config.ai_image_model = "test-image-model".into();
-    config.ai_vendor_sources = vec![crate::config::AiVendorSource {
+async fn configure_provider(settings: &mut SettingsTurn, base_url: &str) {
+    settings
+        .set(
+            |config| &mut config.ai_image_source,
+            "persona-test-images".into(),
+        )
+        .await;
+    settings
+        .set(
+            |config| &mut config.ai_image_model,
+            "test-image-model".into(),
+        )
+        .await;
+    let source = crate::config::AiVendorSource {
         slug: "persona-test-images".into(),
         kind: "volcengine".into(),
         display_name: "Test images".into(),
@@ -257,7 +335,10 @@ async fn configure_provider(base_url: &str) {
         api_key: Some("provider-test-key".into()),
         base_url: base_url.into(),
         ..crate::config::AiVendorSource::default()
-    }];
+    };
+    settings
+        .set(|config| &mut config.ai_vendor_sources, vec![source])
+        .await;
 }
 
 /// A portrait asked for while the configured service is down or refuses the
@@ -266,14 +347,13 @@ async fn configure_provider(base_url: &str) {
 /// asked: nothing is drawn in another style.
 #[tokio::test]
 async fn a_portrait_whose_service_fails_stops_before_its_lease_spend_and_provider() {
-    let _turn = super::DYNAMIC_CONFIG_TURN.lock().await;
+    let mut settings = SettingsTurn::take().await;
     let Some(schema) = site("persona_style_portrait").await else {
         return;
     };
     let db = &schema.db;
     let (provider_url, provider_asked) = provider().await;
-    let saved = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
-    configure_provider(&provider_url).await;
+    configure_provider(&mut settings, &provider_url).await;
     let refusing = serve(Fake::answering(StatusCode::UNAUTHORIZED, &json!({}))).await;
     for (service, status, code) in [
         (
@@ -288,7 +368,7 @@ async fn a_portrait_whose_service_fails_stops_before_its_lease_spend_and_provide
             "persona_style_url_invalid",
         ),
     ] {
-        configure(Some(service.clone()), Some(TOKEN)).await;
+        configure(&mut settings, Some(service.clone()), Some(TOKEN)).await;
         let request: portrait::GeneratePortraitRequest = serde_json::from_value(json!({})).unwrap();
         let (got, Json(body)) =
             portrait::generate_portrait(State(db.clone()), Extension(claims(OWNER)), Json(request))
@@ -313,11 +393,7 @@ async fn a_portrait_whose_service_fails_stops_before_its_lease_spend_and_provide
         .unwrap();
     assert_eq!(spent, 0, "nothing was charged");
 
-    {
-        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-        *config = saved;
-    }
-    configure(None, None).await;
+    settings.put_back().await;
     schema.drop().await;
 }
 
@@ -402,7 +478,7 @@ fn with_full_body_set() -> Value {
 /// set is as it was.
 #[tokio::test]
 async fn a_full_figure_whose_service_fails_begins_no_drawing_spend_or_provider_call() {
-    let _turn = super::DYNAMIC_CONFIG_TURN.lock().await;
+    let mut settings = SettingsTurn::take().await;
     let Some(schema) = site("persona_style_full_body").await else {
         return;
     };
@@ -415,8 +491,7 @@ async fn a_full_figure_whose_service_fails_begins_no_drawing_spend_or_provider_c
     .await
     .unwrap();
     let (provider_url, provider_asked) = provider().await;
-    let saved = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
-    configure_provider(&provider_url).await;
+    configure_provider(&mut settings, &provider_url).await;
     let refusing = serve(Fake::answering(StatusCode::UNAUTHORIZED, &json!({}))).await;
     for (service, status, code) in [
         (
@@ -426,7 +501,7 @@ async fn a_full_figure_whose_service_fails_begins_no_drawing_spend_or_provider_c
         ),
         (refusing, StatusCode::BAD_GATEWAY, "persona_style_unauthorized"),
     ] {
-        configure(Some(service), Some(TOKEN)).await;
+        configure(&mut settings, Some(service), Some(TOKEN)).await;
         let (got, Json(body)) = full_body::generate_full_body_portrait(
             State(db.clone()),
             Extension(claims(OWNER)),
@@ -459,11 +534,7 @@ async fn a_full_figure_whose_service_fails_begins_no_drawing_spend_or_provider_c
         .try_get("", "n")
         .unwrap();
     assert_eq!(spent, 0, "nothing was charged");
-    {
-        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-        *config = saved;
-    }
-    configure(None, None).await;
+    settings.put_back().await;
     schema.drop().await;
 }
 

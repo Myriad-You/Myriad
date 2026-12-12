@@ -294,10 +294,10 @@ SET value = $2::jsonb, updated_at = $3::timestamptz
 }
 
 pub async fn mirror_active_asset(asset_id: Option<String>) {
-    crate::GLOBAL_DYNAMIC_CONFIG
-        .write()
-        .await
-        .agent_rig_asset_id = asset_id;
+    crate::services::config_service::update_installed(&crate::GLOBAL_DYNAMIC_CONFIG, |config| {
+        config.agent_rig_asset_id = asset_id;
+    })
+    .await;
 }
 
 #[cfg(test)]

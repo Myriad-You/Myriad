@@ -108,14 +108,6 @@ async fn fingerprint(db: &DatabaseConnection) -> Option<String> {
     super::worn_bust_generation_fingerprint(&persona)
 }
 
-/// `put_persona` reads the switch the site's settings hold; callers hold
-/// `DYNAMIC_CONFIG_TURN`.
-async fn her_switch_on() {
-    let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-    config.merope_enabled = true;
-    config.pro_enabled = true;
-}
-
 async fn put(db: &DatabaseConnection, body: Value) {
     let request: crate::api::agent::persona::PutPersonaRequest =
         serde_json::from_value(body).unwrap();
@@ -135,12 +127,13 @@ async fn put(db: &DatabaseConnection, body: Value) {
 
 #[tokio::test]
 async fn a_forged_portrait_generation_in_put_persona_is_not_stored() {
-    let _turn = super::DYNAMIC_CONFIG_TURN.lock().await;
+    // `put_persona` reads her switch in the site's settings.
+    let mut settings = crate::config::settings_turn::SettingsTurn::take().await;
     let Some((schema, generated)) = site("lineage_put").await else {
         return;
     };
     let db = &schema.db;
-    her_switch_on().await;
+    settings.her_on().await;
     let genuine = generated["fingerprint"].as_str().unwrap().to_string();
     assert_eq!(fingerprint(db).await.as_deref(), Some(genuine.as_str()));
 
@@ -165,6 +158,7 @@ async fn a_forged_portrait_generation_in_put_persona_is_not_stored() {
     .await;
     assert_eq!(stored(db).await, None);
     assert_eq!(fingerprint(db).await, None);
+    settings.put_back().await;
     schema.drop().await;
 }
 
