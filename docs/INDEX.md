@@ -37,6 +37,7 @@ docs/
 | [WORKER_DATABASE.md](deployment/WORKER_DATABASE.md) | worker 独立数据库登录与限额 |
 | [BACKUP.md](deployment/BACKUP.md) | 备份前停 web + 两 worker；Tapp / 形象 / 密钥一并带走 |
 | [MCP_GATEWAY.md](deployment/MCP_GATEWAY.md) | 可选固定容器 MCP 网关 |
+| [MNEME.md](deployment/MNEME.md) | 可选：本机记忆模型 Mneme Embedding（回忆向量不走 API） |
 | [MCP_CAPABILITIES.md](deployment/MCP_CAPABILITIES.md) | MCP 网关网络与持久化能力 |
 | [SETUP_BOOTSTRAP.md](deployment/SETUP_BOOTSTRAP.md) | 编排安装时的安装暗号 |
 | [UPDATER_QUICKSTART.md](deployment/UPDATER_QUICKSTART.md) | 更新 / 回滚 / 救援 |

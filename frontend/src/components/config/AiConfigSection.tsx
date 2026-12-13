@@ -28,6 +28,7 @@ import {
   useSettingGuide,
 } from '../settings'
 import {
+  isEmbedOnlySource,
   parseVendorSources,
   resolveUsedVendorSlug,
   speechProviderKindFromSource,
@@ -461,6 +462,17 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
     [configFields],
   )
   const textTierOptions = textSourceOptions ?? aiProviderOptions
+  // Mneme Embedding only embeds, so the chat and judgment tiers do not offer it;
+  // with nothing else enabled they fall back to the built-in list, as before.
+  const chatTierOptions = useMemo(() => {
+    const embedOnly = new Set(
+      vendorSources.filter(isEmbedOnlySource).map((source) => source.slug),
+    )
+    const chat = (textSourceOptions ?? []).filter(
+      (option) => !embedOnly.has(option.value),
+    )
+    return chat.length > 0 ? chat : aiProviderOptions
+  }, [textSourceOptions, aiProviderOptions, vendorSources])
 
   const handleSpeechTest = useCallback(async () => {
     setSpeechTesting(true)
@@ -532,7 +544,7 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiProviderHint}
           fields={providerFields}
           onProviderChange={(slug) => updateValue('ai_source', slug)}
@@ -549,7 +561,7 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="lite_ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('lite_ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiLiteProviderHint}
           fields={liteProviderFields}
           onProviderChange={(slug) => updateValue('lite_ai_source', slug)}
@@ -568,7 +580,7 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="pro_ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('pro_ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiProProviderHint}
           fields={proProviderFields}
           enabled={proEnabled}
@@ -593,7 +605,7 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="aux_ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('aux_ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiAuxProviderHint}
           fields={auxFields}
           onProviderChange={(slug) => updateValue('aux_ai_source', slug)}

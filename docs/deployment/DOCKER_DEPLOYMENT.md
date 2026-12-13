@@ -32,7 +32,7 @@ Networks (bundled PostgreSQL):
 
 | Network | Members | Notes |
 | --- | --- | --- |
-| `myriad-net` | proxy, frontend, backend, federation-worker, persona-worker, postgres | Business L2. **Not** updater. |
+| `myriad-net` | proxy, frontend, backend, federation-worker, persona-worker, postgres; optional `myriad-mneme` ([MNEME.md](MNEME.md), separate Compose project, no published port) | Business L2. **Not** updater. |
 | `myriad-admin-net` | backend, updater, updater-gateway, proxy | Token hop + rescue DNS. Workers stay off this net. |
 | `myriad-docker-guard-net` (internal) | updater, docker-guard | Only updater may join (guard policy). |
 
