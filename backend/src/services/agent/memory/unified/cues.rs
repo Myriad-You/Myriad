@@ -10,28 +10,10 @@ use sea_orm::{DatabaseBackend, Statement};
 
 use super::*;
 
-/// Most cues kept for one memory, and how long each may be.
-pub const MAX_CUES: usize = 3;
-pub const CUE_CHARS: usize = 60;
-
-/// Cues as kept: each on one line, short, each once, at most `MAX_CUES`.
-pub fn clean_cues(cues: &[String]) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for cue in cues {
-        let cue: String = cue
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(CUE_CHARS)
-            .collect();
-        if !cue.is_empty() && !kept.contains(&cue) {
-            kept.push(cue);
-        }
-    }
-    kept.truncate(MAX_CUES);
-    kept
-}
+/// Most cues kept for one memory, how long each may be, and how they are
+/// kept and read with what a memory says: in the core
+/// (`myriad_merope::cues`), so the app reads them the same.
+pub use myriad_merope::cues::clean as clean_cues;
 
 /// Keep `cues` for the memory `memory_id`, unless it has some already.
 /// Whether any were kept.
@@ -90,8 +72,9 @@ pub(crate) async fn with_cues<C: ConnectionTrait>(
         .into_iter()
         .map(|mut row| {
             if let Some(cues) = cues.get(&row.id) {
-                said.insert(row.id.clone(), row.content.clone());
-                row.content = format!("{}\n{cues}", row.content);
+                let cues: Vec<String> = cues.lines().map(str::to_string).collect();
+                let read = myriad_merope::cues::as_read(&row.content, &cues);
+                said.insert(row.id.clone(), std::mem::replace(&mut row.content, read));
             }
             row
         })
@@ -147,9 +130,9 @@ mod tests {
             "聊到学外语时".into(),
             "第四条".into(),
         ]);
-        assert_eq!(cues.len(), MAX_CUES);
+        assert_eq!(cues.len(), myriad_merope::cues::KEPT);
         assert_eq!(cues[0], "有人问周末 去哪玩时");
-        assert_eq!(cues[1].chars().count(), CUE_CHARS);
+        assert_eq!(cues[1].chars().count(), myriad_merope::cues::CHARS);
         assert_eq!(cues[2], "聊到学外语时");
     }
 }

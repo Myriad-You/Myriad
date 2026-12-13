@@ -10,7 +10,6 @@
 //! only that group's talk.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
@@ -38,9 +37,9 @@ const PEOPLE: i64 = 20;
 /// Their first lines a day stands by, when she has nothing to say about it:
 /// as many as are looked through for what may be kept.
 const FIRST_LINES: usize = 12;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(40);
-/// Turning back is done while she answers: past this, she goes by words.
-const PICK_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long writing what a day was may take, and turning back (done while
+/// she answers: past it, she goes by words): in the core, for the app too.
+use myriad_merope::chat_days::{PICK_WITHIN as PICK_TIMEOUT, WRITE_WITHIN as WRITE_TIMEOUT};
 const SHOWN_CHARS: usize = 240;
 
 /// One message: when, whether hers, what (in a group, others' with who
