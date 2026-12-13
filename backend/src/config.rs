@@ -2378,9 +2378,9 @@ mod tests {
             ..AiVendorSource::default()
         };
         let here = AiVendorSource {
-            slug: "echo".into(),
-            kind: "custom".into(),
-            display_name: "Echo".into(),
+            slug: "mneme".into(),
+            kind: "openai_compatible".into(),
+            display_name: "Mneme Embedding".into(),
             enabled: true,
             credential_mode: "none".into(),
             base_url: "http://127.0.0.1:1107/v1".into(),
@@ -2389,16 +2389,16 @@ mod tests {
         let site = DynamicConfig {
             aux_ai_source: "openrouter".to_string(),
             aux_judge_model: "openai/gpt-6-luna".to_string(),
-            aux_embedding_model: "echo-v25-s1-t09".to_string(),
-            aux_embedding_source: "echo".to_string(),
+            aux_embedding_model: "mneme-embedding-v1".to_string(),
+            aux_embedding_source: "mneme".to_string(),
             ai_vendor_sources: vec![provider, here],
             ..DynamicConfig::default()
         };
         // Embeddings on this machine, no key needed.
         let embedding = site.resolve_lite_embedding_ai_config().unwrap();
         assert_eq!(embedding.base_url, "http://127.0.0.1:1107/v1");
-        assert_eq!(embedding.model, "echo-v25-s1-t09");
-        assert_eq!(site.embedding_source_slug(), "echo");
+        assert_eq!(embedding.model, "mneme-embedding-v1");
+        assert_eq!(site.embedding_source_slug(), "mneme");
         // Judgments stay where they were.
         let judge = site.resolve_lite_judge_ai_config().unwrap();
         assert!(judge.base_url.contains("openrouter"));

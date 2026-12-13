@@ -48,12 +48,12 @@ const FILL_PIECE_BY_KIND: usize = 32;
 
 /// Whether `model` is served by kind of text: asked as `<model>#q` for what
 /// is asked and `<model>#d` for what is kept, so the server gives each the
-/// prefix it was trained with; its vectors are kept under `model`. The
-/// resonance model served on this machine is (`echo-…`); a model elsewhere
-/// is asked under its own name, as ever. A changed prefix or weights take a
+/// prefix it was trained with; its vectors are kept under `model`. Mneme
+/// Embedding (`mneme-…`), the recall model served beside the site, is served
+/// so; a model elsewhere is asked under its own name, as ever. A changed prefix or weights take a
 /// new name: vectors are known by the text, not by how it was read.
 pub(crate) fn by_kind(model: &str) -> bool {
-    model.starts_with("echo-")
+    model.starts_with("mneme-")
 }
 
 /// The names `model` is asked under: for what is kept, and, when served by
@@ -738,35 +738,35 @@ mod tests {
             asked_as("perplexity/pplx-embed-v1-0.6b"),
             ("perplexity/pplx-embed-v1-0.6b".to_string(), None)
         );
-        // The resonance model on this machine: kept as #d, asked as #q.
+        // Mneme Embedding: kept as #d, asked as #q.
         assert_eq!(
-            asked_as("echo-v25-s1-t09"),
+            asked_as("mneme-embedding-v1"),
             (
-                "echo-v25-s1-t09#d".to_string(),
-                Some("echo-v25-s1-t09#q".to_string())
+                "mneme-embedding-v1#d".to_string(),
+                Some("mneme-embedding-v1#q".to_string())
             )
         );
-        assert!(!by_kind("served-here") && !by_kind("g0") && by_kind("echo-v2-trial"));
+        assert!(!by_kind("served-here") && !by_kind("g0") && by_kind("mneme-trial"));
         // Memories: all at once elsewhere, in pieces on this machine.
         assert_eq!(piece_for("perplexity/pplx-embed-v1-0.6b", 63), 63);
-        assert_eq!(piece_for("echo-v25-s1-t09", 63), FILL_PIECE_BY_KIND);
+        assert_eq!(piece_for("mneme-embedding-v1", 63), FILL_PIECE_BY_KIND);
         assert_eq!(63_usize.div_ceil(FILL_PIECE_BY_KIND), 2);
     }
 
     #[tokio::test]
     async fn a_bench_asks_a_model_served_here_once_suffixed_each_way() {
         let switches = bench::Switches {
-            served_here: Some(("http://127.0.0.1:9/v1".into(), "echo-x".into())),
+            served_here: Some(("http://127.0.0.1:9/v1".into(), "mneme-x".into())),
             ..Default::default()
         };
         bench::with(switches, async {
             let here = Meaning::served_here().await.unwrap();
-            assert_eq!(here.analyzer.model_name(), "echo-x#d");
-            assert_eq!(here.asker().model_name(), "echo-x#q");
-            assert_eq!(here.model, "echo-x");
+            assert_eq!(here.analyzer.model_name(), "mneme-x#d");
+            assert_eq!(here.asker().model_name(), "mneme-x#q");
+            assert_eq!(here.model, "mneme-x");
             // Keeping with no reply waiting on it goes to the same, as kept.
             let keeping = Meaning::keeping(FILL_BEHIND_WITHIN).await.unwrap();
-            assert_eq!(keeping.analyzer.model_name(), "echo-x#d");
+            assert_eq!(keeping.analyzer.model_name(), "mneme-x#d");
         })
         .await;
     }

@@ -133,14 +133,14 @@ async fn every_memory_in_use_is_given_a_vector_in_pieces_once() {
 
     let (url, asked, server) = served().await;
     let switches = bench::Switches {
-        served_here: Some((url, "echo-x".into())),
+        served_here: Some((url, "mneme-x".into())),
         ..Default::default()
     };
     let given = bench::with(switches.clone(), fill_every(db)).await;
     assert_eq!(given, 40);
     let requests = asked.lock().unwrap().clone();
     assert!(
-        requests.iter().all(|(model, _)| model == "echo-x#d"),
+        requests.iter().all(|(model, _)| model == "mneme-x#d"),
         "{requests:?}"
     );
     assert_eq!(
@@ -150,7 +150,7 @@ async fn every_memory_in_use_is_given_a_vector_in_pieces_once() {
     assert_eq!(
         count(
             db,
-            "SELECT COUNT(*) AS n FROM agent_memory_embeddings WHERE model = 'echo-x'"
+            "SELECT COUNT(*) AS n FROM agent_memory_embeddings WHERE model = 'mneme-x'"
         )
         .await,
         40
@@ -212,7 +212,7 @@ async fn memories(db: &sea_orm::DatabaseConnection, n: usize, said: fn(usize) ->
 
 fn switches(url: String) -> bench::Switches {
     bench::Switches {
-        served_here: Some((url, "echo-x".into())),
+        served_here: Some((url, "mneme-x".into())),
         ..Default::default()
     }
 }
@@ -327,7 +327,10 @@ async fn the_sites_model_is_asked_as_its_config_has_it() {
         }],
         ..DynamicConfig::default()
     };
-    for (model, asking, keeping) in [("echo-x", "echo-x#q", "echo-x#d"), ("pplx", "pplx", "pplx")] {
+    for (model, asking, keeping) in [
+        ("mneme-x", "mneme-x#q", "mneme-x#d"),
+        ("pplx", "pplx", "pplx"),
+    ] {
         asked.lock().unwrap().clear();
         let meaning = Meaning::reach(Meaning::reached_by(&config(model)).unwrap(), ASK_WITHIN)
             .await
@@ -345,7 +348,7 @@ async fn the_sites_model_is_asked_as_its_config_has_it() {
     }
     // No model, or its source off: none.
     assert!(Meaning::reached_by(&config("")).is_none());
-    let mut off = config("echo-x");
+    let mut off = config("mneme-x");
     off.ai_vendor_sources[0].enabled = false;
     assert!(Meaning::reached_by(&off).is_none());
     server.abort();
