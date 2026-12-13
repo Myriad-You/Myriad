@@ -1,9 +1,8 @@
 //! Trying to remember before answering (see `myriad_merope::remembering`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -13,21 +12,16 @@ use sea_orm::DatabaseConnection;
 use super::call::{self, Voice};
 use super::store::{self, Recalled};
 use crate::services::agent::memory::unified::{Audience, Priming};
-use myriad_merope::remembering::{Cues, SCHEMA_NAME, Who, input, merged, parse, schema, system};
+use myriad_merope::remembering::{Cues, SCHEMA_NAME, Who, input, parse, schema, system};
 
-/// Messages she reads when scrolling back: for a detail, and when answering
-/// needs all of it (the amounts and names memory may have lost are there).
-pub const LOOK_BACK: usize = 3;
-pub const LOOK_BACK_THOROUGH: usize = 8;
-
-/// Past this she answers from what their words alone brought back. Only
-/// words that reach back to something before wait for it at all.
-const THINK_WITHIN: Duration = Duration::from_secs(6);
 /// How many lines she goes through, each try brings and a turn asking of
-/// several holds are hers: they live in the core
-/// (`myriad_merope::remembering`).
-pub use myriad_merope::remembering::THOROUGH;
-use myriad_merope::remembering::{EACH_TRY, room as room_for};
+/// several holds, the messages she reads scrolling back, how long the recall
+/// judgment is waited for and after how long away a talk opens anew are
+/// hers: they live in the core (`myriad_merope::remembering`), for the app
+/// too.
+pub use myriad_merope::remembering::{LOOK_BACK, LOOK_BACK_THOROUGH, THOROUGH};
+use myriad_merope::remembering::{OPENS_AFTER, THINK_WITHIN};
+use myriad_merope::remembering::{Shared as SharedOut, Try, share};
 
 /// What each try to remember came to since the site started: cues, none,
 /// an answer that does not read, no answer.
@@ -104,9 +98,6 @@ pub(super) fn forget() {
 /// When each person last wrote to her, by where.
 static LAST_HEARD: LazyLock<Mutex<HashMap<(i32, String), std::time::Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Coming back after this long, they start talking anew: what each has been
-/// up to comes to mind, as it does when friends meet again.
-const OPENS_AFTER: Duration = Duration::from_secs(3 * 3600);
 
 /// When `owner` last wrote at `venue` before this message, when she does not
 /// have it in mind (after a restart): from the conversation kept, so a talk
@@ -543,42 +534,6 @@ pub async fn recall_with(
     Ok((recalled, next))
 }
 
-/// Of `named`, what only filled a try (`filled`) and no try found by what
-/// it says (`found`).
-fn only_filling(named: &[String], filled: &[String], found: &[String]) -> Vec<String> {
-    named
-        .iter()
-        .filter(|line| filled.contains(line) && !found.contains(line))
-        .cloned()
-        .collect()
-}
-
-/// Of `tries`, the first `each` lines of every try that it found by what
-/// they say (`found`), as they stand merged; then the rest as merged, up to
-/// `room` in all.
-fn shared_out(tries: &[Vec<String>], found: &[String], each: usize, room: usize) -> Vec<String> {
-    let ranked = merged(tries, usize::MAX);
-    let own: HashSet<&String> = tries
-        .iter()
-        .flat_map(|tried| tried.iter().filter(|line| found.contains(line)).take(each))
-        .collect();
-    let mut out: Vec<String> = ranked
-        .iter()
-        .filter(|line| own.contains(line))
-        .take(room)
-        .cloned()
-        .collect();
-    for line in &ranked {
-        if out.len() >= room {
-            break;
-        }
-        if !out.contains(line) {
-            out.push(line.clone());
-        }
-    }
-    out
-}
-
 /// [`recall_with`] before their words are cut to what it named: what their
 /// words and each cue found, merged and ranked, each line with the memory
 /// it is (`Recalled::ids`); going through all of it, only what something
@@ -616,34 +571,10 @@ pub async fn ranked_with(
     };
     // What the cues mean, in one request rather than one each.
     crate::services::agent::memory::meaning::warm(&cues.cues).await;
-    // Going through all of it, she goes through only what something names:
-    // the recent rows filling a try that named nothing do not bear on it,
-    // and would take the room of what does.
-    let named_of = |recalled: &Recalled| -> Vec<String> {
-        if !cues.thorough {
-            return recalled.named.clone();
-        }
-        recalled
-            .named
-            .iter()
-            .filter(|line| !recalled.recent.contains(line))
-            .cloned()
-            .collect()
-    };
-    // A line any try found by what it says is found, whatever another try
-    // only filled with it: else, many cues each naming one of a kind leave
-    // every one of them only filling, and none picks the kind it is of.
-    let found_by_words = |recalled: &Recalled| -> Vec<String> {
-        recalled
-            .named
-            .iter()
-            .filter(|line| !recalled.recent.contains(line))
-            .cloned()
-            .collect()
-    };
-    let mut tries = vec![named_of(&first)];
-    let mut found = found_by_words(&first);
-    let mut recent = first.recent.clone();
+    let mut tries = vec![Try {
+        named: first.named.clone(),
+        recent: first.recent.clone(),
+    }];
     let mut ids = first.ids.clone();
     let mut said = first.said.clone();
     for cue in &cues.cues {
@@ -657,30 +588,16 @@ pub async fn ranked_with(
             0.0,
         )
         .await?;
-        tries.push(named_of(&cue_found));
-        found.extend(found_by_words(&cue_found));
-        recent.extend(cue_found.recent);
+        tries.push(Try {
+            named: cue_found.named,
+            recent: cue_found.recent,
+        });
         ids.extend(cue_found.ids);
         said.extend(cue_found.said);
     }
-    if tries.iter().all(Vec::is_empty) {
-        tries = vec![first.named.clone()];
-    }
-    let named = if cues.thorough {
-        merged(
-            &tries,
-            limit.saturating_sub(first.brought_to_mind.len()).max(1),
-        )
-    } else {
-        let room = room_for(tries.len(), limit);
-        shared_out(
-            &tries,
-            &found,
-            EACH_TRY,
-            room.saturating_sub(first.brought_to_mind.len()).max(1),
-        )
-    };
-    let recent = only_filling(&named, &recent, &found);
+    // Shared out as on every end (`myriad_merope::remembering::share`).
+    let SharedOut { named, recent } =
+        share(&tries, cues.thorough, limit, first.brought_to_mind.len());
     let named_ids: Vec<String> = named
         .iter()
         .filter_map(|line| ids.iter().find(|(seen, _)| seen == line))
@@ -771,48 +688,6 @@ mod tests {
     }
 
     use super::*;
-    use myriad_merope::remembering::REMEMBERED;
-
-    fn lines(prefix: &str, n: usize) -> Vec<String> {
-        (0..n).map(|i| format!("{prefix}{i}")).collect()
-    }
-
-    #[test]
-    fn each_thing_asked_about_has_lines_of_its_own() {
-        // Their words and four cues, the most a turn tries: four lines each.
-        let tries = vec![
-            lines("m", 16),
-            lines("a", 16),
-            lines("b", 16),
-            lines("c", 16),
-            lines("d", 16),
-        ];
-        let found: Vec<String> = tries.concat();
-        let room = room_for(tries.len(), REMEMBERED);
-        let named = shared_out(&tries, &found, EACH_TRY, room);
-        assert_eq!(named.len(), 20);
-        for prefix in ["m", "a", "b", "c", "d"] {
-            assert_eq!(
-                named.iter().filter(|line| line.starts_with(prefix)).count(),
-                4,
-                "{prefix}"
-            );
-        }
-    }
-
-    #[test]
-    fn one_cue_beside_their_words_is_sixteen_and_fillers_only_fill() {
-        let tries = vec![lines("m", 16), vec!["m0".into(), "x0".into(), "x1".into()]];
-        // x1 only filled its try: it has no room of its own.
-        let found: Vec<String> = lines("m", 16).into_iter().chain(["x0".into()]).collect();
-        let room = room_for(tries.len(), REMEMBERED);
-        let named = shared_out(&tries, &found, EACH_TRY, room);
-        assert_eq!(named.len(), 16);
-        assert_eq!(named[0], "m0");
-        assert!(named.contains(&"x0".to_string()));
-        assert!(named[..5].iter().all(|line| line != "x1"));
-    }
-
     #[test]
     fn what_was_found_by_words_and_by_day_is_there_once_in_order() {
         let found = super::merge_found(
@@ -843,20 +718,6 @@ mod tests {
         let said: Vec<&str> = found.iter().map(|(_, _, text)| text.as_str()).collect();
         assert_eq!(said, ["我住在北京朝阳", "朝阳那边挺方便", "今天下雨了"]);
         assert_eq!(found[0].0, replaced);
-    }
-
-    /// Each cue naming one book fills with the others: a book some try
-    /// found is found, so all of them pick the kind they are of.
-    #[test]
-    fn a_line_any_try_found_is_never_only_filling() {
-        let lines = |all: &[&str]| all.iter().map(|line| line.to_string()).collect::<Vec<_>>();
-        let named = lines(&["看完了《三体》", "读完了《挪威的森林》", "养了一只猫"]);
-        let filled = lines(&["看完了《三体》", "读完了《挪威的森林》", "养了一只猫"]);
-        let found = lines(&["看完了《三体》", "读完了《挪威的森林》"]);
-        assert_eq!(
-            super::only_filling(&named, &filled, &found),
-            lines(&["养了一只猫"])
-        );
     }
 
     #[test]

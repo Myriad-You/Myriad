@@ -4,9 +4,10 @@
 
 use super::*;
 
-/// Most pieces one run of [`fill_every`] goes through, over every model it
-/// fills: a run ends, the next upkeep goes on.
-const FILL_EVERY_PIECES: usize = 400;
+// Most pieces one run goes through, and failures one at a time after which
+// the model is taken as not answering: the same on every end
+// (`myriad_agent_rules::memory::meaning`).
+use myriad_agent_rules::memory::meaning::{FAILED_ALONE_IN_A_ROW, FILL_EVERY_PIECES};
 
 /// Every memory in use given a vector under the model in use, newest first,
 /// a piece at a time: what a change of model leaves to be done all at once
@@ -41,12 +42,6 @@ pub(crate) async fn fill_every(db: &sea_orm::DatabaseConnection) -> usize {
 
 /// Whether [`fill_every`] is under way.
 static FILLING_EVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Failures one at a time, none given, after which the model is taken as not
-/// answering: a piece that failed is tried a memory at a time, so one memory
-/// it cannot embed does not hold up every one after it, but a model that is
-/// down is not asked for each.
-const FAILED_ALONE_IN_A_ROW: usize = 3;
 
 /// Every memory in use still without a vector under `meaning`'s model given
 /// one, newest first, at most `pieces` pieces; how many were, and how many

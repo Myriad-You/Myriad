@@ -26,8 +26,17 @@ use crate::models::entities::agent_memories;
 use crate::services::analyzer::AiAnalyzer;
 use crate::services::retained_cache::RetainedCache;
 
-/// Past this, recall goes by words: a reply does not wait on meaning.
-const ASK_WITHIN: Duration = Duration::from_secs(2);
+// How recall reaches an embedding model, the same on every end
+// (`myriad_agent_rules::memory::meaning`): how long what is asked may take,
+// memories without a vector embedded behind the reply, a batch at a time,
+// and Mneme Embedding (`mneme-…`) asked by kind of text, `<model>#q` for
+// what is asked and `<model>#d` for what is kept, 32 memories a request.
+use myriad_agent_rules::memory::meaning::{
+    ASK_WITHIN, FILL_BEHIND_WITHIN, FILL_PER_ASK, Kind, by_kind, piece_for,
+};
+#[cfg(test)]
+use myriad_agent_rules::memory::meaning::FILL_PIECE_BY_KIND;
+
 /// How long what is asked may take to embed: [`ASK_WITHIN`], but in a
 /// bench longer when a model served on this machine embeds (one process
 /// for every question under way) or meaning alone picks (a slow answer is
@@ -39,41 +48,16 @@ fn ask_within() -> Duration {
     }
     ASK_WITHIN
 }
-/// Memories without a vector embedded in one batch.
-const FILL_PER_ASK: usize = 63;
-/// A model served by kind of text works on this machine, a text at a time:
-/// memories go to it in requests of this many, each well within
-/// [`FILL_BEHIND_WITHIN`] even while chat lines are being embedded too.
-const FILL_PIECE_BY_KIND: usize = 32;
-
-/// Whether `model` is served by kind of text: asked as `<model>#q` for what
-/// is asked and `<model>#d` for what is kept, so the server gives each the
-/// prefix it was trained with; its vectors are kept under `model`. Mneme
-/// Embedding (`mneme-…`), the recall model served beside the site, is served
-/// so; a model elsewhere is asked under its own name, as ever. A changed prefix or weights take a
-/// new name: vectors are known by the text, not by how it was read.
-pub(crate) fn by_kind(model: &str) -> bool {
-    model.starts_with("mneme-")
-}
 
 /// The names `model` is asked under: for what is kept, and, when served by
 /// kind of text, for what is asked (else what is asked goes as what is kept).
 fn asked_as(model: &str) -> (String, Option<String>) {
-    if by_kind(model) {
-        (format!("{model}#d"), Some(format!("{model}#q")))
-    } else {
-        (model.to_string(), None)
-    }
+    use myriad_agent_rules::memory::meaning::asked_as;
+    let keeping = asked_as(model, Kind::Kept);
+    let asking = by_kind(model).then(|| asked_as(model, Kind::Asked));
+    (keeping, asking)
 }
 
-/// How many memories go to the model in one request, of `missing`.
-fn piece_for(model: &str, missing: usize) -> usize {
-    if by_kind(model) {
-        FILL_PIECE_BY_KIND
-    } else {
-        missing.max(1)
-    }
-}
 /// Fewer memories with vectors than this give no sense of the rest.
 use myriad_agent_rules::memory::rank::AT_LEAST;
 
@@ -502,8 +486,6 @@ pub async fn closeness<C: ConnectionTrait>(
 /// Whether memories are being given vectors behind a reply now: one batch at
 /// a time.
 static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// How long a batch behind a reply may take.
-const FILL_BEHIND_WITHIN: Duration = Duration::from_secs(30);
 
 /// Embed `missing` together and keep each vector; the vectors, by memory id.
 async fn embed_and_keep<C: ConnectionTrait, T: Text>(

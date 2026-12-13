@@ -141,7 +141,10 @@ pub async fn create_lite_judge_ai_analyzer_with_timeout(
 }
 
 /// The embedding model (`aux_embedding_model`), when one is set: what a
-/// memory means, as a vector. `None`: recall goes by words alone.
+/// memory means, as a vector. `None`: recall goes by words alone. Only the
+/// memory benches build it so now; recall builds its model from the same
+/// settings in `memory::meaning`.
+#[cfg(test)]
 pub async fn create_lite_embedding_analyzer_with_timeout(
     request_timeout: Option<std::time::Duration>,
 ) -> Option<AiAnalyzer> {
