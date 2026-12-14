@@ -14,7 +14,8 @@
 //!   group or her own audience everything said there is that audience's
 //!   own, brought as it always was there (N4).
 //!
-//! One read of one account's one audience: two never mix.
+//! One read of one account's one audience: two never mix. The read itself
+//! is in [`load`]; what is here reads no row.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -24,12 +25,14 @@ use myriad_nodes::{
     body::{MEMORY_REF, Status},
     trust::{self, Provenance, Tier},
 };
-use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement};
 use serde_json::Value;
 
-use super::{Error, known};
 use crate::models::entities::agent_memories;
 use crate::services::agent::memory::unified::KEPT_APART;
+
+mod load;
+
+pub(crate) use load::shown;
 
 /// One entry, as she may be shown it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,11 +81,11 @@ pub(crate) struct Shown {
     /// The live memory rows its entries, views and open items name, by id.
     pub memories: HashMap<String, agent_memories::Model>,
     /// The day she learned each memory a head names, Unix microseconds
-    /// ([`known::learned`]): of those held, and of those a later fact
+    /// ([`super::known::learned`]): of those held, and of those a later fact
     /// replaced, for what rests on one was still said that day.
     pub learned: HashMap<String, i64>,
     /// Those a head names that they took back or had her let go
-    /// ([`known::Named::taken_back`]).
+    /// ([`super::known::Named::taken_back`]).
     pub taken_back: HashSet<String>,
     /// The words an ended item stood in, by (node, item): the version its
     /// ending was written over, which the head no longer keeps. None of one
@@ -96,14 +99,14 @@ pub(crate) struct Shown {
     /// item), latest learned first (`super::kept`).
     pub kept: HashMap<(String, String), Vec<String>>,
     /// Those a head or a note of 「现在」 names that a later fact replaced
-    /// ([`known::Named::replaced`]): what they were put to, they were
+    /// ([`super::known::Named::replaced`]): what they were put to, they were
     /// corrected on.
     pub replaced: HashSet<String>,
 }
 
 /// The words an ended thing stood in, at most: a line says which thing it
 /// was, not all of it.
-const STOOD_CHARS: usize = 80;
+pub(super) const STOOD_CHARS: usize = 80;
 
 impl Shown {
     pub(crate) fn node(&self, id: &str) -> Option<&Node> {
@@ -275,7 +278,7 @@ pub(crate) fn sort_entries(
     (facts, heard)
 }
 
-fn latest_of(head: &Value) -> i64 {
+pub(super) fn latest_of(head: &Value) -> i64 {
     ["entries", "spans"]
         .iter()
         .flat_map(|field| head[field].as_array().into_iter().flatten())
@@ -288,7 +291,7 @@ fn latest_of(head: &Value) -> i64 {
 /// Every memory row a head names: on its entries and spans, views and
 /// open items, and what stands or ended there (so since when it does, and
 /// whether what it rests on is still held, can be told).
-fn named_by(head: &Value) -> Vec<String> {
+pub(super) fn named_by(head: &Value) -> Vec<String> {
     let entries = ["entries", "spans"]
         .iter()
         .flat_map(|field| head[field].as_array().into_iter().flatten())
@@ -298,237 +301,6 @@ fn named_by(head: &Value) -> Vec<String> {
         .flat_map(|field| head[field].as_object().into_iter().flatten())
         .flat_map(|(_, item)| cited(&item["value"]["because"]));
     entries.chain(items).collect()
-}
-
-/// Of the items of 「现在」 on `heads` (node id first, head last): every
-/// memory any version of each ever rested on, and of an ended one the
-/// words it stood in. One read, of those nodes and items only; a version
-/// forgotten (a stub, no body) gives nothing. A node gone into another
-/// keeps its rows under its old id: nothing is found for it, and its ended
-/// line says only that it is no longer as it stood.
-#[allow(clippy::type_complexity)]
-async fn versions<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    audience: &str,
-    heads: &[(String, Option<String>, Option<String>, String, Value)],
-) -> Result<
-    (
-        HashMap<(String, String), Vec<String>>,
-        HashMap<(String, String), String>,
-    ),
-    Error,
-> {
-    let items = |head: &Value| -> Vec<(String, Value)> {
-        head["standing"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(item, held)| (item.clone(), held.clone()))
-            .collect()
-    };
-    let nodes: Vec<String> = heads
-        .iter()
-        .filter(|head| !items(&head.4).is_empty())
-        .map(|head| head.0.clone())
-        .collect();
-    let names: BTreeSet<String> = heads
-        .iter()
-        .flat_map(|head| items(&head.4))
-        .map(|(item, _)| item)
-        .collect();
-    let (mut grounds, mut stood) = (HashMap::new(), HashMap::new());
-    if nodes.is_empty() {
-        return Ok((grounds, stood));
-    }
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT node_id, row_id, \
-               (CASE WHEN body = '' THEN NULL ELSE body::jsonb END) AS body \
-             FROM agent_node_rows \
-             WHERE user_id = $1 AND audience = $2 AND kind = 'node.standing' \
-               AND node_id = ANY($3) \
-               AND (CASE WHEN body = '' THEN NULL ELSE body::jsonb->>'item' END) = ANY($4)",
-            [
-                user_id.into(),
-                audience.into(),
-                nodes.into(),
-                names.into_iter().collect::<Vec<_>>().into(),
-            ],
-        ))
-        .await?;
-    // Each version by its row: its node and item, and its body.
-    let mut by_row: HashMap<String, (String, String, Value)> = HashMap::new();
-    for row in &rows {
-        let Some(body) = row.try_get::<Option<Value>>("", "body")? else {
-            continue;
-        };
-        let Some(item) = body["item"].as_str().map(str::to_string) else {
-            continue;
-        };
-        let node: String = row.try_get("", "node_id")?;
-        let rests_on: &mut Vec<String> = grounds.entry((node.clone(), item.clone())).or_default();
-        for id in cited(&body["because"]) {
-            if !rests_on.contains(&id) {
-                rests_on.push(id);
-            }
-        }
-        by_row.insert(row.try_get("", "row_id")?, (node, item, body));
-    }
-    // What an ended item stood in: the version its ending names as the one
-    // it was written over (`base`), not whichever was written last.
-    for (node, _, _, _, head) in heads {
-        for (item, held) in items(head) {
-            if held["value"]["ended"].as_bool() != Some(true) {
-                continue;
-            }
-            let over = held["row"]
-                .as_str()
-                .and_then(|row| by_row.get(row))
-                .map(|(_, _, ending)| ending["base"].clone())
-                .unwrap_or_default();
-            let was = over
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| by_row.get(row.as_str()?))
-                .filter(|(on, of, body)| {
-                    on == node && *of == item && body["ended"].as_bool() != Some(true)
-                })
-                .filter_map(|(_, _, body)| body["text"].as_str().map(str::trim))
-                .find(|text| !text.is_empty());
-            if let Some(was) = was {
-                let cut: String = was.chars().take(STOOD_CHARS).collect();
-                let was = if cut.len() < was.len() {
-                    format!("{cut}…")
-                } else {
-                    cut
-                };
-                stood.insert((node.clone(), item), was);
-            }
-        }
-    }
-    Ok((grounds, stood))
-}
-
-/// `user_id`'s `audience` as she may be shown it; `about`: the node of
-/// 「关于你」 there, if it is a private talk.
-pub(crate) async fn shown<C: ConnectionTrait>(
-    db: &C,
-    user_id: i32,
-    audience: &str,
-    about: Option<&str>,
-) -> Result<Shown, Error> {
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT node_id, kind, name, aliases, status, node FROM agent_node_heads \
-             WHERE user_id = $1 AND audience = $2 ORDER BY node_id",
-            [user_id.into(), audience.into()],
-        ))
-        .await?;
-    let mut heads = Vec::new();
-    // The other names each goes by, beside its head: recall matches their
-    // words against them as against its name.
-    let mut aliases = Vec::new();
-    for row in &rows {
-        heads.push((
-            row.try_get::<String>("", "node_id")?,
-            row.try_get::<Option<String>>("", "kind")?,
-            row.try_get::<Option<String>>("", "name")?,
-            row.try_get::<String>("", "status")?,
-            row.try_get::<Value>("", "node")?,
-        ));
-        let named: Value = row.try_get("", "aliases")?;
-        aliases.push(serde_json::from_value::<Vec<String>>(named).unwrap_or_default());
-    }
-    // Every version of what stands or ended on these heads, in one read:
-    // what each ever rested on, and of an ended one the words it stood in,
-    // which the head no longer keeps.
-    let (grounds, stood) = versions(db, user_id, audience, &heads).await?;
-    let on: BTreeSet<String> = grounds.keys().map(|(node, _)| node.clone()).collect();
-    let kept = super::kept::on_nodes(db, user_id, audience, on.into_iter().collect()).await?;
-    let named: BTreeSet<String> = heads
-        .iter()
-        .flat_map(|head| named_by(&head.4))
-        .chain(grounds.values().flatten().cloned())
-        .chain(kept.values().flatten().cloned())
-        .collect();
-    // One read of every memory the heads name: held, taken back, learned.
-    let named = known::named(db, named.into_iter().collect()).await?;
-    let held: BTreeSet<String> = named
-        .iter()
-        .filter(|(_, row)| row.held)
-        .map(|(id, _)| id.clone())
-        .collect();
-    let taken_back: HashSet<String> = named
-        .iter()
-        .filter(|(_, row)| row.taken_back)
-        .map(|(id, _)| id.clone())
-        .collect();
-    let replaced: HashSet<String> = named
-        .iter()
-        .filter(|(_, row)| row.replaced)
-        .map(|(id, _)| id.clone())
-        .collect();
-    let memories = if held.is_empty() {
-        HashMap::new()
-    } else {
-        agent_memories::Entity::find()
-            .filter(agent_memories::Column::Id.is_in(held.iter().cloned()))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|row| (row.id.clone(), row))
-            .collect()
-    };
-    let learned = named
-        .into_iter()
-        .map(|(id, row)| (id, row.learned))
-        .collect();
-    // The site keeps none yet.
-    let provenance = HashMap::new();
-    let nodes = heads
-        .into_iter()
-        .zip(aliases)
-        .map(|((id, kind, name, status, head), aliases)| {
-            let gone = !known::is_live(&status);
-            let (facts, heard) = if gone {
-                (Vec::new(), Vec::new())
-            } else {
-                sort_entries(
-                    &head,
-                    audience,
-                    about == Some(id.as_str()),
-                    &held,
-                    &provenance,
-                )
-            };
-            Node {
-                status: serde_json::from_value(Value::String(status)).ok(),
-                latest: latest_of(&head),
-                id,
-                kind,
-                name,
-                aliases,
-                gone,
-                head,
-                facts,
-                heard,
-            }
-        })
-        .collect();
-    Ok(Shown {
-        nodes,
-        memories,
-        learned,
-        taken_back,
-        stood,
-        grounds,
-        kept,
-        replaced,
-    })
 }
 
 #[cfg(test)]

@@ -371,7 +371,8 @@ pub(crate) fn recollect(
     recollect_here(shown, own, None, recalled, cues, now, None)
 }
 
-/// [`recollect`]; `here` in a group. `query`: their words, by which a node
+/// [`recollect`]; `here` in a group, on her clock ([`clock::zone`], read
+/// here and given to what makes the lines). `query`: their words, by which a node
 /// not gone, with something on it, comes when they say its name or another
 /// it goes by, though the ranking found nothing on it (the core's
 /// `recall::pick`).
@@ -394,6 +395,7 @@ pub(crate) fn recollect_here(
         Default::default(),
         HEARD,
         query,
+        clock::zone(),
     )
 }
 
@@ -408,6 +410,7 @@ fn recollect_within(
     budget: recall::Budget,
     heard_most: usize,
     query: Option<&str>,
+    zone: Zone,
 ) -> Recollection {
     let thorough = cues.is_some_and(|cues| cues.thorough);
     let (mut ranked, lines) = ranking(recalled);
@@ -431,8 +434,8 @@ fn recollect_within(
         ranked: lines,
         said: &recalled.said,
         thorough,
-        zone: clock::zone(),
-        year: chrono::Datelike::year(&now.with_timezone(&clock::zone())),
+        zone,
+        year: chrono::Datelike::year(&now.with_timezone(&zone)),
         here,
     };
     let resident_chars = budget.resident_chars;
@@ -737,7 +740,18 @@ mod times {
             ..base
         };
         let heard = HEARD * times;
-        recollect_within(shown, own, None, recalled, cues, now, budget, heard, query)
+        recollect_within(
+            shown,
+            own,
+            None,
+            recalled,
+            cues,
+            now,
+            budget,
+            heard,
+            query,
+            clock::zone(),
+        )
     }
 }
 
