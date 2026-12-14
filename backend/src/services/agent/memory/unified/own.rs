@@ -232,7 +232,7 @@ pub async fn retire_own_in_favor_of<C: ConnectionTrait>(
     let result = agent_memories::Entity::update_many()
         .set(agent_memories::ActiveModel {
             invalid_at: Set(Some(now)),
-            invalid_reason: Set(Some(reason.chars().take(16).collect())),
+            invalid_reason: Set(Some(record::reason(reason))),
             superseded_by: Set(by.map(str::to_string)),
             updated_at: Set(now),
             ..Default::default()
