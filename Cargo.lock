@@ -2896,6 +2896,7 @@ dependencies = [
  "myriad-json-schema",
  "myriad-listening",
  "myriad-mcp",
+ "myriad-memory",
  "myriad-merope",
  "myriad-module-visibility",
  "myriad-nodes",
@@ -3057,6 +3058,18 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "myriad-memory"
+version = "0.1.0"
+dependencies = [
+ "myriad-agent-rules",
+ "myriad-merope",
+ "myriad-nodes",
+ "myriad-persona-log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
