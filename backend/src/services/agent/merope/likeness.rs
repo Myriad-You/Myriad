@@ -13,39 +13,22 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
 
-use myriad_merope::style::{NOTICED_AT, unlike};
+// Which lines, the windows and the section are the core's
+// (`myriad_merope::style`), the same the app calls.
+use myriad_merope::style::{LIKENESS_LINES, likeness, likeness_section};
+#[cfg(test)]
+use myriad_merope::style::{NOTICED_AT, as_typed, unlike};
 
 /// Their lines looked at: the newest this many.
-const LINES: i64 = 1500;
-/// Lines within this long are the ones now being written.
-const NOW: chrono::Duration = chrono::Duration::minutes(15);
-/// Lines older than this are how they usually type.
-const USUAL: chrono::Duration = chrono::Duration::hours(1);
-/// The newest lines weighed at once.
-const RECENT: usize = 6;
+const LINES: i64 = LIKENESS_LINES as i64;
 /// Looked at again no sooner than this, per person.
 const FRESH_FOR: Duration = Duration::from_secs(60);
 
 /// Per person and place (`None` in private, else the group).
 static SEEN: LazyLock<Mutex<HashMap<(i32, Option<String>), (Instant, Option<f64>)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// What a line says as typed: without the quoted line it replies to, and
-/// nothing for a picture or sticker alone.
-fn as_typed(content: &str) -> Option<String> {
-    let text = content.trim();
-    let text = match text.strip_prefix('（') {
-        Some(rest) if rest.starts_with("回复") => {
-            rest.split_once('）').map_or(text, |(_, after)| after)
-        }
-        _ => text,
-    }
-    .trim();
-    (!text.is_empty() && !(text.starts_with('[') && text.ends_with(']'))).then(|| text.to_string())
-}
 
 /// How unlike their usual way of typing in this place (`venue`: none in
 /// private, else the group) their last few lines there are, in their own
@@ -72,18 +55,7 @@ pub async fn unlike_them(
     let lines = super::store::their_lines_in(db, user_id, venue, LINES)
         .await
         .ok()?;
-    let recent: Vec<String> = lines
-        .iter()
-        .take_while(|(at, _)| now - at.with_timezone(&Utc) < NOW)
-        .filter_map(|(_, content)| as_typed(content))
-        .take(RECENT)
-        .collect();
-    let history: Vec<String> = lines
-        .iter()
-        .filter(|(at, _)| now - at.with_timezone(&Utc) >= USUAL)
-        .filter_map(|(_, content)| as_typed(content))
-        .collect();
-    let seen = unlike(&history, &recent);
+    let seen = likeness(&lines, now);
     if let Ok(mut all) = SEEN.lock() {
         if all.len() > 4096 {
             all.clear();
@@ -95,25 +67,12 @@ pub async fn unlike_them(
 
 /// The section she reads when their last lines here do not read like them.
 pub async fn section(db: &DatabaseConnection, user_id: i32, venue: Option<&str>) -> Option<String> {
-    unlike_them(db, user_id, venue)
-        .await
-        .filter(|far| *far >= NOTICED_AT)
-        .map(|_| myriad_merope::style::NOTICED.to_string())
+    likeness_section(unlike_them(db, user_id, venue).await).map(str::to_string)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn what_they_typed_is_the_line_itself() {
-        assert_eq!(
-            as_typed("（回复你之前说的「好」）哈哈哈").as_deref(),
-            Some("哈哈哈")
-        );
-        assert_eq!(as_typed("[表情：歪头]"), None);
-        assert_eq!(as_typed("  好的  ").as_deref(), Some("好的"));
-    }
 
     /// Someone who writes whole sentences to her alone and fires off short
     /// bursts in a group reads like themselves in the group, though the
