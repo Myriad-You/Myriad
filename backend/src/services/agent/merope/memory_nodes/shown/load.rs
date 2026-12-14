@@ -1,57 +1,36 @@
 //! Reading one account's one audience as she may be shown it
 //! ([`super::Shown`]): the heads, every version of what stands or ended on
 //! them, and the memory rows they name. Only the reads are here; how what
-//! was read is sorted and said is in [`super`] and `recall`.
+//! was read is sorted and said is the shared core's
+//! (`myriad_memory::shown`, `myriad_memory::recall`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use myriad_memory::shown::{
+    self as seen, Grounds, Node, Stood, Version, latest_of, named_by, sort_entries, standing_named,
+};
 use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement};
 use serde_json::Value;
 
 use super::super::{Error, known};
-use super::{Node, STOOD_CHARS, Shown, cited, latest_of, named_by, sort_entries};
+use super::Shown;
 use crate::models::entities::agent_memories;
 
-/// Of the items of 「现在」 on `heads` (node id first, head last): every
-/// memory any version of each ever rested on, and of an ended one the
-/// words it stood in. One read, of those nodes and items only; a version
-/// forgotten (a stub, no body) gives nothing. A node gone into another
-/// keeps its rows under its old id: nothing is found for it, and its ended
-/// line says only that it is no longer as it stood.
-#[allow(clippy::type_complexity)]
+/// Of the items of 「现在」 on `heads` (node id, head): every memory any
+/// version of each ever rested on, and of an ended one the words it stood
+/// in (`myriad_memory::shown::versions`). One read, of those nodes and
+/// items only; a version forgotten (a stub, no body) gives nothing. A node
+/// gone into another keeps its rows under its old id: nothing is found for
+/// it, and its ended line says only that it is no longer as it stood.
 async fn versions<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
     audience: &str,
-    heads: &[(String, Option<String>, Option<String>, String, Value)],
-) -> Result<
-    (
-        HashMap<(String, String), Vec<String>>,
-        HashMap<(String, String), String>,
-    ),
-    Error,
-> {
-    let items = |head: &Value| -> Vec<(String, Value)> {
-        head["standing"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(item, held)| (item.clone(), held.clone()))
-            .collect()
-    };
-    let nodes: Vec<String> = heads
-        .iter()
-        .filter(|head| !items(&head.4).is_empty())
-        .map(|head| head.0.clone())
-        .collect();
-    let names: BTreeSet<String> = heads
-        .iter()
-        .flat_map(|head| items(&head.4))
-        .map(|(item, _)| item)
-        .collect();
-    let (mut grounds, mut stood) = (HashMap::new(), HashMap::new());
+    heads: &[(&str, &Value)],
+) -> Result<(Grounds, Stood), Error> {
+    let (nodes, names) = standing_named(heads);
     if nodes.is_empty() {
-        return Ok((grounds, stood));
+        return Ok((HashMap::new(), HashMap::new()));
     }
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
@@ -70,58 +49,18 @@ async fn versions<C: ConnectionTrait>(
             ],
         ))
         .await?;
-    // Each version by its row: its node and item, and its body.
-    let mut by_row: HashMap<String, (String, String, Value)> = HashMap::new();
+    let mut read = Vec::new();
     for row in &rows {
         let Some(body) = row.try_get::<Option<Value>>("", "body")? else {
             continue;
         };
-        let Some(item) = body["item"].as_str().map(str::to_string) else {
-            continue;
-        };
-        let node: String = row.try_get("", "node_id")?;
-        let rests_on: &mut Vec<String> = grounds.entry((node.clone(), item.clone())).or_default();
-        for id in cited(&body["because"]) {
-            if !rests_on.contains(&id) {
-                rests_on.push(id);
-            }
-        }
-        by_row.insert(row.try_get("", "row_id")?, (node, item, body));
+        read.push(Version {
+            node: row.try_get("", "node_id")?,
+            row: row.try_get("", "row_id")?,
+            body,
+        });
     }
-    // What an ended item stood in: the version its ending names as the one
-    // it was written over (`base`), not whichever was written last.
-    for (node, _, _, _, head) in heads {
-        for (item, held) in items(head) {
-            if held["value"]["ended"].as_bool() != Some(true) {
-                continue;
-            }
-            let over = held["row"]
-                .as_str()
-                .and_then(|row| by_row.get(row))
-                .map(|(_, _, ending)| ending["base"].clone())
-                .unwrap_or_default();
-            let was = over
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| by_row.get(row.as_str()?))
-                .filter(|(on, of, body)| {
-                    on == node && *of == item && body["ended"].as_bool() != Some(true)
-                })
-                .filter_map(|(_, _, body)| body["text"].as_str().map(str::trim))
-                .find(|text| !text.is_empty());
-            if let Some(was) = was {
-                let cut: String = was.chars().take(STOOD_CHARS).collect();
-                let was = if cut.len() < was.len() {
-                    format!("{cut}…")
-                } else {
-                    cut
-                };
-                stood.insert((node.clone(), item), was);
-            }
-        }
-    }
-    Ok((grounds, stood))
+    Ok(seen::versions(heads, &read))
 }
 
 /// `user_id`'s `audience` as she may be shown it; `about`: the node of
@@ -158,7 +97,11 @@ pub(crate) async fn shown<C: ConnectionTrait>(
     // Every version of what stands or ended on these heads, in one read:
     // what each ever rested on, and of an ended one the words it stood in,
     // which the head no longer keeps.
-    let (grounds, stood) = versions(db, user_id, audience, &heads).await?;
+    let by_node: Vec<(&str, &Value)> = heads
+        .iter()
+        .map(|head| (head.0.as_str(), &head.4))
+        .collect();
+    let (grounds, stood) = versions(db, user_id, audience, &by_node).await?;
     let on: BTreeSet<String> = grounds.keys().map(|(node, _)| node.clone()).collect();
     let kept =
         super::super::kept::on_nodes(db, user_id, audience, on.into_iter().collect()).await?;
@@ -232,14 +175,18 @@ pub(crate) async fn shown<C: ConnectionTrait>(
             }
         })
         .collect();
-    Ok(Shown {
-        nodes,
+    Ok(Shown::new(
+        seen::Shown {
+            nodes,
+            // What is told of each row still held: made with the rows.
+            held: HashMap::new(),
+            learned,
+            taken_back,
+            stood,
+            grounds,
+            kept,
+            replaced,
+        },
         memories,
-        learned,
-        taken_back,
-        stood,
-        grounds,
-        kept,
-        replaced,
-    })
+    ))
 }

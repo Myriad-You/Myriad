@@ -3064,6 +3064,7 @@ dependencies = [
 name = "myriad-memory"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "myriad-agent-rules",
  "myriad-merope",
  "myriad-nodes",

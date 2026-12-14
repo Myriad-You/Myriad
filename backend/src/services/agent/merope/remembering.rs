@@ -21,7 +21,7 @@ use myriad_merope::remembering::{Cues, SCHEMA_NAME, Who, input, parse, schema, s
 /// too.
 pub use myriad_merope::remembering::{LOOK_BACK, LOOK_BACK_THOROUGH, THOROUGH};
 use myriad_merope::remembering::{OPENS_AFTER, THINK_WITHIN};
-use myriad_merope::remembering::{Shared as SharedOut, Try, share};
+use myriad_memory::recall::{Tried, gather};
 
 /// What each try to remember came to since the site started: cues, none,
 /// an answer that does not read, no answer.
@@ -571,12 +571,7 @@ pub async fn ranked_with(
     };
     // What the cues mean, in one request rather than one each.
     crate::services::agent::memory::meaning::warm(&cues.cues).await;
-    let mut tries = vec![Try {
-        named: first.named.clone(),
-        recent: first.recent.clone(),
-    }];
-    let mut ids = first.ids.clone();
-    let mut said = first.said.clone();
+    let mut tried = Vec::new();
     for cue in &cues.cues {
         let (cue_found, _) = store::recall_remembered_split(
             db,
@@ -588,36 +583,37 @@ pub async fn ranked_with(
             0.0,
         )
         .await?;
-        tries.push(Try {
+        tried.push(Tried {
             named: cue_found.named,
             recent: cue_found.recent,
+            ids: cue_found.ids,
+            said: cue_found.said,
         });
-        ids.extend(cue_found.ids);
-        said.extend(cue_found.said);
     }
-    // Shared out as on every end (`myriad_merope::remembering::share`).
-    let SharedOut { named, recent } =
-        share(&tries, cues.thorough, limit, first.brought_to_mind.len());
-    let named_ids: Vec<String> = named
-        .iter()
-        .filter_map(|line| ids.iter().find(|(seen, _)| seen == line))
-        .map(|(_, id)| id.clone())
-        .collect();
-    // Going through all of it, their words are kept for every line found:
-    // what her nodes add may be one of them.
-    if !cues.thorough {
-        said.retain(|line, _| named.contains(line));
-    }
+    // Shared out and gathered as on every end
+    // (`myriad_memory::recall::gather`, over
+    // `myriad_merope::remembering::share`): each line with the memory it
+    // is; going through all of it, their words are kept for every line
+    // found, for what her nodes add may be one of them.
+    let gathered = gather(
+        myriad_memory::recall::Recalled {
+            named: first.named,
+            brought_to_mind: first.brought_to_mind,
+            recent: first.recent,
+            ids: first.ids,
+            said: first.said,
+        },
+        tried,
+        cues.thorough,
+        limit,
+    );
     Ok((
         Recalled {
-            named,
-            brought_to_mind: first.brought_to_mind,
-            recent,
-            ids: ids
-                .into_iter()
-                .filter(|(_, id)| named_ids.contains(id))
-                .collect(),
-            said,
+            named: gathered.named,
+            brought_to_mind: gathered.brought_to_mind,
+            recent: gathered.recent,
+            ids: gathered.ids,
+            said: gathered.said,
         },
         next,
     ))
