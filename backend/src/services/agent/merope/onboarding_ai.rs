@@ -1,7 +1,7 @@
 //! Onboarding helpers: strict-Lite name roll; Pro persona draft and visual design.
 //! Prompts live in `myriad_merope::onboarding_prompts`.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 use crate::GLOBAL_DYNAMIC_CONFIG;
@@ -22,6 +22,10 @@ use myriad_merope::onboarding_prompts::{
 };
 use super::report_dna::sanitize_onboarding_tags_for_language;
 
+// Whether a drafted persona is full and in the interface language is the
+// core's (`myriad_merope::persona`), the same the app checks with.
+use myriad_merope::{persona_draft_meets_generation_quality, persona_matches_ui_language};
+
 mod arms;
 mod names;
 mod upright;
@@ -36,12 +40,6 @@ pub use vision::*;
 /// Keep in sync with `PERSONA_GENERATION_TIMEOUT_MS` / `MEROPE_PROXY_TIMEOUT_MS`.
 const ONBOARDING_AI_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const PERSONA_ATTEMPTS: u8 = 2;
-const MAX_PERSONA_LIST_ITEMS: usize = 12;
-const MAX_PERSONA_LIST_ITEM_CHARS: usize = 180;
-const MIN_SUMMARY_CHARS: usize = 80;
-const MIN_TEMPERAMENT_ITEMS: usize = 5;
-const MIN_PAIR_ITEMS: usize = 4;
-const MIN_GUIDANCE_CHARS: usize = 36;
 
 #[derive(Debug)]
 pub enum OnboardingAiError {
@@ -343,117 +341,6 @@ fn parse_json_object(raw: &str) -> Option<Value> {
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     serde_json::from_str(&raw[start..=end]).ok()
-}
-
-fn persona_matches_ui_language(value: &Value, language: &str) -> bool {
-    let source = value.get("persona").unwrap_or(value);
-    let mut text = String::new();
-    for key in ["summary", "socialStyle", "speechStyle"] {
-        if let Some(part) = source.get(key).and_then(Value::as_str) {
-            text.push_str(part);
-        }
-    }
-    for key in ["temperament", "likes", "drives", "traits"] {
-        if let Some(items) = list_from_value(source, &[key]) {
-            for item in items {
-                text.push_str(&item);
-            }
-        }
-    }
-    let mut latin = 0usize;
-    let mut cjk = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii_alphabetic() {
-            latin += 1;
-        } else if is_cjk_han(ch) || is_hiragana(ch) || is_katakana_letter(ch) {
-            cjk += 1;
-        }
-    }
-    let total = latin + cjk;
-    if total < 8 {
-        return true;
-    }
-    match language {
-        "en-US" => latin * 2 >= total,
-        _ => cjk * 2 >= total,
-    }
-}
-
-fn persona_draft_meets_generation_quality(value: &Value) -> bool {
-    let Some(source) = value.get("persona").unwrap_or(value).as_object() else {
-        return false;
-    };
-    let summary_ready = source
-        .get("summary")
-        .and_then(Value::as_str)
-        .is_some_and(|summary| summary.trim().chars().count() >= MIN_SUMMARY_CHARS);
-    let temperament_ready = list_from(source, &["temperament", "traits"])
-        .is_some_and(|items| items.len() >= MIN_TEMPERAMENT_ITEMS);
-    let likes_ready =
-        list_from(source, &["likes"]).is_some_and(|items| items.len() >= MIN_PAIR_ITEMS);
-    let drives_ready = list_from(source, &["drives", "motivations"])
-        .is_some_and(|items| items.len() >= MIN_PAIR_ITEMS);
-    let social_ready = ["socialStyle", "social_style"]
-        .iter()
-        .find_map(|key| source.get(*key).and_then(Value::as_str))
-        .is_some_and(|value| value.trim().chars().count() >= MIN_GUIDANCE_CHARS);
-    let speech_ready = ["speechStyle", "speech_style", "voice"]
-        .iter()
-        .find_map(|key| source.get(*key).and_then(Value::as_str))
-        .is_some_and(|value| value.trim().chars().count() >= MIN_GUIDANCE_CHARS);
-    summary_ready
-        && temperament_ready
-        && likes_ready
-        && drives_ready
-        && social_ready
-        && speech_ready
-}
-
-fn list_from(source: &Map<String, Value>, keys: &[&str]) -> Option<Vec<String>> {
-    let value = keys.iter().find_map(|key| source.get(*key))?;
-    list_value(value)
-}
-
-fn list_from_value(source: &Value, keys: &[&str]) -> Option<Vec<String>> {
-    let value = keys.iter().find_map(|key| source.get(*key))?;
-    list_value(value)
-}
-
-fn list_value(value: &Value) -> Option<Vec<String>> {
-    let raw = match value {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect::<Vec<_>>(),
-        // Items are separated by 、 (or ; in English); a comma is inside one.
-        Value::String(value) => value
-            .split(['、', ';', '/', '|'])
-            .map(str::to_string)
-            .collect(),
-        _ => return None,
-    };
-    let mut sanitized = Vec::new();
-    for item in raw {
-        let item = bounded_text(&item, MAX_PERSONA_LIST_ITEM_CHARS);
-        if item.is_empty() || sanitized.iter().any(|existing| existing == &item) {
-            continue;
-        }
-        sanitized.push(item);
-        if sanitized.len() == MAX_PERSONA_LIST_ITEMS {
-            break;
-        }
-    }
-    Some(sanitized)
-}
-
-fn bounded_text(value: &str, max_chars: usize) -> String {
-    value
-        .trim()
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(max_chars)
-        .collect()
 }
 
 #[cfg(test)]
