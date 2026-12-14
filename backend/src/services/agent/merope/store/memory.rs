@@ -620,15 +620,20 @@ pub(crate) fn theirs_here(
     other: i32,
     names: Option<&std::collections::HashMap<i32, String>>,
 ) -> String {
-    let name = names
-        .and_then(|names| names.get(&other))
-        .map_or(SOMEONE_ELSE_HERE, String::as_str);
-    about_someone_else(content, name)
+    // The shared core's words (moved from here), which it says of what her
+    // nodes bring too.
+    myriad_memory::recall::about_someone_else(content, name_here(other, names))
 }
 
-/// A kept fact about another member of the group, said as theirs.
-pub(crate) fn about_someone_else(content: &str, name: &str) -> String {
-    format!("{content} (this is about {name}, not the one talking to you)")
+/// The name `other` goes by in the group (`names`), for a kept fact said
+/// as theirs.
+pub(crate) fn name_here(
+    other: i32,
+    names: Option<&std::collections::HashMap<i32, String>>,
+) -> &str {
+    names
+        .and_then(|names| names.get(&other))
+        .map_or(SOMEONE_ELSE_HERE, String::as_str)
 }
 
 pub struct Recalled {
