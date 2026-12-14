@@ -60,8 +60,8 @@ pub use speak_intent::{
 pub use store::IntentStore;
 pub use types::{
     AcceptSource, ConsciousnessAction, ConsciousnessDecision, ConsciousnessEvent, EventUrgency,
-    IntentRecord, IntentStatus, LiveSurface, RecentIntent, SaidUnasked, SelfFacts,
-    SelfLivePresence, SelfSnapshot, WorkPlace, WorkProposal,
+    IntentRecord, IntentStatus, LiveSurface, RecentIntent, SaidUnasked, SelfLivePresence,
+    SelfSnapshot, WorkPlace, WorkProposal,
 };
 
 #[cfg(test)]
