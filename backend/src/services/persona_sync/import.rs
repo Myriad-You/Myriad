@@ -1667,7 +1667,7 @@ pub(super) const KEEP_PRESENT_DAYS: i64 = 2;
 pub(super) fn on_mind_record<'a>(
     entities: impl IntoIterator<Item = &'a EntityVersion>,
     owner: i32,
-) -> Result<Option<Value>, ImportError> {
+) -> Result<Option<myriad_merope::on_mind::OnMind>, ImportError> {
     let minds = entities
         .into_iter()
         .filter(|entity| entity.kind == Kind::OnMind && entity.state == State::Live)
@@ -1681,12 +1681,14 @@ pub(super) fn on_mind_record<'a>(
     let Some((_, mind)) = on_mind_now(minds.iter().map(|(id, body)| (*id, body))) else {
         return Ok(None);
     };
-    let Some(on_mind) = mind.to_on_mind(Some(owner)) else {
-        return Ok(None);
-    };
-    Ok(Some(
-        serde_json::to_value(on_mind).map_err(ImportError::failed)?,
-    ))
+    Ok(mind.to_on_mind(Some(owner)))
+}
+
+/// What stays on her mind as the site keeps it in the registry.
+pub(super) fn on_mind_value(
+    on_mind: &myriad_merope::on_mind::OnMind,
+) -> Result<Value, ImportError> {
+    serde_json::to_value(on_mind).map_err(ImportError::failed)
 }
 
 /// Writes her into the empty site in one transaction: everything of her,
@@ -2334,7 +2336,7 @@ async fn land(
         registry.push((
             her::ON_MIND_NAMESPACE,
             her::ON_MIND_RECORD.into(),
-            on_mind,
+            on_mind_value(&on_mind)?,
             keep(her::ON_MIND_KEEP_DAYS),
         ));
         count(Kind::OnMind);

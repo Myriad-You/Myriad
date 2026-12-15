@@ -8,8 +8,9 @@
 //!   of (`replaces`), the words it is found by as the site made them
 //!   (`cues`, its concepts), who it came from (`speaker`), the site's word
 //!   for where it learned it (`source`), when it would come to mind
-//!   (`when`, its `agent_memory_cues`), why it is kept (`evidence`), the
-//!   lines it rests on (`refs`) and when what it tells of happened
+//!   (`when`, its `agent_memory_cues`), why it is kept (`evidence`, when
+//!   the core's check lets it leave), the lines it rests on (`refs`) and
+//!   when what it tells of happened
 //!   (`happened`, as another end gave it: `unified::provenance`);
 //! - retired since: `memory.retire`, why (`superseded`, `deleted`, `faded`,
 //!   as the site says it) and the memory that holds it now (`by`);
@@ -187,10 +188,19 @@ fn source_out(source: &str) -> Option<String> {
     .then(|| source.to_string())
 }
 
-/// Why a memory is kept, as her log takes it: none when blank or longer
-/// than it takes (the core's bounds).
-fn evidence_out(evidence: Option<String>) -> Option<String> {
+/// Why a memory is kept, as the site keeps one another end wrote: none
+/// when blank or longer than it takes (the core's bounds).
+fn evidence_in(evidence: Option<String>) -> Option<String> {
     evidence.filter(|evidence| myriad_persona_sync::memory::evidence_holds(evidence))
+}
+
+/// Why a memory is kept, as it goes out: as it is kept, and none when the
+/// core's check of what may leave (a local path, a key anywhere in it,
+/// `myriad_nodes::evidence::may_leave`) does not pass; the memory goes out
+/// without it. Its digest is of what goes out, so it is not written again
+/// each comparison.
+fn evidence_out(evidence: Option<String>) -> Option<String> {
+    evidence_in(evidence).filter(|evidence| myriad_nodes::evidence::may_leave(evidence))
 }
 
 /// What a row keeps beside its words, as it goes out: its evidence, what it
@@ -724,6 +734,8 @@ pub async fn take_in(
             } else {
                 json!([owner.user])
             };
+            // Kept as it came; what goes out of it again is checked as it goes.
+            let evidence = evidence_in(folded.write.evidence.clone());
             let mut memory = Memory {
                 id: id.to_string(),
                 audience: audience.clone(),
@@ -733,7 +745,7 @@ pub async fn take_in(
                 speaker: speaker_of(speaker),
                 source: source_out(&source),
                 when: Vec::new(),
-                evidence: evidence_out(folded.write.evidence.clone()),
+                evidence: evidence_out(evidence.clone()),
                 refs: provenance::refs_of(Some(&json!(folded.write.refs))),
                 happened: folded
                     .write
@@ -798,7 +810,7 @@ pub async fn take_in(
                     newest.origin.chars().take(64).collect::<String>().into(),
                     speaker.into(),
                     source.into(),
-                    memory.evidence.clone().into(),
+                    evidence.into(),
                     provenance::refs_kept(&memory.refs).into(),
                     provenance::happened_kept(memory.happened.as_ref()).into(),
                     provenance::written_by::LOG.into(),

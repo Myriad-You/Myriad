@@ -1450,6 +1450,40 @@ async fn embeddings<C: ConnectionTrait>(
 mod tests {
     use super::*;
 
+    /// What a memory's vector is kept of here (recall reads it with its
+    /// kept cues, `unified::cues::with_cues`, and `meaning` digests that)
+    /// and what the snapshot says it is of are the same text, so the
+    /// vector goes out with it and comes back as current.
+    #[test]
+    fn a_memorys_vector_is_of_the_same_text_kept_and_sent() {
+        use crate::services::agent::memory::unified::provenance::when_of;
+        let long = "说".repeat(80);
+        for cues in [
+            vec![],
+            vec!["说起宠物时".to_string()],
+            vec![
+                " 有人问  周末 ".into(),
+                "有人问 周末".into(),
+                long,
+                "a".into(),
+                "b".into(),
+            ],
+        ] {
+            let content = "养了一只猫叫年糕";
+            // As `unified::keep_cues` keeps them.
+            let kept = myriad_merope::cues::clean(&cues).join("\n");
+            let lines: Vec<String> = kept.lines().map(str::to_string).collect();
+            let recalled = myriad_merope::cues::as_read(content, &lines);
+            let sent =
+                serde_json::json!({ "content": content, "when": when_of(Some(kept.as_str())) });
+            assert_eq!(
+                crate::services::agent::memory::meaning::digest(&recalled),
+                crate::services::agent::memory::meaning::digest(&as_read(&sent)),
+                "{cues:?}"
+            );
+        }
+    }
+
     /// A whole snapshot paged two at a time on a real database (an isolated
     /// schema; skipped without a test database): every kind in order, only
     /// what is hers or the owner's alone, resumable from any cursor.

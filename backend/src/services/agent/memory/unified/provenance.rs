@@ -101,7 +101,9 @@ pub fn happened_kept(happened: Option<&Happened>) -> Option<Value> {
 /// rests on (`message:<id>`), beside the note on each that it comes from
 /// them (`origins::tell`). Only on a memory the site wrote: another end's
 /// names its own originals. In byte order, once each, at most
-/// [`MAX_REFS`], in one statement.
+/// [`MAX_REFS`], in one statement. Past [`MAX_REFS`] the first in byte
+/// order are kept, not the newest: the same as the core keeps them
+/// (`refs_hold`), so every end keeps the same ones.
 pub(crate) async fn tell_refs<C: ConnectionTrait>(
     db: &C,
     lines: &[i32],

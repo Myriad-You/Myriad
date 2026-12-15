@@ -167,3 +167,49 @@ async fn a_memory_goes_out_and_comes_in_with_what_it_carries() {
     assert_eq!(written(db, &root, &personal, "memory:m9").await.len(), 1);
     schema.drop().await;
 }
+
+/// Evidence the core would not let leave (a local path in the middle of
+/// it): the memory still goes out, without it, and comparing again writes
+/// nothing; the site keeps its evidence.
+#[tokio::test]
+async fn a_memory_whose_evidence_may_not_leave_goes_without_it() {
+    let Some(schema) = site("her_log_evidence_stays").await else {
+        return;
+    };
+    let db = &schema.db;
+    let root = TestRoot([9; 32]);
+    let evidence = r#"{"about": "照片", "quote": "放在 /Users/x/y 里了"}"#;
+    assert!(!myriad_nodes::evidence::may_leave(evidence));
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        format!(
+            "INSERT INTO agent_memories (id, user_id, kind, content, evidence, source, venue, \
+             audience, concepts, valid_from, created_at, updated_at) VALUES \
+             ('m2', {OWNER}, 'fact', '照片放在电脑里', $1, 'chat', 'private', '[{OWNER}]', \
+              '[]', now(), now(), now())"
+        ),
+        [evidence.into()],
+    ))
+    .await
+    .unwrap();
+    let owner = super::super::owner(db, OWNER).await.unwrap();
+    let personal = owner.personal();
+    for _ in 0..2 {
+        state::sync(db, &root, OWNER).await.unwrap();
+        let rows = written(db, &root, &personal, "memory:m2").await;
+        assert_eq!(rows.len(), 1, "written once");
+        let body = &rows[0].1;
+        assert_eq!(body["text"], "照片放在电脑里");
+        assert!(body.get("evidence").is_none(), "{body}");
+        assert_eq!(
+            myriad_persona_log::payloads::check("memory.write", body),
+            Ok(true)
+        );
+    }
+    let kept = one(db, "SELECT evidence FROM agent_memories WHERE id = 'm2'").await;
+    assert_eq!(
+        kept.try_get::<Option<String>>("", "evidence").unwrap(),
+        Some(evidence.into())
+    );
+    schema.drop().await;
+}

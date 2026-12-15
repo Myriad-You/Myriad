@@ -39,8 +39,8 @@ use serde_json::{Value, json};
 
 use super::import::{
     ImportError, KEEP_DAYS, KEEP_PRESENT_DAYS, Landed, Session, Whole, at, her_on, insert_said,
-    keep_files, locked, merge_refused, on_mind_record, one_at_a_time, phase, statement, utc,
-    vectors_fit,
+    keep_files, locked, merge_refused, on_mind_record, on_mind_value, one_at_a_time, phase,
+    statement, utc, vectors_fit,
 };
 use super::{assets, lease, snapshot};
 use crate::services::agent::memory::unified::provenance;
@@ -502,6 +502,35 @@ fn bad(error: impl std::fmt::Display) -> ImportError {
     ImportError::Mismatch(error.to_string())
 }
 
+/// What stays on her mind here now, as the site keeps it
+/// (`merope/on_mind.rs`); none when nothing is, or it does not read.
+async fn on_mind_here(
+    txn: &DatabaseTransaction,
+) -> Result<Option<myriad_merope::on_mind::OnMind>, ImportError> {
+    let row = txn
+        .query_one_raw(statement(
+            "SELECT payload FROM runtime_registry WHERE namespace = $1 AND record_id = $2 \
+             AND expires_at > EXTRACT(EPOCH FROM $3::timestamptz)::BIGINT",
+            vec![
+                her::ON_MIND_NAMESPACE.into(),
+                her::ON_MIND_RECORD.into(),
+                crate::clock::now().into(),
+            ],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let payload: Value = row.try_get("", "payload")?;
+    Ok(serde_json::from_value(payload).ok())
+}
+
+/// Whether `came` came to her later than `here`, as `entity::on_mind_now`
+/// weighs them (`since`, then `thoughtAt`); one no later leaves `here`.
+fn later(came: &myriad_merope::on_mind::OnMind, here: &myriad_merope::on_mind::OnMind) -> bool {
+    (came.since, came.thought_at) > (here.since, here.thought_at)
+}
+
 /// Writes what the plan says the site writes, in its transaction. Returns
 /// the vectors that came, and the rig the site wears now when its looks
 /// were written (to mirror once the transaction is in).
@@ -581,6 +610,9 @@ async fn land(
             MemoryVenue::Private => ("private", json!([owner])),
         };
         let updated = at((entity.rev.wall_ms as i64).saturating_mul(1000));
+        // Why it is kept, what it rests on and when it happened: where the
+        // version that came wrote none, the site keeps its own
+        // (`core/docs/SHARED_CORE.md`, `memory.write`).
         txn.execute_raw(statement(
             "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
              venue, audience, concepts, importance, valid_from, invalid_at, invalid_reason, \
@@ -588,12 +620,15 @@ async fn land(
              ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
              $19, $20, $21) \
              ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, content = EXCLUDED.content, \
-             evidence = EXCLUDED.evidence, speaker = EXCLUDED.speaker, source = EXCLUDED.source, \
+             evidence = COALESCE(EXCLUDED.evidence, agent_memories.evidence), \
+             speaker = EXCLUDED.speaker, source = EXCLUDED.source, \
              venue = EXCLUDED.venue, audience = EXCLUDED.audience, concepts = EXCLUDED.concepts, \
              importance = EXCLUDED.importance, valid_from = EXCLUDED.valid_from, \
              invalid_at = EXCLUDED.invalid_at, invalid_reason = EXCLUDED.invalid_reason, \
              updated_at = EXCLUDED.updated_at, superseded_by = EXCLUDED.superseded_by, \
-             origin = EXCLUDED.origin, happened = EXCLUDED.happened, refs = EXCLUDED.refs, \
+             origin = EXCLUDED.origin, \
+             happened = COALESCE(EXCLUDED.happened, agent_memories.happened), \
+             refs = COALESCE(EXCLUDED.refs, agent_memories.refs), \
              written_by = EXCLUDED.written_by",
             vec![
                 entity.id.clone().into(),
@@ -955,15 +990,23 @@ async fn land(
             keep(KEEP_PRESENT_DAYS),
         ));
     }
-    // What stays on her mind: the one the plan has, or nothing.
+    // What stays on her mind: the one the plan has, or nothing. One here
+    // about someone other than the owner never goes out, so the plan does
+    // not have it: it is weighed with the one that came, the later
+    // (`since`, then `thoughtAt`) standing, and nothing that came wipes it.
     if written(Kind::OnMind).next().is_some() {
+        let stays = on_mind_here(txn)
+            .await?
+            .filter(|here| here.about.is_some_and(|about| about != owner));
         match on_mind_record(&plan.entities, owner)? {
+            Some(on_mind) if stays.as_ref().is_some_and(|here| !later(&on_mind, here)) => {}
             Some(on_mind) => registry.push((
                 her::ON_MIND_NAMESPACE,
                 her::ON_MIND_RECORD.into(),
-                on_mind,
+                on_mind_value(&on_mind)?,
                 keep(her::ON_MIND_KEEP_DAYS),
             )),
+            None if stays.is_some() => {}
             None => {
                 txn.execute_raw(statement(
                     "DELETE FROM runtime_registry WHERE namespace = $1 AND record_id = $2",
@@ -1477,3 +1520,7 @@ async fn land_looks(
     .map_err(|error| ImportError::Failed(error.to_string()))?;
     Ok(rig)
 }
+
+#[cfg(test)]
+#[path = "merge_kept_tests.rs"]
+mod kept_tests;
