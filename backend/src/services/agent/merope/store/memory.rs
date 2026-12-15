@@ -542,40 +542,17 @@ pub(crate) fn as_known_in(
     note: &crate::services::agent::memory::unified::MemoryRecord,
     year: i32,
 ) -> String {
-    let content = super::super::ingest::compact_summary(&note.content);
-    if content.is_empty() {
-        return content;
-    }
-    // When she came to know it, on her clock: what happened "last week" is
-    // placed in time; the year only when it is not this one.
+    // The shared core's line (moved from here): the day she came to know it
+    // is turned on her clock here, the rest is the core's.
     let known = note.created_at.with_timezone(&super::super::clock::zone());
-    let when = if known.year() == year {
-        known.format("%m-%d")
-    } else {
-        known.format("%Y-%m-%d")
-    };
-    let evidence = note.evidence.as_deref().unwrap_or("");
-    let how = match (note.source.as_str(), note.speaker.as_str()) {
-        // Kept for good or a short note of what they said lately: both are
-        // what they told her.
-        ("chat" | crate::services::agent::memory::unified::SHORT_NOTE_SOURCE, "user") => {
-            return format!("[{when}] {content}");
-        }
-        // A sore she let go stays among what she knows of them.
-        ("chat", "agent") if evidence.contains("\"letGo\"") => "it happened between you",
-        // Noted in a group before they were someone she knew by name.
-        ("chat", "agent") if evidence.contains("\"who\"") => {
-            "you noted this in a group, before you knew them here"
-        }
-        (SAID_SOURCE, _) => return format!("[{when}] {content} (what you told them)"),
-        ("event", _) => "you gathered this from their activity on the site, not from them",
-        ("work", _) => "you noted this while doing a task for them",
-        ("presence", _) => "you saw this in what they were playing",
-        ("game", _) => "from a game with them",
-        // Said once, in the section's heading.
-        _ => return format!("[{when}] {content} (older)"),
-    };
-    format!("[{when}] {content} ({how})")
+    myriad_memory::recall::known::as_known(
+        &note.content,
+        known.date_naive(),
+        year,
+        &note.source,
+        &note.speaker,
+        note.evidence.as_deref(),
+    )
 }
 
 /// What they said that a kept fact was taken from, when it is their own
@@ -603,8 +580,9 @@ pub(crate) fn their_words(
 const THEIR_WORDS_CHARS: usize = 160;
 
 /// Source of what she herself told someone and would remember saying (a
-/// recommendation, a promise, an answer they may come back to).
-pub const SAID_SOURCE: &str = "said";
+/// recommendation, a promise, an answer they may come back to): the shared
+/// core's.
+pub use myriad_memory::sources::SAID_SOURCE;
 
 /// What a turn recalls, split: what they named (or recent context), and what
 /// that brought to mind by association.
