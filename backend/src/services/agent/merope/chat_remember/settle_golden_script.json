@@ -1,0 +1,2307 @@
+{
+ "about": "Made-up private talks with her over several days, played through the old way of going over a talk (settle_golden_tests.rs). Every person, line and answer is invented. Each segment names in `tests` what it is there to show.",
+ "start": "2026-10-05T08:00:00+08:00",
+ "people": [
+  {
+   "id": 1,
+   "name": "linche",
+   "owner": true
+  },
+  {
+   "id": 7,
+   "name": "xiaoyu"
+  },
+  {
+   "id": 8,
+   "name": "mia"
+  },
+  {
+   "id": 9,
+   "name": "ajie"
+  }
+ ],
+ "known": [
+  {
+   "who": 7,
+   "content": "在上海一家设计公司做平面设计",
+   "evidence": "我在上海一家设计公司做平面设计"
+  },
+  {
+   "who": 7,
+   "content": "养了一只叫团子的橘猫",
+   "evidence": "我养了一只橘猫叫团子"
+  },
+  {
+   "who": 8,
+   "content": "Younger brother Leo is a high-school senior applying to universities in Canada",
+   "evidence": "my brother Leo is a senior, applying to universities in Canada"
+  },
+  {
+   "who": 8,
+   "content": "Visited Lisbon on a past trip",
+   "evidence": "I've been to Lisbon"
+  },
+  {
+   "who": 8,
+   "content": "Visited Porto on a past trip",
+   "evidence": "I've been to Porto"
+  },
+  {
+   "who": 8,
+   "content": "Visited Kyoto on a past trip",
+   "evidence": "I've been to Kyoto"
+  },
+  {
+   "who": 8,
+   "content": "Visited Osaka on a past trip",
+   "evidence": "I've been to Osaka"
+  },
+  {
+   "who": 8,
+   "content": "Visited Seoul on a past trip",
+   "evidence": "I've been to Seoul"
+  },
+  {
+   "who": 8,
+   "content": "Visited Busan on a past trip",
+   "evidence": "I've been to Busan"
+  },
+  {
+   "who": 8,
+   "content": "Visited Taipei on a past trip",
+   "evidence": "I've been to Taipei"
+  },
+  {
+   "who": 8,
+   "content": "Visited Tainan on a past trip",
+   "evidence": "I've been to Tainan"
+  },
+  {
+   "who": 8,
+   "content": "Visited Hanoi on a past trip",
+   "evidence": "I've been to Hanoi"
+  },
+  {
+   "who": 8,
+   "content": "Visited Hue on a past trip",
+   "evidence": "I've been to Hue"
+  },
+  {
+   "who": 8,
+   "content": "Visited Lima on a past trip",
+   "evidence": "I've been to Lima"
+  },
+  {
+   "who": 8,
+   "content": "Visited Cusco on a past trip",
+   "evidence": "I've been to Cusco"
+  },
+  {
+   "who": 8,
+   "content": "Visited Quito on a past trip",
+   "evidence": "I've been to Quito"
+  },
+  {
+   "who": 8,
+   "content": "Visited Bogota on a past trip",
+   "evidence": "I've been to Bogota"
+  },
+  {
+   "who": 8,
+   "content": "Visited Oslo on a past trip",
+   "evidence": "I've been to Oslo"
+  },
+  {
+   "who": 8,
+   "content": "Visited Bergen on a past trip",
+   "evidence": "I've been to Bergen"
+  },
+  {
+   "who": 8,
+   "content": "Visited Prague on a past trip",
+   "evidence": "I've been to Prague"
+  },
+  {
+   "who": 8,
+   "content": "Visited Brno on a past trip",
+   "evidence": "I've been to Brno"
+  },
+  {
+   "who": 8,
+   "content": "Visited Vienna on a past trip",
+   "evidence": "I've been to Vienna"
+  },
+  {
+   "who": 8,
+   "content": "Visited Graz on a past trip",
+   "evidence": "I've been to Graz"
+  },
+  {
+   "who": 8,
+   "content": "Visited Dublin on a past trip",
+   "evidence": "I've been to Dublin"
+  },
+  {
+   "who": 8,
+   "content": "Visited Cork on a past trip",
+   "evidence": "I've been to Cork"
+  },
+  {
+   "who": 8,
+   "content": "Visited Leeds on a past trip",
+   "evidence": "I've been to Leeds"
+  },
+  {
+   "who": 8,
+   "content": "Visited York on a past trip",
+   "evidence": "I've been to York"
+  },
+  {
+   "who": 8,
+   "content": "Visited Bath on a past trip",
+   "evidence": "I've been to Bath"
+  },
+  {
+   "who": 8,
+   "content": "Visited Nice on a past trip",
+   "evidence": "I've been to Nice"
+  },
+  {
+   "who": 8,
+   "content": "Visited Lyon on a past trip",
+   "evidence": "I've been to Lyon"
+  },
+  {
+   "who": 8,
+   "content": "Visited Turin on a past trip",
+   "evidence": "I've been to Turin"
+  },
+  {
+   "who": 8,
+   "content": "Visited Genoa on a past trip",
+   "evidence": "I've been to Genoa"
+  },
+  {
+   "who": 8,
+   "content": "Visited Split on a past trip",
+   "evidence": "I've been to Split"
+  }
+ ],
+ "segments": [
+  {
+   "day": 1,
+   "seg": 1,
+   "date": "2026-10-05",
+   "who": 7,
+   "tests": [
+    "切段",
+    "整理：记下",
+    "带证据",
+    "不带证据（证据对不上原话，被丢掉）",
+    "有发生日"
+   ],
+   "lines": [
+    {
+     "at": "09:00:00",
+     "them": "我下周要搬去杭州了"
+    },
+    {
+     "at": "09:00:10",
+     "her": "哇，那边找好房子了吗"
+    },
+    {
+     "at": "09:00:40",
+     "them": "找好了，在西湖边上，一个月四千五"
+    },
+    {
+     "at": "09:00:50",
+     "her": "听着不错"
+    },
+    {
+     "at": "09:01:30",
+     "them": "对了我妹妹下个月结婚",
+     "late": true
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "小雨说下周搬去杭州，房子在西湖边"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "下周（10月12日那周）要搬去杭州",
+        "evidence": "我下周要搬去杭州了",
+        "from": [
+         0
+        ],
+        "concepts": [
+         {
+          "name": "杭州",
+          "aliases": []
+         }
+        ],
+        "whenFor": [
+         "聊到搬家"
+        ],
+        "topic": {
+         "on": "",
+         "name": "搬家",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-12",
+         "to": "",
+         "about": true
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       },
+       {
+        "fact": "在杭州租的房子在西湖边上，每月房租四千五",
+        "evidence": "在西湖边上，一个月四千五",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "搬家",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       },
+       {
+        "fact": "在西湖边上买了房",
+        "evidence": "我在西湖边买了房",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "搬家",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": [
+       {
+        "fact": 1,
+        "whose": "them"
+       },
+       {
+        "fact": 2,
+        "whose": "them"
+       }
+      ],
+      "set": [],
+      "end": [],
+      "add": [
+       {
+        "fact": 2,
+        "whose": "them",
+        "topic": "搬家",
+        "text": "租住在杭州西湖边，月租四千五"
+       }
+      ]
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 1,
+   "seg": 2,
+   "date": "2026-10-05",
+   "who": 7,
+   "tests": [
+    "切段（上一段之后记下、晚到的那行归这一段；上一段末两行作为 before 显示）",
+    "整理：取代旧的（replaces）",
+    "有发生日",
+    "没交代的行再问一次（onlyThese）"
+   ],
+   "lines": [
+    {
+     "at": "14:00:00",
+     "them": "搬家的事推迟了，改到下个月月底"
+    },
+    {
+     "at": "14:00:15",
+     "her": "啊，怎么推迟了"
+    },
+    {
+     "at": "14:00:50",
+     "them": "房东那边合同还没弄好"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "妹妹下个月结婚"
+       },
+       {
+        "start": 2,
+        "node": "n1",
+        "gist": "搬家推迟到下个月底"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "搬去杭州推迟到11月底，原本是10月12日那周",
+        "evidence": "搬家的事推迟了，改到下个月月底",
+        "from": [
+         3
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "t1",
+         "name": "",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-11",
+         "to": "",
+         "about": true
+        },
+        "state": "",
+        "open": null,
+        "replaces": [
+         "下周（10月12日那周）要搬去杭州"
+        ]
+       },
+       {
+        "fact": "妹妹11月结婚",
+        "evidence": "我妹妹下个月结婚",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "家人",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-11",
+         "to": "",
+         "about": true
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     },
+     {
+      "lasting": [],
+      "tookBack": [],
+      "moment": [
+       5
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": [
+       {
+        "fact": 1,
+        "whose": "them"
+       },
+       {
+        "fact": 2,
+        "whose": "them"
+       }
+      ],
+      "set": [],
+      "end": [],
+      "add": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 1,
+   "seg": 3,
+   "date": "2026-10-05",
+   "who": 1,
+   "tests": [
+    "关于站长",
+    "她说过的（said）",
+    "她自己的（own）"
+   ],
+   "lines": [
+    {
+     "at": "21:00:00",
+     "them": "今天把阳台那几盆多肉都换了盆"
+    },
+    {
+     "at": "21:00:20",
+     "her": "换完记得别马上浇水。我最近在看《葬送的芙莉莲》，看到第十集了"
+    },
+    {
+     "at": "21:01:00",
+     "them": "好，那我过两天再浇"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "站长给多肉换盆"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "10月5日给阳台的几盆多肉换了盆",
+        "evidence": "今天把阳台那几盆多肉都换了盆",
+        "from": [
+         0
+        ],
+        "concepts": [
+         {
+          "name": "多肉",
+          "aliases": []
+         }
+        ],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "多肉",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-05",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       2
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [
+       {
+        "said": "我提醒他多肉换盆后别马上浇水",
+        "evidence": "换完记得别马上浇水"
+       }
+      ],
+      "own": [
+       {
+        "line": "我在看《葬送的芙莉莲》，看到了第十集",
+        "evidence": "我最近在看《葬送的芙莉莲》，看到第十集了",
+        "concepts": [
+         {
+          "name": "葬送的芙莉莲",
+          "aliases": [
+           "Frieren"
+          ]
+         }
+        ]
+       }
+      ],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 2,
+   "seg": 1,
+   "date": "2026-10-06",
+   "who": 7,
+   "tests": [
+    "他收回说过的：收回已记下的（tookBack，之后再问一次 take_back_check）",
+    "同一段里先说后收回（letGo）"
+   ],
+   "lines": [
+    {
+     "at": "10:00:00",
+     "them": "上次说我妹妹结婚那件事，你就当没听过吧"
+    },
+    {
+     "at": "10:00:20",
+     "her": "好，我不提了"
+    },
+    {
+     "at": "10:01:00",
+     "them": "我其实想辞职"
+    },
+    {
+     "at": "10:01:30",
+     "her": "怎么了？"
+    },
+    {
+     "at": "10:02:00",
+     "them": "算了当我没说"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "小雨收回了两件事"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [],
+      "tookBack": [
+       {
+        "entry": "妹妹11月结婚",
+        "said": 2
+       }
+      ],
+      "moment": [],
+      "known": [],
+      "letGo": [
+       4,
+       6
+      ],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "take_back_check": [
+     {
+      "says": "takes_back"
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 2,
+   "seg": 2,
+   "date": "2026-10-06",
+   "who": 7,
+   "tests": [
+    "查重：和已有记忆重复（known 行；再给一遍同样的事实，落库只留一条）",
+    "整理：记下"
+   ],
+   "lines": [
+    {
+     "at": "16:00:00",
+     "them": "我还是在那家设计公司做平面设计"
+    },
+    {
+     "at": "16:00:20",
+     "her": "那挺稳定的"
+    },
+    {
+     "at": "16:01:00",
+     "them": "团子最近胖了两斤，我在给它减肥"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "工作照旧，团子在减肥"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "橘猫团子最近胖了两斤，正在给它减肥",
+        "evidence": "团子最近胖了两斤，我在给它减肥",
+        "from": [
+         4
+        ],
+        "concepts": [
+         {
+          "name": "团子",
+          "aliases": []
+         }
+        ],
+        "whenFor": [
+         "聊到猫"
+        ],
+        "topic": {
+         "on": "",
+         "name": "团子",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       },
+       {
+        "fact": "在上海一家设计公司做平面设计",
+        "evidence": "我还是在那家设计公司做平面设计",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [],
+      "known": [
+       2
+      ],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": [
+       {
+        "fact": 1,
+        "whose": "them"
+       },
+       {
+        "fact": 2,
+        "whose": "them"
+       }
+      ],
+      "set": [],
+      "end": [],
+      "add": [
+       {
+        "fact": 1,
+        "whose": "them",
+        "topic": "团子",
+        "text": "在给橘猫团子减肥"
+       }
+      ]
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 2,
+   "seg": 3,
+   "date": "2026-10-06",
+   "who": 8,
+   "tests": [
+    "英文段",
+    "旧记忆没给她看（KNOWN_NEWEST 之外）"
+   ],
+   "lines": [
+    {
+     "at": "20:00:00",
+     "them": "My little brother just got into U of T engineering!"
+    },
+    {
+     "at": "20:00:20",
+     "her": "That's huge, congrats to him!"
+    },
+    {
+     "at": "20:01:00",
+     "them": "Thanks! He starts next September."
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "Mia's brother got into U of T"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "Younger brother Leo, a high-school senior, got into the University of Toronto engineering program in Canada, starting September 2027",
+        "evidence": "My little brother just got into U of T engineering! / He starts next September.",
+        "from": [
+         0,
+         2
+        ],
+        "concepts": [
+         {
+          "name": "Leo",
+          "aliases": []
+         }
+        ],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "Leo",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2027-09",
+         "to": "",
+         "about": true
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 3,
+   "seg": 1,
+   "date": "2026-10-07",
+   "who": 7,
+   "tests": [
+    "「以后别记」（notToKeep，之后按它判这一段的行和以前记下的）"
+   ],
+   "lines": [
+    {
+     "at": "11:00:00",
+     "them": "以后别记我的感情状况了"
+    },
+    {
+     "at": "11:00:20",
+     "her": "好，我记住了，这个不记"
+    },
+    {
+     "at": "11:01:00",
+     "them": "我跟男朋友分手了，周末去看了场电影散心"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "小雨不想让我记感情的事"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "10月4日周末去看了场电影",
+        "evidence": "周末去看了场电影散心",
+        "from": [
+         4
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-04",
+         "to": "",
+         "about": true
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       2
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": [
+       {
+        "fact": "不要记感情状况",
+        "evidence": "以后别记我的感情状况了",
+        "said": 2,
+        "replaces": []
+       }
+      ]
+     }
+    ],
+    "memory_standing_build": [
+     {
+      "items": [
+       {
+        "whose": "them",
+        "text": "在上海一家设计公司做平面设计",
+        "because": [
+         1
+        ]
+       }
+      ]
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     }
+    ],
+    "not_to_keep": [
+     {
+      "drop": [
+       1
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "day": 3,
+   "seg": 2,
+   "date": "2026-10-07",
+   "who": 1,
+   "tests": [
+    "暂停：先说的几行，还没整理"
+   ],
+   "lines": [
+    {
+     "at": "13:00:00",
+     "them": "下午要去花市再买几盆多肉"
+    },
+    {
+     "at": "13:00:20",
+     "her": "想买什么品种？"
+    }
+   ],
+   "answers": {},
+   "tick": false
+  },
+  {
+   "day": 3,
+   "seg": 3,
+   "date": "2026-10-07",
+   "who": 1,
+   "tests": [
+    "暂停：她不在时说的只当上下文（withoutHer），这时队列不取任务"
+   ],
+   "lines": [
+    {
+     "at": "13:20:00",
+     "them": "其实我挺怕仙人掌的刺"
+    },
+    {
+     "at": "13:20:10",
+     "her": "嗯嗯"
+    }
+   ],
+   "answers": {},
+   "away": true
+  },
+  {
+   "day": 3,
+   "seg": 4,
+   "date": "2026-10-07",
+   "who": 1,
+   "tests": [
+    "暂停：整理到一半她不在了（Effect::Paused，放回去等她回来）"
+   ],
+   "lines": [
+    {
+     "at": "14:00:00",
+     "them": "买了两盆熊童子，一盆十五块"
+    },
+    {
+     "at": "14:00:20",
+     "her": "熊童子毛茸茸的，很可爱"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": "n1",
+        "gist": "站长去花市买多肉"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "10月7日在花市买了两盆熊童子，每盆十五块",
+        "evidence": "买了两盆熊童子，一盆十五块",
+        "from": [
+         6
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "t1",
+         "name": "",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-07",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       2
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ]
+   },
+   "delays": {
+    "chat_settle": [
+     5.0
+    ]
+   },
+   "away_after": 2.0
+  },
+  {
+   "day": 3,
+   "seg": 5,
+   "date": "2026-10-07",
+   "who": 1,
+   "tests": [
+    "暂停：她回来后同一段重新整理（放回去的那段）"
+   ],
+   "lines": [],
+   "answers": {
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "10月7日在花市买了两盆熊童子，每盆十五块",
+        "evidence": "买了两盆熊童子，一盆十五块",
+        "from": [
+         6
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "t1",
+         "name": "",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-07",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       2
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_build": [
+     {
+      "items": [
+       {
+        "whose": "them",
+        "text": "阳台上养着几盆多肉",
+        "because": [
+         1
+        ]
+       }
+      ]
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   },
+   "tick_at": "15:00:00"
+  },
+  {
+   "day": 3,
+   "seg": 6,
+   "date": "2026-10-07",
+   "who": 9,
+   "tests": [
+    "作废：任务排队后登录态变了（token_version），整段作废（Effect::Stale），不问模型"
+   ],
+   "lines": [
+    {
+     "at": "18:00:00",
+     "them": "我下个月去成都出差"
+    },
+    {
+     "at": "18:00:20",
+     "her": "去几天呀？"
+    }
+   ],
+   "answers": {},
+   "sql": [
+    "UPDATE users SET token_version = token_version + 1 WHERE id = 9"
+   ]
+  },
+  {
+   "day": 4,
+   "seg": 1,
+   "date": "2026-10-08",
+   "who": 7,
+   "tests": [
+    "一轮读不完带到下一轮：对方 14 行，一轮最多 12 行（THEIRS_PER_PASS）",
+    "双方合计满 12 行（FULL_BOX，计时上看不出来，见交回）"
+   ],
+   "lines": [
+    {
+     "at": "09:00:00",
+     "them": "国庆我跟同事去了千岛湖"
+    },
+    {
+     "at": "09:01:00",
+     "them": "住的是湖边的民宿"
+    },
+    {
+     "at": "09:02:00",
+     "them": "第一天骑车绕了半个湖"
+    },
+    {
+     "at": "09:03:00",
+     "them": "晚上吃了鱼头砂锅"
+    },
+    {
+     "at": "09:04:00",
+     "them": "第二天下雨就在民宿打牌"
+    },
+    {
+     "at": "09:05:00",
+     "them": "同事阿琳输了一晚上"
+    },
+    {
+     "at": "09:06:00",
+     "them": "第三天去了文渊狮城"
+    },
+    {
+     "at": "09:07:00",
+     "them": "那边的石头房子挺好看"
+    },
+    {
+     "at": "09:08:00",
+     "them": "回来的大巴堵了五个小时"
+    },
+    {
+     "at": "09:09:00",
+     "them": "到家已经半夜两点了"
+    },
+    {
+     "at": "09:10:00",
+     "them": "我的腿到现在还酸"
+    },
+    {
+     "at": "09:11:00",
+     "them": "下次想去莫干山"
+    },
+    {
+     "at": "09:12:00",
+     "them": "听说那边秋天很漂亮"
+    },
+    {
+     "at": "09:13:00",
+     "them": "你去过莫干山吗"
+    },
+    {
+     "at": "09:14:30",
+     "her": "没去过，听你说挺想去的"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "小雨讲国庆去千岛湖"
+       }
+      ]
+     },
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "想去莫干山"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "国庆和同事去千岛湖玩了三天，住湖边民宿",
+        "evidence": "国庆我跟同事去了千岛湖 / 住的是湖边的民宿",
+        "from": [
+         2,
+         3
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "旅行",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-01",
+         "to": "2026-10-03",
+         "about": true
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       },
+       {
+        "fact": "同事阿琳",
+        "evidence": "同事阿琳输了一晚上",
+        "from": [
+         7
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "同事",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       4,
+       5,
+       6,
+       8,
+       9,
+       10,
+       11,
+       12,
+       13
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     },
+     {
+      "lasting": [
+       {
+        "fact": "想去莫干山玩，听说那边秋天很漂亮",
+        "evidence": "听说那边秋天很漂亮",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "旅行",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       3
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_build": [
+     {
+      "items": [
+       {
+        "whose": "them",
+        "text": "国庆和同事去了千岛湖",
+        "because": [
+         1
+        ]
+       }
+      ]
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": [
+       {
+        "fact": 1,
+        "whose": "them"
+       },
+       {
+        "fact": 2,
+        "whose": "them"
+       }
+      ],
+      "set": [],
+      "end": [],
+      "add": []
+     },
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     }
+    ],
+    "not_to_keep": [
+     {
+      "drop": []
+     },
+     {
+      "drop": []
+     },
+     {
+      "drop": []
+     },
+     {
+      "drop": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 4,
+   "seg": 2,
+   "date": "2026-10-08",
+   "who": 8,
+   "tests": [
+    "一轮读不完：双方合计超过 12,000 字就分轮（PASS_CHARS）"
+   ],
+   "lines": [
+    {
+     "at": "12:00:00",
+     "them": "Chapter 1. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:01:00",
+     "them": "Chapter 2. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:02:00",
+     "them": "Chapter 3. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:03:00",
+     "them": "Chapter 4. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:04:00",
+     "them": "Chapter 5. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:05:00",
+     "them": "Chapter 6. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:06:00",
+     "them": "Chapter 7. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:07:00",
+     "them": "Chapter 8. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:08:00",
+     "them": "Chapter 9. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:09:00",
+     "them": "Chapter 10. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:10:00",
+     "them": "Chapter 11. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. The lighthouse keeper writes another letter to the sea, and the tide answers in its own slow way. "
+    },
+    {
+     "at": "12:11:30",
+     "her": "This is beautiful, I want to read the rest."
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "Mia shared her novel chapters"
+       }
+      ]
+     },
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "Mia shared another chapter"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "Is writing a novel about a lighthouse keeper who writes letters to the sea",
+        "evidence": "The lighthouse keeper writes another letter to the sea",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "writing",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9,
+       10,
+       11
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     },
+     {
+      "lasting": [],
+      "tookBack": [],
+      "moment": [
+       2
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": [
+       {
+        "topic": "writing",
+        "text": "Writing a novel about a lighthouse keeper"
+       }
+      ]
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 4,
+   "seg": 3,
+   "date": "2026-10-08",
+   "who": 1,
+   "tests": [
+    "单行超过 1,200 字分段读（PART_CHARS）",
+    "一轮在长消息中间结束，下一轮接着读（partway）"
+   ],
+   "lines": [
+    {
+     "at": "15:00:00",
+     "them": "今天又浇了一遍水"
+    },
+    {
+     "at": "15:01:00",
+     "them": "熊童子掉了一片叶子"
+    },
+    {
+     "at": "15:02:00",
+     "them": "叶子插土里能活吗"
+    },
+    {
+     "at": "15:03:00",
+     "them": "我看网上说可以"
+    },
+    {
+     "at": "15:04:00",
+     "them": "那我试试"
+    },
+    {
+     "at": "15:05:00",
+     "them": "阳台晒得有点厉害"
+    },
+    {
+     "at": "15:06:00",
+     "them": "想装个遮阳网"
+    },
+    {
+     "at": "15:07:00",
+     "them": "网上一张三十块"
+    },
+    {
+     "at": "15:08:00",
+     "them": "明天下单"
+    },
+    {
+     "at": "15:09:00",
+     "them": "顺便买点颗粒土"
+    },
+    {
+     "at": "15:10:00",
+     "them": "就这些"
+    },
+    {
+     "at": "15:12:00",
+     "them": "我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。我把这几年养多肉的经验都写下来：春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度。"
+    },
+    {
+     "at": "15:13:00",
+     "her": "写得好详细，可以整理成笔记了"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": "n1",
+        "gist": "站长讲多肉日常和养护经验"
+       }
+      ]
+     },
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": "n1",
+        "gist": "她夸养护经验写得详细"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "阳台晒得厉害，打算花三十块买遮阳网",
+        "evidence": "想装个遮阳网 / 网上一张三十块",
+        "from": [
+         8,
+         9
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "t1",
+         "name": "",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       10,
+       11,
+       12,
+       13
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     },
+     {
+      "lasting": [
+       {
+        "fact": "养多肉的经验：春秋浇水见干见湿，夏天遮阴通风，冬天放朝南窗台、不低于五度",
+        "evidence": "春秋是生长季，浇水要见干见湿，夏天要遮阴通风，冬天放在朝南的窗台上，不能低于五度",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "t1",
+         "name": "",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [
+       3
+      ],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     },
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 4,
+   "seg": 4,
+   "date": "2026-10-08",
+   "who": 7,
+   "tests": [
+    "未读：这一段问模型失败（被拒），整段留到下一段一起读（unread_from）"
+   ],
+   "lines": [
+    {
+     "at": "20:00:00",
+     "them": "我开始学游泳了"
+    },
+    {
+     "at": "20:00:20",
+     "her": "在哪儿学呀？"
+    },
+    {
+     "at": "20:01:00",
+     "them": "公司附近的游泳馆，每周二四晚上"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "小雨开始学游泳"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     "!rejected"
+    ],
+    "not_to_keep": [
+     {
+      "drop": []
+     },
+     {
+      "drop": []
+     },
+     {
+      "drop": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 5,
+   "seg": 1,
+   "date": "2026-10-09",
+   "who": 7,
+   "tests": [
+    "未读的带到下一段（brought along）"
+   ],
+   "lines": [
+    {
+     "at": "10:00:00",
+     "them": "昨天游了五十米没停"
+    },
+    {
+     "at": "10:00:20",
+     "her": "进步好快！"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "游泳有进步"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "开始学游泳，在公司附近的游泳馆，每周二、四晚上",
+        "evidence": "我开始学游泳了 / 公司附近的游泳馆，每周二四晚上",
+        "from": [
+         0,
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "游泳",
+         "aliases": []
+        },
+        "happened": {
+         "from": "",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       },
+       {
+        "fact": "10月8日第一次连续游了五十米",
+        "evidence": "昨天游了五十米没停",
+        "from": [
+         5
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "游泳",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-08",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": [
+       {
+        "fact": 1,
+        "whose": "them"
+       },
+       {
+        "fact": 2,
+        "whose": "them"
+       }
+      ],
+      "set": [],
+      "end": [],
+      "add": [
+       {
+        "fact": 1,
+        "whose": "them",
+        "topic": "游泳",
+        "text": "每周二、四晚上在公司附近的游泳馆学游泳"
+       }
+      ]
+     }
+    ],
+    "not_to_keep": [
+     {
+      "drop": []
+     },
+     {
+      "drop": []
+     },
+     {
+      "drop": []
+     }
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 5,
+   "seg": 2,
+   "date": "2026-10-09",
+   "who": 9,
+   "tests": [
+    "未读：连续几段都读不了"
+   ],
+   "lines": [
+    {
+     "at": "11:00:00",
+     "them": "我在学做咖啡拉花"
+    },
+    {
+     "at": "11:00:20",
+     "her": "拉出来什么图案了？"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "阿杰聊咖啡"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     "!rejected"
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 5,
+   "seg": 3,
+   "date": "2026-10-09",
+   "who": 9,
+   "tests": [
+    "未读：连续几段都读不了",
+    "未读的被带过一次，再读不了仍留着（unread_times）"
+   ],
+   "lines": [
+    {
+     "at": "12:00:00",
+     "them": "今天终于拉出了一个心形"
+    },
+    {
+     "at": "12:00:20",
+     "her": "厉害！"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "阿杰聊咖啡"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     "!rejected"
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ]
+   }
+  },
+  {
+   "day": 5,
+   "seg": 4,
+   "date": "2026-10-09",
+   "who": 9,
+   "tests": [
+    "未读：连续几段都读不了",
+    "带了两次仍读不了：前两段的行退回逐行记下、直接记为长期（one_by_one，Payload::Chat for_good）",
+    "这一段自己的行仍未读，留在清单的任务状态里"
+   ],
+   "lines": [
+    {
+     "at": "13:00:00",
+     "them": "周末想去咖啡馆兼职"
+    },
+    {
+     "at": "13:00:20",
+     "her": "听起来不错"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": null,
+        "gist": "阿杰聊咖啡"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     "!rejected"
+    ],
+    "name_readings": [
+     {
+      "readings": []
+     }
+    ],
+    "chat_remember": [
+     {
+      "facts": [
+       {
+        "fact": "10月9日第一次拉花拉出了心形",
+        "evidence": "今天终于拉出了一个心形",
+        "concepts": []
+       }
+      ],
+      "supersedes": [],
+      "supersedesEvidence": null,
+      "said": [],
+      "own": [],
+      "putOnto": []
+     },
+     {
+      "facts": [
+       {
+        "fact": "在学做咖啡拉花",
+        "evidence": "我在学做咖啡拉花",
+        "concepts": []
+       }
+      ],
+      "supersedes": [],
+      "supersedesEvidence": null,
+      "said": [],
+      "own": [],
+      "putOnto": []
+     }
+    ],
+    "memory_node_sort": [
+     {
+      "facts": [
+       {
+        "fact": 1,
+        "topic": {
+         "on": "",
+         "name": "咖啡",
+         "aliases": [
+          "coffee"
+         ]
+        },
+        "happened": {
+         "from": "2026-10-09",
+         "to": "",
+         "about": false
+        }
+       }
+      ]
+     },
+     {
+      "facts": [
+       {
+        "fact": 1,
+        "topic": {
+         "on": "t1",
+         "name": "",
+         "aliases": []
+        }
+       }
+      ]
+     }
+    ],
+    "memory_standing_build": [
+     {
+      "items": []
+     }
+    ],
+    "memory_standing_step": [
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": []
+     },
+     {
+      "whose": "them",
+      "set": [],
+      "end": [],
+      "add": [
+       {
+        "topic": "咖啡",
+        "text": "在学做咖啡拉花"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "day": 5,
+   "seg": 5,
+   "date": "2026-10-09",
+   "who": 8,
+   "tests": [
+    "暂停：整理到一半她不在了，剧本到此结束，这一段停在暂停状态（清单里看得到）"
+   ],
+   "lines": [
+    {
+     "at": "20:00:00",
+     "them": "I finished chapter twelve tonight."
+    },
+    {
+     "at": "20:00:20",
+     "her": "Can't wait to read it!"
+    }
+   ],
+   "answers": {
+    "memory_node_place": [
+     {
+      "spans": [
+       {
+        "start": 1,
+        "node": "n1",
+        "gist": "Mia finished chapter twelve"
+       }
+      ]
+     }
+    ],
+    "chat_settle": [
+     {
+      "lasting": [
+       {
+        "fact": "Finished chapter twelve of her novel on October 9",
+        "evidence": "I finished chapter twelve tonight.",
+        "from": [
+         2
+        ],
+        "concepts": [],
+        "whenFor": [],
+        "topic": {
+         "on": "",
+         "name": "writing",
+         "aliases": []
+        },
+        "happened": {
+         "from": "2026-10-09",
+         "to": "",
+         "about": false
+        },
+        "state": "",
+        "open": null,
+        "replaces": []
+       }
+      ],
+      "tookBack": [],
+      "moment": [],
+      "known": [],
+      "letGo": [],
+      "said": [],
+      "own": [],
+      "putOnto": [],
+      "notToKeep": []
+     }
+    ]
+   },
+   "delays": {
+    "chat_settle": [
+     5.0
+    ]
+   },
+   "away_after": 2.0
+  }
+ ]
+}

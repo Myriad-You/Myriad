@@ -699,3 +699,7 @@ mod tests;
 #[cfg(test)]
 #[path = "settle_raw_db_tests.rs"]
 mod db_tests;
+
+#[cfg(test)]
+#[path = "settle_golden_tests.rs"]
+mod golden;
