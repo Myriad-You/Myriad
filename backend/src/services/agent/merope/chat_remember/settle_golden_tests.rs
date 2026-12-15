@@ -381,6 +381,17 @@ fn all_answered(segment: &Segment, before: usize, look: Option<&std::path::Path>
 #[tokio::test(start_paused = true)]
 async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
     let Some(url) = crate::db::test_url(&["MYRIAD_MEROPE_TEST_DATABASE_URL"]) else {
+        // Asked to write or compare the manifest, a run with nothing to
+        // play it on is a failure, not a pass.
+        let asked = ["MYRIAD_SETTLE_GOLDEN", "MYRIAD_SETTLE_GOLDEN_WRITE"]
+            .into_iter()
+            .filter(|name| std::env::var_os(name).is_some())
+            .collect::<Vec<_>>();
+        assert!(
+            asked.is_empty(),
+            "settle golden: {} set, but MYRIAD_MEROPE_TEST_DATABASE_URL names no throwaway database",
+            asked.join(" and ")
+        );
         eprintln!(
             "settle golden: skipped, MYRIAD_MEROPE_TEST_DATABASE_URL names no throwaway database"
         );
@@ -391,15 +402,15 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
     let start = chrono::DateTime::parse_from_rfc3339(&script.start).unwrap();
     let mut world = g0::World::new(0.5);
     world.base = start.with_timezone(&chrono::Utc);
-    let throwaway = g0::Throwaway::open(&url);
-    world.db = Some(throwaway.db.clone());
+    let throwaway = Dropped(Some(g0::Throwaway::open(&url)));
+    world.db = Some(throwaway.db().clone());
     world.owner = script
         .people
         .iter()
         .find(|person| person.owner)
         .map(|person| person.id);
     g0::enter(world);
-    let db = &throwaway.db;
+    let db = throwaway.db();
     for person in &script.people {
         run(
             db,
@@ -437,6 +448,10 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
         .await
         .unwrap()
         .unwrap();
+        // One after another by her clock. What she knew is stamped by the
+        // site's own clock all the same (`wall` in the manifest), so how
+        // recall ranks it still moves from run to run (`manifest::HEAPS`).
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
     }
     let look = std::env::var("MYRIAD_SETTLE_GOLDEN_LOOK")
         .ok()
@@ -451,7 +466,7 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
     let calls = asked();
     let got = manifest::of(db, start, end, &calls).await;
     g0::leave();
-    throwaway.drop_schema();
+    drop(throwaway);
     let text = serde_json::to_string_pretty(&got).unwrap() + "\n";
     if let Some(look) = &look {
         std::fs::write(look.join("manifest.json"), &text).unwrap();
@@ -470,6 +485,24 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
         calls.len()
     );
     compare(&text);
+}
+
+/// The script's schema, dropped however the test ends: a failed assert
+/// unwinds through it too.
+struct Dropped(Option<g0::Throwaway>);
+
+impl Dropped {
+    fn db(&self) -> &DatabaseConnection {
+        &self.0.as_ref().expect("kept until dropped").db
+    }
+}
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        if let Some(throwaway) = self.0.take() {
+            throwaway.drop_schema();
+        }
+    }
 }
 
 /// Written, compared, or neither, as the environment says.

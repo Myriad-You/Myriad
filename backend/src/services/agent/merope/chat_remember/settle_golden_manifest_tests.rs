@@ -24,87 +24,102 @@ const APART: &[&str] = &[
     "agent_log_clock",
 ];
 
-/// What changes from one run to the next in a job, and says nothing of what
-/// was gone over: when it is due by the site's clock, its claim.
-const JOB_NOISE: &[&str] = &[
-    "ready",
-    "last_arrival",
-    "lease",
-    "token",
-    "persona",
-    "her",
-    "epoch",
+/// What in a job the site's own clock gives, and says nothing of what was
+/// gone over: when it is due, when its last line came by that clock, and
+/// how long its claim holds.
+const JOB_WALL: &[&str] = &["ready", "last_arrival", "lease"];
+
+/// What the old way shows the model in an order that changes from run to
+/// run though nothing else does, by kind of call and where in what is asked
+/// (`*` any item of a list). Each is hashed sorted, numbered again from 1
+/// when its items are numbered.
+/// - `list` of 「现在」: items are shown in the order of their keys
+///   (`myriad_nodes::stands::shown_on`), a key is a hash of the node's id
+///   and the memory's (`stands::item_id`), and a memory's id is a random
+///   uuid (`memory::unified`, `mem_…`).
+/// - `holds` of a topic: entries newest first by when their row was
+///   written, in milliseconds of the site's clock (`memory_nodes::known`):
+///   two entries one write puts on a topic tie when they land in the same
+///   millisecond, and keep the order they were written in; else the later
+///   comes first.
+/// - `topics` of 「现在」: the topics a fact touches, then the rest by node
+///   id (`memory_nodes::standing_batch::step_node_ids`), and a topic's node
+///   id is made from a random key (`minted:…`).
+/// - `known` of 「现在」: what recall gives for each fact, taken in turns
+///   (`standing_batch::recall_candidates`), ranked by a score that weighs
+///   how fresh a memory is by the site's clock (`memory::unified::recall`,
+///   when it was written against now): the same memories every run, close
+///   scores in an order that is not.
+const HEAPS: &[(&str, &[&str])] = &[
+    ("chat_settle", &["topics", "*", "holds"]),
+    ("memory_standing_step", &["list"]),
+    ("memory_standing_step", &["topics"]),
+    ("memory_standing_step", &["known"]),
 ];
 
-/// What a row of her other tables is numbered by as it is written (`dseq`):
-/// the old way writes some rows from tasks of its own, in whichever order
-/// the database answers them, so the number changes from run to run while
-/// the rows do not.
-const ROW_NOISE: &[&str] = &["dseq"];
-
-/// What the old way shows the model as a heap, in no order of its own: the
-/// order it gives them follows which of its tasks wrote first, so it
-/// changes from run to run (see the hand-back of this test). Each is
-/// hashed sorted, numbered again from 1 when its items are numbered.
-const HEAPS: &[&str] = &["holds", "list", "known"];
-
-/// `value` without its `ROW_NOISE`, however deep.
-fn without_noise(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for noise in ROW_NOISE {
-                map.remove(*noise);
+/// `asked` with the heap at `path` in it sorted (see [`HEAPS`]).
+fn heap_sorted(asked: &mut Value, path: &[&str]) {
+    let Some((first, rest)) = path.split_first() else {
+        match asked {
+            Value::String(text) => {
+                let mut parts: Vec<&str> = text.split(" / ").collect();
+                parts.sort_unstable();
+                *text = parts.join(" / ");
             }
-            map.values_mut().for_each(without_noise);
+            Value::Array(items) => {
+                let numbered = items.iter().all(|item| item.get("n").is_some());
+                if numbered {
+                    for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                        item.remove("n");
+                    }
+                }
+                items.sort_by_key(Value::to_string);
+                if numbered {
+                    for (n, item) in items.iter_mut().enumerate() {
+                        item["n"] = json!(n + 1);
+                    }
+                }
+            }
+            _ => {}
         }
-        Value::Array(items) => items.iter_mut().for_each(without_noise),
-        Value::String(text) => {
-            if let Ok(mut inner @ (Value::Object(_) | Value::Array(_))) =
-                serde_json::from_str::<Value>(text)
-            {
-                without_noise(&mut inner);
-                *text = inner.to_string();
+        return;
+    };
+    match (*first, asked) {
+        ("*", Value::Array(items)) => {
+            for item in items {
+                heap_sorted(item, rest);
+            }
+        }
+        (key, Value::Object(map)) => {
+            if let Some(inner) = map.get_mut(key) {
+                heap_sorted(inner, rest);
             }
         }
         _ => {}
     }
 }
 
-/// What the model was asked, its heaps (`HEAPS`) sorted.
-fn heaps_sorted(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, inner) in map.iter_mut() {
-                if HEAPS.contains(&key.as_str()) {
-                    match inner {
-                        Value::String(text) => {
-                            let mut parts: Vec<&str> = text.split(" / ").collect();
-                            parts.sort_unstable();
-                            *text = parts.join(" / ");
-                        }
-                        Value::Array(items) => {
-                            let numbered = items.iter().all(|item| item.get("n").is_some());
-                            for item in items.iter_mut() {
-                                if let Some(item) = item.as_object_mut().filter(|_| numbered) {
-                                    item.remove("n");
-                                }
-                            }
-                            items.sort_by_key(Value::to_string);
-                            if numbered {
-                                for (n, item) in items.iter_mut().enumerate() {
-                                    item["n"] = json!(n + 1);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                heaps_sorted(inner);
-            }
+/// Her node rows are counted in order as they are written, by audience and
+/// where they were written (`dseq`): each count is checked to run 1..n with
+/// no gap, then kept as it is in the row and in its envelope. A gap is put
+/// in the manifest (`dseqGaps`).
+fn dseq_checked(rows: &[Value]) -> Vec<Value> {
+    let mut counts: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+    for row in rows {
+        if let Some(dseq) = row["dseq"].as_i64() {
+            let audience = row["audience"].as_str().unwrap_or("").to_string();
+            let origin = row["origin"].as_str().unwrap_or("").to_string();
+            counts.entry((audience, origin)).or_default().push(dseq);
         }
-        Value::Array(items) => items.iter_mut().for_each(heaps_sorted),
-        _ => {}
     }
+    counts
+        .into_iter()
+        .filter_map(|((audience, origin), mut seen)| {
+            seen.sort_unstable();
+            let whole = seen.iter().copied().eq(1..=seen.len() as i64);
+            (!whole).then(|| json!({ "audience": audience, "origin": origin, "dseq": seen }))
+        })
+        .collect()
 }
 
 static ID: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -127,26 +142,29 @@ static TIME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 static HLC: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"\b\d{15}-\d{6}-[a-z0-9_]+\b").unwrap());
 
-/// The days around now by the site's own clock, as a day is written: what
-/// is stamped by it (when a memory was written, and so since when how their
-/// life stands) is the site's day, not the script's.
+/// The day it is by the site's own clock, as a day is written: what is
+/// stamped by it (when a memory was written, and so since when how their
+/// life stands) is the site's day, not the script's. The day the run began
+/// and the day it is now, in her zone and in UTC; and as sorting stamps a
+/// fact (`"[MM-dd] `, only at the start of a text: a script's own October
+/// is never taken for it).
 fn wall_days() -> Vec<String> {
     let now = crate::clock::now();
     let mut days = Vec::new();
-    for back in -1..=2 {
-        let at = now - chrono::Duration::days(back);
+    for at in [now - chrono::Duration::minutes(30), now] {
         for zone in [8 * 3600, 0] {
             let at = at.with_timezone(&chrono::FixedOffset::east_opt(zone).unwrap());
-            // As a day is written, and as sorting is shown one (`[MM-dd]`).
-            for format in ["%Y-%m-%d", "[%m-%d]"] {
-                let day = at.format(format).to_string();
+            for (format, put) in [("%Y-%m-%d", "wall-day"), ("\"[%m-%d] ", "\"[wall-day] ")] {
+                let day = (at.format(format).to_string(), put.to_string());
                 if !days.contains(&day) {
                     days.push(day);
                 }
             }
         }
     }
-    days
+    days.into_iter()
+        .map(|(day, put)| format!("{day}\0{put}"))
+        .collect()
 }
 
 /// Ids numbered as they come up, and times put after the start.
@@ -200,7 +218,8 @@ impl Order {
         });
         let mut timed = HLC.replace_all(&timed, "hlc").into_owned();
         for day in &self.wall_days {
-            timed = timed.replace(day.as_str(), "wall-day");
+            let (day, put) = day.split_once('\0').unwrap();
+            timed = timed.replace(day, put);
         }
         let mut out = String::new();
         let mut from = 0;
@@ -311,7 +330,10 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
             let input = call["input"].as_str().unwrap_or("");
             let input = match serde_json::from_str::<Value>(input) {
                 Ok(mut asked) => {
-                    heaps_sorted(&mut asked);
+                    let operation = call["operation"].as_str().unwrap_or("");
+                    for (_, path) in HEAPS.iter().filter(|(kind, _)| *kind == operation) {
+                        heap_sorted(&mut asked, path);
+                    }
                     order.text(&asked.to_string())
                 }
                 Err(_) => order.text(input),
@@ -352,7 +374,7 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
         .into_iter()
         .map(|mut row| {
             if let Some(payload) = row["payload"].as_object_mut() {
-                for noise in JOB_NOISE {
+                for noise in JOB_WALL {
                     payload.remove(*noise);
                 }
             }
@@ -372,13 +394,16 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
     )
     .await;
     let mut other = BTreeMap::new();
+    let mut gaps = Vec::new();
     for table in tables {
         let name = table["name"].as_str().unwrap().to_string();
         if !name.starts_with("agent_") || APART.contains(&name.as_str()) {
             continue;
         }
-        let mut found = rows(db, &format!("SELECT * FROM \"{name}\"")).await;
-        found.iter_mut().for_each(without_noise);
+        let found = rows(db, &format!("SELECT * FROM \"{name}\"")).await;
+        if name == "agent_node_rows" {
+            gaps = dseq_checked(&found);
+        }
         if !found.is_empty() {
             other.insert(name, sorted(&mut order, found));
         }
@@ -391,6 +416,7 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
         "jobs": jobs,
         "registry": registry,
         "tables": other,
+        "dseqGaps": gaps,
         "prompts": prompts,
     })
 }
