@@ -222,3 +222,74 @@ async fn what_is_on_her_mind_about_someone_else_stays() {
     assert!(hers[0].body.get("about").is_none());
     source.close().await;
 }
+
+/// Evidence the core would not let leave (a local path in it) is left out
+/// of what the site sends, the memory going all the same, the same each
+/// time; evidence that may leave goes; the site keeps both as they are.
+#[tokio::test]
+async fn evidence_that_may_not_leave_stays_out_of_the_file() {
+    let Some(source) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &source.db;
+    seed(db).await;
+    let stays = r#"{"about": "照片", "quote": "放在 /Users/x/y 里了"}"#;
+    assert!(!myriad_nodes::evidence::may_leave(stays));
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE agent_memories SET evidence = $1 WHERE id = 'own_plain'",
+        [stays.into()],
+    ))
+    .await
+    .unwrap();
+    let memories = async || {
+        snapshot::of_kind(
+            db,
+            &assets::Pictures::new(db, OWNER),
+            OWNER,
+            Kind::Memory,
+            None,
+            10,
+        )
+        .await
+        .unwrap()
+    };
+    let sent = memories().await;
+    assert_eq!(sent, memories().await, "the same each time");
+    let file = super::super::export::export(db, OWNER, "雨天的伞".into())
+        .await
+        .unwrap();
+    let opened = archive::open("雨天的伞", &file.bytes, false).unwrap();
+    let in_file: Vec<&EntityVersion> = opened
+        .envelopes
+        .iter()
+        .flat_map(|page| &page.entities)
+        .filter(|entity| entity.kind == Kind::Memory)
+        .collect();
+    for memories in [sent.iter().collect::<Vec<_>>(), in_file] {
+        let of = |id: &str| {
+            memories
+                .iter()
+                .find(|entity| entity.id == id)
+                .unwrap_or_else(|| panic!("{id}"))
+        };
+        let plain = of("own_plain");
+        assert_eq!(plain.body["content"], "河边的风很大");
+        assert!(
+            plain.body.get("evidence").is_none_or(Value::is_null),
+            "{}",
+            plain.body
+        );
+        assert_eq!(of("m_owner").body["evidence"], "上周养了一只猫 / 叫年糕");
+    }
+    let kept = one(
+        db,
+        "SELECT evidence FROM agent_memories WHERE id = 'own_plain'",
+    )
+    .await;
+    assert_eq!(
+        kept.try_get::<Option<String>>("", "evidence").unwrap(),
+        Some(stays.into())
+    );
+    source.close().await;
+}

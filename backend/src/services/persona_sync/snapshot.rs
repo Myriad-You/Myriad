@@ -295,7 +295,12 @@ fn memory(row: &QueryResult) -> Result<Option<EntityVersion>, DbErr> {
     let body = MemoryBody {
         kind: row.try_get("", "kind")?,
         content: row.try_get("", "content")?,
-        evidence: row.try_get("", "evidence")?,
+        // Kept here as it is; it goes out only when the core's check of what
+        // may leave passes (a local path, a key anywhere in it does not), and
+        // the memory goes without it then. Its digest is of what goes out.
+        evidence: row
+            .try_get::<Option<String>>("", "evidence")?
+            .filter(|evidence| myriad_nodes::evidence::may_leave(evidence)),
         speaker: row.try_get("", "speaker")?,
         source: row.try_get("", "source")?,
         audience,
