@@ -7,8 +7,10 @@
 //! - new, or its words changed: `memory.write`, with what it took the place
 //!   of (`replaces`), the words it is found by as the site made them
 //!   (`cues`, its concepts), who it came from (`speaker`), the site's word
-//!   for where it learned it (`source`) and when it would come to mind
-//!   (`when`, its `agent_memory_cues`);
+//!   for where it learned it (`source`), when it would come to mind
+//!   (`when`, its `agent_memory_cues`), why it is kept (`evidence`), the
+//!   lines it rests on (`refs`) and when what it tells of happened
+//!   (`happened`, as another end gave it: `unified::provenance`);
 //! - retired since: `memory.retire`, why (`superseded`, `deleted`, `faded`,
 //!   as the site says it) and the memory that holds it now (`by`);
 //! - in use again: `memory.restore`;
@@ -22,8 +24,10 @@
 //! wrote is folded from its rows (the last write, then whether a retire or
 //! a restore came after) into the site's table under its own id, from that
 //! end (`origin`), its cues as its concepts, who it came from as its
-//! speaker, and when it would come to mind as its `agent_memory_cues` (no
-//! model asked again). Where that end learned it is kept under the same
+//! speaker, when it would come to mind as its `agent_memory_cues` (no
+//! model asked again), and its evidence, what it rests on and when it
+//! happened as that end wrote them (one already here keeps its own where
+//! that end wrote none). Where that end learned it is kept under the same
 //! word when the site has written memories under it itself, or when the
 //! word says it is no one's word to her (`myriad_nodes::tags::
 //! THIRD_PARTY_SOURCES`), else as one another end kept
@@ -39,8 +43,7 @@ use std::collections::BTreeMap;
 use myriad_persona_log::{
     Row,
     payloads::{
-        MAX_MEMORY_SOURCE, MAX_MEMORY_WHEN, MEMORY_WHEN_CHARS, MemoryRestore, MemoryRetire,
-        MemorySpeaker, MemoryWrite,
+        Happened, MAX_MEMORY_SOURCE, MemoryRestore, MemoryRetire, MemorySpeaker, MemoryWrite,
     },
 };
 use sea_orm::{
@@ -52,6 +55,7 @@ use serde_json::{Value, json};
 use super::{Error, NODE, Owner, keys, state, store};
 use crate::services::agent::memory::unified::{
     self, HOLDS_BACK, NO_ONE, ORIGIN_SITE, OWN_VENUE, SYNC_SOURCE,
+    provenance::{self, when_of},
 };
 
 /// What a comparison of her memories wrote.
@@ -76,6 +80,10 @@ struct Memory {
     /// The site's word for where it learned it, as it goes out.
     source: Option<String>,
     when: Vec<String>,
+    /// Why it is kept, as it goes out: none when the log would not take it.
+    evidence: Option<String>,
+    refs: Vec<String>,
+    happened: Option<Happened>,
     retired: Option<(i64, String, Option<String>)>,
     written_at: i64,
 }
@@ -102,6 +110,15 @@ impl Memory {
         }
         if !self.when.is_empty() {
             words["when"] = json!(self.when);
+        }
+        if let Some(evidence) = &self.evidence {
+            words["evidence"] = json!(evidence);
+        }
+        if !self.refs.is_empty() {
+            words["refs"] = json!(self.refs);
+        }
+        if let Some(happened) = &self.happened {
+            words["happened"] = json!(happened);
         }
         myriad_persona_sync::digest(&words)
     }
@@ -170,18 +187,22 @@ fn source_out(source: &str) -> Option<String> {
     .then(|| source.to_string())
 }
 
-/// When a memory comes to mind, from its `agent_memory_cues` (one a line,
-/// kept to the same bounds as the core's), within the core's bounds.
-fn when_of(cues: Option<&str>) -> Vec<String> {
-    let mut when: Vec<String> = cues
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && line.chars().count() <= MEMORY_WHEN_CHARS)
-        .map(str::to_string)
-        .collect();
-    when.truncate(MAX_MEMORY_WHEN);
-    when
+/// Why a memory is kept, as her log takes it: none when blank or longer
+/// than it takes (the core's bounds).
+fn evidence_out(evidence: Option<String>) -> Option<String> {
+    evidence.filter(|evidence| myriad_persona_sync::memory::evidence_holds(evidence))
+}
+
+/// What a row keeps beside its words, as it goes out: its evidence, what it
+/// rests on and when it happened.
+fn beside(
+    row: &sea_orm::QueryResult,
+) -> Result<(Option<String>, Vec<String>, Option<Happened>), Error> {
+    Ok((
+        evidence_out(row.try_get("", "evidence")?),
+        provenance::refs_of(row.try_get::<Option<Value>>("", "refs")?.as_ref()),
+        provenance::happened_of(row.try_get::<Option<Value>>("", "happened")?.as_ref()),
+    ))
 }
 
 /// Whether the site has a meaning of its own for `source`: it has written
@@ -234,7 +255,8 @@ async fn memories<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<Vec<Memor
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT m.id, m.kind, m.content, m.venue, m.audience, m.concepts, m.invalid_at, \
-             m.invalid_reason, m.superseded_by, m.created_at, m.speaker, m.source, c.cues AS when_for \
+             m.invalid_reason, m.superseded_by, m.created_at, m.speaker, m.source, m.evidence, \
+             m.refs, m.happened, c.cues AS when_for \
              FROM agent_memories m LEFT JOIN agent_memory_cues c ON c.memory_id = m.id \
              WHERE (m.user_id = $1 AND m.venue NOT LIKE 'group:%' AND m.venue <> $2) OR m.venue = $2 \
              ORDER BY m.created_at, m.id",
@@ -267,6 +289,7 @@ async fn memories<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<Vec<Memor
         let speaker: Option<String> = row.try_get("", "speaker")?;
         let source: Option<String> = row.try_get("", "source")?;
         let when_for: Option<String> = row.try_get("", "when_for")?;
+        let (evidence, refs, happened) = beside(&row)?;
         out.push(Memory {
             id: row.try_get("", "id")?,
             audience: if venue == OWN_VENUE {
@@ -280,6 +303,9 @@ async fn memories<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<Vec<Memor
             speaker: speaker.as_deref().and_then(speaker_of),
             source: source.as_deref().and_then(source_out),
             when: when_of(when_for.as_deref()),
+            evidence,
+            refs,
+            happened,
             retired: invalid_at.map(|at| {
                 (
                     at.timestamp_millis(),
@@ -360,6 +386,9 @@ pub(super) async fn compare(
                     speaker: memory.speaker,
                     source: memory.source.clone(),
                     when: memory.when.clone(),
+                    evidence: memory.evidence.clone(),
+                    refs: memory.refs.clone(),
+                    happened: memory.happened.clone(),
                 })
                 .unwrap_or_default(),
             ));
@@ -704,6 +733,13 @@ pub async fn take_in(
                 speaker: speaker_of(speaker),
                 source: source_out(&source),
                 when: Vec::new(),
+                evidence: evidence_out(folded.write.evidence.clone()),
+                refs: provenance::refs_of(Some(&json!(folded.write.refs))),
+                happened: folded
+                    .write
+                    .happened
+                    .clone()
+                    .filter(|happened| happened.check().is_ok()),
                 retired: folded.retired.as_ref().map(|retired| {
                     (
                         retired.at,
@@ -731,15 +767,20 @@ pub async fn take_in(
                 DatabaseBackend::Postgres,
                 "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
                  concepts, valid_from, invalid_at, invalid_reason, superseded_by, created_at, \
-                 updated_at, origin, speaker) \
-                 VALUES ($1, $2, $3, $4, $15, $5, $6, $7, $8, $9, $10, $11, $8, $12, $13, $14) \
+                 updated_at, origin, speaker, evidence, refs, happened, written_by) \
+                 VALUES ($1, $2, $3, $4, $15, $5, $6, $7, $8, $9, $10, $11, $8, $12, $13, $14, \
+                 $16, $17, $18, $19) \
                  ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, content = EXCLUDED.content, \
                  concepts = EXCLUDED.concepts, invalid_at = EXCLUDED.invalid_at, \
                  invalid_reason = EXCLUDED.invalid_reason, superseded_by = EXCLUDED.superseded_by, \
-                 updated_at = EXCLUDED.updated_at \
+                 updated_at = EXCLUDED.updated_at, \
+                 evidence = COALESCE(EXCLUDED.evidence, agent_memories.evidence), \
+                 refs = COALESCE(EXCLUDED.refs, agent_memories.refs), \
+                 happened = COALESCE(EXCLUDED.happened, agent_memories.happened), \
+                 written_by = EXCLUDED.written_by \
                  WHERE agent_memories.user_id IS NOT DISTINCT FROM EXCLUDED.user_id \
                    AND agent_memories.venue = EXCLUDED.venue \
-                 RETURNING speaker, source",
+                 RETURNING speaker, source, evidence, refs, happened",
                 [
                     id.into(),
                     // Her own are kept with no account, as `unified::own` writes them.
@@ -757,6 +798,10 @@ pub async fn take_in(
                     newest.origin.chars().take(64).collect::<String>().into(),
                     speaker.into(),
                     source.into(),
+                    memory.evidence.clone().into(),
+                    provenance::refs_kept(&memory.refs).into(),
+                    provenance::happened_kept(memory.happened.as_ref()).into(),
+                    provenance::written_by::LOG.into(),
                 ],
             ))
             .await?;
@@ -769,6 +814,7 @@ pub async fn take_in(
                 let source: Option<String> = kept.try_get("", "source")?;
                 memory.speaker = speaker.as_deref().and_then(speaker_of);
                 memory.source = source.as_deref().and_then(source_out);
+                (memory.evidence, memory.refs, memory.happened) = beside(&kept)?;
                 unified::keep_cues(&txn, id, &folded.write.when).await?;
                 memory.when = when_of(cues_kept(&txn, id).await?.as_deref());
             }
@@ -783,6 +829,10 @@ pub async fn take_in(
 #[cfg(test)]
 #[path = "memories_asked_tests.rs"]
 mod asked_tests;
+
+#[cfg(test)]
+#[path = "memories_carried_tests.rs"]
+pub(super) mod carried_tests;
 
 #[cfg(test)]
 #[path = "memories_forget_tests.rs"]

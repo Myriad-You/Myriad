@@ -20,10 +20,10 @@ use myriad_persona_sync::{
     entity::{
         Affect, AffectAnchorBody, AffectEventBody, Baseline, Concept, ConversationBody,
         ConversationLine, DiaryBody, Embedding, EmbeddingModel, FieldHistoryBody, IntentionBody,
-        LinePicture, MemoryAudience, MemoryBody, MemoryVenue, OutfitBody, OwnerStateBody, PACE_ID,
-        PERSONA_ID, PRESENT_ID, PaceBody, PresentBody, PresentDoing, PresentLazing,
-        ProactiveLineBody, SOUP_GAME_ID, SpeechSaidBody, StickerBody, UNDERTONE_ID, UndertoneBody,
-        WearingBody, Worn,
+        LinePicture, MemoryAudience, MemoryBody, MemoryVenue, OnMindBody, OutfitBody,
+        OwnerStateBody, PACE_ID, PERSONA_ID, PRESENT_ID, PaceBody, PresentBody, PresentDoing,
+        PresentLazing, ProactiveLineBody, SOUP_GAME_ID, SpeechSaidBody, StickerBody, UNDERTONE_ID,
+        UndertoneBody, WearingBody, Worn,
     },
     hlc,
     persona::{PersonaBody, PersonaField},
@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{SYNCED_MEMORY, assets};
+use crate::services::agent::memory::unified::provenance;
 use crate::services::agent::merope::api::sync as her;
 
 /// Where the next page starts: after this entity.
@@ -210,6 +211,7 @@ pub(crate) async fn of_kind<C: ConnectionTrait>(
         Kind::ProactiveLine => proactive_lines(db, owner).await?,
         Kind::SpeechSaid => speech_said(db, owner).await?,
         Kind::Wearing => wearing(db).await?.into_iter().collect(),
+        Kind::OnMind => on_mind(db, owner).await?.into_iter().collect(),
     };
     found.sort_by(|a, b| a.id.cmp(&b.id));
     found.retain(|entity| after.is_none_or(|after| entity.id.as_str() > after));
@@ -256,12 +258,14 @@ async fn memories<C: ConnectionTrait>(
     let rows = db
         .query_all_raw(statement(
             &format!(
-                "SELECT id, kind, content, evidence, speaker, source, venue, concepts, importance, \
-                 valid_from, invalid_at, invalid_reason, superseded_by, origin, created_at, \
-                 updated_at \
-                 FROM agent_memories WHERE {SYNCED_MEMORY}{} \
-                 ORDER BY id COLLATE \"C\" LIMIT $2",
-                after_clause(after, "id", 3)
+                "SELECT m.id, m.kind, m.content, m.evidence, m.speaker, m.source, m.venue, \
+                 m.concepts, m.importance, m.valid_from, m.invalid_at, m.invalid_reason, \
+                 m.superseded_by, m.origin, m.created_at, m.updated_at, m.happened, m.refs, \
+                 c.cues AS when_for \
+                 FROM agent_memories m LEFT JOIN agent_memory_cues c ON c.memory_id = m.id \
+                 WHERE {SYNCED_MEMORY}{} \
+                 ORDER BY m.id COLLATE \"C\" LIMIT $2",
+                after_clause(after, "m.id", 3)
             ),
             values,
         ))
@@ -302,6 +306,9 @@ fn memory(row: &QueryResult) -> Result<Option<EntityVersion>, DbErr> {
         invalid_at: invalid_at.map(|at| at.timestamp_micros()),
         invalid_reason: row.try_get("", "invalid_reason")?,
         superseded_by: row.try_get("", "superseded_by")?,
+        when: provenance::when_of(row.try_get::<Option<String>>("", "when_for")?.as_deref()),
+        happened: provenance::happened_of(row.try_get::<Option<Value>>("", "happened")?.as_ref()),
+        refs: provenance::refs_of(row.try_get::<Option<Value>>("", "refs")?.as_ref()),
     };
     let state = if invalid_at.is_some() {
         State::Retired
@@ -960,6 +967,34 @@ async fn undertone<C: ConnectionTrait>(db: &C) -> Result<Option<EntityVersion>, 
     ))
 }
 
+/// What stays on her mind, as the site keeps it (`merope/on_mind.rs`):
+/// about her own things, or about `owner` (the site owner, the only one a
+/// snapshot is made for), under the id of its audience. One about anyone
+/// else stays here.
+async fn on_mind<C: ConnectionTrait>(db: &C, owner: i32) -> Result<Option<EntityVersion>, DbErr> {
+    let Some((_, payload, updated_at)) = registry(db, her::ON_MIND_NAMESPACE)
+        .await?
+        .into_iter()
+        .find(|(record, _, _)| record == her::ON_MIND_RECORD)
+    else {
+        return Ok(None);
+    };
+    let Ok(on_mind) = serde_json::from_value::<myriad_merope::on_mind::OnMind>(payload) else {
+        tracing::warn!("[sync] what is on her mind does not read; left out");
+        return Ok(None);
+    };
+    let Some(body) = OnMindBody::of(&on_mind, Some(owner)) else {
+        return Ok(None);
+    };
+    Ok(entity(
+        Kind::OnMind,
+        body.id(),
+        site_rev(updated_at),
+        State::Live,
+        &body,
+    ))
+}
+
 /// What she is in the middle of now, as the site keeps it across a restart
 /// (`merope/doing/kept.rs`).
 async fn present<C: ConnectionTrait>(db: &C) -> Result<Option<EntityVersion>, DbErr> {
@@ -1350,8 +1385,25 @@ async fn kept_anchor<C: ConnectionTrait>(
     Ok(entity(Kind::AffectAnchor, OWNER, rev, State::Live, &body))
 }
 
+/// What a memory's vector is of: its words, with when it would come to mind
+/// after them (`myriad_merope::cues::as_read`), as recall embeds it here and
+/// every end reads it.
+pub(crate) fn as_read(body: &Value) -> String {
+    let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+    let when: Vec<String> = body
+        .get("when")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    myriad_merope::cues::as_read(content, &when)
+}
+
 /// Vectors of the page's live memories, when the side asking uses the same
-/// model and the vector is of the memory's current words.
+/// model and the vector is of the memory's current words with when it would
+/// come to mind ([`as_read`]).
 async fn embeddings<C: ConnectionTrait>(
     db: &C,
     entities: &[EntityVersion],
@@ -1381,12 +1433,7 @@ async fn embeddings<C: ConnectionTrait>(
         let Some(memory) = live.get(id.as_str()) else {
             continue;
         };
-        let content = memory
-            .body
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let current = crate::services::agent::memory::meaning::digest(content);
+        let current = crate::services::agent::memory::meaning::digest(&as_read(&memory.body));
         if digest != current || vector.len() != model.dims as usize * 4 {
             continue;
         }

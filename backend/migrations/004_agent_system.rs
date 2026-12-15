@@ -580,7 +580,10 @@ CREATE TABLE IF NOT EXISTS agent_memories (
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     superseded_by VARCHAR(64),
-    origin VARCHAR(64) NOT NULL DEFAULT 'site'
+    origin VARCHAR(64) NOT NULL DEFAULT 'site',
+    happened JSONB,
+    refs JSONB,
+    written_by VARCHAR(64)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_memories_user_created
     ON agent_memories (user_id, created_at DESC);

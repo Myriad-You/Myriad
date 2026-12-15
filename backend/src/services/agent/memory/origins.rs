@@ -479,11 +479,15 @@ fn told_in(rows: &[sea_orm::QueryResult]) -> Result<Told, DbErr> {
 
 /// Notes on the lines `lines` (`agent_messages.id`) that the memory `id`
 /// comes from them (`metadata.told`): what she kept of a line is then found
-/// by it, and the line by what she kept, whatever words either has.
+/// by it, and the line by what she kept, whatever words either has. The
+/// memory names them too, among what it rests on (`refs`, one the site
+/// wrote).
 pub(crate) async fn tell<C: ConnectionTrait>(db: &C, lines: &[i32], id: &str) -> Result<(), DbErr> {
     if lines.is_empty() {
         return Ok(());
     }
+    // On the memory too, as what it rests on (`unified::provenance`).
+    super::unified::tell_refs(db, lines, id).await?;
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         // On the row itself, so what is noted on it meanwhile stays.

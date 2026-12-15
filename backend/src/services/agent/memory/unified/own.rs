@@ -41,6 +41,9 @@ pub async fn write_own_day<C: ConnectionTrait>(
         updated_at: Set(crate::clock::now().fixed_offset()),
         superseded_by: Set(None),
         origin: Set(super::ORIGIN_SITE.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(super::provenance::written_by::OWN_DAY.into())),
     };
     let inserted = agent_memories::Entity::insert(row)
         .on_conflict(
@@ -100,6 +103,9 @@ pub async fn remember_own<C: ConnectionTrait>(
         updated_at: Set(now),
         superseded_by: Set(None),
         origin: Set(super::ORIGIN_SITE.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(super::provenance::written_by::OWN.into())),
     };
     agent_memories::Entity::insert(row)
         .exec_without_returning(db)

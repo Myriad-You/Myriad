@@ -39,9 +39,11 @@ use serde_json::{Value, json};
 
 use super::import::{
     ImportError, KEEP_DAYS, KEEP_PRESENT_DAYS, Landed, Session, Whole, at, her_on, insert_said,
-    keep_files, locked, merge_refused, one_at_a_time, phase, statement, utc, vectors_fit,
+    keep_files, locked, merge_refused, on_mind_record, one_at_a_time, phase, statement, utc,
+    vectors_fit,
 };
 use super::{assets, lease, snapshot};
+use crate::services::agent::memory::unified::provenance;
 use crate::services::agent::merope::api::sync as her;
 
 /// Where the site keeps what it sealed of its her before a merge.
@@ -582,15 +584,17 @@ async fn land(
         txn.execute_raw(statement(
             "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
              venue, audience, concepts, importance, valid_from, invalid_at, invalid_reason, \
-             created_at, updated_at, superseded_by, origin) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
+             created_at, updated_at, superseded_by, origin, happened, refs, written_by) VALUES \
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+             $19, $20, $21) \
              ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, content = EXCLUDED.content, \
              evidence = EXCLUDED.evidence, speaker = EXCLUDED.speaker, source = EXCLUDED.source, \
              venue = EXCLUDED.venue, audience = EXCLUDED.audience, concepts = EXCLUDED.concepts, \
              importance = EXCLUDED.importance, valid_from = EXCLUDED.valid_from, \
              invalid_at = EXCLUDED.invalid_at, invalid_reason = EXCLUDED.invalid_reason, \
              updated_at = EXCLUDED.updated_at, superseded_by = EXCLUDED.superseded_by, \
-             origin = EXCLUDED.origin",
+             origin = EXCLUDED.origin, happened = EXCLUDED.happened, refs = EXCLUDED.refs, \
+             written_by = EXCLUDED.written_by",
             vec![
                 entity.id.clone().into(),
                 owner.into(),
@@ -610,11 +614,17 @@ async fn land(
                 updated.into(),
                 memory.superseded_by.into(),
                 entity.origin.clone().into(),
+                provenance::happened_kept(memory.happened.as_ref()).into(),
+                provenance::refs_kept(&memory.refs).into(),
+                provenance::written_by::MERGE.into(),
             ],
         ))
         .await?;
+        // When it would come to mind, as the side it came from gave it,
+        // unless the site has some for it already.
+        crate::services::agent::memory::unified::keep_cues(txn, &entity.id, &memory.when).await?;
         if entity.state == State::Live && write.from == Some(Side::Other) {
-            came.insert(entity.id.clone(), memory.content);
+            came.insert(entity.id.clone(), snapshot::as_read(&entity.body));
         }
     }
     let mut vectors = 0u64;
@@ -945,6 +955,24 @@ async fn land(
             keep(KEEP_PRESENT_DAYS),
         ));
     }
+    // What stays on her mind: the one the plan has, or nothing.
+    if written(Kind::OnMind).next().is_some() {
+        match on_mind_record(&plan.entities, owner)? {
+            Some(on_mind) => registry.push((
+                her::ON_MIND_NAMESPACE,
+                her::ON_MIND_RECORD.into(),
+                on_mind,
+                keep(her::ON_MIND_KEEP_DAYS),
+            )),
+            None => {
+                txn.execute_raw(statement(
+                    "DELETE FROM runtime_registry WHERE namespace = $1 AND record_id = $2",
+                    vec![her::ON_MIND_NAMESPACE.into(), her::ON_MIND_RECORD.into()],
+                ))
+                .await?;
+            }
+        }
+    }
     for (namespace, record, payload, expires) in registry {
         txn.execute_raw(statement(
             "INSERT INTO runtime_registry (namespace, record_id, payload, expires_at, updated_at) \
@@ -1117,7 +1145,13 @@ async fn land(
         .collect();
     let forgotten_lines = among(txn, owner, PROACTIVE, &ids).await?;
     let ids: Vec<String> = written(Kind::SpeechSaid)
-        .map(|write| write.id.strip_prefix("said_").unwrap_or(&write.id).to_string())
+        .map(|write| {
+            write
+                .id
+                .strip_prefix("said_")
+                .unwrap_or(&write.id)
+                .to_string()
+        })
         .collect();
     let forgotten_said = among(txn, owner, SPEECH, &ids).await?;
     for write in written(Kind::ProactiveLine).filter(|write| !write.replaces) {

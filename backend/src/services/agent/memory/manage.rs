@@ -727,6 +727,9 @@ mod tests {
             updated_at: now,
             superseded_by: None,
             origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+            happened: None,
+            refs: None,
+            written_by: None,
         }
     }
 

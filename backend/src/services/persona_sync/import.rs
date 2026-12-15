@@ -48,9 +48,9 @@ use myriad_persona_sync::{
     canonical::sha256_hex,
     entity::{
         AffectAnchorBody, AffectEventBody, ConversationBody, DiaryBody, Embedding, EmbeddingModel,
-        FieldHistoryBody, IntentionBody, MemoryBody, MemoryVenue, OutfitBody, OwnerStateBody,
-        PaceBody, Picture, PresentBody, ProactiveLineBody, SpeechSaidBody, StickerBody, UndertoneBody,
-        WearingBody,
+        FieldHistoryBody, IntentionBody, MemoryBody, MemoryVenue, OnMindBody, OutfitBody,
+        OwnerStateBody, PaceBody, Picture, PresentBody, ProactiveLineBody, SpeechSaidBody,
+        StickerBody, UndertoneBody, WearingBody, on_mind_now,
     },
     hlc,
     persona::{FieldRev, PersonaBody, VISUAL_PREFIX},
@@ -62,7 +62,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{assets, lease};
+use super::{assets, lease, snapshot};
+use crate::services::agent::memory::unified::provenance;
 use crate::services::agent::merope::api::sync as her;
 use crate::services::media::{MediaActor, MediaContext, MediaExposure, MediaSource, NewMediaBytes};
 
@@ -1659,6 +1660,35 @@ fn own_end(origin: &str) -> &'static str {
 pub(super) const KEEP_DAYS: i64 = 400;
 pub(super) const KEEP_PRESENT_DAYS: i64 = 2;
 
+/// What stays on her mind among `entities`, as the site keeps it for the
+/// site owner `owner` (`merope/on_mind.rs`, one record): of the live ones,
+/// the one it is when both are (`entity::on_mind_now`). None when nothing
+/// is on her mind.
+pub(super) fn on_mind_record<'a>(
+    entities: impl IntoIterator<Item = &'a EntityVersion>,
+    owner: i32,
+) -> Result<Option<Value>, ImportError> {
+    let minds = entities
+        .into_iter()
+        .filter(|entity| entity.kind == Kind::OnMind && entity.state == State::Live)
+        .map(|entity| {
+            let body: OnMindBody = entity
+                .body_as()
+                .map_err(|error| ImportError::Mismatch(error.to_string()))?;
+            Ok((entity.id.as_str(), body))
+        })
+        .collect::<Result<Vec<_>, ImportError>>()?;
+    let Some((_, mind)) = on_mind_now(minds.iter().map(|(id, body)| (*id, body))) else {
+        return Ok(None);
+    };
+    let Some(on_mind) = mind.to_on_mind(Some(owner)) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        serde_json::to_value(on_mind).map_err(ImportError::failed)?,
+    ))
+}
+
 /// Writes her into the empty site in one transaction: everything of her,
 /// the lease naming the site, and the import committed.
 async fn land(
@@ -1937,8 +1967,9 @@ async fn land(
         txn.execute_raw(statement(
             "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
              venue, audience, concepts, importance, valid_from, invalid_at, invalid_reason, \
-             created_at, updated_at, superseded_by, origin) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+             created_at, updated_at, superseded_by, origin, happened, refs, written_by) VALUES \
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+             $19, $20, $21)",
             vec![
                 entity.id.clone().into(),
                 owner.into(),
@@ -1960,11 +1991,16 @@ async fn land(
                 updated.into(),
                 memory.superseded_by.into(),
                 entity.origin.clone().into(),
+                provenance::happened_kept(memory.happened.as_ref()).into(),
+                provenance::refs_kept(&memory.refs).into(),
+                provenance::written_by::IMPORT.into(),
             ],
         ))
         .await?;
+        // When it would come to mind, as the end that kept it gave it.
+        crate::services::agent::memory::unified::keep_cues(&txn, &entity.id, &memory.when).await?;
         if entity.state == State::Live {
-            contents.insert(entity.id.as_str(), memory.content);
+            contents.insert(entity.id.as_str(), snapshot::as_read(&entity.body));
         }
         count(Kind::Memory);
     }
@@ -2293,6 +2329,15 @@ async fn land(
             keep(KEEP_PRESENT_DAYS),
         ));
         count(Kind::Present);
+    }
+    if let Some(on_mind) = on_mind_record(&whole.entities, owner)? {
+        registry.push((
+            her::ON_MIND_NAMESPACE,
+            her::ON_MIND_RECORD.into(),
+            on_mind,
+            keep(her::ON_MIND_KEEP_DAYS),
+        ));
+        count(Kind::OnMind);
     }
     for (namespace, record, payload, expires) in registry {
         txn.execute_raw(statement(
@@ -2703,3 +2748,7 @@ pub(super) async fn vectors_fit<C: ConnectionTrait>(
 #[cfg(test)]
 #[path = "import_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "import_carried_tests.rs"]
+mod carried_tests;

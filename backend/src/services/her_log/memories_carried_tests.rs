@@ -1,0 +1,169 @@
+//! What a memory carries beside its words goes out in her log and comes
+//! back as it went (ABI 8: `evidence`, `refs`, `happened`, with `when`; a
+//! database of its own, skipped without `MYRIAD_MEDIA_TEST_DATABASE_URL`).
+//! Every word here is made up.
+
+use myriad_persona_log::{Row, row::Author};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use serde_json::{Value, json};
+
+use super::super::keys::test_root::TestRoot;
+use super::super::{state, store};
+use super::{TransactionTrait, take_in};
+
+pub(in super::super) const OWNER: i32 = 41;
+const PARTNER: &str = "partner_019b76daa80000112233445566778899";
+
+pub(in super::super) async fn site(name: &str) -> Option<crate::db::IsolatedSchema> {
+    let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
+    let schema = crate::db::IsolatedSchema::migrated(&url, name).await;
+    schema
+        .db
+        .execute_unprepared(&format!(
+            "INSERT INTO users (id, username, is_owner) VALUES ({OWNER}, 'owner', true)"
+        ))
+        .await
+        .unwrap();
+    store::start(&schema.db, OWNER).await.unwrap();
+    super::super::test_partner::give(&schema.db, OWNER, PARTNER).await;
+    Some(schema)
+}
+
+/// The rows of `object` in `audience`, oldest first, each with its body.
+pub(in super::super) async fn written(
+    db: &DatabaseConnection,
+    root: &TestRoot,
+    audience: &str,
+    object: &str,
+) -> Vec<(Row, Value)> {
+    let mut rows: Vec<Row> = store::rows(db, OWNER, audience)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.object == object)
+        .collect();
+    myriad_persona_log::row::sort(&mut rows);
+    let refs: Vec<&Row> = rows.iter().collect();
+    let mut bodies = store::bodies(db, root, OWNER, audience, &refs)
+        .await
+        .unwrap();
+    rows.into_iter()
+        .map(|row| {
+            let body = bodies.remove(&row.id).unwrap_or(Value::Null);
+            (row, body)
+        })
+        .collect()
+}
+
+/// Rows written as if by another end (`dev_mac`).
+pub(in super::super) async fn from_the_mac(db: &DatabaseConnection, objects: &[&str]) {
+    for object in objects {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE agent_log_rows SET origin = 'dev_mac', \
+             envelope = jsonb_set(envelope, '{origin}', '\"dev_mac\"') WHERE object = $1",
+            [(*object).into()],
+        ))
+        .await
+        .unwrap();
+    }
+}
+
+async fn one(db: &DatabaseConnection, sql: &str) -> sea_orm::QueryResult {
+    db.query_one_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        sql.to_string(),
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+/// A memory of the site's goes out with why it is kept, the lines it rests
+/// on, when it happened and when it would come to mind, and comparing again
+/// writes nothing; one another end wrote with them comes in with them, its
+/// cues kept, and is not written back.
+#[tokio::test]
+async fn a_memory_goes_out_and_comes_in_with_what_it_carries() {
+    let Some(schema) = site("her_log_carried").await else {
+        return;
+    };
+    let db = &schema.db;
+    let root = TestRoot([9; 32]);
+    db.execute_unprepared(&format!(
+        "INSERT INTO agent_memories (id, user_id, kind, content, evidence, source, venue, \
+         audience, concepts, valid_from, created_at, updated_at, happened, refs) VALUES \
+         ('m1', {OWNER}, 'fact', '养了一只猫叫年糕', '上周养了一只猫 / 叫年糕', 'chat', \
+          'private', '[{OWNER}]', '[]', now(), now(), now(), \
+          '{{\"from\": \"2026-10\", \"about\": true}}', '[\"message:12\", \"message:5\"]'); \
+         INSERT INTO agent_memory_cues (memory_id, cues, created_at) \
+         VALUES ('m1', '说起宠物时', now())"
+    ))
+    .await
+    .unwrap();
+    let owner = super::super::owner(db, OWNER).await.unwrap();
+    let personal = owner.personal();
+    for _ in 0..2 {
+        state::sync(db, &root, OWNER).await.unwrap();
+        let rows = written(db, &root, &personal, "memory:m1").await;
+        assert_eq!(rows.len(), 1, "written once");
+        let body = &rows[0].1;
+        assert_eq!(body["evidence"], "上周养了一只猫 / 叫年糕");
+        assert_eq!(body["refs"], json!(["message:12", "message:5"]));
+        assert_eq!(body["happened"], json!({"from": "2026-10", "about": true}));
+        assert_eq!(body["when"], json!(["说起宠物时"]));
+        assert_eq!(
+            myriad_persona_log::payloads::check("memory.write", body),
+            Ok(true)
+        );
+    }
+
+    // Written by another end with all of it.
+    let txn = db.begin().await.unwrap();
+    store::write_row_on(
+        &txn,
+        &root,
+        &owner,
+        &personal,
+        None,
+        "memory:m9",
+        "memory.write",
+        &json!({"at": 1, "kind": "fact", "text": "周五有考试", "source": "elsewhere",
+            "when": ["说起周末时"], "evidence": "我周五考试", "refs": ["message:a7"],
+            "happened": {"from": "2026-10-16"}}),
+        (Author::Owner, None),
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    from_the_mac(db, &["memory:m9"]).await;
+    take_in(db, &root, &owner).await.unwrap();
+    let kept = one(
+        db,
+        "SELECT m.evidence, m.refs, m.happened, m.written_by, m.origin, c.cues \
+         FROM agent_memories m JOIN agent_memory_cues c ON c.memory_id = m.id WHERE m.id = 'm9'",
+    )
+    .await;
+    assert_eq!(
+        kept.try_get::<Option<String>>("", "evidence").unwrap(),
+        Some("我周五考试".into())
+    );
+    assert_eq!(
+        kept.try_get::<Option<Value>>("", "refs").unwrap(),
+        Some(json!(["message:a7"]))
+    );
+    assert_eq!(
+        kept.try_get::<Option<Value>>("", "happened").unwrap(),
+        Some(json!({"from": "2026-10-16"}))
+    );
+    assert_eq!(
+        kept.try_get::<Option<String>>("", "written_by").unwrap(),
+        Some("log@1".into())
+    );
+    assert_eq!(kept.try_get::<String>("", "origin").unwrap(), "dev_mac");
+    assert_eq!(kept.try_get::<String>("", "cues").unwrap(), "说起周末时");
+    // Taken in as it is: comparing writes none of it back.
+    state::sync(db, &root, OWNER).await.unwrap();
+    assert_eq!(written(db, &root, &personal, "memory:m9").await.len(), 1);
+    schema.drop().await;
+}

@@ -190,9 +190,9 @@ impl Side {
             seq: 0,
             epoch: None,
             now: T0,
-            // A computer whose core reads every row (its hello lists log2).
-            link: relay::Session::new(relay::peer_abi(&["log2".to_string()])),
-            server_abi: 2,
+            // A computer whose core reads every row (its hello lists log8).
+            link: relay::Session::new(relay::peer_abi(&["log8".to_string()])),
+            server_abi: 8,
         }
     }
 

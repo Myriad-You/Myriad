@@ -39,6 +39,21 @@ pub struct Model {
     pub superseded_by: Option<String>,
     /// The side that wrote it: `site`, or the device it came from.
     pub origin: String,
+    /// When what it tells of happened, as another end gave it
+    /// (`myriad_merope::happened::Happened`); none for what the site wrote.
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub happened: Option<Json>,
+    /// The originals it rests on, `<type>:<id>` of the side that wrote it
+    /// (`message:<id>` here): written with what it was told by from now on,
+    /// none for rows from before.
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Json>,
+    /// The write path that wrote it, and which version of it
+    /// (`unified::provenance::written_by`); none for rows from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_by: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -267,6 +267,9 @@ mod tests {
             updated_at: now,
             superseded_by: None,
             origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+            happened: None,
+            refs: None,
+            written_by: None,
         }
     }
 
@@ -358,6 +361,9 @@ mod tests {
                 updated_at: crate::clock::now().fixed_offset(),
                 superseded_by: None,
                 origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+                happened: None,
+                refs: None,
+                written_by: None,
             })
             .collect();
         // Newest first in: own_0 is the newest, own_299 the oldest.
@@ -413,6 +419,9 @@ mod tests {
             updated_at: crate::clock::now().fixed_offset(),
             superseded_by: None,
             origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+            happened: None,
+            refs: None,
+            written_by: None,
         };
         assert_eq!(
             view_of(&row),

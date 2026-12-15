@@ -918,6 +918,12 @@ pub(crate) fn tables() -> Vec<TableDef> {
                 ColumnDef::new("origin", "character varying")
                     .not_null()
                     .default_value("'site'"),
+                // When what it tells of happened (`{from, to?, about?}`).
+                ColumnDef::new("happened", "jsonb"),
+                // The originals it rests on (`["message:<id>", …]`).
+                ColumnDef::new("refs", "jsonb"),
+                // The write path that wrote it, and its version.
+                ColumnDef::new("written_by", "character varying"),
             ],
         },
         TableDef {

@@ -1,8 +1,8 @@
 //! Her records as rows of her log (b1 of protocol 2): her persona, what she
 //! wears, her mood's anchor and each change of it, her state toward the
 //! owner, what she means to do, what she said first, her life (pace, what she is doing, her vitals,
-//! her serials, the game of soup), her stickers and her diary, so another end
-//! her mind moves to has her whole.
+//! her serials, the game of soup), her stickers, her diary and what stays on
+//! her mind, so another end her mind moves to has her whole.
 //!
 //! The rows are written by comparing, not at each place a record changes
 //! ([`sync`]): every record of these kinds as the site has it now
@@ -57,7 +57,7 @@ use crate::services::persona_sync::{assets, snapshot};
 /// The kinds whose records are her log's rows here, in the order they are
 /// compared. Her memories are compared on their own ([`super::memories`]),
 /// her nodes go in as they are written; her talk is D6.
-pub const KINDS: [Kind; 18] = [
+pub const KINDS: [Kind; 19] = [
     Kind::Persona,
     Kind::Outfit,
     Kind::AffectAnchor,
@@ -76,6 +76,7 @@ pub const KINDS: [Kind; 18] = [
     Kind::Sticker,
     Kind::Undertone,
     Kind::Diary,
+    Kind::OnMind,
 ];
 
 /// What the owner changes of her on the site's settings page: compared (as
@@ -304,7 +305,7 @@ fn records_of(owner: &Owner, entity: &EntityVersion, now: i64) -> Vec<Record> {
             .collect();
     }
     let kind = entity.kind.as_str();
-    let Some(audience) = audience_of(owner, entity.kind) else {
+    let Some(audience) = audience_of(owner, entity.kind, &entity.id) else {
         return Vec::new();
     };
     let write = StateWrite {
@@ -324,9 +325,17 @@ fn records_of(owner: &Owner, entity: &EntityVersion, now: i64) -> Vec<Record> {
     }]
 }
 
-/// Whom a record's rows are for. The site's diary is of its talk with the
-/// owner only (every entry is about them), so it is theirs.
-fn audience_of(owner: &Owner, kind: Kind) -> Option<String> {
+/// Whom a record's rows are for, of `kind` under `id`. The site's diary is
+/// of its talk with the owner only (every entry is about them), so it is
+/// theirs. What stays on her mind is hers (`own`) or between her and the
+/// owner (`owner`) by its id, gone or not (`payloads::state_fits`).
+fn audience_of(owner: &Owner, kind: Kind, id: &str) -> Option<String> {
+    if kind == Kind::OnMind {
+        return Some(match id {
+            myriad_persona_sync::entity::ON_MIND_OWNER_ID => owner.personal(),
+            _ => Owner::OWN.to_string(),
+        });
+    }
     Some(match state_audience(kind.as_str())? {
         StateAudience::Own => Owner::OWN.to_string(),
         StateAudience::Partner | StateAudience::Either => owner.personal(),
@@ -379,13 +388,13 @@ async fn gone(
         .await?;
         return Ok(true);
     }
-    let Some(audience) = audience_of(owner, kind) else {
-        return Ok(false);
-    };
     let id = object
         .rsplit_once(':')
         .map(|(_, id)| id)
         .unwrap_or_default();
+    let Some(audience) = audience_of(owner, kind, id) else {
+        return Ok(false);
+    };
     let payload = serde_json::to_value(StateWrite {
         at: now,
         format: FORMAT_VERSION,
@@ -959,6 +968,19 @@ async fn remove_here<C: ConnectionTrait>(db: &C, user: i32, object: &str) -> Res
             "DELETE FROM runtime_registry WHERE namespace = $1 AND record_id = $2",
             vec![her::SERIAL_NAMESPACE.into(), format!("work:{id}").into()],
         ),
+        // The one the site keeps, when it is the one gone: about the owner
+        // (`owner`), or her own (`own`). One that came in its place stays.
+        "on_mind" => (
+            "DELETE FROM runtime_registry WHERE namespace = $1 AND record_id = $2 \
+             AND CASE WHEN $3 THEN payload->>'about' = $4 \
+               ELSE jsonb_typeof(payload->'about') IS DISTINCT FROM 'number' END",
+            vec![
+                her::ON_MIND_NAMESPACE.into(),
+                her::ON_MIND_RECORD.into(),
+                (id == myriad_persona_sync::entity::ON_MIND_OWNER_ID).into(),
+                user.to_string().into(),
+            ],
+        ),
         _ => return Ok(()),
     };
     db.execute_raw(Statement::from_sql_and_values(
@@ -969,3 +991,7 @@ async fn remove_here<C: ConnectionTrait>(db: &C, user: i32, object: &str) -> Res
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "state_on_mind_tests.rs"]
+mod on_mind_tests;

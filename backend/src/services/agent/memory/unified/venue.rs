@@ -43,6 +43,9 @@ pub async fn remember_in_venue<C: ConnectionTrait>(
         updated_at: Set(now),
         superseded_by: Set(None),
         origin: Set(super::ORIGIN_SITE.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(super::provenance::written_by::GROUP.into())),
     };
     agent_memories::Entity::insert(row)
         .exec_without_returning(db)

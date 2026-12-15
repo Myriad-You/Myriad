@@ -728,7 +728,8 @@ INSERT INTO agent_persona (id, name, updated_at) VALUES ('site', 'Merope', NOW()
 ALTER TABLE agent_persona DROP COLUMN zone, DROP COLUMN field_revs;
 INSERT INTO agent_memories (id, kind, content, source, venue, valid_from, created_at, updated_at)
 VALUES ('own_schema_fixture', 'doing', '去河边走了一圈', 'own', 'own', NOW(), NOW(), NOW());
-ALTER TABLE agent_memories DROP COLUMN superseded_by, DROP COLUMN origin;
+ALTER TABLE agent_memories DROP COLUMN superseded_by, DROP COLUMN origin, DROP COLUMN happened,
+    DROP COLUMN refs, DROP COLUMN written_by;
 INSERT INTO agent_proactive_messages (user_id, role, content, created_at)
 VALUES (2147483647, 'assistant', '在忙吗？', NOW());
 DROP TRIGGER trg_agent_proactive_messages_conversation_updated ON agent_proactive_messages;
@@ -944,7 +945,8 @@ ALTER TABLE agent_proactive_messages DROP COLUMN say_id, DROP COLUMN metadata;
     let memory = db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT origin, superseded_by FROM agent_memories WHERE id = 'own_schema_fixture'",
+            "SELECT origin, superseded_by, happened, refs, written_by FROM agent_memories \
+             WHERE id = 'own_schema_fixture'",
         ))
         .await
         .unwrap()
@@ -954,6 +956,20 @@ ALTER TABLE agent_proactive_messages DROP COLUMN say_id, DROP COLUMN metadata;
         memory
             .try_get::<Option<String>>("", "superseded_by")
             .unwrap(),
+        None
+    );
+    // Its provenance comes back empty: nothing is filled in for an old row.
+    for column in ["happened", "refs"] {
+        assert_eq!(
+            memory
+                .try_get::<Option<serde_json::Value>>("", column)
+                .unwrap(),
+            None,
+            "{column}"
+        );
+    }
+    assert_eq!(
+        memory.try_get::<Option<String>>("", "written_by").unwrap(),
         None
     );
     // A line she said before lines kept their `say`: the columns come back, empty.

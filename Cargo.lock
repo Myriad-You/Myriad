@@ -3069,6 +3069,7 @@ dependencies = [
  "myriad-merope",
  "myriad-nodes",
  "myriad-persona-log",
+ "myriad-persona-sync",
  "serde",
  "serde_json",
 ]

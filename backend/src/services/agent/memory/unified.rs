@@ -28,6 +28,7 @@ mod cues;
 mod evidence;
 mod lookup;
 mod own;
+pub mod provenance;
 mod recall;
 mod said_of_herself;
 mod upkeep;
@@ -39,6 +40,7 @@ pub use cues::{cues_of, keep_cues, without_cues};
 pub use evidence::*;
 pub use lookup::*;
 pub use own::*;
+pub(crate) use provenance::tell_refs;
 pub use recall::*;
 pub use said_of_herself::*;
 pub use upkeep::*;
@@ -525,6 +527,9 @@ async fn insert_new<C: ConnectionTrait>(
         updated_at: Set(now),
         superseded_by: Set(None),
         origin: Set(origin.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(provenance::written_by::REMEMBER.into())),
     }
     .insert(db)
     .await?;

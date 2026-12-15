@@ -315,6 +315,9 @@ mod tests {
             updated_at: at,
             superseded_by: None,
             origin: "site".into(),
+            happened: None,
+            refs: None,
+            written_by: None,
         }
     }
 

@@ -1397,7 +1397,8 @@ async fn an_end_hears_of_rows_the_site_writes_itself_while_linked() {
     store::start(&site.db, OWNER).await.unwrap();
     let (_, mac) = device(&site.db, "MacBook").await;
     let mut mac = Child::open(&site, &mac).await;
-    let welcome = mac.hello_with(&["partner", "log2"]).await;
+    // Her records are written in format 4: an end of ABI 8 reads them.
+    let welcome = mac.hello_with(&["partner", "log8"]).await;
     assert_eq!(welcome["body"]["sync"], "on");
     let personal = format!("personal:{}", welcome["body"]["partner"].as_str().unwrap());
     let before = store::holdings(&site.db, OWNER, &personal).await.unwrap();
