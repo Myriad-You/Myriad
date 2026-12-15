@@ -213,3 +213,81 @@ async fn a_memory_whose_evidence_may_not_leave_goes_without_it() {
     );
     schema.drop().await;
 }
+
+/// Another end's version of a memory the site has with why it is kept,
+/// what it rests on and when it happened: one saying none of them changes
+/// its words and leaves those; one saying them puts them in their place.
+#[tokio::test]
+async fn what_another_end_did_not_say_stays_as_the_site_has_it() {
+    let Some(schema) = site("her_log_carried_kept").await else {
+        return;
+    };
+    let db = &schema.db;
+    let root = TestRoot([9; 32]);
+    db.execute_unprepared(&format!(
+        "INSERT INTO agent_memories (id, user_id, kind, content, evidence, source, venue, \
+         audience, concepts, valid_from, created_at, updated_at, happened, refs) VALUES \
+         ('m3', {OWNER}, 'fact', '周五有考试', '我周五考试', 'chat', 'private', '[{OWNER}]', \
+          '[]', now(), now(), now(), '{{\"from\": \"2026-10\"}}', '[\"message:12\"]')"
+    ))
+    .await
+    .unwrap();
+    let owner = super::super::owner(db, OWNER).await.unwrap();
+    let personal = owner.personal();
+    state::sync(db, &root, OWNER).await.unwrap();
+    let from_the_mac_with = async |body: Value| {
+        let txn = db.begin().await.unwrap();
+        store::write_row_on(
+            &txn,
+            &root,
+            &owner,
+            &personal,
+            None,
+            "memory:m3",
+            "memory.write",
+            &body,
+            (Author::Owner, None),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        from_the_mac(db, &["memory:m3"]).await;
+        take_in(db, &root, &owner).await.unwrap();
+        one(
+            db,
+            "SELECT content, evidence, refs, happened FROM agent_memories WHERE id = 'm3'",
+        )
+        .await
+    };
+    let kept = from_the_mac_with(json!({"at": 2, "kind": "fact", "text": "周五考数学"})).await;
+    assert_eq!(kept.try_get::<String>("", "content").unwrap(), "周五考数学");
+    assert_eq!(
+        kept.try_get::<Option<String>>("", "evidence").unwrap(),
+        Some("我周五考试".into())
+    );
+    assert_eq!(
+        kept.try_get::<Option<Value>>("", "refs").unwrap(),
+        Some(json!(["message:12"]))
+    );
+    assert_eq!(
+        kept.try_get::<Option<Value>>("", "happened").unwrap(),
+        Some(json!({"from": "2026-10"}))
+    );
+
+    let kept = from_the_mac_with(json!({"at": 3, "kind": "fact", "text": "周五考数学",
+        "evidence": "数学在周五", "refs": ["message:a9"], "happened": {"from": "2026-10-16"}}))
+    .await;
+    assert_eq!(
+        kept.try_get::<Option<String>>("", "evidence").unwrap(),
+        Some("数学在周五".into())
+    );
+    assert_eq!(
+        kept.try_get::<Option<Value>>("", "refs").unwrap(),
+        Some(json!(["message:a9"]))
+    );
+    assert_eq!(
+        kept.try_get::<Option<Value>>("", "happened").unwrap(),
+        Some(json!({"from": "2026-10-16"}))
+    );
+    schema.drop().await;
+}

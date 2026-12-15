@@ -164,3 +164,39 @@ async fn what_stays_on_her_mind_goes_by_whom_it_is_about() {
     assert_eq!(on_mind_here(db).await, None);
     schema.drop().await;
 }
+
+/// What is on her mind here about someone other than the owner is not
+/// another end's to take away: its own and the owner's going here
+/// (`remove_here`, where a record gone on the end holding her goes) leave
+/// it, and the one about the owner goes by its own id. (`take_in` sends
+/// there only what the site's snapshot has under that id, which one about
+/// someone else never is.)
+#[tokio::test]
+async fn gone_on_another_end_leaves_what_is_about_someone_else() {
+    let Some(schema) = site("her_log_on_mind_gone").await else {
+        return;
+    };
+    let db = &schema.db;
+    let gone = async |object: &str| {
+        let txn = db.begin().await.unwrap();
+        super::remove_here(&txn, OWNER, object).await.unwrap();
+        txn.commit().await.unwrap();
+    };
+    keep_on_mind(db, Some(77), "那个人的事", "2026-12-05T10:00:00Z").await;
+    for object in ["state:on_mind:own", "state:on_mind:owner"] {
+        gone(object).await;
+        let here = on_mind_here(db).await.unwrap();
+        assert_eq!(
+            (here["what"].as_str(), here["about"].as_i64()),
+            (Some("那个人的事"), Some(77)),
+            "{object}"
+        );
+    }
+    // The owner's goes by its id.
+    keep_on_mind(db, Some(OWNER), "他说的那家店", "2026-12-06T10:00:00Z").await;
+    gone("state:on_mind:own").await;
+    assert!(on_mind_here(db).await.is_some());
+    gone("state:on_mind:owner").await;
+    assert_eq!(on_mind_here(db).await, None);
+    schema.drop().await;
+}

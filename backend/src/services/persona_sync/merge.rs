@@ -525,10 +525,16 @@ async fn on_mind_here(
     Ok(serde_json::from_value(payload).ok())
 }
 
-/// Whether `came` came to her later than `here`, as `entity::on_mind_now`
-/// weighs them (`since`, then `thoughtAt`); one no later leaves `here`.
-fn later(came: &myriad_merope::on_mind::OnMind, here: &myriad_merope::on_mind::OnMind) -> bool {
-    (came.since, came.thought_at) > (here.since, here.thought_at)
+/// Whether `came` takes the place of `here`, one about someone other than
+/// the owner `owner`, as `entity::on_mind_now` weighs two: the one that came
+/// to her later (`since`), then the one she thought further later
+/// (`thoughtAt`), then the owner's.
+fn later(
+    came: &myriad_merope::on_mind::OnMind,
+    here: &myriad_merope::on_mind::OnMind,
+    owner: i32,
+) -> bool {
+    (came.since, came.thought_at, came.about == Some(owner)) > (here.since, here.thought_at, false)
 }
 
 /// Writes what the plan says the site writes, in its transaction. Returns
@@ -992,14 +998,17 @@ async fn land(
     }
     // What stays on her mind: the one the plan has, or nothing. One here
     // about someone other than the owner never goes out, so the plan does
-    // not have it: it is weighed with the one that came, the later
-    // (`since`, then `thoughtAt`) standing, and nothing that came wipes it.
+    // not have it: it is weighed with the one that came as the core weighs
+    // two (`later`), and nothing that came wipes it.
     if written(Kind::OnMind).next().is_some() {
         let stays = on_mind_here(txn)
             .await?
             .filter(|here| here.about.is_some_and(|about| about != owner));
         match on_mind_record(&plan.entities, owner)? {
-            Some(on_mind) if stays.as_ref().is_some_and(|here| !later(&on_mind, here)) => {}
+            Some(on_mind)
+                if stays
+                    .as_ref()
+                    .is_some_and(|here| !later(&on_mind, here, owner)) => {}
             Some(on_mind) => registry.push((
                 her::ON_MIND_NAMESPACE,
                 her::ON_MIND_RECORD.into(),

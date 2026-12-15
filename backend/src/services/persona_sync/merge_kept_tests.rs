@@ -173,9 +173,11 @@ fn came(template: &EntityVersion, day: u32) -> EntityVersion {
     came
 }
 
-/// One here about someone other than the owner is not wiped by one that
-/// came to her earlier, nor by one going on another end; one that came
-/// later stands.
+/// One here about someone other than the owner is weighed with the one
+/// that came as the core weighs two (`entity::on_mind_now`): one that came
+/// to her earlier, or as late and her own, leaves it; one as late about the
+/// owner, or later, stands. (Gone on another end goes by `her_log::state`,
+/// and only by its id: `state_on_mind_tests`.)
 #[tokio::test]
 async fn what_is_on_her_mind_about_someone_else_is_weighed_not_wiped() {
     let Some(site) = crate::federation::test_db::SchemaDb::new_or_media().await else {
@@ -184,30 +186,40 @@ async fn what_is_on_her_mind_about_someone_else_is_weighed_not_wiped() {
     let db = &site.db;
     seed(db).await;
     keep_on_mind(db, &OWNER.to_string(), 1).await;
-    let template = as_sent(db, Kind::OnMind).await.remove(0);
-    assert_eq!(template.id, "owner");
+    let owners = as_sent(db, Kind::OnMind).await.remove(0);
+    assert_eq!(owners.id, "owner");
+    let mut hers = owners.clone();
+    hers.id = "own".into();
+    hers.body.as_object_mut().unwrap().remove("about");
 
     keep_on_mind(db, "77", 5).await;
-    // Came to her earlier: hers stays.
-    land(db, vec![came(&template, 3)]).await;
+    let stays = async || {
+        let here = on_mind_here(db).await.unwrap();
+        assert_eq!(
+            (here["what"].as_str(), here["about"].as_i64()),
+            (Some("第 5 天的事"), Some(77))
+        );
+    };
+    // Came to her earlier: it stays.
+    land(db, vec![came(&owners, 3)]).await;
+    stays().await;
+    // As late, and her own: it stays.
+    land(db, vec![came(&hers, 5)]).await;
+    stays().await;
+    // As late, and the owner's: the owner's stands.
+    land(db, vec![came(&owners, 5)]).await;
     let here = on_mind_here(db).await.unwrap();
     assert_eq!(
         (here["what"].as_str(), here["about"].as_i64()),
-        (Some("第 5 天的事"), Some(77))
+        (Some("那边第 5 天的事"), Some(OWNER as i64))
     );
-    // Gone on another end: hers stays.
-    let mut gone = template.clone();
-    gone.id = "own".into();
-    gone.state = State::Deleted;
-    gone.body = Value::Null;
-    land(db, vec![gone]).await;
-    assert_eq!(on_mind_here(db).await.unwrap()["about"], 77);
-    // Came to her later: it stands.
-    land(db, vec![came(&template, 8)]).await;
+    // Later, and her own: it stands.
+    keep_on_mind(db, "77", 8).await;
+    land(db, vec![came(&hers, 9)]).await;
     let here = on_mind_here(db).await.unwrap();
     assert_eq!(
-        (here["what"].as_str(), here["about"].as_i64()),
-        (Some("那边第 8 天的事"), Some(OWNER as i64))
+        (here["what"].as_str(), &here["about"]),
+        (Some("那边第 9 天的事"), &Value::Null)
     );
     site.close().await;
 }
