@@ -2077,6 +2077,11 @@ async fn a_body_that_did_not_come_is_asked_for_once_and_taken_when_it_comes() {
         count(db, "SELECT COUNT(*) FROM agent_log_payloads").await,
         1
     );
+    // What it says is in the site's table with it, no new row needed.
+    assert_eq!(
+        count(db, "SELECT COUNT(*) FROM agent_memories WHERE id = 'tea'").await,
+        1
+    );
     let mut win = Side::new("dev_win");
     sync(db, &mut win, PERSONAL, T0 + MINUTE).await;
     assert_eq!(win.payloads.values().collect::<Vec<_>>(), vec![&data]);

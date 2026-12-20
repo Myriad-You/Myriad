@@ -1585,31 +1585,31 @@ async fn rows(
     {
         tracing::warn!(%error, "[her-log] lines said on another end were not copied here");
     }
+    // What came: new rows, or the body of one that was here without it.
+    let came = !taken.added.is_empty() || taken.bodied > 0;
     // The owner's answers to her cards there are answers here too.
     if audience == owner.personal()
-        && !taken.added.is_empty()
+        && came
         && let Err(error) = super::cards::fold(db, root, owner.user).await
     {
         tracing::warn!(%error, "[her-log] answers to her cards on another end were not taken here");
     }
     // Her records another end wrote go into the site's tables (b1).
     if (audience == owner.personal() || audience == Owner::OWN)
-        && !taken.added.is_empty()
+        && came
         && let Err(error) = super::state::take_in(db, root, owner.user).await
     {
         tracing::warn!(%error, "[her-log] her records from another end were not taken in here");
     }
     // And her memories (b2).
     if (audience == owner.personal() || audience == Owner::OWN)
-        && !taken.added.is_empty()
+        && came
         && let Err(error) = super::memories::take_in(db, root, owner).await
     {
         tracing::warn!(%error, "[her-log] her memories from another end were not taken in here");
     }
     // And her nodes, after the memories their entries name.
-    if (audience == owner.personal() || audience == Owner::OWN)
-        && (ended || !taken.added.is_empty())
-    {
+    if (audience == owner.personal() || audience == Owner::OWN) && (ended || came) {
         nodes_in(db, root, owner, session, true).await;
     }
     // A catch-up waiting on these rows may be over: she thinks here again.

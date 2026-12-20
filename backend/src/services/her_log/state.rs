@@ -191,6 +191,7 @@ pub async fn sync(
     let records = records(db, &owner, &kinds, now).await?;
 
     let txn = db.begin().await?;
+    one_at_a_time(&txn, site_owner).await?;
     let known = known(&txn, site_owner).await?;
     let mut synced = Synced::default();
     for record in records.values() {
@@ -444,6 +445,40 @@ pub(super) async fn known<C: ConnectionTrait>(
     Ok(out)
 }
 
+/// Comparing and taking in one of her memories ([`super::memories`]) wait for
+/// each other, until the transaction ends: what one reads of a memory and of
+/// its digest, the other does not change meanwhile. Taken before any other
+/// lock, and only by those two.
+pub(super) async fn one_at_a_time<C: ConnectionTrait>(db: &C, user: i32) -> Result<(), Error> {
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "SELECT pg_advisory_xact_lock(hashtextextended('myriad-her-records:' || $1, 0))",
+        vec![user.to_string().into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// What the log last has of `object`, by digest, and what was last taken in
+/// of it from another end.
+pub(super) async fn held<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    object: &str,
+) -> Result<(Option<String>, Option<String>), Error> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT digest, took FROM agent_her_state_rows WHERE user_id = $1 AND object = $2",
+            vec![user.into(), object.into()],
+        ))
+        .await?;
+    Ok(match row {
+        Some(row) => (Some(row.try_get("", "digest")?), row.try_get("", "took")?),
+        None => (None, None),
+    })
+}
+
 /// The log has `object` at `digest` now (written here, or taken in).
 pub(super) async fn keep<C: ConnectionTrait>(
     db: &C,
@@ -479,7 +514,8 @@ pub(super) async fn taken_in<C: ConnectionTrait>(
     Ok(())
 }
 
-/// `row`, another end's of `object`, is taken in too, though what the log
+/// `row`, another end's of `object` (of a memory, the mark of them all:
+/// [`super::memories`]), is taken in too, though what the log
 /// has of it is still this side's own newer row: its digest stays.
 pub(super) async fn taken_beside<C: ConnectionTrait>(
     db: &C,
@@ -496,7 +532,8 @@ pub(super) async fn taken_beside<C: ConnectionTrait>(
     Ok(())
 }
 
-/// The row from another end last taken in of each object.
+/// The row from another end last taken in of each object (of a memory, the
+/// mark of every one of them: [`super::memories`]).
 pub(super) async fn took<C: ConnectionTrait>(
     db: &C,
     user: i32,

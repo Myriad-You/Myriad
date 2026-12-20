@@ -89,6 +89,24 @@ pub async fn rows<C: ConnectionTrait>(
     )
 }
 
+/// Every row of one object in `user`'s `audience`.
+pub(super) async fn rows_of_object<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    audience: &str,
+    object: &str,
+) -> Result<Vec<Row>, Error> {
+    rows_of(
+        db.query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT envelope FROM agent_log_rows \
+             WHERE user_id = $1 AND audience = $2 AND object = $3",
+            [user.into(), audience.into(), object.into()],
+        ))
+        .await?,
+    )
+}
+
 /// Every audience `user`'s log holds a row of, sorted.
 pub async fn audiences<C: ConnectionTrait>(db: &C, user: i32) -> Result<Vec<String>, Error> {
     db.query_all_raw(Statement::from_sql_and_values(
@@ -388,6 +406,10 @@ pub struct Taken {
     /// Nodes this batch showed to be a person's or a group's in her own
     /// audience: kept, and no body of theirs is kept or sent from now on.
     pub elsewhere: Vec<String>,
+    /// Rows already here whose body came now (asked for again, or a stub
+    /// filled): what waited for it may be taken in.
+    #[serde(skip)]
+    pub bodied: usize,
 }
 
 fn reason_name(value: impl Serialize) -> String {
@@ -645,6 +667,7 @@ async fn take_in<C: ConnectionTrait>(
     // body is new.
     for row in again.iter().filter(|row| !accepted.contains(&row.id)) {
         if let Some(data) = body(row) {
+            taken.bodied += 1;
             keep_payload(txn, root, user, row, &data).await?;
         }
     }
@@ -652,6 +675,7 @@ async fn take_in<C: ConnectionTrait>(
         let row = by_id[id.as_str()];
         restate(txn, user, row).await?;
         if let Some(data) = body(row) {
+            taken.bodied += 1;
             keep_payload(txn, root, user, row, &data).await?;
         }
     }

@@ -267,6 +267,37 @@ UPDATE agent_intentions SET accept_source = 'user'
 WHERE accept_source IS DISTINCT FROM 'user' AND accept_source IS DISTINCT FROM 'autonomy'
 "#,
     ),
+    (
+        // A line kept what it taught (`metadata.told`) before a memory named
+        // the lines it rests on (`refs`): as `unified::tell_refs` has them,
+        // the site's own only, the first 64 in byte order (the core's
+        // `MAX_REFS`). The column is `json`, as above.
+        "memories that do not name the lines they rest on",
+        r#"
+UPDATE agent_memories k SET refs = t.refs
+  FROM (
+    SELECT id, jsonb_agg(ref ORDER BY ref COLLATE "C") AS refs
+      FROM (
+        SELECT id, ref, row_number() OVER (PARTITION BY id ORDER BY ref COLLATE "C") AS n
+          FROM (
+            SELECT DISTINCT told.id, 'message:' || m.id AS ref
+              FROM agent_messages m
+              CROSS JOIN LATERAL (
+                SELECT CASE WHEN m.metadata::text LIKE '%"told"%'
+                             AND strpos(m.metadata::text, '\u0000') = 0
+                            THEN m.metadata::jsonb -> 'told' END AS ids
+              ) taught
+              CROSS JOIN LATERAL jsonb_array_elements_text(
+                CASE WHEN jsonb_typeof(taught.ids) = 'array'
+                     THEN taught.ids ELSE '[]'::jsonb END) AS told(id)
+          ) lines
+      ) numbered
+     WHERE n <= 64
+     GROUP BY id
+  ) t
+ WHERE k.id = t.id AND k.refs IS NULL AND k.origin = 'site'
+"#,
+    ),
 ];
 
 /// Constraints new databases are created with, applied to columns that a
@@ -409,7 +440,59 @@ mod tests {
         )
         .await
         .unwrap();
+        // What two lines taught, kept on the lines alone; one that names its
+        // lines already, and one another end wrote, stay as they are.
+        db.execute_unprepared(
+            r#"INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience,
+                 concepts, valid_from, created_at, updated_at, origin, refs) VALUES
+                 ('told', 1, 'fact', '养了一只猫', 'chat', 'private', '[1]', '[]', NOW(), NOW(), NOW(), 'site', NULL),
+                 ('named', 1, 'fact', '想学吉他', 'chat', 'private', '[1]', '[]', NOW(), NOW(), NOW(), 'site', '["message:7"]'),
+                 ('theirs', 1, 'fact', '喜欢下雨', 'chat', 'private', '[1]', '[]', NOW(), NOW(), NOW(), 'dev_mac', NULL);
+               INSERT INTO agent_messages (id, session_id, role, content, metadata, created_at) VALUES
+                 (90010, 's', 'user', 'told twice', '{"told":["told","named","theirs"]}', NOW()),
+                 (90009, 's', 'user', 'told once', '{"told":["told"]}', NOW()),
+                 (90011, 's', 'user', 'not a list', '{"told":"told"}', NOW()),
+                 (90012, 's', 'user', 'no text', '{"told":["told"],"output":"a\u0000b"}', NOW());
+               INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience,
+                 concepts, valid_from, created_at, updated_at, origin, refs) VALUES
+                 ('zmany', 1, 'fact', '养了很多鱼', 'chat', 'private', '[1]', '[]', NOW(), NOW(), NOW(), 'site', NULL);
+               INSERT INTO agent_messages (id, session_id, role, content, metadata, created_at)
+                 SELECT 91000 + n, 's', 'user', 'many', '{"told":["zmany",7]}', NOW()
+                   FROM generate_series(0, 69) n"#,
+        )
+        .await
+        .unwrap();
         super::rewrite_old_rows(&db).await.unwrap();
+        let refs = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT refs FROM agent_memories ORDER BY id",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.try_get::<Option<serde_json::Value>>("", "refs")
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            refs,
+            [
+                Some(serde_json::json!(["message:7"])),
+                None,
+                Some(serde_json::json!(["message:90009", "message:90010"])),
+                Some(
+                    (91000..91064)
+                        .map(|id| format!("message:{id}"))
+                        .collect::<serde_json::Value>()
+                ),
+            ],
+            "named, theirs, told, zmany"
+        );
+        db.execute_unprepared("DELETE FROM agent_messages WHERE id >= 90009")
+            .await
+            .unwrap();
         let rows = db
             .query_all_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
