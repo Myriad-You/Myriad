@@ -1,6 +1,6 @@
 minimumReleaseAgeExcludePrune: true
 minimumReleaseAgeExclude:
-  - '@myriad-you/figure-player@0.4.1'
+  - '@myriad-you/figure-player@0.5.1'
 
 trustPolicy: no-downgrade
 
