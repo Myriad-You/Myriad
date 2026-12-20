@@ -73,6 +73,49 @@ async fn what_she_said_in_her_answer_goes_with_a_memory_forgotten_elsewhere() {
     schema.drop().await;
 }
 
+/// The line of a day with them, forgotten on another end: that end lets it
+/// go with one line said that day, or alone, and keeps the rest of the day.
+/// So does the site: the line goes, the day's talk and her diary of it stay.
+#[tokio::test]
+async fn the_line_of_a_day_forgotten_elsewhere_takes_none_of_the_day() {
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_day_line").await;
+    let db = &schema.db;
+    let day = crate::services::agent::merope::clock::date_of(&crate::clock::now().fixed_offset());
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({OWNER}, 'owner', true);
+         INSERT INTO agent_sessions (id, user_id, title, context, message_count, archived, \
+           created_at, last_active_at) \
+         VALUES ('ses_a', {OWNER}, 'a', '{{\"mode\":\"chat\"}}', 2, false, NOW(), NOW());
+         INSERT INTO agent_messages (id, session_id, role, content, metadata, created_at) VALUES
+           (901, 'ses_a', 'user', '今天天气不错', NULL, NOW()),
+           (902, 'ses_a', 'assistant', '适合出去走走', NULL, NOW());
+         INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
+           venue, audience, concepts, valid_from, created_at, updated_at) VALUES
+           ('that_day', {OWNER}, 'fact', '一起聊了天气', '{{\"day\":\"{day}\"}}', 'agent', \
+            'day_with', 'private', '[{OWNER}]', '[]', NOW(), NOW(), NOW());"
+    ))
+    .await
+    .unwrap();
+    store::start(db, OWNER).await.unwrap();
+    super::super::test_partner::give(db, OWNER, PARTNER).await;
+    let root = TestRoot([9; 32]);
+    let owner = super::super::owner(db, OWNER).await.unwrap();
+    state::sync(db, &root, OWNER).await.unwrap();
+    store::forget(db, &owner, &owner.personal(), "memory:that_day")
+        .await
+        .unwrap();
+    take_in(db, &root, &owner).await.unwrap();
+    assert!(texts(db, "SELECT id FROM agent_memories").await.is_empty());
+    assert_eq!(
+        texts(db, "SELECT content FROM agent_messages ORDER BY id").await,
+        ["今天天气不错", "适合出去走走"]
+    );
+    schema.drop().await;
+}
+
 /// Two memories forgotten elsewhere, the later one failing here: what she
 /// said in her answer to the first one's line goes with the first, not left
 /// for after both.
@@ -280,7 +323,11 @@ async fn her_log_failing_on_what_she_said_leaves_the_forgetting_kept() {
         .expect("the forgetting is kept")
         .unwrap();
     assert_eq!(gone.iter().map(|line| line.id).collect::<Vec<_>>(), [901]);
-    assert!(texts(db, "SELECT content FROM agent_messages").await.is_empty());
+    assert!(
+        texts(db, "SELECT content FROM agent_messages")
+            .await
+            .is_empty()
+    );
     assert!(
         texts(db, "SELECT content FROM agent_proactive_messages")
             .await

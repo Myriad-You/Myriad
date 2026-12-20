@@ -37,6 +37,53 @@ pub async fn keep_cues<C: ConnectionTrait>(
     Ok(result.rows_affected() > 0)
 }
 
+/// Put `cues`, another end's for the memory `memory_id`, together with those
+/// kept here (`myriad_merope::cues::merge`): neither stands over the other.
+/// What is kept after. A memory read differently for it lets its vector go,
+/// so it is given one again (`memory::meaning_fill`). In the caller's
+/// transaction, and none are kept in between ([`keep_cues`]): a memory
+/// without any is given these first, and waits for whoever is giving it some.
+pub async fn merge_cues(
+    txn: &sea_orm::DatabaseTransaction,
+    memory_id: &str,
+    cues: &[String],
+) -> Result<Vec<String>, DbErr> {
+    let both = if keep_cues(txn, memory_id, cues).await? {
+        clean_cues(cues)
+    } else {
+        let row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT cues FROM agent_memory_cues WHERE memory_id = $1 FOR UPDATE",
+                [memory_id.into()],
+            ))
+            .await?;
+        let here: Vec<String> = row
+            .map(|row| row.try_get::<String>("", "cues"))
+            .transpose()?
+            .map(|cues| clean_cues(&cues.lines().map(str::to_string).collect::<Vec<_>>()))
+            .unwrap_or_default();
+        let both = myriad_merope::cues::merge(&here, cues);
+        if both == here {
+            return Ok(here);
+        }
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE agent_memory_cues SET cues = $2 WHERE memory_id = $1",
+            [memory_id.into(), both.join("\n").into()],
+        ))
+        .await?;
+        both
+    };
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM agent_memory_embeddings WHERE memory_id = $1",
+        [memory_id.into()],
+    ))
+    .await?;
+    Ok(both)
+}
+
 /// The cues kept for `ids`, one per line, by memory id.
 pub async fn cues_of<C: ConnectionTrait>(db: &C, ids: &[String]) -> HashMap<String, String> {
     if ids.is_empty() {

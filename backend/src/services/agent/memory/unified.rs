@@ -36,7 +36,7 @@ mod venue;
 
 pub use asked::*;
 pub(crate) use cues::with_cues;
-pub use cues::{cues_of, keep_cues, without_cues};
+pub use cues::{cues_of, keep_cues, merge_cues, without_cues};
 pub use evidence::*;
 pub use lookup::*;
 pub use own::*;

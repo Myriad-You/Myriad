@@ -43,7 +43,7 @@ use super::import::{
     statement, utc, vectors_fit,
 };
 use super::{assets, lease, snapshot};
-use crate::services::agent::memory::unified::provenance;
+use crate::services::agent::memory::unified::{self, provenance};
 use crate::services::agent::merope::api::sync as her;
 
 /// Where the site keeps what it sealed of its her before a merge.
@@ -436,7 +436,11 @@ pub(crate) async fn land_records(
         Kind::ProactiveLine,
         Kind::SpeechSaid,
     ];
-    if writes.iter().chain(&removes).any(|write| guarded.contains(&write.kind)) {
+    if writes
+        .iter()
+        .chain(&removes)
+        .any(|write| guarded.contains(&write.kind))
+    {
         crate::services::agent::merope::api::store::lock_persona_on(txn)
             .await
             .map_err(|error| ImportError::Failed(error.to_string()))?;
@@ -618,7 +622,8 @@ async fn land(
         let updated = at((entity.rev.wall_ms as i64).saturating_mul(1000));
         // Why it is kept, what it rests on and when it happened: where the
         // version that came wrote none, the site keeps its own
-        // (`core/docs/SHARED_CORE.md`, `memory.write`).
+        // (`core/docs/SHARED_CORE.md`, `memory.write`). The path that wrote
+        // it first stays too (`written_by`).
         txn.execute_raw(statement(
             "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
              venue, audience, concepts, importance, valid_from, invalid_at, invalid_reason, \
@@ -634,8 +639,7 @@ async fn land(
              updated_at = EXCLUDED.updated_at, superseded_by = EXCLUDED.superseded_by, \
              origin = EXCLUDED.origin, \
              happened = COALESCE(EXCLUDED.happened, agent_memories.happened), \
-             refs = COALESCE(EXCLUDED.refs, agent_memories.refs), \
-             written_by = EXCLUDED.written_by",
+             refs = COALESCE(EXCLUDED.refs, agent_memories.refs)",
             vec![
                 entity.id.clone().into(),
                 owner.into(),
@@ -661,11 +665,40 @@ async fn land(
             ],
         ))
         .await?;
-        // When it would come to mind, as the side it came from gave it,
-        // unless the site has some for it already.
-        crate::services::agent::memory::unified::keep_cues(txn, &entity.id, &memory.when).await?;
+        // When it would come to mind, as the side it came from gave it, put
+        // together with what the site has for it.
+        let when = unified::merge_cues(txn, &entity.id, &memory.when).await?;
         if entity.state == State::Live && write.from == Some(Side::Other) {
-            came.insert(entity.id.clone(), snapshot::as_read(&entity.body));
+            // A vector that came is of it as read with those.
+            came.insert(
+                entity.id.clone(),
+                myriad_merope::cues::as_read(&memory.content, &when),
+            );
+        }
+    }
+    // A memory the site's version of stands: when the device would have it
+    // come to mind is put together with the site's all the same.
+    for entity in &other.entities {
+        if entity.kind != Kind::Memory
+            || entity.state == State::Deleted
+            || writes.contains_key(&(Kind::Memory, entity.id.as_str()))
+        {
+            continue;
+        }
+        let memory: MemoryBody = entity.body_as().map_err(bad)?;
+        if memory.when.is_empty() {
+            continue;
+        }
+        // Only one the site still has, of theirs or her own.
+        let here = txn
+            .query_one_raw(statement(
+                "SELECT 1 AS here FROM agent_memories WHERE id = $1 \
+                 AND ((user_id = $2 AND venue = 'private') OR venue = 'own')",
+                vec![entity.id.clone().into(), owner.into()],
+            ))
+            .await?;
+        if here.is_some() {
+            unified::merge_cues(txn, &entity.id, &memory.when).await?;
         }
     }
     let mut vectors = 0u64;
@@ -704,9 +737,7 @@ async fn land(
     // A note forgotten here with the line it was of stays forgotten: a
     // device's copy of it does not land again, her log on or not
     // (`memory::forgotten::DIARY`).
-    let ids: Vec<String> = written(Kind::Diary)
-        .map(|write| write.id.clone())
-        .collect();
+    let ids: Vec<String> = written(Kind::Diary).map(|write| write.id.clone()).collect();
     let forgotten_notes = crate::services::agent::memory::forgotten::among(
         txn,
         owner,

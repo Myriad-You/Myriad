@@ -479,6 +479,23 @@ pub(super) async fn taken_in<C: ConnectionTrait>(
     Ok(())
 }
 
+/// `row`, another end's of `object`, is taken in too, though what the log
+/// has of it is still this side's own newer row: its digest stays.
+pub(super) async fn taken_beside<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    object: &str,
+    row: &str,
+) -> Result<(), Error> {
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "UPDATE agent_her_state_rows SET took = $3 WHERE user_id = $1 AND object = $2",
+        vec![user.into(), object.into(), row.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The row from another end last taken in of each object.
 pub(super) async fn took<C: ConnectionTrait>(
     db: &C,

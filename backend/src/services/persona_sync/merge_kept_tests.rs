@@ -131,6 +131,86 @@ async fn what_came_without_saying_leaves_what_the_site_keeps() {
     site.close().await;
 }
 
+/// When a memory would come to mind is put together from both sides, whether
+/// the version that came is taken or the site's own stands; the path that
+/// wrote it here first stays named either way. One gone from here is not
+/// given any.
+#[tokio::test]
+async fn both_sides_cues_are_kept_whichever_version_stands() {
+    let Some(site) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &site.db;
+    seed(db).await;
+    db.execute_unprepared("UPDATE agent_memories SET written_by = 'remember@1'")
+        .await
+        .unwrap();
+    let mut memory = as_sent(db, Kind::Memory).await.remove(0);
+    let fields = memory.body.as_object_mut().unwrap();
+    fields.insert("when".into(), json!(["聊到旅行时"]));
+    let mut gone = memory.clone();
+    gone.id = "m_gone".into();
+    let both = myriad_merope::cues::merge(&["说起宠物时".into()], &["聊到旅行时".into()]);
+    for taken in [true, false] {
+        db.execute_unprepared(
+            "DELETE FROM agent_memory_cues; \
+             INSERT INTO agent_memory_cues (memory_id, cues, created_at) \
+             VALUES ('m_owner', '说起宠物时', now())",
+        )
+        .await
+        .unwrap();
+        if taken {
+            land(db, vec![memory.clone()]).await;
+        } else {
+            // The plan writes neither: the site's version stands.
+            let plan = MergePlan {
+                same_name: true,
+                names: BTreeMap::new(),
+                subject: None,
+                entities: as_sent(db, Kind::Memory).await,
+                writes: Vec::new(),
+                removes: Vec::new(),
+                fields: Vec::new(),
+                renamed: Vec::new(),
+                late: Vec::new(),
+                dropped: Vec::new(),
+                counts: BTreeMap::new(),
+                standing: None,
+            };
+            let device = Whole {
+                origin: "dev_mac".into(),
+                lineage: None,
+                epoch: None,
+                model: None,
+                entities: vec![memory.clone(), gone.clone()],
+                embeddings: Vec::new(),
+                files: BTreeMap::new(),
+            };
+            let txn = db.begin().await.unwrap();
+            super::land(&txn, OWNER, &plan, &device, &BTreeMap::new())
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+        }
+        let kept = one(
+            db,
+            "SELECT m.written_by, (SELECT string_agg(memory_id || ':' || cues, '|') \
+             FROM agent_memory_cues) AS cues FROM agent_memories m WHERE id = 'm_owner'",
+        )
+        .await;
+        assert_eq!(
+            kept.try_get::<String>("", "cues").unwrap(),
+            format!("m_owner:{}", both.join("\n")),
+            "taken {taken}"
+        );
+        assert_eq!(
+            kept.try_get::<Option<String>>("", "written_by").unwrap(),
+            Some("remember@1".into())
+        );
+    }
+    site.close().await;
+}
+
 /// What is on her mind here, at `since` (a day of December 2026), about
 /// `about`.
 async fn keep_on_mind(db: &DatabaseConnection, about: &str, day: u32) {

@@ -245,20 +245,6 @@ async fn site_source<C: ConnectionTrait>(db: &C, source: &str) -> Result<bool, E
         .unwrap_or(false))
 }
 
-/// The `agent_memory_cues` of the memory `id`.
-async fn cues_kept<C: ConnectionTrait>(db: &C, id: &str) -> Result<Option<String>, Error> {
-    let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT cues FROM agent_memory_cues WHERE memory_id = $1",
-            [id.into()],
-        ))
-        .await?;
-    Ok(row
-        .map(|row| row.try_get::<String>("", "cues"))
-        .transpose()?)
-}
-
 /// The site owner's memories her log keeps.
 async fn memories<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<Vec<Memory>, Error> {
     let rows = db
@@ -629,6 +615,82 @@ fn fold(rows: &[&Row], bodies: &BTreeMap<String, Value>) -> Option<Folded> {
     folded
 }
 
+/// When the other ends that wrote a memory would have it come to mind: of
+/// each end, what its newest write in `rows` (in log order) says. None while
+/// the body of one has not come.
+fn cues_elsewhere(rows: &[&Row], bodies: &BTreeMap<String, Value>) -> Option<Vec<Vec<String>>> {
+    let newest: BTreeMap<&str, &Row> = rows
+        .iter()
+        .filter(|row| row.origin != NODE && row.kind == "memory.write")
+        .map(|row| (row.origin.as_str(), *row))
+        .collect();
+    newest
+        .values()
+        .map(|row| {
+            let write: MemoryWrite = serde_json::from_value(bodies.get(&row.id)?.clone()).ok()?;
+            Some(write.when)
+        })
+        .collect()
+}
+
+/// Whether the site keeps the memory `id` of `audience`, held as it is until
+/// the transaction ends. No key of it changes, so whoever is giving it cues
+/// meanwhile (`unified::keep_cues`, which holds its key) is not stopped.
+async fn kept_here<C: ConnectionTrait>(
+    db: &C,
+    owner: &Owner,
+    audience: &str,
+    id: &str,
+) -> Result<bool, Error> {
+    let own = audience == Owner::OWN;
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 AS here FROM agent_memories \
+             WHERE id = $1 AND user_id IS NOT DISTINCT FROM $2 AND venue = $3 FOR NO KEY UPDATE",
+            [
+                id.into(),
+                (!own).then_some(owner.user).into(),
+                if own { OWN_VENUE } else { "private" }.into(),
+            ],
+        ))
+        .await?;
+    Ok(row.is_some())
+}
+
+/// A memory the site's own words stand for, while another end wrote it too
+/// and `theirs`, its newest row, came only after: when it would come to mind
+/// there is put together with what the site has, for neither end's stands
+/// over the other's, and the next comparison writes the two together.
+/// Whether one was taken in.
+async fn take_in_beside(
+    db: &DatabaseConnection,
+    root: &dyn keys::Root,
+    owner: &Owner,
+    audience: &str,
+    object: &str,
+    rows: &[Row],
+    theirs: &Row,
+) -> Result<bool, Error> {
+    let whole: Vec<&Row> = rows.iter().filter(|row| !row.forgotten).collect();
+    let id = object.trim_start_matches("memory:");
+    let txn = db.begin().await?;
+    let bodies = store::bodies(&txn, root, owner.user, audience, &whole).await?;
+    let Some(elsewhere) = cues_elsewhere(&whole, &bodies) else {
+        // Its words have not come yet: taken when they do.
+        return Ok(false);
+    };
+    let here = kept_here(&txn, owner, audience, id).await?;
+    if here {
+        for when in &elsewhere {
+            unified::merge_cues(&txn, id, when).await?;
+        }
+    }
+    state::taken_beside(&txn, owner.user, object, &theirs.id).await?;
+    txn.commit().await?;
+    Ok(here)
+}
+
 fn at(ms: i64) -> chrono::DateTime<chrono::FixedOffset> {
     chrono::DateTime::from_timestamp_millis(ms)
         .unwrap_or_else(crate::clock::now)
@@ -654,7 +716,7 @@ pub async fn take_in(
         }
         for (object, mut rows) in objects {
             myriad_persona_log::row::sort(&mut rows);
-            let Some(newest) = rows.last() else {
+            let Some(mut newest) = rows.last() else {
                 continue;
             };
             // All its rows forgotten (a forget is a row of its own, not one of
@@ -664,7 +726,33 @@ pub async fn take_in(
             if forgotten && !known.contains_key(&object) {
                 continue;
             }
-            if !forgotten && (newest.origin == NODE || took.get(&object) == Some(&newest.id)) {
+            if !forgotten && newest.origin == NODE {
+                // What another end wrote before it may come only after.
+                let live = |row: &&Row| !row.forgotten;
+                let Some(theirs) = rows.iter().filter(live).rfind(|row| row.origin != NODE) else {
+                    continue;
+                };
+                if took.get(&object) == Some(&theirs.id) {
+                    continue;
+                }
+                let words = |row: &&Row| row.kind == "memory.write";
+                let said = rows.iter().filter(live).rfind(words);
+                let id = object.trim_start_matches("memory:");
+                // One the site let go of does not come back with them.
+                if said.is_none_or(|said| said.origin == NODE)
+                    || !kept_here(db, owner, &audience, id).await?
+                {
+                    if take_in_beside(db, root, owner, &audience, &object, &rows, theirs).await? {
+                        taken += 1;
+                    }
+                    continue;
+                }
+                // The site only retired it, or put it back, after that end
+                // wrote it: those are its words, with the site's last word
+                // on whether it is in use (`fold`).
+                newest = theirs;
+            }
+            if !forgotten && took.get(&object) == Some(&newest.id) {
                 continue;
             }
             let id = object.trim_start_matches("memory:");
@@ -773,8 +861,10 @@ pub async fn take_in(
                 Some((ms, why, by)) => (Some(at(*ms)), Some(why.clone()), by.clone()),
                 None => (None, None, None),
             };
-            // A row already here keeps its own speaker and source: what is
-            // kept, as it comes back, is what its digest is made of.
+            // A row already here keeps its own speaker and source, and the
+            // path that wrote it first (`written_by`, by which a path's own
+            // rows are found again): what is kept, as it comes back, is what
+            // its digest is made of.
             let kept = txn.query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
@@ -788,8 +878,7 @@ pub async fn take_in(
                  updated_at = EXCLUDED.updated_at, \
                  evidence = COALESCE(EXCLUDED.evidence, agent_memories.evidence), \
                  refs = COALESCE(EXCLUDED.refs, agent_memories.refs), \
-                 happened = COALESCE(EXCLUDED.happened, agent_memories.happened), \
-                 written_by = EXCLUDED.written_by \
+                 happened = COALESCE(EXCLUDED.happened, agent_memories.happened) \
                  WHERE agent_memories.user_id IS NOT DISTINCT FROM EXCLUDED.user_id \
                    AND agent_memories.venue = EXCLUDED.venue \
                  RETURNING speaker, source, evidence, refs, happened",
@@ -817,18 +906,35 @@ pub async fn take_in(
                 ],
             ))
             .await?;
-            // When it comes to mind, as that end's extraction gave it: kept
-            // with it unless the site has some for it already. Never for a
-            // row under the same id that is not this one (another person's,
-            // a group's).
+            // When it comes to mind, as that end's extraction gave it, put
+            // together with what the site has for it: neither end's stands
+            // over the other's. Its digest is of what that end wrote, so
+            // when what is kept now says more (those, or why it is kept,
+            // what it rests on and when it happened where that end said
+            // none), the next comparison writes it and that end has it too. Never for a row under the same id
+            // that is not this one (another person's, a group's).
             if let Some(kept) = kept {
                 let speaker: Option<String> = kept.try_get("", "speaker")?;
                 let source: Option<String> = kept.try_get("", "source")?;
                 memory.speaker = speaker.as_deref().and_then(speaker_of);
                 memory.source = source.as_deref().and_then(source_out);
                 (memory.evidence, memory.refs, memory.happened) = beside(&kept)?;
-                unified::keep_cues(&txn, id, &folded.write.when).await?;
-                memory.when = when_of(cues_kept(&txn, id).await?.as_deref());
+                if folded.write.evidence.is_none() {
+                    memory.evidence = None;
+                }
+                if folded.write.refs.is_empty() {
+                    memory.refs = Vec::new();
+                }
+                if folded.write.happened.is_none() {
+                    memory.happened = None;
+                }
+                let mut elsewhere = cues_elsewhere(&whole, &bodies).unwrap_or_default();
+                // Its words may be the site's own, put back in use elsewhere.
+                elsewhere.push(folded.write.when.clone());
+                for when in &elsewhere {
+                    unified::merge_cues(&txn, id, when).await?;
+                }
+                memory.when = myriad_merope::cues::clean(&folded.write.when);
             }
             state::taken_in(&txn, owner.user, &object, &memory.digest(), &newest.id).await?;
             txn.commit().await?;
