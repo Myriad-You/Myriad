@@ -11,6 +11,7 @@ use sea_orm::{DatabaseBackend, DatabaseConnection, FromQueryResult, Statement};
 use serde_json::{Value, json};
 
 use crate::services::permission_service::TappPermission;
+use crate::services::signed_image::same_origin_image;
 use crate::services::tapp_federation_feed::{
     FederationFeedRowView, dedupe_federation_feed, federation_feed_includes_personal,
     federation_feed_item, merge_federation_feed,
@@ -44,7 +45,10 @@ fn db_unavailable() -> HttpError {
     ))
 }
 
-fn feed_item(row: FeedRow) -> Value {
+/// `own_base` is this site's base URL: an avatar on another site is handed out
+/// at an address here, the only place a Tapp's sandbox may load it from.
+fn feed_item(row: FeedRow, own_base: &str) -> Value {
+    let avatar_url = same_origin_image(row.avatar_url, own_base);
     let timestamp = row.received_at.to_rfc3339();
     let object_id = row
         .content_json
@@ -63,7 +67,7 @@ fn feed_item(row: FeedRow) -> Value {
         username: row.username.as_deref(),
         domain: row.domain.as_deref(),
         display_name: row.display_name.as_deref(),
-        avatar_url: row.avatar_url.as_deref(),
+        avatar_url: avatar_url.as_deref(),
         is_local: row.is_local.unwrap_or(false),
     })
 }
@@ -212,7 +216,10 @@ async fn load_personal_feed(
         db_unavailable()
     })?;
 
-    let mut items: Vec<Value> = rows.into_iter().map(feed_item).collect();
+    let mut items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| feed_item(row, &base_url))
+        .collect();
     enrich_feed_items(db, user_id, &mut items).await?;
     Ok(items)
 }
@@ -295,7 +302,10 @@ async fn load_public_feed(db: &DatabaseConnection) -> Result<Vec<Value>, HttpErr
         db_unavailable()
     })?;
 
-    Ok(rows.into_iter().map(feed_item).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| feed_item(row, &base_url))
+        .collect())
 }
 
 /// Author domain for a `federation_activities` row.
@@ -419,7 +429,10 @@ async fn load_rooms_feed(db: &DatabaseConnection) -> Result<Vec<Value>, HttpErro
         db_unavailable()
     })?;
 
-    Ok(rows.into_iter().map(feed_item).collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| feed_item(row, &base_url))
+        .collect())
 }
 
 /// GET /api/tapp/federation/rooms-feed
@@ -484,6 +497,37 @@ pub async fn get_federation_feed(
 mod tests {
     use crate::services::tapp_federation_feed::merge_federation_feed;
     use serde_json::json;
+
+    /// The sandbox loads images from this site only.
+    #[test]
+    fn a_remote_authors_avatar_is_handed_out_at_an_address_here() {
+        let avatar = |url: &str| {
+            let row = super::FeedRow {
+                activity_id: "a1".into(),
+                activity_type: None,
+                object_type: None,
+                content_preview: None,
+                content_json: None,
+                received_at: chrono::DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z").unwrap(),
+                actor_url: None,
+                username: None,
+                domain: None,
+                display_name: None,
+                avatar_url: Some(url.into()),
+                scope: "public".into(),
+                is_local: Some(false),
+            };
+            let item = super::feed_item(row, "https://me.example");
+            item["actor"]["avatar_url"].as_str().unwrap().to_string()
+        };
+        let remote = avatar("https://other.example/users/ada/avatar");
+        assert!(
+            remote.starts_with(crate::services::signed_image::SIGNED_IMAGE_PATH),
+            "{remote}"
+        );
+        let own = "https://me.example/users/ada/avatar";
+        assert_eq!(avatar(own), own);
+    }
 
     #[test]
     fn personal_copy_wins_when_public_feed_contains_same_activity() {

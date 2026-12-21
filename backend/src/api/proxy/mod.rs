@@ -5,9 +5,11 @@
 mod hitokoto_web;
 mod image_music_geo;
 mod music_switch;
+mod signed_image;
 
 pub use hitokoto_web::*;
 pub use image_music_geo::*;
+pub use signed_image::proxy_signed_image;
 
 #[cfg(test)]
 mod unbounded_read_tests {

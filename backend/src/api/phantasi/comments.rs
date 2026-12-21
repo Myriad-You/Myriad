@@ -22,6 +22,7 @@ use std::sync::LazyLock;
 use crate::services::permission_service::{
     TappPermission, TappPermissionService, role_from_user_id,
 };
+use crate::services::signed_image::same_origin_image;
 
 use super::helpers::{
     get_phantasi_user_and_admin_status, get_phantasi_viewer, phantasi_http_err, phantasi_store_http,
@@ -158,6 +159,7 @@ async fn load_user_faces(
         ))
         .await
         .map_err(|error| phantasi_store_http("load comment authors", error))?;
+    let base_url = crate::federation::types::get_base_url().await;
     let mut faces = std::collections::HashMap::new();
     for row in rows {
         let Ok(id) = row.try_get::<i32>("", "id") else {
@@ -168,7 +170,7 @@ async fn load_user_faces(
             (
                 row.try_get::<String>("", "username").ok(),
                 row.try_get::<String>("", "display_name").ok(),
-                row.try_get::<String>("", "avatar_url").ok(),
+                same_origin_image(row.try_get::<String>("", "avatar_url").ok(), &base_url),
             ),
         );
     }
@@ -391,7 +393,10 @@ pub(crate) async fn create_comment(
             {
                 response.user_name = user_row.try_get::<String>("", "username").ok();
                 response.user_display_name = user_row.try_get::<String>("", "display_name").ok();
-                response.user_avatar = user_row.try_get::<String>("", "avatar_url").ok();
+                response.user_avatar = same_origin_image(
+                    user_row.try_get::<String>("", "avatar_url").ok(),
+                    &crate::federation::types::get_base_url().await,
+                );
             }
 
             Ok(Json(json!({ "success": true, "comment": response })))
@@ -463,7 +468,10 @@ pub(crate) async fn update_comment(
                         response.user_name = user_row.try_get::<String>("", "username").ok();
                         response.user_display_name =
                             user_row.try_get::<String>("", "display_name").ok();
-                        response.user_avatar = user_row.try_get::<String>("", "avatar_url").ok();
+                        response.user_avatar = same_origin_image(
+                            user_row.try_get::<String>("", "avatar_url").ok(),
+                            &crate::federation::types::get_base_url().await,
+                        );
                     }
 
                     Ok(Json(json!({ "success": true, "comment": response })))

@@ -1656,7 +1656,10 @@ async fn actor_summary_for_object(
             "username": row.try_get::<Option<String>>("", "username").ok().flatten(),
             "domain": row.try_get::<Option<String>>("", "domain").ok().flatten(),
             "display_name": row.try_get::<Option<String>>("", "display_name").ok().flatten(),
-            "avatar_url": row.try_get::<Option<String>>("", "avatar_url").ok().flatten(),
+            "avatar_url": crate::services::signed_image::same_origin_image(
+                row.try_get::<Option<String>>("", "avatar_url").ok().flatten(),
+                &get_base_url().await,
+            ),
             "is_local": false,
         }));
     }
