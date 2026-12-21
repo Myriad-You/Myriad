@@ -87,11 +87,18 @@ struct Segment {
     /// segment that is not.
     #[serde(default)]
     away: bool,
+    /// What she came to know by then some other way, before its lines.
+    #[serde(default)]
+    known: Vec<Seed>,
     #[serde(default)]
     lines: Vec<Line>,
-    /// Statements run before its jobs are taken up (signing out everywhere).
+    /// Statements run before its jobs are taken up (signing out everywhere,
+    /// a try before that never came back).
     #[serde(default)]
     sql: Vec<String>,
+    /// Statements run while its jobs are being done (a line forgotten).
+    #[serde(default)]
+    meanwhile: Option<Meanwhile>,
     /// Whether its jobs are taken up at its end; not, and the next
     /// segment's lines join them.
     #[serde(default = "yes")]
@@ -106,6 +113,10 @@ struct Segment {
     /// How long the model takes over its answers, by kind of call.
     #[serde(default)]
     delays: BTreeMap<String, Vec<f64>>,
+    /// How many of the answers, by kind of call, stop at their output limit:
+    /// the first of them that come at all.
+    #[serde(default)]
+    cut_off: BTreeMap<String, u32>,
     /// She goes off this many seconds after its jobs are taken up.
     #[serde(default)]
     away_after: Option<f64>,
@@ -113,6 +124,20 @@ struct Segment {
 
 fn yes() -> bool {
     true
+}
+
+#[derive(Deserialize)]
+struct Meanwhile {
+    /// This many seconds after its jobs are taken up.
+    after: f64,
+    sql: Vec<String>,
+}
+
+/// Words of a line that are not theirs but passed on, from someone else.
+#[derive(Deserialize)]
+struct Passed {
+    from: String,
+    words: String,
 }
 
 #[derive(Deserialize)]
@@ -128,12 +153,41 @@ struct Line {
     /// Kept, but not held for her yet (it comes in with a later segment).
     #[serde(default)]
     late: bool,
+    /// Said in a game they were playing.
+    #[serde(default)]
+    game: bool,
+    #[serde(default)]
+    passed: Vec<Passed>,
 }
 
 impl Line {
     fn text(&self) -> String {
         let text = self.them.as_deref().or(self.her.as_deref()).unwrap_or("");
         text.repeat(self.times.unwrap_or(1))
+    }
+
+    /// What is kept beside its text (`sessions::PASSED`, where in it).
+    fn meta(&self, away: bool) -> Option<Value> {
+        let mut meta = serde_json::Map::new();
+        if away {
+            meta.insert("withoutHer".into(), true.into());
+        }
+        if !self.passed.is_empty() {
+            let text = self.text();
+            let passed = self.passed.iter().map(|one| {
+                let start = text.find(&one.words).expect("passed on in the line");
+                json!({ "from": one.from, "start": start, "end": start + one.words.len() })
+            });
+            meta.insert("passed".into(), passed.collect());
+        }
+        (!meta.is_empty()).then(|| meta.into())
+    }
+
+    fn turn(&self) -> TurnContext {
+        TurnContext {
+            in_game: self.game,
+            ..TurnContext::default()
+        }
     }
 }
 
@@ -197,6 +251,31 @@ async fn message(
     .await;
 }
 
+/// What she knows of them already, each a second after the one before by
+/// her clock, which stamps them here.
+async fn know(db: &DatabaseConnection, seeds: &[Seed]) {
+    for seed in seeds {
+        unified::remember(
+            db,
+            unified::NewMemory {
+                user_id: seed.who,
+                kind: unified::MemoryKind::Fact,
+                content: seed.content.clone(),
+                evidence: seed.evidence.clone(),
+                speaker: unified::Speaker::User,
+                source: "chat",
+                audience: Audience::private(seed.who),
+                importance: 0.6,
+                concepts: Vec::new(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// The queue's jobs with work in them, oldest first.
 async fn waiting(db: &DatabaseConnection) -> Vec<String> {
     rows(
@@ -244,6 +323,7 @@ async fn play(db: &DatabaseConnection, segment: &Segment) {
     let present = Audience::private(segment.who);
     // Off or on for the whole of it, as it says.
     g0::with(|world| world.away = segment.away);
+    know(db, &segment.known).await;
     let mut theirs: Option<(String, At)> = None;
     let mut last = None;
     for line in &segment.lines {
@@ -251,9 +331,9 @@ async fn play(db: &DatabaseConnection, segment: &Segment) {
         until(said).await;
         last = Some(said);
         let text = line.text();
-        let without_her = segment.away.then(|| json!({ "withoutHer": true }));
+        let meta = line.meta(segment.away);
         if line.them.is_some() {
-            message(db, segment.who, "user", &text, said, without_her).await;
+            message(db, segment.who, "user", &text, said, meta).await;
             if segment.away || line.late {
                 continue;
             }
@@ -266,13 +346,13 @@ async fn play(db: &DatabaseConnection, segment: &Segment) {
                 text.clone(),
                 noted,
                 present.clone(),
-                TurnContext::default(),
+                line.turn(),
                 false,
             )
             .await;
             theirs = Some((text, noted));
         } else {
-            message(db, segment.who, "assistant", &text, said, without_her).await;
+            message(db, segment.who, "assistant", &text, said, meta).await;
             if segment.away || line.late {
                 continue;
             }
@@ -286,7 +366,7 @@ async fn play(db: &DatabaseConnection, segment: &Segment) {
                 text,
                 Some(noted),
                 present.clone(),
-                TurnContext::default(),
+                line.turn(),
             )
             .await;
         }
@@ -315,6 +395,7 @@ async fn play(db: &DatabaseConnection, segment: &Segment) {
                 .or_default()
                 .extend(answers);
         }
+        world.cut_off.extend(segment.cut_off.clone());
         for (operation, delays) in &segment.delays {
             world
                 .delays
@@ -327,6 +408,17 @@ async fn play(db: &DatabaseConnection, segment: &Segment) {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs_f64(after)).await;
             g0::with(|world| world.away = true);
+        });
+    }
+    if let Some(meanwhile) = &segment.meanwhile {
+        let (db, sql) = (db.clone(), meanwhile.sql.clone());
+        let after = std::time::Duration::from_secs_f64(meanwhile.after);
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            // The world's clock stands still over these (`g0::Throwaway`).
+            for sql in &sql {
+                run(&db, sql, Vec::new()).await;
+            }
         });
     }
     for _ in 0..TICKS_AT_MOST {
@@ -362,7 +454,22 @@ fn all_answered(segment: &Segment, before: usize, look: Option<&std::path::Path>
             .collect()
     })
     .unwrap_or_default();
+    // Delays and answers cut off the segment gave and no call took.
+    let unspent = g0::with(|world| {
+        let delays: usize = world.delays.values().map(|left| left.len()).sum();
+        let cut_off: u32 = world.cut_off.values().sum();
+        world.delays.clear();
+        world.cut_off.clear();
+        (delays, cut_off)
+    })
+    .unwrap_or_default();
     let mut wrong = Vec::new();
+    if unspent != (0, 0) {
+        wrong.push(format!(
+            "day {} segment {}: delays and cut-offs left unspent {unspent:?}",
+            segment.day, segment.seg
+        ));
+    }
     if counted != given || !left.is_empty() {
         wrong.push(format!(
             "day {} segment {}: asked {counted:?}, answers given {given:?}, left {left:?}",
@@ -432,27 +539,7 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
         )
         .await;
     }
-    for seed in &script.known {
-        unified::remember(
-            db,
-            unified::NewMemory {
-                user_id: seed.who,
-                kind: unified::MemoryKind::Fact,
-                content: seed.content.clone(),
-                evidence: seed.evidence.clone(),
-                speaker: unified::Speaker::User,
-                source: "chat",
-                audience: Audience::private(seed.who),
-                importance: 0.6,
-                concepts: Vec::new(),
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        // One after another by her clock, which stamps them here.
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-    }
+    know(db, &script.known).await;
     let look = std::env::var("MYRIAD_SETTLE_GOLDEN_LOOK")
         .ok()
         .map(std::path::PathBuf::from);
