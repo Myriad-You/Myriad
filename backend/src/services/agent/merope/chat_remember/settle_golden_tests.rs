@@ -544,24 +544,24 @@ fn compare(text: &str) {
 #[path = "settle_golden_manifest_tests.rs"]
 mod manifest;
 
-/// What the manifest makes of ids and times, on its own.
+/// What the manifest makes of times, on its own; ids stay as they are spelt.
 #[test]
-fn ids_and_times_are_put_in_order() {
+fn times_are_put_after_the_start_and_ids_kept() {
     let start = chrono::DateTime::parse_from_rfc3339("2026-10-05T09:00:00+08:00").unwrap();
-    let end = start + chrono::Duration::days(3);
-    let mut order = manifest::Order::new(start, end);
+    let times = manifest::Times::new(start, start + chrono::Duration::days(3));
+    let memory = "mem_0123456789abcdef0123456789abcdef";
     let value = json!({
-        "a": "mem_0123456789abcdef0123456789abcdef",
-        "b": ["2026-10-05T01:00:01.5+00:00", "2026-12-01 10:00:00+00", 5],
-        "c": "on mem_0123456789abcdef0123456789abcdef and own_fedcba9876543210fedcba9876543210",
+        "a": memory,
+        "b": ["2026-10-05T01:00:01.5+00:00", "2026-12-01 10:00:00+00", 5, 1791162002],
+        (memory): format!("{{\"on\":\"{memory}\"}}"),
         "d": "001791162002000-000003-site",
     });
     assert_eq!(
-        order.normal(&value),
+        times.normal(&value),
         json!({
-            "a": "#1",
-            "b": ["+1.500000s", "wall", 5],
-            "c": "on #1 and #2",
+            "a": memory,
+            "b": ["+1.500000s", "wall", 5, "+2.000000s"],
+            (memory): { "json": { "on": memory } },
             "d": "+2.000000s 000003-site",
         })
     );

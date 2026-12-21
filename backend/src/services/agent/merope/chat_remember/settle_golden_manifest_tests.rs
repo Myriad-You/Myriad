@@ -1,13 +1,14 @@
 //! The manifest a played script leaves (`settle_golden_tests`): every row it
 //! wrote, as one JSON that compares byte for byte. The world it is played in
 //! pins the times and ids that reach the model (`channel_group::g0_pins`), so
-//! what the model was asked is hashed as it was, nothing put in order first.
-//! In the rows, ids are numbered as they first come up (which row names which,
-//! not how an id is spelt), times are put as how long after the script began
-//! (or `wall`, when the site's own clock or the database's wrote them, as
-//! when a row was put in), and every set is sorted by what it says.
+//! what the model was asked is hashed as it was, nothing put in order first,
+//! and ids are kept as they are spelt: how a row's id is worked out, and what
+//! it begins with, are held to as well. In the rows, times are put as how long
+//! after the script began (or `wall`, when the site's own clock or the
+//! database's wrote them, as when a row was put in), and every set is sorted by
+//! what it says.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use regex::Regex;
 use sea_orm::DatabaseConnection;
@@ -27,9 +28,9 @@ const APART: &[&str] = &[
     "agent_log_clock",
 ];
 
-/// What in a job the site's own clock gives, and says nothing of what was
-/// gone over: when it is due, when its last line came by that clock, and
-/// how long its claim holds.
+/// What in a job the site's own clock gives: when it is due, when its last
+/// line came by that clock, and how long its claim holds. Kept as whether
+/// there is any (none is 0).
 const JOB_WALL: &[&str] = &["ready", "last_arrival", "lease"];
 
 /// Her node rows are counted in order as they are written, by audience and
@@ -55,16 +56,6 @@ fn dseq_checked(rows: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-static ID: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(
-        r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z]{0,6}_?[0-9a-f]{20,64}|[a-z]+-[0-9a-f]{10})\b",
-    )
-    .unwrap()
-});
-
-static NUMBERED: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(r"#\d+").unwrap());
-
 static TIME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)")
         .unwrap()
@@ -75,25 +66,15 @@ static TIME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 static HLC: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"\b(\d{15})-(\d{6}-[a-z0-9_]+)\b").unwrap());
 
-/// Ids numbered as they come up, and times put after the start.
-pub(super) struct Order {
+/// Times put after the start.
+pub(super) struct Times {
     start: At,
     end: At,
-    ids: HashMap<String, usize>,
 }
 
-impl Order {
+impl Times {
     pub(super) fn new(start: At, end: At) -> Self {
-        Self {
-            start,
-            end,
-            ids: HashMap::new(),
-        }
-    }
-
-    fn id(&mut self, id: &str) -> String {
-        let next = self.ids.len() + 1;
-        format!("#{}", self.ids.entry(id.to_string()).or_insert(next))
+        Self { start, end }
     }
 
     fn time(&self, at: At) -> String {
@@ -117,24 +98,16 @@ impl Order {
         chrono::DateTime::parse_from_rfc3339(&text).ok()
     }
 
-    /// `text` with its ids and times put in order.
-    pub(super) fn text(&mut self, text: &str) -> String {
+    /// `text` with its times put after the start.
+    fn text(&self, text: &str) -> String {
         let timed = TIME.replace_all(text, |found: &regex::Captures| {
             Self::parse_time(&found[0]).map_or_else(|| found[0].to_string(), |at| self.time(at))
         });
-        let timed = HLC.replace_all(&timed, |found: &regex::Captures| {
+        HLC.replace_all(&timed, |found: &regex::Captures| {
             let at = chrono::DateTime::from_timestamp_millis(found[1].parse().unwrap()).unwrap();
             format!("{} {}", self.time(at.fixed_offset()), &found[2])
-        });
-        let mut out = String::new();
-        let mut from = 0;
-        for found in ID.find_iter(&timed) {
-            out.push_str(&timed[from..found.start()]);
-            out.push_str(&self.id(found.as_str()));
-            from = found.end();
-        }
-        out.push_str(&timed[from..]);
-        out
+        })
+        .into_owned()
     }
 
     fn number(&self, number: &serde_json::Number) -> Value {
@@ -151,38 +124,14 @@ impl Order {
         Value::String(self.time(at.fixed_offset()))
     }
 
-    /// `value` as it reads with its times put in order and none of its ids
-    /// told apart: what it is sorted by.
-    fn blind(&self, value: &Value) -> String {
-        let mut apart = Order {
-            start: self.start,
-            end: self.end,
-            ids: HashMap::new(),
-        };
-        let normal = apart.normal(value).to_string();
-        NUMBERED.replace_all(&normal, "#").into_owned()
-    }
-
-    /// `value` with its ids and times put in order; text that is JSON read
-    /// as what it says.
-    pub(super) fn normal(&mut self, value: &Value) -> Value {
+    /// `value` with its times put after the start; text that is JSON read as
+    /// what it says.
+    pub(super) fn normal(&self, value: &Value) -> Value {
         match value {
-            Value::Object(map) => {
-                // Keys that are ids are numbered in the order of what they
-                // hold, not of the ids.
-                let mut keys: Vec<(String, &String)> = map
-                    .iter()
-                    .map(|(key, inner)| (self.blind(&json!([key, inner])), key))
-                    .collect();
-                keys.sort();
-                let mut out = serde_json::Map::new();
-                for (_, key) in keys {
-                    let key_now = self.text(key);
-                    let value = self.normal(&map[key]);
-                    out.insert(key_now, value);
-                }
-                Value::Object(out)
-            }
+            Value::Object(map) => (map.iter())
+                .map(|(key, inner)| (self.text(key), self.normal(inner)))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
             Value::Array(items) => {
                 Value::Array(items.iter().map(|item| self.normal(item)).collect())
             }
@@ -201,17 +150,11 @@ impl Order {
     }
 }
 
-/// `rows` in order of what they say, ids not counted: each then put in order.
-fn sorted(order: &mut Order, rows: Vec<Value>) -> Vec<Value> {
-    let mut keyed: Vec<(String, Value)> = rows
-        .into_iter()
-        .map(|row| (order.blind(&row), row))
-        .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    keyed
-        .into_iter()
-        .map(|(_, row)| order.normal(&row))
-        .collect()
+/// `rows`, their times put after the start, in order of what they say.
+fn sorted(times: &Times, rows: Vec<Value>) -> Vec<Value> {
+    let mut rows: Vec<Value> = rows.iter().map(|row| times.normal(row)).collect();
+    rows.sort_by_cached_key(Value::to_string);
+    rows
 }
 
 /// How many entries the manifest has, all its lists together.
@@ -226,7 +169,7 @@ pub(super) fn entries(manifest: &Value) -> usize {
 /// The manifest of what the script left in `db`: `calls`, what the model
 /// was asked in order, kept as hashes.
 pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Value]) -> Value {
-    let mut order = Order::new(start, end);
+    let times = Times::new(start, end);
     let prompts: Vec<Value> = calls
         .iter()
         .map(|call| {
@@ -243,19 +186,19 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
         "SELECT m.id, m.user_id, m.kind, m.content, m.evidence, m.speaker, m.source, m.venue, \
            m.audience, m.concepts, m.importance, m.happened, m.refs, m.written_by, m.origin, \
            m.invalid_at IS NULL AS active, m.invalid_reason, m.superseded_by, m.valid_from, \
-           m.created_at, \
+           m.created_at, m.access_count, m.last_accessed_at IS NOT NULL AS accessed, \
            (SELECT array_agg(c.cues ORDER BY c.cues) FROM agent_memory_cues c WHERE c.memory_id = m.id) AS cues \
-         FROM agent_memories m ORDER BY m.valid_from, m.content, m.user_id",
+         FROM agent_memories m ORDER BY m.valid_from, m.content, m.user_id, m.id",
     )
     .await;
-    let memories: Vec<Value> = memories.iter().map(|row| order.normal(row)).collect();
+    let memories: Vec<Value> = memories.iter().map(|row| times.normal(row)).collect();
     let messages = rows(
         db,
         "SELECT id, session_id, role, metadata, created_at FROM agent_messages \
          WHERE metadata IS NOT NULL ORDER BY created_at, id",
     )
     .await;
-    let messages: Vec<Value> = messages.iter().map(|row| order.normal(row)).collect();
+    let messages: Vec<Value> = messages.iter().map(|row| times.normal(row)).collect();
     let jobs = rows(
         db,
         "SELECT namespace, record_id, payload, subject_id FROM runtime_registry \
@@ -266,19 +209,23 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
         .into_iter()
         .map(|mut row| {
             if let Some(payload) = row["payload"].as_object_mut() {
-                for noise in JOB_WALL {
-                    payload.remove(*noise);
+                for wall in JOB_WALL {
+                    let any = payload[*wall].as_i64().is_some_and(|at| at != 0);
+                    payload.insert((*wall).to_string(), any.into());
                 }
             }
             row
         })
         .collect();
-    let jobs = sorted(&mut order, jobs);
-    let registry = rows(
+    let jobs = sorted(&times, jobs);
+    // What else was noted there: nodes built to nothing, talk not placed yet.
+    let noted = rows(
         db,
-        "SELECT namespace, count(*) AS n FROM runtime_registry GROUP BY namespace ORDER BY namespace",
+        "SELECT namespace, record_id, payload, subject_id FROM runtime_registry \
+         WHERE namespace NOT IN ('merope_memory_jobs', 'merope_asked_jobs')",
     )
     .await;
+    let registry = sorted(&times, noted);
     let tables = rows(
         db,
         "SELECT table_name AS name FROM information_schema.tables \
@@ -297,12 +244,12 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
             gaps = dseq_checked(&found);
         }
         if !found.is_empty() {
-            other.insert(name, sorted(&mut order, found));
+            other.insert(name, sorted(&times, found));
         }
     }
     json!({
         "start": start.to_rfc3339(),
-        "now": order.time(end),
+        "now": times.time(end),
         "memories": memories,
         "messagesNoted": messages,
         "jobs": jobs,
