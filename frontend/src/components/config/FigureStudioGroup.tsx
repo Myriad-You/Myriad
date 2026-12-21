@@ -3,6 +3,7 @@ import type { ManagedListItem } from '../settings/ManagedList'
 import { LuPalette, LuPlus } from '@lib/icons'
 
 import { useCallback, useEffect, useState } from 'react'
+import { API_URL } from '../../config'
 import { useConfigI18n as useI18n } from '../../contexts/I18nContext'
 import { agentService } from '../../services/agent'
 import { ApiError } from '../../services/api'
@@ -27,15 +28,15 @@ export function FigureStudioGroup() {
   const [working, setWorking] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
   const [name, setName] = useState('')
-  const [issued, setIssued] = useState<{ name: string; code: string } | null>(null)
+  const [issued, setIssued] = useState<{ id: string; name: string; code: string } | null>(null)
 
-  const fail = useCallback((error: unknown, fallback: string) => {
-    showStickyToast({
-      message: userFacingError(error, fallback),
-      type: 'error',
-      replaceKey: 'config-figure-studio',
-    })
+  const tell = useCallback((message: string) => {
+    showStickyToast({ message, type: 'error', replaceKey: 'config-figure-studio' })
   }, [])
+  const fail = useCallback(
+    (error: unknown, fallback: string) => tell(userFacingError(error, fallback)),
+    [tell],
+  )
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -58,23 +59,29 @@ export function FigureStudioGroup() {
     setWorking(true)
     try {
       const { key, token } = await agentService.addFigureStudioKey(trimmed)
-      setIssued({ name: key.name, code: studioConnectionCode(window.location.origin, token) })
+      setIssued({
+        id: key.id,
+        name: key.name,
+        code: studioConnectionCode(API_URL || window.location.origin, token),
+      })
       setName('')
       setFormOpen(false)
       await load()
     } catch (error) {
-      const full = error instanceof ApiError && error.code === 'figure_studio_key_limit'
-      fail(error, full ? format(c.figureStudioLimit, { n: list?.limit ?? 10 }) : c.figureStudioAddFailed)
+      if (error instanceof ApiError && error.code === 'figure_studio_key_limit')
+        tell(format(c.figureStudioLimit, { n: list?.limit ?? 10 }))
+      else fail(error, c.figureStudioAddFailed)
     } finally {
       setWorking(false)
     }
-  }, [c, fail, format, list?.limit, load, name])
+  }, [c, fail, format, list?.limit, load, name, tell])
 
   const remove = useCallback(
     async (key: FigureStudioKey) => {
       setWorking(true)
       try {
         setList(await agentService.removeFigureStudioKey(key.id))
+        setIssued((shown) => (shown?.id === key.id ? null : shown))
       } catch (error) {
         fail(error, c.figureStudioRemoveFailed)
         await load()
@@ -169,7 +176,7 @@ export function FigureStudioGroup() {
           </div>
         )}
         items={items}
-        emptyText={loading ? t.common.loading : c.figureStudioEmpty}
+        emptyText={loading ? t.common.loading : list === null ? c.figureStudioLoadFailed : c.figureStudioEmpty}
         loading={loading && list === null}
         working={working}
         maxHeight={null}

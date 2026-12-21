@@ -32,7 +32,6 @@ async fn listed(db: &DatabaseConnection, owner: i32) -> ApiResult<Json<Value>> {
     Ok(Json(json!({
         "keys": found.iter().map(key_json).collect::<Vec<_>>(),
         "limit": keys::MAX_KEYS,
-        "siteUrl": crate::services::public_site::resolve_public_base_url(),
     })))
 }
 
@@ -82,11 +81,7 @@ pub async fn add_key(
     Ok((
         StatusCode::CREATED,
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "key": key_json(&key),
-            "token": token,
-            "siteUrl": crate::services::public_site::resolve_public_base_url(),
-        })),
+        Json(json!({ "key": key_json(&key), "token": token })),
     )
         .into_response())
 }

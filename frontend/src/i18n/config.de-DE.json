@@ -1076,7 +1076,7 @@
   "figureStudioCreate": "Code erzeugen",
   "figureStudioCodeTitle": "Verbindungscode für „{name}“",
   "figureStudioCodeLabel": "Verbindungscode",
-  "figureStudioCodeOnce": "Wird nur dieses eine Mal angezeigt. Kopiere ihn und füge ihn in Figure Studio unter „Mit Seite verbinden“ ein. Geht er verloren, entferne die Verbindung und füge sie neu hinzu.",
+  "figureStudioCodeOnce": "Wird nur dieses eine Mal angezeigt. Kopiere ihn und füge ihn in Figure Studio ein, wo die Seite verbunden wird. Geht er verloren, entferne die Verbindung und füge sie neu hinzu.",
   "figureStudioCodeDone": "Fertig, schließen",
   "figureStudioEmpty": "Noch keine Verbindungen",
   "figureStudioLastUsed": "Zuletzt benutzt {time}",

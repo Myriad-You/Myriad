@@ -725,6 +725,7 @@ DROP TABLE rig_api_request_windows;
 DROP TABLE rig_api_job_usage;
 DROP TABLE rig_api_keys;
 DROP TABLE rig_api_tenants;
+DROP TABLE figure_studio_keys;
 INSERT INTO agent_persona (id, name, updated_at) VALUES ('site', 'Merope', NOW());
 ALTER TABLE agent_persona DROP COLUMN zone, DROP COLUMN field_revs;
 INSERT INTO agent_memories (id, kind, content, source, venue, valid_from, created_at, updated_at)
@@ -781,6 +782,16 @@ ALTER TABLE agent_proactive_messages DROP COLUMN say_id, DROP COLUMN metadata;
         .unwrap()
         .unwrap();
     assert!(rig_api.try_get::<bool>("", "there").unwrap());
+    // A database from before Figure Studio could connect gets its keys.
+    let studio = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT to_regclass('figure_studio_keys') IS NOT NULL AS there",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(studio.try_get::<bool>("", "there").unwrap());
     // On a database that ran 004 and was healed, the file runs again as it is.
     db.execute_unprepared(include_str!("../../../migrations/memory_nodes.sql"))
         .await

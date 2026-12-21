@@ -1076,7 +1076,7 @@
   "figureStudioCreate": "Obtenir un code",
   "figureStudioCodeTitle": "Code de connexion de « {name} »",
   "figureStudioCodeLabel": "Code de connexion",
-  "figureStudioCodeOnce": "Affiché une seule fois. Copiez-le et collez-le dans « Relier un site » de Figure Studio. S’il est perdu, retirez cette connexion et ajoutez-la de nouveau.",
+  "figureStudioCodeOnce": "Affiché une seule fois. Copiez-le, puis collez-le dans Figure Studio, là où l’on relie un site. S’il est perdu, retirez cette connexion et ajoutez-la de nouveau.",
   "figureStudioCodeDone": "Terminé, fermer",
   "figureStudioEmpty": "Aucune connexion pour l’instant",
   "figureStudioLastUsed": "Dernière utilisation : {time}",

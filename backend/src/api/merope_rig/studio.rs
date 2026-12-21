@@ -138,6 +138,16 @@ async fn playing(slot: &Slot<'_>) -> ApiResult<Option<(String, String)>> {
     Ok(Some((asset_id, base)))
 }
 
+/// Whether the edit program linked here reads `step`.
+fn takes(step: &Value) -> bool {
+    serde_json::from_value::<myriad_figure_edit::EditRecord>(json!({
+        "recordVersion": 1,
+        "basis": { "sourceMasterAssetId": "portrait" },
+        "steps": [step],
+    }))
+    .is_ok()
+}
+
 /// The kinds of change the edit program linked here takes, by the step's `op` (`tint`: a `recolor`
 /// with one). A record with any other is refused whole, so a studio whose own program is newer
 /// says so before saving instead. Asked of the program, so an upgrade of it is all it takes.
@@ -183,14 +193,7 @@ fn accepted_edits() -> &'static [&'static str] {
             ),
         ]
         .into_iter()
-        .filter(|(_, step)| {
-            serde_json::from_value::<myriad_figure_edit::EditRecord>(json!({
-                "recordVersion": 1,
-                "basis": { "sourceMasterAssetId": "portrait" },
-                "steps": [step],
-            }))
-            .is_ok()
-        })
+        .filter(|(_, step)| takes(step))
         .map(|(name, _)| name)
         .collect()
     });
@@ -397,6 +400,12 @@ mod tests {
         ] {
             assert!(accepted.contains(&name), "{name}: {accepted:?}");
         }
+        // A change it has not heard of, or a part of one, is not taken for one it knows.
+        assert!(!takes(&json!({ "op": "of a later version", "target": "a" })));
+        assert!(!takes(
+            &json!({ "op": "recolor", "target": "a", "hue": 0, "saturation": 0, "lightness": 0,
+            "of a later version": 1 })
+        ));
     }
 
     #[test]

@@ -20,6 +20,69 @@ use crate::{
 const OWNER: i32 = 7;
 const SECRET: &str = "figure-studio-test-secret-0123456789abcdef";
 
+/// Every route of the owner's session alone.
+const OWNERS_ONLY: &[(Method, &str)] = &[
+    (Method::GET, "/"),
+    (Method::POST, "/portrait"),
+    (Method::GET, "/skeleton"),
+    (Method::GET, "/full-body/x/skeleton"),
+    (Method::GET, "/full-body/x"),
+    (Method::POST, "/full-body/x/portrait"),
+    (Method::GET, "/full-body/x/portrait"),
+    (Method::POST, "/full-body/x/portrait/upload"),
+    (Method::POST, "/full-body/x/import"),
+    (Method::POST, "/full-body/x/import/preview"),
+    (Method::POST, "/avatar"),
+    (Method::GET, "/arm-variants"),
+    (Method::POST, "/arm-variants/x"),
+    (Method::GET, "/full-body/x/arm-variants"),
+    (Method::POST, "/full-body/x/arm-variants/x"),
+    (Method::GET, "/expressions"),
+    (Method::POST, "/expressions/x"),
+    (Method::POST, "/outfits/x/portrait/upload"),
+    (Method::POST, "/portrait/upload"),
+    (Method::POST, "/portrait/upright"),
+    (Method::GET, "/persona-style"),
+    (Method::PATCH, "/persona-style"),
+    (Method::POST, "/persona-style/probe"),
+    (Method::GET, "/see-through/status"),
+    (Method::PATCH, "/see-through/token"),
+    (Method::PATCH, "/see-through/space"),
+    (Method::POST, "/see-through/turn-keyforms"),
+    (Method::GET, "/see-through/turn-keyforms"),
+    (Method::POST, "/full-body/x/see-through/turn-keyforms"),
+    (Method::GET, "/full-body/x/see-through/figure/picture"),
+    (Method::GET, "/see-through/turn-keyforms/x"),
+    (Method::GET, "/see-through/turn-keyforms/x/record"),
+    (Method::POST, "/see-through/turn-keyforms/x/cancel"),
+    (Method::POST, "/see-through/turn-keyforms/x/dismiss"),
+    (Method::GET, "/see-through/turn-keyforms/x/psd"),
+    (Method::GET, "/see-through/turn-keyforms/x/keyforms"),
+    (Method::GET, "/see-through/turn-archives"),
+    (Method::DELETE, "/see-through/turn-archives/x"),
+    (Method::PUT, "/see-through/turn-archive-uploads/x"),
+    (Method::POST, "/see-through/turn-archive-uploads/x"),
+    (
+        Method::POST,
+        "/full-body/x/see-through/turn-archive-uploads/x",
+    ),
+    (Method::GET, "/see-through/turn-archives/x/zip"),
+    (Method::POST, "/see-through/turn-archives/x/refit"),
+    (Method::POST, "/see-through/turn-archives/x/load"),
+    (Method::PATCH, "/full-body/x/stance"),
+    (Method::POST, "/full-body/x/parts"),
+    (Method::POST, "/parts"),
+    (Method::GET, "/parts"),
+    (Method::GET, "/parts/staged/x"),
+    (Method::PATCH, "/full-body/x/pose-corrections"),
+    (Method::PATCH, "/pose-corrections"),
+    (Method::GET, "/studio/keys"),
+    (Method::POST, "/studio/keys"),
+    (Method::DELETE, "/studio/keys/x"),
+    (Method::POST, "/import"),
+    (Method::POST, "/import/preview"),
+];
+
 async fn site() -> Option<(IsolatedSchema, Router)> {
     let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
     let schema = IsolatedSchema::migrated(&url, "figure_studio_keys").await;
@@ -124,28 +187,37 @@ async fn a_key_opens_the_editing_routes_and_nothing_else() {
             (Method::PATCH, "/full-body/set/edits".to_owned()),
             (Method::GET, "/versions".to_owned()),
             (Method::GET, "/full-body/set/versions".to_owned()),
+            (Method::POST, "/versions/use".to_owned()),
+            (Method::POST, "/full-body/set/versions/use".to_owned()),
             (Method::GET, format!("/edit-images/{hash}")),
+            (Method::PUT, format!("/edit-images/{hash}")),
             (Method::GET, format!("/studio/packages/{hash}/manifest")),
         ] {
-            let (status, body) = call(&app, method, &path, &key, record.clone()).await;
+            let body = if path.ends_with("/use") {
+                json!({ "assetId": hash, "version": hash })
+            } else {
+                record.clone()
+            };
+            let (status, body) = call(&app, method, &path, &key, body).await;
             assert!(
-                status == StatusCode::NOT_FOUND || status == StatusCode::CONFLICT,
+                status != StatusCode::UNAUTHORIZED && status.is_client_error(),
                 "{path}: {status} {body}"
             );
+            // The handler's own answer: a route that is not there answers with no body.
+            assert!(body["error"].is_string(), "{path}: {status} {body}");
         }
 
-        // Her other routes, what spends or imports, and the keys themselves: a session's.
-        for (method, path) in [
-            (Method::GET, "/"),
-            (Method::POST, "/portrait"),
-            (Method::POST, "/import"),
-            (Method::PATCH, "/pose-corrections"),
-            (Method::GET, "/studio/keys"),
-            (Method::POST, "/studio/keys"),
-            (Method::DELETE, "/studio/keys/fsk_1"),
-        ] {
-            let (status, body) = call(&app, method, path, &key, json!({ "name": "another" })).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+        // Her other routes, what spends, imports or deletes, and the keys themselves: a session's.
+        for (method, path) in OWNERS_ONLY {
+            let (status, body) = call(
+                &app,
+                method.clone(),
+                path,
+                &key,
+                json!({ "name": "another" }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}: {body}");
         }
 
         // The same routes still take a session, and nothing takes a key not kept.

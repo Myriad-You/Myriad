@@ -104,6 +104,8 @@ type ApiError = (StatusCode, Json<Value>);
 type ApiResult<T> = Result<T, ApiError>;
 
 pub fn create_routes(app_state: AppState) -> Router<AppState> {
+    // A route added here is added to `OWNERS_ONLY` (studio_keys_tests.rs) as well, where a Figure
+    // Studio key is checked to open none of them.
     let owner = Router::new()
         .route("/", get(package::get_site_rig))
         .route("/portrait", post(portrait::generate_portrait))

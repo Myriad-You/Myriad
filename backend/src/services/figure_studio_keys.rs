@@ -3,8 +3,10 @@
 //! The site owner adds one and copies its connection code once; only the
 //! key's sha256 is kept. A key reads and edits the owner's figures
 //! (`middleware::figure_studio`) and nothing else: it is not a JWT, so every
-//! other route refuses it. It does not expire; it is good until the owner or
-//! the app removes it, or the site has another owner.
+//! other route refuses it. It does not expire, nor does the owner's password
+//! or signing out end it: it is good until the owner or the app removes it.
+//! While the site has another owner it opens nothing, and is kept: it opens
+//! again should its maker be the owner again.
 
 use chrono::{DateTime, FixedOffset};
 use rand::Rng;
@@ -166,8 +168,9 @@ pub async fn remove<C: ConnectionTrait>(db: &C, user_id: i32, id: &str) -> Resul
     Ok(gone.rows_affected() > 0)
 }
 
-/// The key that is `token`, while it belongs to the site's owner `owner`. One
-/// of a previous owner's is removed on sight. `None` when it opens nothing.
+/// The key that is `token`, while it belongs to the site's owner `owner`.
+/// `None` when it opens nothing, as one of a previous owner's does. That one
+/// is not removed here: who the owner is may be a moment out of date.
 pub async fn authenticate<C: ConnectionTrait>(
     db: &C,
     token: &str,
@@ -186,14 +189,7 @@ pub async fn authenticate<C: ConnectionTrait>(
         return Ok(None);
     };
     let key = Key::from_row(&row)?;
-    let Some(owner) = owner else {
-        return Ok(None);
-    };
-    if key.user_id != owner {
-        remove(db, key.user_id, &key.id).await?;
-        return Ok(None);
-    }
-    Ok(Some(key))
+    Ok(Some(key).filter(|key| owner == Some(key.user_id)))
 }
 
 /// Records that the key was just used, at most once a minute.
@@ -273,18 +269,22 @@ mod tests {
         assert!(!remove(db, 41, &key.id).await.unwrap(), "already gone");
         assert!(authenticate(db, &token, Some(41)).await.unwrap().is_none());
 
-        for n in 0..MAX_KEYS {
+        for n in 1..MAX_KEYS {
             add(db, 41, &format!("k{n}")).await.unwrap();
         }
+        // One place left, and several asking for it at once.
+        let asked = futures::future::join_all((0..4).map(|_| add(db, 41, "last"))).await;
+        assert_eq!(asked.iter().filter(|added| added.is_ok()).count(), 1);
+        assert_eq!(list(db, 41).await.unwrap().len(), MAX_KEYS as usize);
         assert!(matches!(
             add(db, 41, "eleventh").await,
             Err(AddError::Limit)
         ));
 
-        // A former owner's opens nothing and is gone once tried.
+        // A former owner's opens nothing.
         let (_, old) = add(db, 42, "old owner's").await.unwrap();
         assert!(authenticate(db, &old, Some(41)).await.unwrap().is_none());
-        assert!(list(db, 42).await.unwrap().is_empty());
+        assert!(authenticate(db, &old, Some(42)).await.unwrap().is_some());
 
         fixture.close().await;
     }

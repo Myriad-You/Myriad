@@ -1068,7 +1068,7 @@
   "agentAliveOutcomeAway": "彼女が不在",
   "agentAliveOutcomeGone": "提案がもうない",
   "figureStudioTitle": "Figure Studio",
-  "figureStudioDesc": "パソコンの Figure Studio をこのサイトにつなぎます。そこで彼女の姿を開いて直し、そのまま保存すると、すぐに着替えます。接続コードで直せるのは彼女の姿だけです。",
+  "figureStudioDesc": "パソコンの Figure Studio をこのサイトにつなぎます。そこで彼女の姿を開いて直し、そのまま保存すると、すぐに反映されます。接続コードで直せるのは彼女の姿だけです。",
   "figureStudioAdd": "接続を追加",
   "figureStudioAddDesc": "名前を付けて接続コードを作ります",
   "figureStudioName": "名前",
