@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rsa::pkcs8::{
     DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding,
 };
-use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 
 /// RSA 密钥位长度
@@ -25,8 +25,8 @@ const AES_NONCE_LEN: usize = 12;
 /// 密钥对（内存中明文持有）
 #[derive(Clone)]
 pub struct KeyPair {
-    pub private_key: RsaPrivateKey,
-    pub public_key: RsaPublicKey,
+    pub private_key: PrivateKey,
+    pub public_key: PublicKey,
 }
 
 impl KeyPair {
@@ -34,8 +34,8 @@ impl KeyPair {
     pub fn generate() -> Result<Self> {
         let mut rng = rand::rng();
         let private_key =
-            RsaPrivateKey::new(&mut rng, RSA_KEY_BITS).context("Failed to generate RSA key")?;
-        let public_key = RsaPublicKey::from(&private_key);
+            PrivateKey::new(&mut rng, RSA_KEY_BITS).context("Failed to generate RSA key")?;
+        let public_key = PublicKey::from(&private_key);
         Ok(Self {
             private_key,
             public_key,
@@ -81,12 +81,12 @@ impl KeyPair {
         encrypted_private_key: &str,
         legacy_jwt_secret: &str,
     ) -> Result<Self> {
-        let public_key = RsaPublicKey::from_public_key_pem(public_key_pem)
+        let public_key = PublicKey::from_public_key_pem(public_key_pem)
             .context("Failed to parse public key PEM")?;
 
         let pem = decrypt_private_key_pem(encrypted_private_key, legacy_jwt_secret)?;
         let private_key =
-            RsaPrivateKey::from_pkcs8_pem(&pem).context("Failed to parse private key PEM")?;
+            PrivateKey::from_pkcs8_pem(&pem).context("Failed to parse private key PEM")?;
 
         Ok(Self {
             private_key,
@@ -106,7 +106,7 @@ impl KeyPair {
 
     /// 使用公钥验证签名
     pub fn verify(public_key_pem: &str, data: &[u8], signature: &[u8]) -> Result<bool> {
-        let public_key = RsaPublicKey::from_public_key_pem(public_key_pem)
+        let public_key = PublicKey::from_public_key_pem(public_key_pem)
             .context("Failed to parse public key for verification")?;
         let digest = Sha256::digest(data);
         match public_key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, signature) {

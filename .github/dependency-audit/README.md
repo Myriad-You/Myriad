@@ -34,7 +34,6 @@ trees when auditing nested packages like `updater/`).
 
 | RUSTSEC | Package | Reason |
 | --- | --- | --- |
-| `RUSTSEC-2023-0071` | `rsa` | Medium timing side channel with no fixed release; track `rsa` / `jsonwebtoken`. |
 | `RUSTSEC-2026-0459` | `libsqlite3-sys` | Medium. In the lockfile only through `sqlx-sqlite`, which nothing builds (Postgres only). CI fails if it is built. Drop once the lockfile has 0.39 or later. |
 
 ### Frontend (`frontend/pnpm-workspace.yaml`)

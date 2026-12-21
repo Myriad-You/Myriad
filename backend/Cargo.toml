@@ -91,8 +91,8 @@ oauth2-reqwest = "=0.1.0-alpha.3"
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 # Digest generation group (must move together for trait compatibility):
 # rsa 0.10 → digest 0.11 + sha2 0.11 + rand_core 0.10; hmac 0.13 → digest 0.11.
-# Do not bump sha2 alone. rsa 0.10 is still rc until a stable release lands.
-sha2 = "0.11"
+# Do not bump sha2 alone. `oid` lets rsa name SHA-256 in PKCS#1 v1.5 signatures.
+sha2 = { version = "0.11", features = ["oid"] }
 hex = "0.4"
 argon2 = "0.6"
 regex = "1.13"
@@ -109,7 +109,7 @@ mimalloc = { version = "0.1", optional = true }
 hotpath = { version = "0.28.3", optional = true }
 
 # Federation (MFP - Myriad Federation Protocol)
-rsa = { version = "0.10.0-rc.18", features = ["sha2"] }  # RSA keygen/signing (digest 0.11)
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }  # RSA keygen/signing (digest 0.11)
 aes-gcm = "0.11"     # AES-256-GCM for private key encryption + E2E message AEAD
 rand_core = "0.10"   # RNG traits compatible with rsa 0.10 (OsRng lives in `rand` 0.10)
 x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }  # Channel/Room E2E ECDH
