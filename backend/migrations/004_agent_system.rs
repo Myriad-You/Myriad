@@ -693,6 +693,12 @@ CREATE TABLE IF NOT EXISTS agent_memory_embeddings (
             .execute_unprepared(include_str!("rig_api.sql"))
             .await?;
 
+        // 连到站点的 Figure Studio 和它们的密钥。schema_check::ensure_figure_studio_keys_table 跑同一份文件。
+        manager
+            .get_connection()
+            .execute_unprepared(include_str!("figure_studio_keys.sql"))
+            .await?;
+
         Ok(())
     }
 
@@ -703,6 +709,7 @@ CREATE TABLE IF NOT EXISTS agent_memory_embeddings (
                 r#"
 DROP INDEX IF EXISTS idx_ai_cost_tenant_time;
 ALTER TABLE ai_cost_ledger DROP COLUMN IF EXISTS tenant_id;
+DROP TABLE IF EXISTS figure_studio_keys;
 DROP TABLE IF EXISTS rig_api_request_windows;
 DROP TABLE IF EXISTS rig_api_job_usage;
 DROP TABLE IF EXISTS rig_api_keys;

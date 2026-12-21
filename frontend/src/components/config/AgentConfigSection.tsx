@@ -54,6 +54,7 @@ import { AgentHerSyncGroup } from './AgentHerSyncGroup'
 import AgentOptionsPanel, {
   AgentNestedSection,
 } from './AgentOptionsPanel'
+import { FigureStudioGroup } from './FigureStudioGroup'
 import { liteInUse } from './form/liteTier'
 import { useAddedSlug } from './useAddedCard'
 import { useAiSubpage } from './usePersonaPage'
@@ -589,6 +590,7 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
       ) : null}
       {user?.is_owner ? <AgentAliveGroup /> : null}
       {meropeOn && user?.is_owner ? <AgentDevicesGroup /> : null}
+      {meropeOn && user?.is_owner ? <FigureStudioGroup /> : null}
       {meropeOn && user?.is_owner ? <AgentHerSyncGroup /> : null}
       <SettingGroup
         title={t.config.agentChannelsTitle}

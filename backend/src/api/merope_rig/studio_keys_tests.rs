@@ -1,0 +1,194 @@
+//! What a Figure Studio key opens and what it does not, through the site's own routes
+//! (`create_routes`) with their auth layers, on a real database (an isolated schema; skipped
+//! without `MYRIAD_MEDIA_TEST_DATABASE_URL`).
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::{
+    db::IsolatedSchema,
+    middleware::auth::{encode_session_token, mint_session_claims, with_test_session_secret},
+    state::AppState,
+};
+
+const OWNER: i32 = 7;
+const SECRET: &str = "figure-studio-test-secret-0123456789abcdef";
+
+async fn site() -> Option<(IsolatedSchema, Router)> {
+    let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
+    let schema = IsolatedSchema::migrated(&url, "figure_studio_keys").await;
+    schema
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO users (id, username, is_admin, is_owner) VALUES ($1, 'owner', true, true)",
+            [OWNER.into()],
+        ))
+        .await
+        .unwrap();
+    let state = state(&schema.db);
+    let app = super::create_routes(state.clone()).with_state(state);
+    Some((schema, app))
+}
+
+fn state(db: &DatabaseConnection) -> AppState {
+    AppState::new(
+        db.clone(),
+        crate::config::AppConfig::default(),
+        crate::config::DynamicConfig::default(),
+    )
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    path: &str,
+    bearer: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn a_key_opens_the_editing_routes_and_nothing_else() {
+    let _turn = super::DYNAMIC_CONFIG_TURN.lock().await;
+    let Some((schema, app)) = site().await else {
+        return;
+    };
+    let before = {
+        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+        let before = (config.merope_enabled, config.pro_enabled);
+        (config.merope_enabled, config.pro_enabled) = (true, true);
+        before
+    };
+    with_test_session_secret(SECRET, async {
+        let session =
+            encode_session_token(&mint_session_claims(OWNER, "owner", true, true, 0)).unwrap();
+        let (status, added) = call(
+            &app,
+            Method::POST,
+            "/studio/keys",
+            &session,
+            json!({ "name": "Mac" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+        let key = added["token"].as_str().unwrap().to_owned();
+        let id = added["key"]["id"].as_str().unwrap().to_owned();
+        let (_, listed) = call(&app, Method::GET, "/studio/keys", &session, json!({})).await;
+        assert_eq!(listed["keys"][0]["id"], json!(id));
+        assert!(!listed.to_string().contains(&key), "the key is told once");
+
+        // What the app reads and edits. No portrait here, so there is nothing to edit: each is
+        // let in and answered by its handler.
+        let (status, figures) = call(&app, Method::GET, "/studio/figures", &key, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{figures}");
+        assert_eq!(figures["figures"], json!([]));
+        assert!(
+            figures["acceptedEdits"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("recolor"))
+        );
+        let hash = "a".repeat(64);
+        let record = json!({ "assetId": hash, "record": {
+            "recordVersion": 1, "basis": { "sourceMasterAssetId": "portrait" }, "steps": [] } });
+        for (method, path) in [
+            (Method::PATCH, "/edits".to_owned()),
+            (Method::PATCH, "/full-body/set/edits".to_owned()),
+            (Method::GET, "/versions".to_owned()),
+            (Method::GET, "/full-body/set/versions".to_owned()),
+            (Method::GET, format!("/edit-images/{hash}")),
+            (Method::GET, format!("/studio/packages/{hash}/manifest")),
+        ] {
+            let (status, body) = call(&app, method, &path, &key, record.clone()).await;
+            assert!(
+                status == StatusCode::NOT_FOUND || status == StatusCode::CONFLICT,
+                "{path}: {status} {body}"
+            );
+        }
+
+        // Her other routes, what spends or imports, and the keys themselves: a session's.
+        for (method, path) in [
+            (Method::GET, "/"),
+            (Method::POST, "/portrait"),
+            (Method::POST, "/import"),
+            (Method::PATCH, "/pose-corrections"),
+            (Method::GET, "/studio/keys"),
+            (Method::POST, "/studio/keys"),
+            (Method::DELETE, "/studio/keys/fsk_1"),
+        ] {
+            let (status, body) = call(&app, method, path, &key, json!({ "name": "another" })).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: {body}");
+        }
+
+        // The same routes still take a session, and nothing takes a key not kept.
+        let (status, _) = call(&app, Method::GET, "/studio/figures", &session, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            &app,
+            Method::DELETE,
+            "/studio/connection",
+            &session,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a session is no connection");
+        let unknown = format!("mfs_{}", "0".repeat(64));
+        let (status, body) = call(&app, Method::GET, "/studio/figures", &unknown, json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["code"], "figure_studio_key_invalid");
+
+        // Given back by the app, or removed by the owner: it opens nothing.
+        let (status, _) = call(&app, Method::DELETE, "/studio/connection", &key, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, Method::GET, "/studio/figures", &key, json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (_, added) = call(
+            &app,
+            Method::POST,
+            "/studio/keys",
+            &session,
+            json!({ "name": "Mac" }),
+        )
+        .await;
+        let key = added["token"].as_str().unwrap();
+        let path = format!("/studio/keys/{}", added["key"]["id"].as_str().unwrap());
+        let (status, left) = call(&app, Method::DELETE, &path, &session, json!({})).await;
+        assert_eq!((status, &left["keys"]), (StatusCode::OK, &json!([])));
+        let (status, _) = call(&app, Method::GET, "/studio/figures", key, json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    })
+    .await;
+    {
+        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
+        (config.merope_enabled, config.pro_enabled) = before;
+    }
+    schema.drop().await;
+}

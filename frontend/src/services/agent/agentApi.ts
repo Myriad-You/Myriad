@@ -377,6 +377,20 @@ export interface HerAlive {
   calls: { kind: string; outcomes: Record<string, number> }[]
 }
 
+/** A Figure Studio app that edits her figures on this site; its key itself is told once. */
+export interface FigureStudioKey {
+  id: string
+  name: string
+  tokenHint: string
+  createdAt: string
+  lastUsedAt: string | null
+}
+
+export interface FigureStudioKeyList {
+  keys: FigureStudioKey[]
+  limit: number
+}
+
 export interface SyncDeviceList {
   devices: SyncDevice[]
   /** Null while the site has no her. */
@@ -820,6 +834,21 @@ class AgentService {
 
   async getHerAlive(): Promise<HerAlive> {
     return apiService.get(`${this.baseUrl}/alive`)
+  }
+
+  async listFigureStudioKeys(): Promise<FigureStudioKeyList> {
+    return apiService.get('/merope/rig/studio/keys')
+  }
+
+  /** The key comes back this once only. */
+  async addFigureStudioKey(
+    name: string,
+  ): Promise<{ key: FigureStudioKey; token: string }> {
+    return apiService.post('/merope/rig/studio/keys', { name })
+  }
+
+  async removeFigureStudioKey(id: string): Promise<FigureStudioKeyList> {
+    return apiService.delete(`/merope/rig/studio/keys/${encodeURIComponent(id)}`)
   }
 
   async listSyncDevices(): Promise<SyncDeviceList> {

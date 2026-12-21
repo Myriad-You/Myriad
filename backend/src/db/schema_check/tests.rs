@@ -129,6 +129,7 @@ fn test_folded_extension_tables_in_expected_schema() {
         "rig_api_keys",
         "rig_api_job_usage",
         "rig_api_request_windows",
+        "figure_studio_keys",
         // 005 扩展
         "federation_content_filters",
         "federation_policy_settings",

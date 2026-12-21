@@ -1,5 +1,6 @@
 //! Expected schema for the rig API's tenants, keys and quota counters
-//! (migration 004, `rig_api.sql`; healed by `ensure_rig_api_tables`).
+//! (migration 004, `rig_api.sql`; healed by `ensure_rig_api_tables`), and for the
+//! Figure Studio apps' keys (`figure_studio_keys.sql`; `ensure_figure_studio_keys_table`).
 use super::types::{ColumnDef, TableDef};
 
 pub(crate) fn tables() -> Vec<TableDef> {
@@ -62,6 +63,18 @@ pub(crate) fn tables() -> Vec<TableDef> {
                 ColumnDef::new("tenant_id", "character varying").not_null(),
                 ColumnDef::new("window_start", "timestamp with time zone").not_null(),
                 ColumnDef::new("requests", "integer").not_null(),
+            ],
+        },
+        TableDef {
+            name: "figure_studio_keys".to_string(),
+            columns: vec![
+                ColumnDef::new("id", "character varying").not_null(),
+                ColumnDef::new("user_id", "integer").not_null(),
+                ColumnDef::new("name", "character varying").not_null(),
+                ColumnDef::new("token_hash", "character varying").not_null(),
+                ColumnDef::new("token_hint", "character varying").not_null(),
+                ColumnDef::new("created_at", "timestamp with time zone").not_null(),
+                ColumnDef::new("last_used_at", "timestamp with time zone"),
             ],
         },
     ]
