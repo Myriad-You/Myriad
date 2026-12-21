@@ -1968,9 +1968,10 @@ async fn land(
         let memory: MemoryBody = entity
             .body_as()
             .map_err(|error| ImportError::Mismatch(error.to_string()))?;
-        let (venue, audience) = match memory.audience.venue {
-            MemoryVenue::Own => ("own", json!([])),
-            MemoryVenue::Private => ("private", json!([owner])),
+        // Her own are kept with no account, as `unified::own` writes them.
+        let (whose, venue, audience) = match memory.audience.venue {
+            MemoryVenue::Own => (None, "own", json!([])),
+            MemoryVenue::Private => (Some(owner), "private", json!([owner])),
         };
         let updated = at((entity.rev.wall_ms as i64).saturating_mul(1000));
         txn.execute_raw(statement(
@@ -1981,7 +1982,7 @@ async fn land(
              $18, $19, $20, $21, $22)",
             vec![
                 entity.id.clone().into(),
-                owner.into(),
+                whose.into(),
                 memory.kind.into(),
                 memory.content.clone().into(),
                 memory.evidence.into(),

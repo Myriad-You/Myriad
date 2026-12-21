@@ -644,9 +644,11 @@ async fn land(
             continue;
         }
         let memory: MemoryBody = entity.body_as().map_err(bad)?;
-        let (venue, audience) = match memory.audience.venue {
-            MemoryVenue::Own => ("own", json!([])),
-            MemoryVenue::Private => ("private", json!([owner])),
+        // Her own are kept with no account, as `unified::own` writes them;
+        // one brought under the owner's before that stays as it is.
+        let (whose, venue, audience) = match memory.audience.venue {
+            MemoryVenue::Own => (None, "own", json!([])),
+            MemoryVenue::Private => (Some(owner), "private", json!([owner])),
         };
         let updated = at((entity.rev.wall_ms as i64).saturating_mul(1000));
         // The plan is already what is to stand (`myriad_persona_sync::merge`).
@@ -674,7 +676,7 @@ async fn land(
              words_at = EXCLUDED.words_at",
             vec![
                 entity.id.clone().into(),
-                owner.into(),
+                whose.into(),
                 memory.kind.into(),
                 memory.content.clone().into(),
                 memory

@@ -35,6 +35,13 @@ fn memory(id: &str, device: &str, rev: i64, body: Value) -> EntityVersion {
     EntityVersion::new(Kind::Memory, id, rev, device, state, &body).unwrap()
 }
 
+fn hers(mut body: Value) -> Value {
+    body["audience"] = json!({"venue": "own", "members": []});
+    body["speaker"] = json!("agent");
+    body["source"] = json!("doing");
+    body
+}
+
 /// A merge the owner agreed to, all of it here and nothing landed yet: what
 /// `commit` is given.
 pub(in crate::services::persona_sync) struct Ready {
@@ -408,6 +415,63 @@ async fn no_time_ahead_of_now_lands() {
         Some("她喜欢晴天")
     );
     site.close().await;
+}
+
+/// Her own memories land as the site writes them, under no account, from a
+/// merge and from a file; one a merge left under the owner's account before
+/// stays there, once, and is the same memory to the next.
+#[tokio::test]
+async fn her_own_memory_lands_with_no_account() {
+    let Some(site) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &site.db;
+    seed(db).await;
+    kept(db, "old_own", "看了一天雨", 0, 0).await;
+    run(
+        db,
+        "UPDATE agent_memories SET venue = 'own', audience = '[]', speaker = 'agent', \
+         source = 'doing' WHERE id = 'old_own'",
+    )
+    .await;
+    let ready = Ready::of(db, |mac| {
+        let of = |id: &str, content: &str| {
+            let words = SEEDED + DAY;
+            memory(
+                id,
+                mac,
+                words,
+                hers(json!({"content": content, "wordsAt": words})),
+            )
+        };
+        vec![of("own_mac", "听了一首慢歌"), of("old_own", "看了两天雨")]
+    })
+    .await;
+    ready.land(db).await;
+    assert_eq!(cell(db, "own_mac", "user_id").await, None);
+    assert_eq!(cell(db, "own_mac", "venue").await.as_deref(), Some("own"));
+    assert_eq!(cell(db, "m_owner", "user_id").await.as_deref(), Some("41"));
+    assert_eq!(cell(db, "old_own", "user_id").await.as_deref(), Some("41"));
+    assert_eq!(
+        cell(db, "old_own", "content").await.as_deref(),
+        Some("看了两天雨")
+    );
+    let file = super::super::export::export(db, OWNER, "雨天的伞".into())
+        .await
+        .unwrap();
+    site.close().await;
+
+    let Some(empty) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &empty.db;
+    owner_only(db).await;
+    from_file(db, &file.bytes).await;
+    for id in ["own_mac", "old_own"] {
+        assert_eq!(cell(db, id, "user_id").await, None, "{id}");
+    }
+    assert_eq!(cell(db, "m_owner", "user_id").await.as_deref(), Some("41"));
+    empty.close().await;
 }
 
 async fn from_file(db: &DatabaseConnection, bytes: &[u8]) {
