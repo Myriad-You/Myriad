@@ -82,6 +82,8 @@ pub async fn remember_own<C: ConnectionTrait>(
     }
     let now = crate::clock::now().fixed_offset();
     let id = format!("own_{}", uuid::Uuid::new_v4().simple());
+    #[cfg(test)]
+    let (now, id) = crate::services::channel_group::g0_pins::memory("own", now, id);
     let row = agent_memories::ActiveModel {
         id: Set(id.clone()),
         user_id: Set(None),

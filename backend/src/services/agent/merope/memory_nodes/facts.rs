@@ -86,6 +86,10 @@ enum Target {
 }
 
 fn random_topic_key() -> String {
+    #[cfg(test)]
+    if let Some(key) = crate::services::channel_group::g0_pins::topic_key() {
+        return key;
+    }
     format!(
         "minted:t{}",
         &uuid::Uuid::new_v4().simple().to_string()[..24]

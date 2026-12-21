@@ -1039,6 +1039,8 @@ async fn store_clock<C: ConnectionTrait>(db: &C, rev: &Rev) -> Result<(), Error>
 /// The server's next revision: for a row it writes, or a grant it issues.
 pub async fn next_rev<C: ConnectionTrait>(db: &C) -> Result<Rev, Error> {
     let now = super::now();
+    #[cfg(test)]
+    let now = crate::services::channel_group::g0_pins::log_now(now);
     let last = last_clock(db).await?;
     let next = myriad_persona_log::clock::next(last.as_ref(), now, 0, NODE)?;
     store_clock(db, &next).await?;

@@ -506,6 +506,8 @@ async fn insert_new<C: ConnectionTrait>(
 ) -> Result<String, DbErr> {
     let now = crate::clock::now().fixed_offset();
     let id = format!("mem_{}", uuid::Uuid::new_v4().simple());
+    #[cfg(test)]
+    let (now, id) = crate::services::channel_group::g0_pins::memory("mem", now, id);
     agent_memories::ActiveModel {
         id: Set(id.clone()),
         user_id: Set(Some(memory.user_id)),

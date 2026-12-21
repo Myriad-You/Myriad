@@ -1,8 +1,11 @@
 //! The manifest a played script leaves (`settle_golden_tests`): every row it
-//! wrote, as one JSON that compares byte for byte. Ids are numbered as they
-//! first come up, times are put as how long after the script began (or
-//! `wall`, when the site's own clock wrote them), and every set is sorted by
-//! what it says.
+//! wrote, as one JSON that compares byte for byte. The world it is played in
+//! pins the times and ids that reach the model (`channel_group::g0_pins`), so
+//! what the model was asked is hashed as it was, nothing put in order first.
+//! In the rows, ids are numbered as they first come up (which row names which,
+//! not how an id is spelt), times are put as how long after the script began
+//! (or `wall`, when the site's own clock or the database's wrote them, as
+//! when a row was put in), and every set is sorted by what it says.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -16,7 +19,7 @@ use super::rows;
 type At = chrono::DateTime<chrono::FixedOffset>;
 
 /// Of her tables (`agent_…`), those the manifest has on their own, or not
-/// at all (the clock her log rows are stamped by, the site's own).
+/// at all (the clock her log rows are stamped by: each row has its stamp).
 const APART: &[&str] = &[
     "agent_memories",
     "agent_messages",
@@ -28,76 +31,6 @@ const APART: &[&str] = &[
 /// gone over: when it is due, when its last line came by that clock, and
 /// how long its claim holds.
 const JOB_WALL: &[&str] = &["ready", "last_arrival", "lease"];
-
-/// What the old way shows the model in an order that changes from run to
-/// run though nothing else does, by kind of call and where in what is asked
-/// (`*` any item of a list). Each is hashed sorted, numbered again from 1
-/// when its items are numbered.
-/// - `list` of 「现在」: items are shown in the order of their keys
-///   (`myriad_nodes::stands::shown_on`), a key is a hash of the node's id
-///   and the memory's (`stands::item_id`), and a memory's id is a random
-///   uuid (`memory::unified`, `mem_…`).
-/// - `holds` of a topic: entries newest first by when their row was
-///   written, in milliseconds of the site's clock (`memory_nodes::known`):
-///   two entries one write puts on a topic tie when they land in the same
-///   millisecond, and keep the order they were written in; else the later
-///   comes first.
-/// - `topics` of 「现在」: the topics a fact touches, then the rest by node
-///   id (`memory_nodes::standing_batch::step_node_ids`), and a topic's node
-///   id is made from a random key (`minted:…`).
-/// - `known` of 「现在」: what recall gives for each fact, taken in turns
-///   (`standing_batch::recall_candidates`), ranked by a score that weighs
-///   how fresh a memory is by the site's clock (`memory::unified::recall`,
-///   when it was written against now): the same memories every run, close
-///   scores in an order that is not.
-const HEAPS: &[(&str, &[&str])] = &[
-    ("chat_settle", &["topics", "*", "holds"]),
-    ("memory_standing_step", &["list"]),
-    ("memory_standing_step", &["topics"]),
-    ("memory_standing_step", &["known"]),
-];
-
-/// `asked` with the heap at `path` in it sorted (see [`HEAPS`]).
-fn heap_sorted(asked: &mut Value, path: &[&str]) {
-    let Some((first, rest)) = path.split_first() else {
-        match asked {
-            Value::String(text) => {
-                let mut parts: Vec<&str> = text.split(" / ").collect();
-                parts.sort_unstable();
-                *text = parts.join(" / ");
-            }
-            Value::Array(items) => {
-                let numbered = items.iter().all(|item| item.get("n").is_some());
-                if numbered {
-                    for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                        item.remove("n");
-                    }
-                }
-                items.sort_by_key(Value::to_string);
-                if numbered {
-                    for (n, item) in items.iter_mut().enumerate() {
-                        item["n"] = json!(n + 1);
-                    }
-                }
-            }
-            _ => {}
-        }
-        return;
-    };
-    match (*first, asked) {
-        ("*", Value::Array(items)) => {
-            for item in items {
-                heap_sorted(item, rest);
-            }
-        }
-        (key, Value::Object(map)) => {
-            if let Some(inner) = map.get_mut(key) {
-                heap_sorted(inner, rest);
-            }
-        }
-        _ => {}
-    }
-}
 
 /// Her node rows are counted in order as they are written, by audience and
 /// where they were written (`dseq`): each count is checked to run 1..n with
@@ -137,42 +70,16 @@ static TIME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         .unwrap()
 });
 
-/// A stamp of her log's clock (`agent_log_clock`): the site's own clock,
-/// in milliseconds, a counter and where.
+/// A stamp of her log's clock (`agent_log_clock`): milliseconds, a counter
+/// and where.
 static HLC: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(r"\b\d{15}-\d{6}-[a-z0-9_]+\b").unwrap());
-
-/// The day it is by the site's own clock, as a day is written: what is
-/// stamped by it (when a memory was written, and so since when how their
-/// life stands) is the site's day, not the script's. The day the run began
-/// and the day it is now, in her zone and in UTC; and as sorting stamps a
-/// fact (`"[MM-dd] `, only at the start of a text: a script's own October
-/// is never taken for it).
-fn wall_days() -> Vec<String> {
-    let now = crate::clock::now();
-    let mut days = Vec::new();
-    for at in [now - chrono::Duration::minutes(30), now] {
-        for zone in [8 * 3600, 0] {
-            let at = at.with_timezone(&chrono::FixedOffset::east_opt(zone).unwrap());
-            for (format, put) in [("%Y-%m-%d", "wall-day"), ("\"[%m-%d] ", "\"[wall-day] ")] {
-                let day = (at.format(format).to_string(), put.to_string());
-                if !days.contains(&day) {
-                    days.push(day);
-                }
-            }
-        }
-    }
-    days.into_iter()
-        .map(|(day, put)| format!("{day}\0{put}"))
-        .collect()
-}
+    std::sync::LazyLock::new(|| Regex::new(r"\b(\d{15})-(\d{6}-[a-z0-9_]+)\b").unwrap());
 
 /// Ids numbered as they come up, and times put after the start.
 pub(super) struct Order {
     start: At,
     end: At,
     ids: HashMap<String, usize>,
-    wall_days: Vec<String>,
 }
 
 impl Order {
@@ -181,7 +88,6 @@ impl Order {
             start,
             end,
             ids: HashMap::new(),
-            wall_days: wall_days(),
         }
     }
 
@@ -196,10 +102,10 @@ impl Order {
         if at < early || at > late {
             return "wall".into();
         }
-        let millis = (at - self.start).num_milliseconds();
-        let sign = if millis < 0 { "-" } else { "+" };
-        let millis = millis.abs();
-        format!("{sign}{}.{:03}s", millis / 1000, millis % 1000)
+        let micros = (at - self.start).num_microseconds().unwrap();
+        let sign = if micros < 0 { "-" } else { "+" };
+        let micros = micros.abs();
+        format!("{sign}{}.{:06}s", micros / 1_000_000, micros % 1_000_000)
     }
 
     fn parse_time(text: &str) -> Option<At> {
@@ -216,11 +122,10 @@ impl Order {
         let timed = TIME.replace_all(text, |found: &regex::Captures| {
             Self::parse_time(&found[0]).map_or_else(|| found[0].to_string(), |at| self.time(at))
         });
-        let mut timed = HLC.replace_all(&timed, "hlc").into_owned();
-        for day in &self.wall_days {
-            let (day, put) = day.split_once('\0').unwrap();
-            timed = timed.replace(day, put);
-        }
+        let timed = HLC.replace_all(&timed, |found: &regex::Captures| {
+            let at = chrono::DateTime::from_timestamp_millis(found[1].parse().unwrap()).unwrap();
+            format!("{} {}", self.time(at.fixed_offset()), &found[2])
+        });
         let mut out = String::new();
         let mut from = 0;
         for found in ID.find_iter(&timed) {
@@ -253,7 +158,6 @@ impl Order {
             start: self.start,
             end: self.end,
             ids: HashMap::new(),
-            wall_days: self.wall_days.clone(),
         };
         let normal = apart.normal(value).to_string();
         NUMBERED.replace_all(&normal, "#").into_owned()
@@ -326,32 +230,20 @@ pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Val
     let prompts: Vec<Value> = calls
         .iter()
         .map(|call| {
-            let system = order.text(call["system"].as_str().unwrap_or(""));
-            let input = call["input"].as_str().unwrap_or("");
-            let input = match serde_json::from_str::<Value>(input) {
-                Ok(mut asked) => {
-                    let operation = call["operation"].as_str().unwrap_or("");
-                    for (_, path) in HEAPS.iter().filter(|(kind, _)| *kind == operation) {
-                        heap_sorted(&mut asked, path);
-                    }
-                    order.text(&asked.to_string())
-                }
-                Err(_) => order.text(input),
-            };
             let mut hash = Sha256::new();
-            hash.update(system.as_bytes());
+            hash.update(call["system"].as_str().unwrap_or("").as_bytes());
             hash.update([0]);
-            hash.update(input.as_bytes());
+            hash.update(call["input"].as_str().unwrap_or("").as_bytes());
             json!({ "operation": call["operation"], "sha256": hex::encode(hash.finalize()) })
         })
         .collect();
-    // What she keeps, in the order of when she learned it (the site clock
-    // stamps when it was written: its tasks write in no fixed order).
+    // What she keeps, in the order of when it was said.
     let memories = rows(
         db,
         "SELECT m.id, m.user_id, m.kind, m.content, m.evidence, m.speaker, m.source, m.venue, \
            m.audience, m.concepts, m.importance, m.happened, m.refs, m.written_by, m.origin, \
            m.invalid_at IS NULL AS active, m.invalid_reason, m.superseded_by, m.valid_from, \
+           m.created_at, \
            (SELECT array_agg(c.cues ORDER BY c.cues) FROM agent_memory_cues c WHERE c.memory_id = m.id) AS cues \
          FROM agent_memories m ORDER BY m.valid_from, m.content, m.user_id",
     )

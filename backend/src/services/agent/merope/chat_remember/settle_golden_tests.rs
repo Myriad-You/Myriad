@@ -402,6 +402,8 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
     let start = chrono::DateTime::parse_from_rfc3339(&script.start).unwrap();
     let mut world = g0::World::new(0.5);
     world.base = start.with_timezone(&chrono::Utc);
+    // Pinned before anything is written: this database is the world's alone.
+    world.pins = Some(crate::services::channel_group::g0_pins::Pins::default());
     let throwaway = Dropped(Some(g0::Throwaway::open(&url)));
     world.db = Some(throwaway.db().clone());
     world.owner = script
@@ -448,9 +450,7 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
         .await
         .unwrap()
         .unwrap();
-        // One after another by her clock. What she knew is stamped by the
-        // site's own clock all the same (`wall` in the manifest), so how
-        // recall ranks it still moves from run to run (`manifest::HEAPS`).
+        // One after another by her clock, which stamps them here.
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
     }
     let look = std::env::var("MYRIAD_SETTLE_GOLDEN_LOOK")
@@ -554,13 +554,15 @@ fn ids_and_times_are_put_in_order() {
         "a": "mem_0123456789abcdef0123456789abcdef",
         "b": ["2026-10-05T01:00:01.5+00:00", "2026-12-01 10:00:00+00", 5],
         "c": "on mem_0123456789abcdef0123456789abcdef and own_fedcba9876543210fedcba9876543210",
+        "d": "001791162002000-000003-site",
     });
     assert_eq!(
         order.normal(&value),
         json!({
             "a": "#1",
-            "b": ["+1.500s", "wall", 5],
+            "b": ["+1.500000s", "wall", 5],
             "c": "on #1 and #2",
+            "d": "+2.000000s 000003-site",
         })
     );
 }
