@@ -153,7 +153,7 @@ ChannelAdapter
 
 官方 API v2。[消息收发概述](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html)
 
-QQ 是三种场景三套接口。现在接 **单聊（C2C）** 与 **白名单群聊**（`GROUP_AT_MESSAGE_CREATE`）；频道仍未接入。
+QQ 是三种场景三套接口。现在接 **单聊（C2C）** 与 **白名单群聊**（`GROUP_AT_MESSAGE_CREATE`，开通全量模式的另有 `GROUP_MESSAGE_CREATE`）；频道仍未接入。
 群被动窗口 5 分钟、默认只收 @；频道 Markdown/按钮要内邀。长任务撑不住。
 
 | | 单聊 | 群 | 频道 |
@@ -225,11 +225,13 @@ Easybot 只对照 C2C 收发、被动序号、401/403 与网络抖动；不要�
 
 ### 群聊（官方通道）
 
-官方 QQ 机器人只在群成员 **@ 机器人** 时下发 `GROUP_AT_MESSAGE_CREATE`；没 @ 的群聊不会到达。群事件里 `group_openid` 是群标识，`author.member_openid` 是群内独立身份，与 C2C 的 `user_openid` 不是同一套 ID，因此群成员按群内身份进入「群」这条路，不绑定私聊账号。
+官方 QQ 机器人在群成员 **@ 机器人** 时收到 `GROUP_AT_MESSAGE_CREATE`；机器人开通了「接收所有消息」的，群里每一条都以 `GROUP_MESSAGE_CREATE` 到达，没开通的收不到没 @ 它的话。全量事件里 `mentions[].is_you` 为真（且不是 @全体成员）才算在叫她，其余的话按「没叫她的话」读，接不接由她决定。同一条 @ 会不会两个事件都推、推了 id 是否相同，腾讯文档没写；id 相同时群聊心智只收一次。`author.bot` 为真的消息一律不收；她自己发的话会不会推回来、带不带这个标记，文档也没写，要真机确认。群事件里 `group_openid` 是群标识，`author.member_openid` 是群内独立身份，与 C2C 的 `user_openid` 不是同一套 ID，因此群成员按群内身份进入「群」这条路，不绑定私聊账号。
 
 - 开关与白名单：`qq_bot_groups_enabled` + `qq_bot_group_ids`（逗号分隔 `group_openid`）。默认关闭；打开后名单为空不参与任何群。
-- 入站：剥掉正文里的 `<@!...>` / `<@...>` 标记，正文与图片进入共享群聊心智；同一个 `msg_id` 只处理一次。
+- 入站：正文里 @ 她的标记去掉，@ 别人的换成名字（查不到名字的去掉），@ 全体读作「@全体成员」；正文与图片进入共享群聊心智；同一个 `msg_id` 只处理一次。
 - 出站：`POST /v2/groups/{group_openid}/messages`，回复带原消息 `msg_id` 与递增 `msg_seq`。群 `msg_seq` 与 C2C 分开计数；没有原消息时按主动消息发，额度或频率错误只返回失败，不重试。
+- 群里发图（表情包）：先传 `POST /v2/groups/{group_openid}/files`（`file_type` 1，`file_data` base64，不直接发出），再以 `msg_type` 7 带 `media.file_info` 发到群消息接口，和文字共用同一条消息的 `msg_seq`。
+- 群里的回复只在原消息之后 5 分钟内有效，每条消息最多回 5 次（腾讯的限制）。没叫她的话她隔一会儿才看，正忙或睡着时更久，超过 5 分钟才接的会被拒，只留一条日志。
 - 私聊不受影响：C2C 仍走 `/v2/users/{openid}/messages` 与原来的配对 / Work 路径。
 
 ## 不要做

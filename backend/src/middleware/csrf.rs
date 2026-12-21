@@ -753,6 +753,9 @@ mod tests {
         assert!(is_csrf_exempt("/api/setup/init-database"));
         assert!(is_csrf_exempt("/health"));
         assert!(is_csrf_exempt("/api/proxy/image"));
+        assert!(is_csrf_exempt(
+            crate::services::signed_image::SIGNED_IMAGE_PATH
+        ));
         assert!(is_csrf_exempt("/api/analytics/collect"));
         assert!(is_csrf_exempt("/tapi/com.example.app/sponsors"));
         assert!(!is_csrf_exempt("/api/analytics/summary"));

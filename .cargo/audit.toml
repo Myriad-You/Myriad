@@ -12,10 +12,6 @@
 
 [advisories]
 ignore = [
-    # RUSTSEC-2023-0071 — rsa "Marvin Attack" timing sidechannel (CVSS ~5.9 medium).
-    # No fixed crate release; pulled transitively (e.g. jsonwebtoken). Track upstream
-    # rsa/jsonwebtoken for a fix; re-evaluate when a patched rsa ships.
-    "RUSTSEC-2023-0071",
     # RUSTSEC-2026-0459 — libsqlite3-sys 0.37 bundles a SQLite with CVE-2026-119375
     # (6.8 medium). In the lockfile only through sqlx-sqlite, which nothing builds:
     # the backend is Postgres only (`cargo tree -i libsqlite3-sys --target all

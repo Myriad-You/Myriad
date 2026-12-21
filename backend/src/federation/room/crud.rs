@@ -4,6 +4,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, T
 use serde_json::json;
 
 use crate::federation::types::*;
+use crate::services::signed_image::same_origin_image;
 
 use super::helpers::*;
 use super::types::*;
@@ -806,9 +807,11 @@ pub async fn get_members(
             display_name: r
                 .try_get::<Option<String>>("", "display_name")
                 .unwrap_or(None),
-            avatar_url: r
-                .try_get::<Option<String>>("", "avatar_url")
-                .unwrap_or(None),
+            avatar_url: same_origin_image(
+                r.try_get::<Option<String>>("", "avatar_url")
+                    .unwrap_or(None),
+                &base_url,
+            ),
             role: r.try_get("", "role").unwrap_or_default(),
             membership_status: r
                 .try_get::<String>("", "membership_status")

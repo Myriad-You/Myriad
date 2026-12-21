@@ -2235,7 +2235,7 @@
   "qqBotLastInboundNone": "No inbound message yet",
   "qqBotOpenHint": "Search for the site bot in QQ and open the private chat.",
   "qqBotGroups": "Receive group messages",
-  "qqBotGroupsHint": "Off by default. When on, she answers only in groups on the allowlist below; an empty list lets no group in. The official QQ bot only receives messages that @ it.",
+  "qqBotGroupsHint": "Off by default. When on, she answers only in groups on the allowlist below; an empty list lets no group in. By default the official QQ bot only receives messages that @ it. If QQ lets it receive all messages, she hears the whole group and decides herself when to join in.",
   "qqBotGroupIds": "Group allowlist",
   "qqBotGroupIdsHint": "Comma-separated group_openid values. Add the bot to a group and @ it once: a group not on the list has its group_openid written to the backend log.",
   "telegramBotCredentialLabel": "Credentials",
