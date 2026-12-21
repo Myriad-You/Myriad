@@ -80,6 +80,8 @@ pub mod wrote;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use memories::ends_tests::racing as merging_tests;
 
 use std::fmt;
 use std::sync::OnceLock;

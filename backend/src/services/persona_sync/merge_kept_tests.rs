@@ -145,11 +145,33 @@ async fn both_sides_cues_are_kept_whichever_version_stands() {
     db.execute_unprepared("UPDATE agent_memories SET written_by = 'remember@1'")
         .await
         .unwrap();
-    let mut memory = as_sent(db, Kind::Memory).await.remove(0);
-    let fields = memory.body.as_object_mut().unwrap();
-    fields.insert("when".into(), json!(["聊到旅行时"]));
-    let mut gone = memory.clone();
-    gone.id = "m_gone".into();
+    let sent = as_sent(db, Kind::Memory).await.remove(0);
+    let mut body = sent.body.clone();
+    body["when"] = json!(["聊到旅行时"]);
+    let memory = EntityVersion::new(
+        Kind::Memory,
+        &sent.id,
+        sent.rev,
+        &sent.origin,
+        sent.state,
+        &body,
+    )
+    .unwrap();
+    // Let go here since, and the device still has it as faded.
+    let gone = {
+        let mut body = memory.body.clone();
+        body["invalidAt"] = json!(1_790_000_000_000_000_i64);
+        body["invalidReason"] = json!("faded");
+        EntityVersion::new(
+            Kind::Memory,
+            "m_gone",
+            memory.rev.clone(),
+            "site",
+            State::Retired,
+            &body,
+        )
+        .unwrap()
+    };
     let both = myriad_merope::cues::merge(&["说起宠物时".into()], &["聊到旅行时".into()]);
     for taken in [true, false] {
         db.execute_unprepared(
@@ -162,21 +184,31 @@ async fn both_sides_cues_are_kept_whichever_version_stands() {
         if taken {
             land(db, vec![memory.clone()]).await;
         } else {
-            // The plan writes neither: the site's version stands.
-            let plan = MergePlan {
-                same_name: true,
-                names: BTreeMap::new(),
+            // The site's version stands, with what the device has beside it;
+            // the one gone from here is left out.
+            let (host, _) = snapshot::whole(db, &assets::Pictures::new(db, OWNER), OWNER, None)
+                .await
+                .unwrap();
+            let persona = host
+                .iter()
+                .find(|entity| entity.kind == Kind::Persona)
+                .unwrap()
+                .clone();
+            let mut plan = merge::plan(MergeInput {
+                host,
+                other: vec![persona, memory.clone(), gone.clone()],
                 subject: None,
-                entities: as_sent(db, Kind::Memory).await,
-                writes: Vec::new(),
-                removes: Vec::new(),
-                fields: Vec::new(),
-                renamed: Vec::new(),
-                late: Vec::new(),
-                dropped: Vec::new(),
-                counts: BTreeMap::new(),
-                standing: None,
-            };
+                same_lineage: false,
+                rev: hlc::next(None, crate::clock::now().timestamp_micros(), hlc::SITE).unwrap(),
+                other_end: "local".into(),
+                other_end_on_host: None,
+                host_end: hlc::SITE.into(),
+                other_device: None,
+            })
+            .unwrap();
+            assert!(!plan.writes.iter().any(|write| write.id == "m_gone"));
+            // Only her memories are looked at here.
+            plan.writes.retain(|write| write.kind == Kind::Memory);
             let device = Whole {
                 origin: "dev_mac".into(),
                 lineage: None,

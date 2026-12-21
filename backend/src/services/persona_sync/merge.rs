@@ -334,6 +334,10 @@ async fn merge_in(
     if locked_session.phase != phase::CONFIRMED && locked_session.phase != phase::TRANSFERRING {
         return Err(ImportError::Phase(locked_session.phase));
     }
+    // Before queued memory work: her memories land here, and one taken in from
+    // her log or compared with it meanwhile would read half of it
+    // ([`lease::order`]).
+    crate::services::her_log::state::one_at_a_time(&txn, owner).await?;
     crate::services::agent::merope::api::store::lock_persona_on(&txn)
         .await
         .map_err(|error| ImportError::Failed(error.to_string()))?;
@@ -541,6 +545,29 @@ fn later(
     (came.since, came.thought_at, came.about == Some(owner)) > (here.since, here.thought_at, false)
 }
 
+/// Of the memories `ids`, those the site keeps with evidence that may not
+/// leave (a local path, a key in it): the plan was made without it, and it
+/// stays whatever the other side has.
+async fn evidence_that_stays(
+    txn: &DatabaseTransaction,
+    ids: &[String],
+) -> Result<BTreeSet<String>, ImportError> {
+    let mut stays = BTreeSet::new();
+    for row in txn
+        .query_all_raw(statement(
+            "SELECT id, evidence FROM agent_memories WHERE id = ANY($1) AND evidence IS NOT NULL",
+            vec![ids.to_vec().into()],
+        ))
+        .await?
+    {
+        let evidence: String = row.try_get("", "evidence")?;
+        if !evidence.trim().is_empty() && !myriad_nodes::evidence::may_leave(&evidence) {
+            stays.insert(row.try_get("", "id")?);
+        }
+    }
+    Ok(stays)
+}
+
 /// Writes what the plan says the site writes, in its transaction. Returns
 /// the vectors that came, and the rig the site wears now when its looks
 /// were written (to mirror once the transaction is in).
@@ -609,6 +636,8 @@ async fn land(
         &ids,
     )
     .await?;
+    let stays = evidence_that_stays(txn, &ids).await?;
+    let mut landed: Vec<String> = Vec::new();
     for write in written(Kind::Memory) {
         let entity = entity_of(write)?;
         if forgotten.contains(&entity.id) {
@@ -620,16 +649,18 @@ async fn land(
             MemoryVenue::Private => ("private", json!([owner])),
         };
         let updated = at((entity.rev.wall_ms as i64).saturating_mul(1000));
-        // Why it is kept, what it rests on and when it happened: where the
-        // version that came wrote none, the site keeps its own
-        // (`core/docs/SHARED_CORE.md`, `memory.write`). The path that wrote
-        // it first stays too (`written_by`).
+        // The plan is already what is to stand (`myriad_persona_sync::merge`).
+        // Why it is kept, what it rests on and when it happened are only ever
+        // filled where the site has none; one it has none of here is one the
+        // site's own did not go into the plan with (evidence that may not
+        // leave), and that stays. The path that wrote it first stays too
+        // (`written_by`).
         txn.execute_raw(statement(
             "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
              venue, audience, concepts, importance, valid_from, invalid_at, invalid_reason, \
-             created_at, updated_at, superseded_by, origin, happened, refs, written_by) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20, $21) \
+             created_at, updated_at, superseded_by, origin, happened, refs, written_by, words_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+             $18, $19, $20, $21, $22) \
              ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, content = EXCLUDED.content, \
              evidence = COALESCE(EXCLUDED.evidence, agent_memories.evidence), \
              speaker = EXCLUDED.speaker, source = EXCLUDED.source, \
@@ -639,13 +670,17 @@ async fn land(
              updated_at = EXCLUDED.updated_at, superseded_by = EXCLUDED.superseded_by, \
              origin = EXCLUDED.origin, \
              happened = COALESCE(EXCLUDED.happened, agent_memories.happened), \
-             refs = COALESCE(EXCLUDED.refs, agent_memories.refs)",
+             refs = COALESCE(EXCLUDED.refs, agent_memories.refs), \
+             words_at = EXCLUDED.words_at",
             vec![
                 entity.id.clone().into(),
                 owner.into(),
                 memory.kind.into(),
                 memory.content.clone().into(),
-                memory.evidence.into(),
+                memory
+                    .evidence
+                    .filter(|_| !stays.contains(&entity.id))
+                    .into(),
                 memory.speaker.into(),
                 memory.source.into(),
                 venue.into(),
@@ -662,11 +697,14 @@ async fn land(
                 provenance::happened_kept(memory.happened.as_ref()).into(),
                 provenance::refs_kept(&memory.refs).into(),
                 provenance::written_by::MERGE.into(),
+                // As a side said it, and none where none did.
+                memory.words_at.map(at).into(),
             ],
         ))
         .await?;
-        // When it would come to mind, as the side it came from gave it, put
-        // together with what the site has for it.
+        landed.push(entity.id.clone());
+        // When it would come to mind: both sides', as the plan has it, put in
+        // with any the site was given while it was made.
         let when = unified::merge_cues(txn, &entity.id, &memory.when).await?;
         if entity.state == State::Live && write.from == Some(Side::Other) {
             // A vector that came is of it as read with those.
@@ -676,31 +714,8 @@ async fn land(
             );
         }
     }
-    // A memory the site's version of stands: when the device would have it
-    // come to mind is put together with the site's all the same.
-    for entity in &other.entities {
-        if entity.kind != Kind::Memory
-            || entity.state == State::Deleted
-            || writes.contains_key(&(Kind::Memory, entity.id.as_str()))
-        {
-            continue;
-        }
-        let memory: MemoryBody = entity.body_as().map_err(bad)?;
-        if memory.when.is_empty() {
-            continue;
-        }
-        // Only one the site still has, of theirs or her own.
-        let here = txn
-            .query_one_raw(statement(
-                "SELECT 1 AS here FROM agent_memories WHERE id = $1 \
-                 AND ((user_id = $2 AND venue = 'private') OR venue = 'own')",
-                vec![entity.id.clone().into(), owner.into()],
-            ))
-            .await?;
-        if here.is_some() {
-            unified::merge_cues(txn, &entity.id, &memory.when).await?;
-        }
-    }
+    super::import::unname_missing(txn, &landed).await?;
+    crate::services::her_log::state::look_again(txn, owner, &landed).await?;
     let mut vectors = 0u64;
     if let Some(model) = vectors_fit(txn, other.model.as_ref()).await? {
         for embedding in &other.embeddings {

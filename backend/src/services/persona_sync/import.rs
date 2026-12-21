@@ -37,7 +37,7 @@
 //! where the rows are recorded to have come from. While the site does not
 //! keep her log, the pages are not kept, and what landed says so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -1578,7 +1578,7 @@ pub(super) async fn take_pages(
             &owner,
             FROM_FILE,
             batch,
-            &std::collections::BTreeSet::new(),
+            &BTreeSet::new(),
             her_log::now(),
         )
         .await
@@ -1735,6 +1735,9 @@ async fn land(
             return Err(ImportError::Phase(session.phase));
         }
     }
+    // Before queued memory work, as a merge does (`merge::commit`,
+    // [`lease::order`]): her memories land here.
+    crate::services::her_log::state::one_at_a_time(&txn, owner).await?;
     crate::services::agent::merope::api::store::lock_persona_on(&txn)
         .await
         .map_err(ImportError::failed)?;
@@ -1954,6 +1957,10 @@ async fn land(
 
     // Her memories, and their vectors when the site's model made them.
     let mut contents: BTreeMap<&str, String> = BTreeMap::new();
+    let landing: BTreeSet<String> = ids(Kind::Memory)
+        .into_iter()
+        .filter(|id| !forgotten_memories.contains(id))
+        .collect();
     for entity in of(Kind::Memory) {
         if forgotten_memories.contains(&entity.id) {
             continue;
@@ -1969,9 +1976,9 @@ async fn land(
         txn.execute_raw(statement(
             "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
              venue, audience, concepts, importance, valid_from, invalid_at, invalid_reason, \
-             created_at, updated_at, superseded_by, origin, happened, refs, written_by) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-             $19, $20, $21)",
+             created_at, updated_at, superseded_by, origin, happened, refs, written_by, words_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+             $18, $19, $20, $21, $22)",
             vec![
                 entity.id.clone().into(),
                 owner.into(),
@@ -1996,6 +2003,7 @@ async fn land(
                 provenance::happened_kept(memory.happened.as_ref()).into(),
                 provenance::refs_kept(&memory.refs).into(),
                 provenance::written_by::IMPORT.into(),
+                memory.words_at.map(at).into(),
             ],
         ))
         .await?;
@@ -2006,6 +2014,9 @@ async fn land(
         }
         count(Kind::Memory);
     }
+    let landed: Vec<String> = landing.into_iter().collect();
+    unname_missing(&txn, &landed).await?;
+    crate::services::her_log::state::look_again(&txn, owner, &landed).await?;
     let mut vectors = 0u64;
     if let Some(model) = vectors_fit(db, whole.model.as_ref()).await? {
         for embedding in &whole.embeddings {
@@ -2719,6 +2730,21 @@ pub(crate) async fn keep_files(
     Ok(urls)
 }
 
+/// Of the memories `ids`, just landed, one that names what took its place
+/// names it no more when that is not here (it did not come, or was
+/// forgotten here): a name of nothing reads as one taken back
+/// (`memory_nodes::known`).
+pub(super) async fn unname_missing(txn: &DatabaseTransaction, ids: &[String]) -> Result<(), DbErr> {
+    txn.execute_raw(statement(
+        "UPDATE agent_memories m SET superseded_by = NULL \
+         WHERE m.id = ANY($1) AND m.superseded_by IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM agent_memories b WHERE b.id = m.superseded_by)",
+        vec![ids.to_vec().into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The site's model, when the vectors that came were made with it (H3c-13):
 /// the same name, and the same length as the site's own vectors, or any
 /// length while the site has none yet.
@@ -2754,3 +2780,7 @@ mod tests;
 #[cfg(test)]
 #[path = "import_carried_tests.rs"]
 mod carried_tests;
+
+#[cfg(test)]
+#[path = "import_landing_tests.rs"]
+pub(super) mod landing_tests;

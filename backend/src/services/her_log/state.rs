@@ -46,12 +46,14 @@ use myriad_persona_log::{
 };
 use myriad_persona_sync::{EntityVersion, FORMAT_VERSION, Kind, State, persona::PersonaBody};
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, Statement, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, Statement, TransactionTrait,
 };
 use serde_json::Value;
 
 use super::gone::{self, Refused};
 use super::{Error, NODE, Owner, keys, store};
+#[cfg(test)]
+use crate::services::persona_sync::lease::order;
 use crate::services::persona_sync::{assets, snapshot};
 
 /// The kinds whose records are her log's rows here, in the order they are
@@ -447,9 +449,13 @@ pub(super) async fn known<C: ConnectionTrait>(
 
 /// Comparing and taking in one of her memories ([`super::memories`]) wait for
 /// each other, until the transaction ends: what one reads of a memory and of
-/// its digest, the other does not change meanwhile. Taken before any other
-/// lock, and only by those two.
-pub(super) async fn one_at_a_time<C: ConnectionTrait>(db: &C, user: i32) -> Result<(), Error> {
+/// its digest, the other does not change meanwhile. So do a merge that lands
+/// here and an import (`persona_sync`), which write her memories too. Before
+/// queued memory work and every row (`persona_sync::lease::order`): taking in
+/// a memory forgotten elsewhere takes that lock with this one held.
+pub(crate) async fn one_at_a_time<C: ConnectionTrait>(db: &C, user: i32) -> Result<(), DbErr> {
+    #[cfg(test)]
+    order::check(db, order::Lock::HerRecords(user)).await?;
     db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         "SELECT pg_advisory_xact_lock(hashtextextended('myriad-her-records:' || $1, 0))",
@@ -516,6 +522,26 @@ pub(super) async fn taken_in<C: ConnectionTrait>(
             digest.into(),
             row.map(str::to_string).into(),
         ],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// The memories `ids` were written here from another side's whole
+/// (`persona_sync`: a merge, an import): what was taken in of them is looked
+/// at again. What came may be without what the site's own rows say, or older
+/// than another end's. What the log was last told stays.
+pub(crate) async fn look_again<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    ids: &[String],
+) -> Result<(), DbErr> {
+    let objects: Vec<String> = ids.iter().map(|id| format!("memory:{id}")).collect();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "UPDATE agent_her_state_rows SET took = NULL \
+         WHERE user_id = $1 AND object = ANY($2) AND took IS NOT NULL",
+        vec![user.into(), objects.into()],
     ))
     .await?;
     Ok(())

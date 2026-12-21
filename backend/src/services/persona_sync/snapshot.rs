@@ -260,7 +260,7 @@ async fn memories<C: ConnectionTrait>(
             &format!(
                 "SELECT m.id, m.kind, m.content, m.evidence, m.speaker, m.source, m.venue, \
                  m.concepts, m.importance, m.valid_from, m.invalid_at, m.invalid_reason, \
-                 m.superseded_by, m.origin, m.created_at, m.updated_at, m.happened, m.refs, \
+                 m.superseded_by, m.origin, m.created_at, m.updated_at, m.words_at, m.happened, m.refs, \
                  c.cues AS when_for \
                  FROM agent_memories m LEFT JOIN agent_memory_cues c ON c.memory_id = m.id \
                  WHERE {SYNCED_MEMORY}{} \
@@ -314,6 +314,9 @@ fn memory(row: &QueryResult) -> Result<Option<EntityVersion>, DbErr> {
         when: provenance::when_of(row.try_get::<Option<String>>("", "when_for")?.as_deref()),
         happened: provenance::happened_of(row.try_get::<Option<Value>>("", "happened")?.as_ref()),
         refs: provenance::refs_of(row.try_get::<Option<Value>>("", "refs")?.as_ref()),
+        words_at: row
+            .try_get::<Option<DateTime<FixedOffset>>>("", "words_at")?
+            .map(|at| at.timestamp_micros()),
     };
     let state = if invalid_at.is_some() {
         State::Retired
