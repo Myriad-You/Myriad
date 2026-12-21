@@ -29,7 +29,7 @@
 //! node taken back from sync: it takes no home page and writes no
 //! `retract.home`, so every retract is a forget here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 use myriad_nodes::wire::{self, Batch, SendInput, TakeInput, Withheld};
@@ -105,6 +105,26 @@ pub(super) async fn rows_of_object<C: ConnectionTrait>(
         ))
         .await?,
     )
+}
+
+/// Which rows of `user`'s memories in `audience` have their body here, by row
+/// id: none is opened.
+pub(super) async fn memories_bodied<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    audience: &str,
+) -> Result<HashSet<String>, Error> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT p.row_id FROM agent_log_payloads p \
+         JOIN agent_log_rows r ON r.user_id = p.user_id AND r.id = p.row_id \
+         WHERE r.user_id = $1 AND r.audience = $2 AND r.object LIKE 'memory:%'",
+        [user.into(), audience.into()],
+    ))
+    .await?
+    .iter()
+    .map(|row| Ok(row.try_get("", "row_id")?))
+    .collect()
 }
 
 /// Every audience `user`'s log holds a row of, sorted.

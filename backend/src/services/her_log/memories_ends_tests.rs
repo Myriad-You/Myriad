@@ -1,0 +1,737 @@
+//! What the site does of its own as it keeps one of her memories in step with
+//! her log (the rules are the core's, `myriad_memory::ends`, and tested
+//! there): what it gives it, and that what it answers is written as it is (a
+//! database of its own, skipped without `MYRIAD_MEDIA_TEST_DATABASE_URL`).
+//! Every word here is made up.
+
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use serde_json::{Value, json};
+
+use super::super::keys::test_root::TestRoot;
+use super::super::{state, store};
+use super::carried_tests::{
+    OWNER, by_another, forget_newest, kept_as, kept_now, one, site, written,
+};
+use super::{Owner, take_in};
+
+const ROOT: TestRoot = TestRoot([9; 32]);
+
+async fn run(db: &DatabaseConnection, sql: &str) {
+    db.execute_unprepared(sql).await.unwrap();
+}
+
+/// `column` of the site's memory `id`, as text.
+async fn cell(db: &DatabaseConnection, id: &str, column: &str) -> Option<String> {
+    one(
+        db,
+        &format!("SELECT ({column})::text AS v FROM agent_memories WHERE id = '{id}'"),
+    )
+    .await
+    .try_get("", "v")
+    .unwrap()
+}
+
+/// What the log last had of `id`: its digest and mark.
+async fn state_of(db: &DatabaseConnection, id: &str) -> (Option<String>, Option<String>) {
+    state::held(db, OWNER, &format!("memory:{id}"))
+        .await
+        .unwrap()
+}
+
+async fn count(db: &DatabaseConnection, of: &str) -> i64 {
+    one(db, &format!("SELECT COUNT(*)::BIGINT AS n FROM {of}"))
+        .await
+        .try_get("", "n")
+        .unwrap()
+}
+
+async fn owner(db: &DatabaseConnection) -> Owner {
+    super::super::owner(db, OWNER).await.unwrap()
+}
+
+async fn rows(db: &DatabaseConnection, id: &str) -> Vec<(String, String, Value)> {
+    let owner = owner(db).await;
+    let object = format!("memory:{id}");
+    let mut out = Vec::new();
+    for audience in [owner.personal(), Owner::OWN.to_string()] {
+        for (row, body) in written(db, &ROOT, &audience, &object).await {
+            out.push((row.kind, row.origin, body));
+        }
+    }
+    out
+}
+
+fn says(text: &str) -> Value {
+    json!({"at": 1, "kind": "fact", "text": text})
+}
+
+/// Why a memory is kept, as the site keeps it, may not leave (a local path):
+/// what another end wrote of the memory changes nothing of it, whether that
+/// end's words are taken or not, and no row the site writes has it.
+#[tokio::test]
+async fn evidence_that_may_not_leave_is_as_it_was_after_taking_in() {
+    let Some(schema) = site("her_log_ends_evidence").await else {
+        return;
+    };
+    let db = &schema.db;
+    let stays = " 照片在 /Users/x/相册/a.png 里 ";
+    kept_now(db, "p", "有一张海边的照片").await;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE agent_memories SET evidence = $1 WHERE id = 'p'",
+        [stays.into()],
+    ))
+    .await
+    .unwrap();
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let owner = owner(db).await;
+    let mac = ("memory:p", "dev_mac");
+    for (text, evidence) in [
+        ("有一张海边的照片", "她发过一张海边的照片"),
+        ("有两张海边的照片", "她又发了一张"),
+    ] {
+        let mut body = says(text);
+        body["evidence"] = json!(evidence);
+        by_another(db, &ROOT, mac, "memory.write", body).await;
+        take_in(db, &ROOT, &owner).await.unwrap();
+        assert_eq!(kept_as(db, "p").await.0, text);
+        assert_eq!(cell(db, "p", "evidence").await.as_deref(), Some(stays));
+        state::sync(db, &ROOT, OWNER).await.unwrap();
+    }
+    for (_, origin, body) in rows(db, "p").await {
+        assert!(!body.to_string().contains("/Users/"), "{origin}");
+        assert_eq!(body.get("evidence").is_some(), origin == "dev_mac");
+    }
+    assert_eq!(rows(db, "p").await.len(), 3, "nor is it written again");
+    schema.drop().await;
+}
+
+/// Every field is written as the core says it stands. Words of the site's own
+/// stay as they are, their other names with them; what is not said of them is
+/// not touched, when they were last touched included. A memory that reads
+/// differently, by its words or by when it comes to mind, lets its vector go.
+#[tokio::test]
+async fn what_stands_is_written_and_nothing_else_of_it() {
+    let Some(schema) = site("her_log_ends_fields").await else {
+        return;
+    };
+    let db = &schema.db;
+    let vector = |id: &str| {
+        format!(
+            "INSERT INTO agent_memory_embeddings (memory_id, model, digest, vector, created_at) \
+             VALUES ('{id}', 'm', 'd', '\\x00000000', now()) ON CONFLICT DO NOTHING"
+        )
+    };
+    let concepts = r#"[{"name": "猫", "aliases": ["喵"]}]"#;
+    for id in ["cue", "word", "same"] {
+        kept_now(db, id, "养了一只猫").await;
+        run(
+            db,
+            &format!(
+                "UPDATE agent_memories SET concepts = '{concepts}', \
+                 updated_at = now() - interval '1 hour' WHERE id = '{id}'"
+            ),
+        )
+        .await;
+        run(db, &vector(id)).await;
+    }
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let owner = owner(db).await;
+    let mut more = says("养了一只猫");
+    more["cues"] = json!(["猫", "喵"]);
+    let same = more.clone();
+    more["when"] = json!(["说起宠物时"]);
+    by_another(db, &ROOT, ("memory:cue", "dev_mac"), "memory.write", more).await;
+    by_another(db, &ROOT, ("memory:same", "dev_mac"), "memory.write", same).await;
+    let mac = ("memory:word", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了两只猫")).await;
+    let before = [
+        cell(db, "cue", "updated_at").await,
+        cell(db, "word", "updated_at").await,
+        cell(db, "same", "updated_at").await,
+    ];
+    // The same words, written later there: only when they changed is taken.
+    let words_at = cell(db, "same", "words_at").await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 3);
+    assert_ne!(cell(db, "same", "words_at").await, words_at);
+    assert_eq!(cell(db, "same", "updated_at").await, before[2]);
+
+    let vectors = async |id: &str| {
+        count(
+            db,
+            &format!("agent_memory_embeddings WHERE memory_id = '{id}'"),
+        )
+        .await
+    };
+    assert_eq!(vectors("cue").await, 0, "it reads differently");
+    assert_eq!(vectors("word").await, 0, "it says something else");
+    assert_eq!(vectors("same").await, 1);
+    let named: Value = serde_json::from_str(concepts).unwrap();
+    let kept = async |id: &str| -> Value {
+        serde_json::from_str(&cell(db, id, "concepts").await.unwrap()).unwrap()
+    };
+    assert_eq!(kept("cue").await, named, "the other names stay");
+    assert_eq!(kept("same").await, named);
+    assert_eq!(cell(db, "cue", "updated_at").await, before[0]);
+    assert_ne!(cell(db, "word", "updated_at").await, before[1]);
+    // Said with none of the words it is found by: none of its own words' are.
+    assert_eq!(kept("word").await, json!([]));
+
+    // Its cues are what stands, not what stands with what was here.
+    forget_newest(db, "memory:cue", "memory.write").await;
+    run(
+        db,
+        "UPDATE agent_memories SET content = '养了一只橘猫', words_at = created_at \
+         WHERE id = 'cue'",
+    )
+    .await;
+    run(db, &vector("cue")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(kept_as(db, "cue").await.0, "养了一只猫");
+    assert_eq!(count(db, "agent_memory_cues").await, 0);
+    assert_eq!(vectors("cue").await, 0);
+    schema.drop().await;
+}
+
+/// Who said a memory another end wrote without saying is the site's own
+/// guess: it does not go out with the memory, and gives way to a write that
+/// says.
+#[tokio::test]
+async fn one_another_end_wrote_without_a_speaker_goes_out_without_one() {
+    let Some(schema) = site("her_log_ends_speaker").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    let mac = ("memory:g", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了一只猫")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(cell(db, "g", "speaker").await.as_deref(), Some("user"));
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(rows(db, "g").await.len(), 1);
+    // Changed here: said without the guess.
+    run(
+        db,
+        "UPDATE agent_memories SET content = '养了两只猫', words_at = now(), updated_at = now() \
+         WHERE id = 'g'",
+    )
+    .await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let said = rows(db, "g").await;
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[1].2["text"], "养了两只猫");
+    assert_eq!(said[1].2.get("speaker"), None);
+    // Said there: written over the guess, on a memory already here.
+    let mut body = says("养了两只猫");
+    body["speaker"] = json!("her");
+    by_another(db, &ROOT, mac, "memory.write", body).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(cell(db, "g", "speaker").await.as_deref(), Some("agent"));
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(rows(db, "g").await.len(), 3);
+    schema.drop().await;
+}
+
+/// A memory of the site's own that is no longer here and comes back from her
+/// log, written without saying who said it: nobody is guessed, and nobody is
+/// said.
+#[tokio::test]
+async fn one_the_site_wrote_without_a_speaker_comes_back_unsaid() {
+    let Some(schema) = site("her_log_ends_own_speaker").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    by_another(
+        db,
+        &ROOT,
+        ("memory:own", super::NODE),
+        "memory.write",
+        says("养了一只猫"),
+    )
+    .await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(cell(db, "own", "speaker").await.as_deref(), Some("import"));
+    assert_eq!(
+        cell(db, "own", "origin").await.as_deref(),
+        Some(super::NODE)
+    );
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(rows(db, "own").await.len(), 1);
+    schema.drop().await;
+}
+
+/// Forgotten here while her log was off, or before the log had it: a write
+/// of another end's that comes after does not bring it back.
+#[tokio::test]
+async fn one_forgotten_here_does_not_come_back_with_a_later_write() {
+    let Some(schema) = site("her_log_ends_forgotten").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    kept_now(db, "f", "养了一只猫").await;
+    assert!(
+        crate::services::agent::memory::manage::forget_any(db, "f")
+            .await
+            .unwrap()
+    );
+    for n in 0..2 {
+        let mac = ("memory:f", "dev_mac");
+        by_another(
+            db,
+            &ROOT,
+            mac,
+            "memory.write",
+            says(&format!("养了{n}只猫")),
+        )
+        .await;
+        assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+        assert_eq!(count(db, "agent_memories").await, 0);
+        assert_eq!(state_of(db, "f").await, (None, None));
+    }
+    schema.drop().await;
+}
+
+/// Retired here with no reason kept, for one that is not here (or was never
+/// among what her log keeps): the log is told the reason both ends read that
+/// as, and no name it would refuse; its words go out with it.
+#[tokio::test]
+async fn a_retiring_without_a_reason_goes_out_with_its_words() {
+    let Some(schema) = site("her_log_ends_reason").await else {
+        return;
+    };
+    let db = &schema.db;
+    for (id, by) in [("none", "NULL"), ("away", "'mem_gone'"), ("grp", "'g1'")] {
+        kept_now(db, id, "养了一只猫").await;
+        run(
+            db,
+            &format!(
+                "UPDATE agent_memories SET invalid_at = now(), invalid_reason = {}, \
+                 superseded_by = {by} WHERE id = '{id}'",
+                if id == "none" { "''" } else { "NULL" }
+            ),
+        )
+        .await;
+    }
+    run(
+        db,
+        &format!(
+            "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, valid_from, \
+             created_at, updated_at) VALUES ('g1', {OWNER}, 'fact', '群里说的', 'chat', \
+             'group:telegram:-100', now(), now(), now())"
+        ),
+    )
+    .await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    for id in ["none", "away", "grp"] {
+        let said = rows(db, id).await;
+        let kinds: Vec<&str> = said.iter().map(|(kind, _, _)| kind.as_str()).collect();
+        assert_eq!(kinds, ["memory.write", "memory.retire"], "{id}");
+        assert_eq!(said[1].2["why"], "faded", "{id}");
+        assert_eq!(said[1].2.get("by"), None, "{id}");
+    }
+    // What is here stays as it was.
+    assert_eq!(
+        cell(db, "away", "superseded_by").await.as_deref(),
+        Some("mem_gone")
+    );
+    schema.drop().await;
+}
+
+/// A memory everything was taken in of is not opened again: with a body that
+/// opens no more, being looked at would show. One the site has none of is
+/// looked at each time.
+#[tokio::test]
+async fn a_memory_with_nothing_new_is_not_opened() {
+    let Some(schema) = site("her_log_ends_seen").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    let mac = ("memory:s", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了一只猫")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    let had = state_of(db, "s").await;
+    assert!(had.1.as_deref().is_some_and(|mark| mark.starts_with("3|")));
+    run(db, "UPDATE agent_log_payloads SET sealed = '\\x00'").await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    assert_eq!(state_of(db, "s").await, had);
+    // The site's own row of it is nothing to take in either.
+    by_another(
+        db,
+        &ROOT,
+        ("memory:s", super::NODE),
+        "memory.retire",
+        json!({"at": 2, "why": "faded"}),
+    )
+    .await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    assert_eq!(state_of(db, "s").await, had);
+    // Something new of another end's is.
+    by_another(db, &ROOT, mac, "memory.write", says("养了两只猫")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(kept_as(db, "s").await.0, "养了两只猫");
+    schema.drop().await;
+}
+
+/// What nearly every memory on the site is: only the site ever wrote of it.
+/// Read for the first time under these rules, with no mark, its digest is
+/// byte for byte what it was, no row is written, and when its words changed
+/// is kept with it as her log has it, nothing else of it touched.
+#[tokio::test]
+async fn one_only_the_site_wrote_is_left_as_it_was() {
+    let Some(schema) = site("her_log_ends_first_read").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    // As a version before this one kept it: the row, its digest, no mark and
+    // no word of when its words changed.
+    run(
+        db,
+        &format!(
+            "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
+             venue, audience, concepts, valid_from, created_at, updated_at, happened, refs, \
+             invalid_at, invalid_reason) VALUES \
+             ('used', {OWNER}, 'fact', ' 养了一只猫叫年糕 ', '上周养了一只猫', 'user', 'chat', \
+              'private', '[{OWNER}]', '[{{\"name\": \"年糕\", \"aliases\": [\"猫\"]}}]', \
+              now() - interval '9 days', now() - interval '9 days', now() - interval '2 days', \
+              '{{\"from\": \"2026-10\"}}', '[\"message:12\", \"message:5\"]', NULL, NULL), \
+             ('gone', {OWNER}, 'fact', '周五有考试', NULL, 'agent', 'said', 'private', \
+              '[{OWNER}]', '[]', now(), now(), now(), NULL, NULL, now(), 'faded'), \
+             ('hers', NULL, 'knowledge', '听了一首慢歌', '{{\"about\": \"歌\"}}', 'agent', \
+              'doing', 'own', '[]', '[]', now(), now(), now(), NULL, NULL, NULL, NULL); \
+             INSERT INTO agent_memory_cues (memory_id, cues, created_at) \
+             VALUES ('used', E'说起宠物时\\n路过猫咖', now())"
+        ),
+    )
+    .await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    // The digests as the version before this one made them, of the same
+    // parts in the same shape.
+    let before = |retired: bool, words: Value| {
+        format!(
+            "{}:{}",
+            if retired { "retired" } else { "memory" },
+            myriad_persona_sync::digest(&words)
+        )
+    };
+    let had = [
+        (
+            "used",
+            before(
+                false,
+                json!({"kind": "fact", "text": "养了一只猫叫年糕", "cues": ["年糕", "猫"],
+                    "speaker": "partner", "source": "chat", "when": ["说起宠物时", "路过猫咖"],
+                    "evidence": "上周养了一只猫", "refs": ["message:12", "message:5"],
+                    "happened": {"from": "2026-10"}}),
+            ),
+        ),
+        (
+            "gone",
+            before(
+                true,
+                json!({"kind": "fact", "text": "周五有考试", "cues": [], "speaker": "her",
+                    "source": "said"}),
+            ),
+        ),
+        (
+            "hers",
+            before(
+                false,
+                json!({"kind": "knowledge", "text": "听了一首慢歌", "cues": [], "speaker": "her",
+                    "source": "doing", "evidence": "{\"about\": \"歌\"}"}),
+            ),
+        ),
+    ];
+    for (id, digest) in &had {
+        assert_eq!(state_of(db, id).await.0.as_ref(), Some(digest), "{id}");
+    }
+    run(db, "UPDATE agent_memories SET words_at = NULL").await;
+    let whole = async || {
+        one(
+            db,
+            "SELECT string_agg((to_jsonb(m) - 'words_at')::text, '|' ORDER BY id) AS v \
+             FROM agent_memories m",
+        )
+        .await
+        .try_get::<String>("", "v")
+        .unwrap()
+    };
+    let (was, rows_before) = (whole().await, count(db, "agent_log_rows").await);
+
+    for _ in 0..2 {
+        assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+        state::sync(db, &ROOT, OWNER).await.unwrap();
+        for (id, digest) in &had {
+            let (kept, mark) = state_of(db, id).await;
+            assert_eq!(kept.as_ref(), Some(digest), "{id}");
+            assert!(mark.is_some_and(|mark| mark.starts_with("3|")), "{id}");
+            assert!(cell(db, id, "words_at").await.is_some(), "{id}");
+        }
+        assert_eq!(count(db, "agent_log_rows").await, rows_before);
+        assert_eq!(whole().await, was);
+    }
+    schema.drop().await;
+}
+
+/// Changed here, and before her log is told another end writes the memory
+/// again as it was, only to say more of it: the site's words stand, what
+/// that end said beside them is taken, and both are what the log has then.
+#[tokio::test]
+async fn words_changed_here_outlive_a_write_back() {
+    let Some(schema) = site("her_log_ends_write_back").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    kept_now(db, "w", "养了一只猫").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let first = rows(db, "w").await[0].2["wordsAt"].clone();
+    assert!(
+        crate::services::agent::memory::manage::update_any(db, "w", "养了两只猫")
+            .await
+            .unwrap()
+    );
+    let mut old = says("养了一只猫");
+    old["wordsAt"] = first;
+    old["evidence"] = json!("她说养了一只猫");
+    by_another(db, &ROOT, ("memory:w", "dev_mac"), "memory.write", old).await;
+    // Whichever comes first.
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(kept_as(db, "w").await, ("养了两只猫".to_string(), true));
+    assert_eq!(
+        cell(db, "w", "evidence").await.as_deref(),
+        Some("她说养了一只猫")
+    );
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let said = rows(db, "w").await;
+    assert_eq!(said.len(), 3);
+    assert_eq!(said[2].2["text"], "养了两只猫");
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    schema.drop().await;
+}
+
+/// Retired and put back here, then retired again: when the site last touched
+/// a memory moves, when its words changed does not, so another end's change
+/// made before that stands.
+#[tokio::test]
+async fn a_restore_does_not_make_old_words_newer() {
+    let Some(schema) = site("her_log_ends_restore").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    kept_now(db, "r", "养了一只猫").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let words_at = cell(db, "r", "words_at").await;
+    let mac = ("memory:r", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了两只猫")).await;
+    use crate::services::agent::memory::unified;
+    let ids = ["r".to_string()];
+    unified::retire(db, OWNER, &ids, "superseded")
+        .await
+        .unwrap();
+    run(
+        db,
+        "UPDATE agent_memories SET invalid_at = NULL, invalid_reason = NULL, \
+         updated_at = now() + interval '1 second' WHERE id = 'r'",
+    )
+    .await;
+    assert_eq!(cell(db, "r", "words_at").await, words_at);
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(kept_as(db, "r").await, ("养了两只猫".to_string(), true));
+    schema.drop().await;
+}
+
+/// Her own memory, brought by a merge before 2026-12-22 under the owner's
+/// account: what another end writes of it is taken like any other's, words
+/// and retiring both. The row stays under that account.
+#[tokio::test]
+async fn her_own_memory_a_merge_brought_takes_words_written_elsewhere() {
+    let Some(schema) = site("her_log_ends_own").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    run(
+        db,
+        &format!(
+            "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
+             concepts, speaker, valid_from, created_at, updated_at) VALUES \
+             ('o', {OWNER}, 'knowledge', '听了一首慢歌', 'doing', 'own', '[]', '[]', 'agent', \
+              now(), now(), now())"
+        ),
+    )
+    .await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let write = async |kind: &str, body: Value| {
+        let txn = sea_orm::TransactionTrait::begin(db).await.unwrap();
+        let row = store::write_row_on(
+            &txn,
+            &ROOT,
+            &owner,
+            Owner::OWN,
+            None,
+            "memory:o",
+            kind,
+            &body,
+            (myriad_persona_log::row::Author::Owner, None),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        run(
+            db,
+            &format!(
+                "UPDATE agent_log_rows SET origin = 'dev_mac', \
+                 envelope = jsonb_set(envelope, '{{origin}}', '\"dev_mac\"') WHERE id = '{}'",
+                row.id
+            ),
+        )
+        .await;
+        take_in(db, &ROOT, &owner).await.unwrap()
+    };
+    let mut body = says("听了两首慢歌");
+    body["kind"] = json!("knowledge");
+    assert_eq!(write("memory.write", body).await, 1);
+    assert_eq!(kept_as(db, "o").await, ("听了两首慢歌".to_string(), true));
+    let retire = json!({"at": 3, "why": "faded"});
+    assert_eq!(write("memory.retire", retire).await, 1);
+    assert_eq!(kept_as(db, "o").await, ("听了两首慢歌".to_string(), false));
+    assert_eq!(
+        cell(db, "o", "user_id").await,
+        Some(OWNER.to_string()),
+        "the row is not moved"
+    );
+    schema.drop().await;
+}
+
+/// Under an id the site has something else by (a group's): what another end
+/// wrote is not written over it, and nothing is kept of it, so the next
+/// comparison does not say it is gone.
+#[tokio::test]
+async fn one_under_anothers_id_is_neither_written_nor_said_gone() {
+    let Some(schema) = site("her_log_ends_other_id").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    run(
+        db,
+        &format!(
+            "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, valid_from, \
+             created_at, updated_at) VALUES ('x', {OWNER}, 'fact', '群里说的', 'chat', \
+             'group:telegram:-100', now(), now(), now())"
+        ),
+    )
+    .await;
+    let mac = ("memory:x", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了一只猫")).await;
+    for _ in 0..2 {
+        assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+        assert_eq!(state_of(db, "x").await, (None, None));
+        state::sync(db, &ROOT, OWNER).await.unwrap();
+    }
+    assert_eq!(kept_as(db, "x").await.0, "群里说的");
+    assert_eq!(rows(db, "x").await.len(), 1);
+    schema.drop().await;
+}
+
+/// Its cues as another end put them together while the site's own row is
+/// being given some: both are kept, whichever is first.
+#[tokio::test]
+async fn cues_given_meanwhile_are_not_lost() {
+    let Some(schema) = site("her_log_ends_cues_race").await else {
+        return;
+    };
+    let db = &schema.db;
+    kept_now(db, "c", "养了一只猫").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let mut body = says("养了一只猫");
+    body["when"] = json!(["聊到旅行时"]);
+    by_another(db, &ROOT, ("memory:c", "dev_mac"), "memory.write", body).await;
+    let giving = sea_orm::TransactionTrait::begin(db).await.unwrap();
+    crate::services::agent::memory::unified::keep_cues(&giving, "c", &["说起宠物时".into()])
+        .await
+        .unwrap();
+    let taking = tokio::spawn({
+        let (db, owner) = (db.clone(), owner(db).await);
+        async move { take_in(&db, &ROOT, &owner).await.unwrap() }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    giving.commit().await.unwrap();
+    assert_eq!(taking.await.unwrap(), 1);
+    let kept = one(
+        db,
+        "SELECT cues FROM agent_memory_cues WHERE memory_id = 'c'",
+    )
+    .await;
+    let both = myriad_merope::cues::merge(&["说起宠物时".into()], &["聊到旅行时".into()]);
+    assert_eq!(kept.try_get::<String>("", "cues").unwrap(), both.join("\n"));
+    schema.drop().await;
+}
+
+/// Her log, taken in and compared by several at once while something else is
+/// at her memories (`persona_sync::lease::order`).
+pub(crate) mod racing {
+    use super::*;
+
+    /// Her log of `user`'s, with four memories another end forgot since.
+    pub(crate) async fn start(db: &DatabaseConnection, user: i32) -> Owner {
+        for n in 0..4 {
+            db.execute_unprepared(&format!(
+                "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
+                 concepts, valid_from, created_at, updated_at) VALUES ('gone_{n}', {user}, 'fact', \
+                 '要忘掉的第 {n} 条', 'chat', 'private', '[{user}]', '[]', now(), now(), now())"
+            ))
+            .await
+            .unwrap();
+        }
+        store::start(db, user).await.unwrap();
+        super::super::super::test_partner::give(db, user, super::super::carried_tests::PARTNER)
+            .await;
+        let owner = super::super::super::owner(db, user).await.unwrap();
+        state::sync(db, &ROOT, user).await.unwrap();
+        for n in 0..4 {
+            store::forget(db, &owner, &owner.personal(), &format!("memory:gone_{n}"))
+                .await
+                .unwrap();
+        }
+        owner
+    }
+
+    pub(crate) async fn round(db: &DatabaseConnection, owner: &Owner) {
+        take_in(db, &ROOT, owner).await.unwrap();
+        state::sync(db, &ROOT, owner.user).await.unwrap();
+    }
+}
+
+/// She is cleared from the site, or lives elsewhere and was: her log, with
+/// another end's rows of her memories in it, does not bring them back.
+#[tokio::test]
+async fn her_log_does_not_bring_back_one_she_was_cleared_of() {
+    let Some(schema) = site("her_log_ends_cleared").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    kept_now(db, "here", "养了一只猫").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let mac = ("memory:there", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了两只猫")).await;
+    let mac = ("memory:here", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了三只猫")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 2);
+    run(db, "DELETE FROM agent_memories").await;
+    for _ in 0..2 {
+        assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+        assert_eq!(count(db, "agent_memories").await, 0);
+    }
+    // Not when another end says something of them since, either.
+    by_another(db, &ROOT, mac, "memory.write", says("养了四只猫")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    assert_eq!(count(db, "agent_memories").await, 0);
+    schema.drop().await;
+}

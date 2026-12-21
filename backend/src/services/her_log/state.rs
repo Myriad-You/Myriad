@@ -496,37 +496,26 @@ pub(super) async fn keep<C: ConnectionTrait>(
     Ok(())
 }
 
-/// The log has `object` at `digest` now, taken in from `row` another end wrote.
+/// The log has `object` at `digest` now, taken in from `row` another end wrote
+/// (of a memory, the core's mark of every row it was taken in with, none yet
+/// when it was only written here: [`super::memories`]).
 pub(super) async fn taken_in<C: ConnectionTrait>(
     db: &C,
     user: i32,
     object: &str,
     digest: &str,
-    row: &str,
+    row: Option<&str>,
 ) -> Result<(), Error> {
     db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         "INSERT INTO agent_her_state_rows (user_id, object, digest, took) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (user_id, object) DO UPDATE SET digest = EXCLUDED.digest, took = EXCLUDED.took",
-        vec![user.into(), object.into(), digest.into(), row.into()],
-    ))
-    .await?;
-    Ok(())
-}
-
-/// `row`, another end's of `object` (of a memory, the mark of them all:
-/// [`super::memories`]), is taken in too, though what the log
-/// has of it is still this side's own newer row: its digest stays.
-pub(super) async fn taken_beside<C: ConnectionTrait>(
-    db: &C,
-    user: i32,
-    object: &str,
-    row: &str,
-) -> Result<(), Error> {
-    db.execute_raw(Statement::from_sql_and_values(
-        db.get_database_backend(),
-        "UPDATE agent_her_state_rows SET took = $3 WHERE user_id = $1 AND object = $2",
-        vec![user.into(), object.into(), row.into()],
+        vec![
+            user.into(),
+            object.into(),
+            digest.into(),
+            row.map(str::to_string).into(),
+        ],
     ))
     .await?;
     Ok(())
@@ -787,7 +776,7 @@ pub async fn take_in(
         .collect();
     // Settled as they are: not looked at again.
     for (object, row) in &absent {
-        taken_in(db, site_owner, object, "", row).await?;
+        taken_in(db, site_owner, object, "", Some(row)).await?;
     }
     if objects.is_empty() && forgotten.is_empty() && newly.is_empty() {
         return Ok(0);
@@ -884,13 +873,13 @@ pub async fn take_in(
     // writes nothing of it.
     for (object, row) in &objects {
         let digest = now.get(object).map(|record| record.digest.as_str());
-        taken_in(&txn, site_owner, object, digest.unwrap_or(""), row).await?;
+        taken_in(&txn, site_owner, object, digest.unwrap_or(""), Some(row)).await?;
     }
     // One not taken as gone keeps no digest either: the site has it and her
     // log has it gone, so the next comparison writes it live.
     for object in refused.keys() {
         match objects.get(object).or_else(|| stands.get(object)) {
-            Some(row) => taken_in(&txn, site_owner, object, "", row).await?,
+            Some(row) => taken_in(&txn, site_owner, object, "", Some(row)).await?,
             None => keep(&txn, site_owner, object, "").await?,
         }
     }

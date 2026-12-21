@@ -1,70 +1,59 @@
 //! Her memories as rows of her log (protocol 2, b2). Same as her records
-//! ([`super::state`]): the rows are written by comparing. Each of the site
+//! ([`super::state`]): the rows are written by comparing, each of the site
 //! owner's memories that her log keeps (said in their private talk, or her
-//! own; never a group's) is compared with the digest the log last has of
-//! `memory:<id>` (`agent_her_state_rows`):
+//! own; never a group's) with what the log last has of `memory:<id>`
+//! (`agent_her_state_rows`): `memory.write` when it is new or changed,
+//! `memory.retire` and `memory.restore` as it is in use or not, and one gone
+//! from the site's table altogether retired as `deleted`.
 //!
-//! - new, or its words changed: `memory.write`, with what it took the place
-//!   of (`replaces`), the words it is found by as the site made them
-//!   (`cues`, its concepts), who it came from (`speaker`), the site's word
-//!   for where it learned it (`source`), when it would come to mind
-//!   (`when`, its `agent_memory_cues`), why it is kept (`evidence`, when
-//!   the core's check lets it leave), the lines it rests on (`refs`) and
-//!   when what it tells of happened
-//!   (`happened`, as another end gave it: `unified::provenance`);
-//! - retired since: `memory.retire`, why (`superseded`, `deleted`, `faded`,
-//!   as the site says it) and the memory that holds it now (`by`);
-//! - in use again: `memory.restore`;
-//! - gone from the site's table altogether: retired as `deleted`.
+//! **What is written and what is taken in is the core's to say, and only
+//! its** (`myriad_memory::ends`, the same for every end; the rules are in
+//! `core/docs/SHARED_CORE.md`). This reads a memory and its rows, opens
+//! their bodies, asks, and writes the answer: every field of it as it comes,
+//! put together with nothing here. What stays the site's own to say:
 //!
-//! Only while the site holds the pen: her memories are hers, and while her
-//! mind is on another end that end writes them. Comparing again writes
-//! nothing new.
+//! - which memories go in ([`in_her_log`]), and what of one is no word for
+//!   another end: a source the core does not take, the row it went into
+//!   (`by`) when that is not among them;
+//! - who said a memory another end wrote without saying ([`speaker_here`]),
+//!   and which words for where one was learned the site has a meaning for
+//!   ([`site_source`]); one it has none for is `unified::SYNC_SOURCE`;
+//! - what goes with a memory forgotten on another end, as when it is
+//!   forgotten here (`memory::manage`), and that it was
+//!   (`memory::forgotten`: a memory forgotten here does not come back).
 //!
-//! The other way ([`take_in`]): a memory whose newest row another end
-//! wrote is folded from its rows (the last write, then whether a retire or
-//! a restore came after) into the site's table under its own id, from that
-//! end (`origin`), its cues as its concepts, who it came from as its
-//! speaker, when it would come to mind as its `agent_memory_cues` (no
-//! model asked again), and its evidence, what it rests on and when it
-//! happened as that end wrote them (one already here keeps its own where
-//! that end wrote none). Where that end learned it is kept under the same
-//! word when the site has written memories under it itself, or when the
-//! word says it is no one's word to her (`myriad_nodes::tags::
-//! THIRD_PARTY_SOURCES`), else as one another end kept
-//! (`unified::SYNC_SOURCE`); one already here keeps its
-//! own speaker and source. Its digest, of what the site keeps, is kept, so
-//! the next comparison does not write it back. One whose rows are all forgotten
-//! goes, and with it what rests on it on her nodes, as when it is forgotten
-//! here.
+//! She is never a copy here: one gone from the site's table is gone, however
+//! she went (`follows` is always false), so a log with all of her in it does
+//! not bring her back once she is cleared.
 //!
-//! Neither end's word stands over the other's. What was done here and her
-//! log has not been told yet (its words changed, retired, put back, deleted)
-//! is not lost to a row that comes first: it stays, and the next comparison
-//! writes it. Only words written elsewhere after they were changed here take
-//! their place, as they would have in the log. Comparing and taking in wait
-//! for each other ([`state::one_at_a_time`]), and each memory is read again
-//! once it is its turn. Its vector is made here as any memory's is, when recall first
-//! comes to it.
+//! Only while the site holds the pen is anything written: her memories are
+//! hers, and while her mind is on another end that end writes them.
+//! Comparing and taking in wait for each other, and for a merge or an import
+//! that lands ([`state::one_at_a_time`]); each memory is read again once it
+//! is its turn. The vector of one read differently now goes, and is made
+//! again as any memory's is, when recall first comes to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use myriad_memory::ends;
 use myriad_persona_log::{
     Row,
-    payloads::{
-        Happened, MAX_MEMORY_SOURCE, MemoryRestore, MemoryRetire, MemorySpeaker, MemoryWrite,
-    },
+    payloads::{MAX_MEMORY_SOURCE, MemorySpeaker},
 };
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, Statement,
-    TransactionTrait,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, QueryFilter, Statement, TransactionTrait,
 };
 use serde_json::{Value, json};
 
 use super::{Error, NODE, Owner, keys, state, store};
-use crate::services::agent::memory::unified::{
-    self, HOLDS_BACK, NO_ONE, ORIGIN_SITE, OWN_VENUE, SYNC_SOURCE,
-    provenance::{self, when_of},
+use crate::models::entities::agent_memories;
+use crate::services::agent::memory::{
+    forgotten,
+    unified::{
+        self, HOLDS_BACK, NO_ONE, ORIGIN_SITE, OWN_VENUE, SYNC_SOURCE,
+        provenance::{self, when_of},
+    },
 };
 
 /// What a comparison of her memories wrote.
@@ -82,65 +71,14 @@ pub struct Compared {
 struct Memory {
     id: String,
     audience: String,
-    kind: String,
-    text: String,
-    cues: Vec<String>,
-    speaker: Option<MemorySpeaker>,
-    /// The site's word for where it learned it, as it goes out.
-    source: Option<String>,
-    when: Vec<String>,
-    /// Why it is kept, as it goes out: none when the log would not take it.
-    evidence: Option<String>,
-    refs: Vec<String>,
-    happened: Option<Happened>,
-    retired: Option<(i64, String, Option<String>)>,
-    written_at: i64,
-    /// When the site last changed it.
-    changed_at: i64,
+    created_at: i64,
+    /// As the core is given it.
+    local: ends::Local,
 }
 
-impl Memory {
-    fn object(&self) -> String {
-        object(&self.id)
-    }
-
-    /// Its words, as a digest. Who it came from, where it was learned and
-    /// when it comes to mind count only once it has them: one without keeps
-    /// the digest it had before they went out.
-    fn words(&self) -> String {
-        let mut words = json!({
-            "kind": self.kind,
-            "text": self.text,
-            "cues": self.cues,
-        });
-        if let Some(speaker) = self.speaker {
-            words["speaker"] = json!(speaker);
-        }
-        if let Some(source) = &self.source {
-            words["source"] = json!(source);
-        }
-        if !self.when.is_empty() {
-            words["when"] = json!(self.when);
-        }
-        if let Some(evidence) = &self.evidence {
-            words["evidence"] = json!(evidence);
-        }
-        if !self.refs.is_empty() {
-            words["refs"] = json!(self.refs);
-        }
-        if let Some(happened) = &self.happened {
-            words["happened"] = json!(happened);
-        }
-        myriad_persona_sync::digest(&words)
-    }
-
-    /// What the log should have of it: its words, and whether it is in use.
-    fn digest(&self) -> String {
-        let words = self.words();
-        match self.retired {
-            None => format!("memory:{words}"),
-            Some(_) => format!("retired:{words}"),
-        }
+impl From<ends::EndsError> for Error {
+    fn from(error: ends::EndsError) -> Self {
+        Self::Refused(error.to_string())
     }
 }
 
@@ -160,6 +98,13 @@ fn cues_of(concepts: &Value) -> Vec<String> {
     cues
 }
 
+/// `cues` as the site keeps the words a memory is found by.
+fn concepts_of(cues: &[String]) -> Value {
+    cues.iter()
+        .map(|cue| json!({ "name": cue, "aliases": [] }))
+        .collect()
+}
+
 fn object(id: &str) -> String {
     format!("memory:{id}")
 }
@@ -174,14 +119,23 @@ fn speaker_of(speaker: &str) -> Option<MemorySpeaker> {
     }
 }
 
-/// The site's speaker for one another end wrote: as that end says, else
-/// hers for her own and the person's in their talk.
-fn speaker_here(speaker: Option<MemorySpeaker>, own: bool) -> &'static str {
+/// The site's speaker for a new one `origin` wrote first: as her log says,
+/// else hers for her own and the person's in their talk. Of one the site
+/// itself wrote without saying, that nobody said (`import`): a guess would
+/// go out as the site's word.
+fn speaker_here(speaker: Option<MemorySpeaker>, own: bool, origin: &str) -> &'static str {
     match speaker {
-        Some(MemorySpeaker::Her) => "agent",
-        Some(MemorySpeaker::Partner) => "user",
+        Some(speaker) => speaker_word(speaker),
+        None if origin == NODE => "import",
         None if own => "agent",
         None => "user",
+    }
+}
+
+fn speaker_word(speaker: MemorySpeaker) -> &'static str {
+    match speaker {
+        MemorySpeaker::Her => "agent",
+        MemorySpeaker::Partner => "user",
     }
 }
 
@@ -196,33 +150,6 @@ fn source_out(source: &str) -> Option<String> {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'))
     .then(|| source.to_string())
-}
-
-/// Why a memory is kept, as the site keeps one another end wrote: none
-/// when blank or longer than it takes (the core's bounds).
-fn evidence_in(evidence: Option<String>) -> Option<String> {
-    evidence.filter(|evidence| myriad_persona_sync::memory::evidence_holds(evidence))
-}
-
-/// Why a memory is kept, as it goes out: as it is kept, and none when the
-/// core's check of what may leave (a local path, a key anywhere in it,
-/// `myriad_nodes::evidence::may_leave`) does not pass; the memory goes out
-/// without it. Its digest is of what goes out, so it is not written again
-/// each comparison.
-fn evidence_out(evidence: Option<String>) -> Option<String> {
-    evidence_in(evidence).filter(|evidence| myriad_nodes::evidence::may_leave(evidence))
-}
-
-/// What a row keeps beside its words, as it goes out: its evidence, what it
-/// rests on and when it happened.
-fn beside(
-    row: &sea_orm::QueryResult,
-) -> Result<(Option<String>, Vec<String>, Option<Happened>), Error> {
-    Ok((
-        evidence_out(row.try_get("", "evidence")?),
-        provenance::refs_of(row.try_get::<Option<Value>>("", "refs")?.as_ref()),
-        provenance::happened_of(row.try_get::<Option<Value>>("", "happened")?.as_ref()),
-    ))
 }
 
 /// Whether the site has a meaning of its own for `source`: it has written
@@ -255,6 +182,19 @@ async fn site_source<C: ConnectionTrait>(db: &C, source: &str) -> Result<bool, E
         .unwrap_or(false))
 }
 
+/// Whether the row `row` (of `agent_memories`) is one of the site owner's
+/// memories her log keeps, `$1` being the owner and `$2` [`OWN_VENUE`]: her
+/// own, kept with no account (`unified::own`; under the owner's when a merge
+/// brought it before 2026-12-22), or a private one only the owner was in:
+/// another account's talk never goes in. What they asked her not to keep is
+/// heard by no one, and is theirs.
+fn in_her_log(row: &str) -> String {
+    format!(
+        "({row}.venue = $2 OR ({row}.user_id = $1 AND {row}.venue NOT LIKE 'group:%' \
+          AND {row}.audience <@ jsonb_build_array($1::int, {NO_ONE})))"
+    )
+}
+
 /// The site owner's memories her log keeps.
 async fn memories<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<Vec<Memory>, Error> {
     memories_of(db, owner, None).await
@@ -266,47 +206,36 @@ async fn memories_of<C: ConnectionTrait>(
     owner: &Owner,
     id: Option<&str>,
 ) -> Result<Vec<Memory>, Error> {
+    type At = chrono::DateTime<chrono::FixedOffset>;
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT m.id, m.kind, m.content, m.venue, m.audience, m.concepts, m.invalid_at, \
-             m.invalid_reason, m.superseded_by, m.created_at, m.updated_at, m.speaker, m.source, \
-             m.evidence, m.refs, m.happened, c.cues AS when_for \
-             FROM agent_memories m LEFT JOIN agent_memory_cues c ON c.memory_id = m.id \
-             WHERE ((m.user_id = $1 AND m.venue NOT LIKE 'group:%' AND m.venue <> $2) OR m.venue = $2) \
-               AND ($3::text IS NULL OR m.id = $3) \
-             ORDER BY m.created_at, m.id",
+            format!(
+                "SELECT m.id, m.kind, m.content, m.venue, m.concepts, m.invalid_at, \
+                 m.invalid_reason, m.created_at, m.updated_at, m.words_at, m.speaker, m.source, \
+                 m.evidence, m.refs, m.happened, c.cues AS when_for, \
+                 (SELECT b.id FROM agent_memories b \
+                  WHERE b.id = m.superseded_by AND {}) AS superseded_by \
+                 FROM agent_memories m LEFT JOIN agent_memory_cues c ON c.memory_id = m.id \
+                 WHERE {} AND ($3::text IS NULL OR m.id = $3) \
+                 ORDER BY m.created_at, m.id",
+                in_her_log("b"),
+                in_her_log("m"),
+            ),
             [owner.user.into(), OWN_VENUE.into(), id.into()],
         ))
         .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let venue: String = row.try_get("", "venue")?;
-        // Her own are kept with no account (`unified::own`); a private one
-        // only the owner was in: another account's talk never goes in. What
-        // they asked her not to keep is heard by no one, and is theirs.
-        let members: Value = row.try_get("", "audience")?;
-        if venue != OWN_VENUE
-            && members.as_array().into_iter().flatten().any(|member| {
-                ![owner.user, NO_ONE]
-                    .map(i64::from)
-                    .contains(&member.as_i64().unwrap_or(-1))
-            })
-        {
-            continue;
-        }
         let concepts: Value = row.try_get("", "concepts")?;
-        let invalid_at: Option<chrono::DateTime<chrono::FixedOffset>> =
-            row.try_get("", "invalid_at")?;
-        let created_at: chrono::DateTime<chrono::FixedOffset> = row.try_get("", "created_at")?;
-        let updated_at: chrono::DateTime<chrono::FixedOffset> = row.try_get("", "updated_at")?;
+        let source: String = row.try_get("", "source")?;
+        let speaker: String = row.try_get("", "speaker")?;
+        let when_for: Option<String> = row.try_get("", "when_for")?;
+        let invalid_at: Option<At> = row.try_get("", "invalid_at")?;
         let reason: Option<String> = row.try_get("", "invalid_reason")?;
         let by: Option<String> = row.try_get("", "superseded_by")?;
-        let content: String = row.try_get("", "content")?;
-        let speaker: Option<String> = row.try_get("", "speaker")?;
-        let source: Option<String> = row.try_get("", "source")?;
-        let when_for: Option<String> = row.try_get("", "when_for")?;
-        let (evidence, refs, happened) = beside(&row)?;
+        let words_at: Option<At> = row.try_get("", "words_at")?;
         out.push(Memory {
             id: row.try_get("", "id")?,
             audience: if venue == OWN_VENUE {
@@ -314,34 +243,71 @@ async fn memories_of<C: ConnectionTrait>(
             } else {
                 owner.personal()
             },
-            kind: row.try_get("", "kind")?,
-            text: content.trim().to_string(),
-            cues: cues_of(&concepts),
-            speaker: speaker.as_deref().and_then(speaker_of),
-            source: source.as_deref().and_then(source_out),
-            when: when_of(when_for.as_deref()),
-            evidence,
-            refs,
-            happened,
-            retired: invalid_at.map(|at| {
-                (
-                    at.timestamp_millis(),
-                    reason
-                        .filter(|why| !why.is_empty())
+            created_at: row.try_get::<At>("", "created_at")?.timestamp_millis(),
+            local: ends::Local {
+                text: row.try_get("", "content")?,
+                kind: row.try_get("", "kind")?,
+                cues: cues_of(&concepts),
+                when: when_of(when_for.as_deref()),
+                // As it is kept, though it may not leave: the core sees to
+                // that as it goes out, and what is here stays.
+                evidence: row.try_get("", "evidence")?,
+                refs: provenance::refs_of(row.try_get::<Option<Value>>("", "refs")?.as_ref()),
+                happened: provenance::happened_of(
+                    row.try_get::<Option<Value>>("", "happened")?.as_ref(),
+                ),
+                retired: invalid_at.map(|at| ends::Retired {
+                    at: at.timestamp_millis(),
+                    why: reason
+                        .filter(|why| !why.trim().is_empty())
                         .unwrap_or_else(|| "faded".into()),
-                    by,
-                )
-            }),
-            written_at: created_at.timestamp_millis(),
-            changed_at: updated_at.timestamp_millis(),
+                    by: by.as_deref().map(object),
+                }),
+                words_at: words_at.map(|at| at.timestamp_millis()),
+                changed_at: row.try_get::<At>("", "updated_at")?.timestamp_millis(),
+                speaker: speaker_of(&speaker),
+                source: source_out(&source),
+                // What they asked her not to keep, and to be left alone, stay
+                // here: an end that does not know them as that would tell
+                // them as any fact.
+                words_stay: HOLDS_BACK.contains(&source.as_str()),
+            },
         });
     }
     Ok(out)
 }
 
-/// Compares her memories with her log in `txn` and writes what differs, as
-/// her rows (`epoch`, the server's). `known` is what the log last has of
-/// each object, by digest.
+/// The rows of one memory in her log, as the core reads them: `bodies` by
+/// row id, none for one that has not come.
+fn as_rows(rows: &[Row], bodies: &mut BTreeMap<String, Value>) -> Vec<ends::LogRow> {
+    rows.iter()
+        .map(|row| ends::LogRow {
+            id: row.id.clone(),
+            hlc: row.hlc.to_string(),
+            origin: row.origin.clone(),
+            dseq: row.dseq,
+            kind: row.kind.clone(),
+            forgotten: row.forgotten,
+            body: bodies.remove(&row.id),
+        })
+        .collect()
+}
+
+/// `rows`, of memories in `audience`, with the bodies of those that are here.
+async fn opened<C: ConnectionTrait>(
+    db: &C,
+    root: &dyn keys::Root,
+    owner: &Owner,
+    audience: &str,
+    rows: &[&Row],
+) -> Result<BTreeMap<String, Value>, Error> {
+    let left: Vec<&Row> = rows.iter().copied().filter(|row| !row.forgotten).collect();
+    store::bodies(db, root, owner.user, audience, &left).await
+}
+
+/// Compares her memories with her log in `txn` and writes what the core says
+/// to, as her rows (`epoch`, the server's). `known` is what the log last has
+/// of each object, by digest.
 pub(super) async fn compare(
     txn: &DatabaseTransaction,
     root: &dyn keys::Root,
@@ -351,166 +317,180 @@ pub(super) async fn compare(
     now: i64,
 ) -> Result<Compared, Error> {
     let memories = memories(txn, owner).await?;
+    // Not before what was just read was changed.
+    let now = now.max(crate::clock::now().timestamp_millis());
+    let marks = state::took(txn, owner.user).await?;
+    let state_of = |object: &str| {
+        known.get(object).map(|digest| ends::State {
+            digest: digest.clone(),
+            mark: marks.get(object).cloned(),
+        })
+    };
     let mut replaced: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for memory in &memories {
-        if let Some((_, _, Some(by))) = &memory.retired {
-            replaced
-                .entry(by.as_str())
-                .or_default()
-                .push(object(&memory.id));
+        if let Some(by) = memory
+            .local
+            .retired
+            .as_ref()
+            .and_then(|gone| gone.by.as_deref())
+        {
+            replaced.entry(by).or_default().push(object(&memory.id));
         }
     }
-    let her = (myriad_persona_log::Author::Her, Some(epoch));
     let mut compared = Compared::default();
-    let mut here = std::collections::BTreeSet::new();
+    let mut here = BTreeSet::new();
     for memory in &memories {
-        let object = memory.object();
-        here.insert(object.clone());
-        // What they asked her not to keep, and to be left alone, stay here:
-        // an end that does not know them as that would tell them as any
-        // fact.
-        if memory
-            .source
-            .as_deref()
-            .is_some_and(|source| HOLDS_BACK.contains(&source))
+        let object = object(&memory.id);
+        let mut asked = ends::Compare {
+            here: NODE.into(),
+            local: Some(memory.local.clone()),
+            state: state_of(&object),
+            rows: None,
+            replaces: replaced.get(object.as_str()).cloned().unwrap_or_default(),
+            created_at: memory.created_at,
+            now,
+            legacy_digest: None,
+        };
+        let mut answer = ends::compare(asked.clone())?;
+        if answer == ends::Compared::NeedRows {
+            let rows = rows_of(txn, owner, &memory.audience, &object).await?;
+            let each: Vec<&Row> = rows.iter().collect();
+            let mut bodies = opened(txn, root, owner, &memory.audience, &each).await?;
+            asked.rows = Some(as_rows(&rows, &mut bodies));
+            answer = ends::compare(asked)?;
+        }
+        if let ends::Compared::Write {
+            words_at: Some(at), ..
+        } = &answer
         {
-            continue;
+            keep_words_at(txn, memory, *at).await?;
         }
-        let mut digest = memory.digest();
-        let had = known.get(&object);
-        let skipped = format!("skipped:{}", memory.words());
-        if had == Some(&digest) || had == Some(&skipped) {
-            continue;
-        }
-        // Another end's newer words are in her log and not here yet: what
-        // else the site has of it does not go out as newer than they are,
-        // only whether it is in use.
-        let held_back = words_to_come(txn, root, owner, memory).await?;
-        if held_back {
-            let words = match had.and_then(|had| in_log(had)) {
-                Some((_, words)) => words,
-                // Never compared with the log, and not in use here: said too.
-                None if memory.retired.is_some() => NEVER_COMPARED,
-                None => continue,
-            };
-            digest = in_use(memory.retired.is_some(), words);
-            if had == Some(&digest) {
-                continue;
-            }
-        }
-        // Words the log was never given (they did not check) are not known.
-        let words_known = held_back
-            || had.is_some_and(|had| {
-                !had.starts_with("skipped:")
-                    && had.split_once(':').map(|(_, words)| words)
-                        == digest.split_once(':').map(|(_, w)| w)
-            });
-        let mut rows: Vec<(&'static str, Value)> = Vec::new();
-        if !words_known {
-            rows.push((
-                "memory.write",
-                serde_json::to_value(MemoryWrite {
-                    at: memory.written_at,
-                    text: memory.text.clone(),
-                    kind: memory.kind.clone(),
-                    replaces: replaced
-                        .get(memory.id.as_str())
-                        .cloned()
-                        .unwrap_or_default(),
-                    cues: memory.cues.clone(),
-                    speaker: memory.speaker,
-                    source: memory.source.clone(),
-                    when: memory.when.clone(),
-                    evidence: memory.evidence.clone(),
-                    refs: memory.refs.clone(),
-                    happened: memory.happened.clone(),
-                })
-                .unwrap_or_default(),
-            ));
-        }
-        let was_retired = had.is_some_and(|had| had.starts_with("retired:"));
-        match &memory.retired {
-            // Retired since, or written again while retired.
-            Some((at, why, by)) if !was_retired || !words_known => rows.push((
-                "memory.retire",
-                serde_json::to_value(MemoryRetire {
-                    at: *at,
-                    why: why.clone(),
-                    by: by.as_deref().map(self::object),
-                })
-                .unwrap_or_default(),
-            )),
-            None if was_retired => rows.push((
-                "memory.restore",
-                serde_json::to_value(MemoryRestore { at: now }).unwrap_or_default(),
-            )),
-            _ => {}
-        }
-        if rows
-            .iter()
-            .any(|(kind, payload)| myriad_persona_log::payloads::check(kind, payload).is_err())
-        {
-            // Kept as looked at: counted once, until its words change.
-            state::keep(txn, owner.user, &object, &skipped).await?;
-            compared.skipped += 1;
-            continue;
-        }
-        for (kind, payload) in &rows {
-            store::write_row_on(
-                txn,
-                root,
-                owner,
-                &memory.audience,
-                None,
-                &object,
-                kind,
-                payload,
-                her,
-            )
-            .await?;
-            match *kind {
-                "memory.write" => compared.written += 1,
-                "memory.retire" => compared.retired += 1,
-                _ => compared.restored += 1,
-            }
-        }
-        state::keep(txn, owner.user, &object, &digest).await?;
+        said(
+            txn,
+            root,
+            owner,
+            (&memory.audience, &object),
+            epoch,
+            answer,
+            &mut compared,
+        )
+        .await?;
+        here.insert(object);
     }
-    // Gone from the site's table: retired as the owner's taking it back.
-    for (object, digest) in known {
-        if !object.starts_with("memory:")
-            || here.contains(object)
-            || digest.starts_with("retired:")
-            || digest.starts_with("skipped:")
-        {
+    // Gone from the site's table.
+    for object in known.keys() {
+        if !object.starts_with("memory:") || here.contains(object) {
+            continue;
+        }
+        let answer = ends::compare(ends::Compare {
+            here: NODE.into(),
+            local: None,
+            state: state_of(object),
+            rows: None,
+            replaces: Vec::new(),
+            created_at: now,
+            now,
+            legacy_digest: None,
+        })?;
+        if answer == ends::Compared::Nothing {
             continue;
         }
         let audience = audience_in_log(txn, owner.user, object)
             .await?
             .unwrap_or_else(|| owner.personal());
-        let payload = serde_json::to_value(MemoryRetire {
-            at: now,
-            why: "deleted".into(),
-            by: None,
-        })
-        .unwrap_or_default();
-        store::write_row_on(
+        said(
             txn,
             root,
             owner,
-            &audience,
-            None,
-            object,
-            "memory.retire",
-            &payload,
-            her,
+            (&audience, object),
+            epoch,
+            answer,
+            &mut compared,
         )
         .await?;
-        let words = digest.split_once(':').map_or("", |(_, words)| words);
-        state::keep(txn, owner.user, object, &format!("retired:{words}")).await?;
-        compared.retired += 1;
     }
     Ok(compared)
+}
+
+/// Writes what the core says of one memory (`audience`, `object`) to her
+/// log, and what the log has of it then.
+async fn said(
+    txn: &DatabaseTransaction,
+    root: &dyn keys::Root,
+    owner: &Owner,
+    (audience, object): (&str, &str),
+    epoch: u64,
+    answer: ends::Compared,
+    compared: &mut Compared,
+) -> Result<(), Error> {
+    let state = match answer {
+        ends::Compared::Nothing | ends::Compared::NeedRows => return Ok(()),
+        // Kept as looked at: counted once, until its words change.
+        ends::Compared::Skip { state } => {
+            compared.skipped += 1;
+            state
+        }
+        ends::Compared::Write { rows, state, .. } => {
+            for row in &rows {
+                store::write_row_on(
+                    txn,
+                    root,
+                    owner,
+                    audience,
+                    None,
+                    object,
+                    &row.kind,
+                    &row.payload,
+                    (myriad_persona_log::Author::Her, Some(epoch)),
+                )
+                .await?;
+                match row.kind.as_str() {
+                    "memory.write" => compared.written += 1,
+                    "memory.retire" => compared.retired += 1,
+                    _ => compared.restored += 1,
+                }
+            }
+            state
+        }
+    };
+    state::taken_in(
+        txn,
+        owner.user,
+        object,
+        &state.digest,
+        state.mark.as_deref(),
+    )
+    .await
+}
+
+/// `memory`'s words changed at `at` (milliseconds), as it was said to her
+/// log: kept with it and nothing else of it, unless its words changed since
+/// it was read. One another transaction holds is left as it is: her log says
+/// when, and this holds the log's own lock by now, which that one may wait
+/// for.
+async fn keep_words_at(
+    txn: &DatabaseTransaction,
+    memory: &Memory,
+    at_ms: i64,
+) -> Result<(), Error> {
+    if memory.local.words_at == Some(at_ms) {
+        // Kept finer than a log's.
+        return Ok(());
+    }
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE agent_memories SET words_at = $2 WHERE id = ( \
+           SELECT id FROM agent_memories WHERE id = $1 \
+             AND floor(extract(epoch FROM words_at) * 1000)::bigint IS NOT DISTINCT FROM $3 \
+           FOR NO KEY UPDATE SKIP LOCKED)",
+        [
+            memory.id.clone().into(),
+            at(at_ms).into(),
+            memory.local.words_at.into(),
+        ],
+    ))
+    .await?;
+    Ok(())
 }
 
 /// The audience her log holds `object`'s rows in.
@@ -618,339 +598,6 @@ pub(super) async fn forget_in(
     Ok(forgotten)
 }
 
-/// A memory as its rows from another end leave it.
-struct Folded {
-    /// The row its words are of.
-    row: String,
-    write: MemoryWrite,
-    retired: Option<MemoryRetire>,
-}
-
-/// `rows` of one memory, in log order, with their `bodies`: its newest words
-/// that are here, in use or not as its newest rows say. None while there are
-/// no words, or the body of what retired it last has not come.
-fn fold(rows: &[&Row], bodies: &BTreeMap<String, Value>) -> Option<Folded> {
-    let mut folded: Option<Folded> = None;
-    let mut to_come = false;
-    for row in rows {
-        let body = bodies.get(&row.id);
-        match (row.kind.as_str(), body) {
-            ("memory.write", Some(body)) => {
-                folded = Some(Folded {
-                    row: row.id.clone(),
-                    write: serde_json::from_value(body.clone()).ok()?,
-                    retired: None,
-                });
-                to_come = false;
-            }
-            // Its words are still to come, or never will (some are held back
-            // for good where they were written): it is in use again all the
-            // same, and what comes after says whether it stays so.
-            ("memory.write", None) => {
-                if let Some(folded) = &mut folded {
-                    folded.retired = None;
-                }
-                to_come = false;
-            }
-            ("memory.retire", body) => {
-                if let Some(folded) = &mut folded {
-                    folded.retired =
-                        body.and_then(|body| serde_json::from_value(body.clone()).ok());
-                    to_come = body.is_none();
-                }
-            }
-            ("memory.restore", _) => {
-                if let Some(folded) = &mut folded {
-                    folded.retired = None;
-                    to_come = false;
-                }
-            }
-            _ => {}
-        }
-    }
-    folded.filter(|_| !to_come)
-}
-
-/// When the other ends that wrote a memory would have it come to mind: of
-/// each end, what its newest write in `rows` (in log order) says, and whether
-/// the words of every one of them have come.
-fn cues_elsewhere(rows: &[&Row], bodies: &BTreeMap<String, Value>) -> (Vec<Vec<String>>, bool) {
-    let newest: BTreeMap<&str, &Row> = rows
-        .iter()
-        .filter(|row| row.origin != NODE && row.kind == "memory.write")
-        .map(|row| (row.origin.as_str(), *row))
-        .collect();
-    let cues: Vec<Vec<String>> = newest
-        .values()
-        .filter_map(|row| {
-            let write: MemoryWrite = serde_json::from_value(bodies.get(&row.id)?.clone()).ok()?;
-            Some(write.when)
-        })
-        .collect();
-    let whole = cues.len() == newest.len();
-    (cues, whole)
-}
-
-/// What other ends wrote of one memory, as the site took it in
-/// ([`state::held`]): `<their newest row>|<their newest write>|<every row of
-/// theirs left, and every write forgotten>`, each a digest, so it is of one
-/// length whatever their ids are. One taken in before 2026-12-20 has their newest row's id alone.
-struct Theirs {
-    newest: String,
-    write: String,
-    rows: String,
-}
-
-impl Theirs {
-    /// Of `rows`, of one memory in log order: none when not one row is left,
-    /// whoever wrote it.
-    fn of(rows: &[Row]) -> Option<Self> {
-        if rows.iter().all(|row| row.forgotten) {
-            return None;
-        }
-        let theirs: Vec<&Row> = rows
-            .iter()
-            .filter(|row| !row.forgotten && row.origin != NODE)
-            .collect();
-        let ids: Vec<&str> = theirs.iter().map(|row| row.id.as_str()).collect();
-        // Words forgotten since, whoever wrote them.
-        let gone: Vec<&str> = rows
-            .iter()
-            .filter(|row| row.forgotten && row.kind == "memory.write")
-            .map(|row| row.id.as_str())
-            .collect();
-        Some(Self {
-            newest: theirs.last().map(|row| mark(&row.id)).unwrap_or_default(),
-            write: theirs
-                .iter()
-                .rfind(|row| row.kind == "memory.write")
-                .map(|row| mark(&row.id))
-                .unwrap_or_default(),
-            rows: myriad_persona_sync::digest(&json!([ids, gone])),
-        })
-    }
-
-    /// The mark of them all taken in.
-    fn whole(&self) -> String {
-        format!("{}|{}|{}", self.newest, self.write, self.rows)
-    }
-
-    /// Whether `took` was marked with their newest row of now.
-    fn newest_taken(&self, took: &str) -> bool {
-        match took.split_once('|') {
-            Some((newest, _)) => newest == self.newest,
-            None => mark(took) == self.newest,
-        }
-    }
-
-    /// The mark while the body of a write of theirs among `rows` has yet to
-    /// come: what is here of them is taken in, up to their newest words whose
-    /// body is (`bodies`).
-    fn but_some(&self, rows: &[&Row], bodies: &BTreeMap<String, Value>) -> String {
-        let here: Vec<&str> = rows
-            .iter()
-            .filter(|row| {
-                row.origin != NODE && row.kind == "memory.write" && bodies.contains_key(&row.id)
-            })
-            .map(|row| row.id.as_str())
-            .collect();
-        let write = here.last().map(|id| mark(id)).unwrap_or_default();
-        let here = myriad_persona_sync::digest(&json!([here, self.rows]));
-        format!("{}|{write}|but:{here}", self.newest)
-    }
-}
-
-/// A row as [`Theirs`] marks it.
-fn mark(id: &str) -> String {
-    myriad_persona_sync::digest(&json!(id))
-}
-
-/// Whether there may be something to take in of a memory with `rows`, whose
-/// digest and mark are `had`.
-fn comes(rows: &[Row], digest: Option<&String>, took: Option<&String>) -> bool {
-    // All its rows forgotten (a forget is a row of its own, not one of
-    // these): it goes, whoever wrote it and whatever was taken in of it
-    // before, once, while the log still has a digest of it.
-    if rows.iter().all(|row| row.forgotten) {
-        return digest.is_some();
-    }
-    // Nothing of another end's is left, or there never was: only what was
-    // taken in of them before is looked at again, once, and what the site has
-    // of words forgotten since.
-    let theirs = rows.iter().any(|row| !row.forgotten && row.origin != NODE);
-    let gone = digest.is_some()
-        && rows
-            .iter()
-            .any(|row| row.forgotten && row.kind == "memory.write");
-    (theirs || gone || took.is_some())
-        && Theirs::of(rows).is_some_and(|theirs| took != Some(&theirs.whole()))
-}
-
-/// The write whose words the site was last in step with her log by.
-enum Base<'a> {
-    Of(&'a Row),
-    /// It was forgotten since: what the site still has of it is no one's word
-    /// any more, and not a change made here. One of the site's own counts as
-    /// this again when another row comes after that was taken in: before
-    /// anything forgets a memory's row on its own, which nothing does yet,
-    /// the mark has to keep that it was.
-    Forgotten,
-    Unknown,
-}
-
-impl Base<'_> {
-    fn is(&self, row: &str) -> bool {
-        matches!(self, Base::Of(base) if base.id == row)
-    }
-}
-
-/// Of `rows`, of one memory in log order, the write the site's `memory` was
-/// last in step with her log by: the site's own newest, or the other ends'
-/// newest when it was taken in (`took`), whichever is newer. One forgotten
-/// counts until that was taken in too.
-fn in_step<'a>(
-    rows: &'a [Row],
-    took: Option<&str>,
-    memory: &Memory,
-    bodies: &BTreeMap<String, Value>,
-) -> Base<'a> {
-    let whole: Vec<&Row> = rows.iter().filter(|row| !row.forgotten).collect();
-    let settled = Theirs::of(rows).is_some_and(|theirs| {
-        took.is_some_and(|took| took == theirs.whole() || took == theirs.but_some(&whole, bodies))
-    });
-    let write = |row: &Row| row.kind == "memory.write" && !(settled && row.forgotten);
-    let taken = match took.map(|took| (took, took.split('|').nth(1))) {
-        Some((_, Some(taken))) => rows.iter().position(|row| mark(&row.id) == taken),
-        // Their newest row alone, so one written before it may have come only
-        // after: the newest that says what is here.
-        Some((row, None)) => rows.iter().position(|one| one.id == row).and_then(|at| {
-            let until = &rows[..=at];
-            until
-                .iter()
-                .rposition(|row| {
-                    write(row) && bodies.get(&row.id).is_some_and(|body| says(body, memory))
-                })
-                .or_else(|| until.iter().rposition(|row| write(row) && row.forgotten))
-        }),
-        None => None,
-    };
-    let own = rows
-        .iter()
-        .rposition(|row| write(row) && row.origin == NODE);
-    match taken.max(own).map(|at| &rows[at]) {
-        None => Base::Unknown,
-        Some(row) if row.forgotten => Base::Forgotten,
-        Some(row) => Base::Of(row),
-    }
-}
-
-/// Whether a write's `body` says what `memory` does.
-fn says(body: &Value, memory: &Memory) -> bool {
-    serde_json::from_value::<MemoryWrite>(body.clone()).is_ok_and(|write| {
-        write.text.trim() == memory.text
-            && write.kind.chars().take(16).collect::<String>() == memory.kind
-    })
-}
-
-/// What a digest says her log has: whether the memory is retired, and the
-/// digest of its words. None when the log was never given it.
-fn in_log(digest: &str) -> Option<(bool, &str)> {
-    match digest.split_once(':')? {
-        ("memory", words) => Some((false, words)),
-        ("retired", words) => Some((true, words)),
-        _ => None,
-    }
-}
-
-/// The digest of a memory with the words `words` ([`in_log`]).
-fn in_use(retired: bool, words: &str) -> String {
-    format!("{}:{words}", if retired { "retired" } else { "memory" })
-}
-
-/// When a row was written, by its clock.
-fn written_ms(row: &Row) -> i64 {
-    i64::try_from(row.hlc.wall_ms).unwrap_or(i64::MAX)
-}
-
-/// Whether `memory`, as the site has it, has words of the site's own her log
-/// was not given: its text or kind is not that of the write it was last in
-/// step with (`base`), or when that is not known, of any in `bodies`. Of one
-/// forgotten since nothing can be told, and what may be its words is not
-/// taken for the site's own.
-fn changed_here(memory: &Memory, base: &Base, bodies: &BTreeMap<String, Value>) -> bool {
-    match base {
-        Base::Forgotten => return false,
-        Base::Of(row) => {
-            if let Some(body) = bodies.get(&row.id) {
-                return !says(body, memory);
-            }
-        }
-        Base::Unknown => {}
-    }
-    !bodies.values().any(|body| says(body, memory))
-}
-
-/// The words of a digest when the log was told a memory is not in use, and
-/// never compared with what the site has of its words.
-const NEVER_COMPARED: &str = "-";
-
-/// Whether the words of the site's own that `memory` has ([`changed_here`])
-/// are newer than those `row` wrote. Of one never compared with her log
-/// (`had`, its digest) and retired here, or since put back, when it was last
-/// changed says when that was, not when its words were written: they are not
-/// taken for newer.
-fn newer_here(
-    memory: &Memory,
-    had: Option<&str>,
-    base: &Base,
-    bodies: &BTreeMap<String, Value>,
-    row: &Row,
-) -> bool {
-    let never = match had {
-        None => memory.retired.is_some(),
-        Some(had) => in_log(had).is_some_and(|(_, words)| words == NEVER_COMPARED),
-    };
-    !never && changed_here(memory, base, bodies) && memory.changed_at > written_ms(row)
-}
-
-/// Whether another end's words for `memory` are in her log, newer than what
-/// the site has, and not taken in yet (their body is still to come, or they
-/// came this moment). Not when its words were changed here after that. Also
-/// when the words the site has of it were forgotten in her log since: they
-/// are not written there again.
-async fn words_to_come(
-    txn: &DatabaseTransaction,
-    root: &dyn keys::Root,
-    owner: &Owner,
-    memory: &Memory,
-) -> Result<bool, Error> {
-    let object = memory.object();
-    let rows = rows_of(txn, owner, &memory.audience, &object).await?;
-    let theirs = |row: &&Row| !row.forgotten && row.kind == "memory.write" && row.origin != NODE;
-    let newest = rows.iter().rfind(theirs);
-    let left = rows.iter().any(|row| !row.forgotten);
-    if newest.is_none() && !(left && rows.iter().any(|row| row.forgotten)) {
-        return Ok(false);
-    }
-    let (had, took) = state::held(txn, owner.user, &object).await?;
-    let whole: Vec<&Row> = rows.iter().filter(|row| !row.forgotten).collect();
-    let bodies = store::bodies(txn, root, owner.user, &memory.audience, &whole).await?;
-    let base = in_step(&rows, took.as_deref(), memory, &bodies);
-    if matches!(base, Base::Forgotten) {
-        // What the site has may be the words that were forgotten.
-        return Ok(true);
-    }
-    let Some(newest) = newest else {
-        return Ok(false);
-    };
-    if let Base::Of(base) = base
-        && (&base.hlc, &base.id) >= (&newest.hlc, &newest.id)
-    {
-        return Ok(false);
-    }
-    Ok(!newer_here(memory, had.as_deref(), &base, &bodies, newest))
-}
-
 /// The rows of one memory in her log, in log order.
 async fn rows_of<C: ConnectionTrait>(
     db: &C,
@@ -964,26 +611,16 @@ async fn rows_of<C: ConnectionTrait>(
     Ok(rows)
 }
 
-/// Whether the site keeps the memory `id` of `audience`, held as it is until
-/// the transaction ends. No key of it changes, so whoever is giving it cues
-/// meanwhile (`unified::keep_cues`, which holds its key) is not stopped.
-async fn kept_here<C: ConnectionTrait>(
-    db: &C,
-    owner: &Owner,
-    audience: &str,
-    id: &str,
-) -> Result<bool, Error> {
-    let own = audience == Owner::OWN;
+/// Whether there is a memory `id` in the site's table, whoever's, held as it
+/// is until the transaction ends. Whoever is giving it cues
+/// (`unified::keep_cues`, which holds its key) is waited for, and waits:
+/// what is written of them is all of them.
+async fn held_here<C: ConnectionTrait>(db: &C, id: &str) -> Result<bool, Error> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT 1 AS here FROM agent_memories \
-             WHERE id = $1 AND user_id IS NOT DISTINCT FROM $2 AND venue = $3 FOR NO KEY UPDATE",
-            [
-                id.into(),
-                (!own).then_some(owner.user).into(),
-                if own { OWN_VENUE } else { "private" }.into(),
-            ],
+            "SELECT 1 AS here FROM agent_memories WHERE id = $1 FOR UPDATE",
+            [id.into()],
         ))
         .await?;
     Ok(row.is_some())
@@ -1002,8 +639,9 @@ pub async fn take_in(
     root: &dyn keys::Root,
     owner: &Owner,
 ) -> Result<usize, Error> {
-    let took = state::took(db, owner.user).await?;
+    let marks = state::took(db, owner.user).await?;
     let known = state::known(db, owner.user).await?;
+    let here = ids_here(db, owner).await?;
     let mut taken = 0;
     for audience in [owner.personal(), Owner::OWN.to_string()] {
         let mut objects: BTreeMap<String, Vec<Row>> = BTreeMap::new();
@@ -1012,16 +650,121 @@ pub async fn take_in(
                 objects.entry(row.object.clone()).or_default().push(row);
             }
         }
-        for (object, mut rows) in objects {
-            myriad_persona_log::row::sort(&mut rows);
-            if comes(&rows, known.get(&object), took.get(&object))
-                && take_in_one(db, root, owner, &audience, &object).await?
-            {
+        let bodied = store::memories_bodied(db, owner.user, &audience).await?;
+        // One the site keeps and has taken in everything of: nothing is read.
+        objects.retain(|object, rows| {
+            !here.contains(object)
+                || ends::seen(ends::SeenIn {
+                    here: NODE.into(),
+                    rows: rows
+                        .iter()
+                        .map(|row| ends::SeenRow {
+                            id: row.id.clone(),
+                            origin: row.origin.clone(),
+                            kind: row.kind.clone(),
+                            forgotten: row.forgotten,
+                            bodied: bodied.contains(&row.id),
+                        })
+                        .collect(),
+                })
+                .as_str()
+                    != marks
+                        .get(object)
+                        .and_then(|mark| mark.split('|').nth(1))
+                        .unwrap_or_default()
+        });
+        settle_gone(
+            db,
+            root,
+            owner,
+            &audience,
+            &here,
+            &known,
+            &marks,
+            &mut objects,
+        )
+        .await?;
+        for object in objects.keys() {
+            if take_in_one(db, root, owner, &audience, object).await? {
                 taken += 1;
             }
         }
     }
     Ok(taken)
+}
+
+/// Leaves out of `objects` (of `audience`) each the site keeps no memory of
+/// and the core has nothing to write for: asked of them all at once, before
+/// each would be asked again in its turn.
+#[allow(clippy::too_many_arguments)]
+async fn settle_gone(
+    db: &DatabaseConnection,
+    root: &dyn keys::Root,
+    owner: &Owner,
+    audience: &str,
+    here: &BTreeSet<String>,
+    known: &BTreeMap<String, String>,
+    marks: &BTreeMap<String, String>,
+    objects: &mut BTreeMap<String, Vec<Row>>,
+) -> Result<(), Error> {
+    let gone: Vec<String> = objects
+        .keys()
+        .filter(|object| !here.contains(*object))
+        .cloned()
+        .collect();
+    let ids: Vec<String> = gone
+        .iter()
+        .map(|object| id_of(object).to_string())
+        .collect();
+    let forgotten = forgotten::among(db, owner.user, forgotten::MEMORY, &ids).await?;
+    // One forgotten here is not opened: it stays forgotten whatever they say.
+    let rows: Vec<&Row> = gone
+        .iter()
+        .filter(|object| !forgotten.contains(id_of(object)))
+        .flat_map(|object| &objects[object])
+        .collect();
+    let mut bodies = opened(db, root, owner, audience, &rows).await?;
+    let now = crate::clock::now().timestamp_millis();
+    for object in gone {
+        let answer = ends::take_in(ends::TakeIn {
+            here: NODE.into(),
+            rows: as_rows(&objects[&object], &mut bodies),
+            local: None,
+            state: known.get(&object).map(|digest| ends::State {
+                digest: digest.clone(),
+                mark: marks.get(&object).cloned(),
+            }),
+            follows: false,
+            forgotten_here: forgotten.contains(id_of(&object)),
+            sources: Vec::new(),
+            now,
+        })?;
+        if answer == ends::Taken::Nothing {
+            objects.remove(&object);
+        }
+    }
+    Ok(())
+}
+
+/// The id of a memory by its object in her log.
+fn id_of(object: &str) -> &str {
+    object.strip_prefix("memory:").unwrap_or(object)
+}
+
+/// The objects of the memories the site keeps that her log keeps too.
+async fn ids_here<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<BTreeSet<String>, Error> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        format!(
+            "SELECT m.id FROM agent_memories m WHERE {}",
+            in_her_log("m")
+        ),
+        [owner.user.into(), OWN_VENUE.into()],
+    ))
+    .await?
+    .iter()
+    .map(|row| Ok(object(&row.try_get::<String>("", "id")?)))
+    .collect()
 }
 
 /// Takes in one memory, in a transaction of its own, reading its rows and
@@ -1034,129 +777,239 @@ async fn take_in_one(
     audience: &str,
     object: &str,
 ) -> Result<bool, Error> {
-    let id = object.trim_start_matches("memory:");
+    let id = id_of(object);
     let txn = db.begin().await?;
     state::one_at_a_time(&txn, owner.user).await?;
     let rows = rows_of(&txn, owner, audience, object).await?;
-    let (had, took) = state::held(&txn, owner.user, object).await?;
-    if !comes(&rows, had.as_ref(), took.as_ref()) {
+    // One that may be about to go is not held: forgetting takes the lock on
+    // queued memory work first, then its row.
+    let held = rows.iter().any(|row| !row.forgotten) && held_here(&txn, id).await?;
+    let memory = memories_of(&txn, owner, Some(id))
+        .await?
+        .pop()
+        .filter(|memory| memory.audience == audience);
+    if held && memory.is_none() {
+        // Under the same id, but not this one (another person's, a group's):
+        // nothing is kept of it, or the next comparison would say it is gone.
         return Ok(false);
     }
-    let Some(theirs) = Theirs::of(&rows) else {
-        // The words it came from go with it, as when it is forgotten
-        // here: the lines it quotes and her answers, the same words
-        // in her chat diary and queued work (`memory::origins`).
-        let took = crate::services::agent::memory::origins::forget_taken_in(
-            &txn, owner.user, OWN_VENUE, id,
-        )
-        .await?;
-        // What rests on it goes with it, as when it is forgotten here
-        // (`memory::manage`): what lines of hers that went taught her,
-        // the entries naming it or those lines, and the versions of
-        // her views, of what is open and of how their life stands
-        // (「现在」) resting on it become stubs. In this transaction:
-        // if that fails, nothing here goes and the next batch tries
-        // again (the caller logs why).
-        use crate::services::agent::memory::manage;
-        let memory = [id.to_string()];
-        let mut cascade = manage::gather(&txn, &[], took.lines).await?;
-        cascade.diary.extend(took.diary);
-        manage::finish(&txn, Some(owner.user), &cascade, &memory).await?;
-        txn.execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "DELETE FROM agent_memories WHERE id = $2 AND venue NOT LIKE 'group:%' \
-             AND (user_id = $1 OR (user_id IS NULL AND venue = $3))",
-            [owner.user.into(), id.into(), OWN_VENUE.into()],
-        ))
-        .await?;
-        state::drop_known(&txn, owner.user, object).await?;
-        // Kept as forgotten here too, so no copy elsewhere brings it
-        // back (`memory::forgotten`).
-        crate::services::agent::memory::forgotten::keep(
-            &txn,
-            owner.user,
-            crate::services::agent::memory::forgotten::MEMORY,
-            &[id.to_string()],
-        )
-        .await?;
-        txn.commit().await?;
-        manage::after_kept(&cascade, Some(owner.user));
-        // In her log too: every line that went.
-        crate::services::her_log::talk::forget_lines(db, &cascade.lines).await;
-        return Ok(true);
-    };
-    let whole: Vec<&Row> = rows.iter().filter(|row| !row.forgotten).collect();
-    let said = had.as_deref().and_then(in_log);
-    let kept = kept_here(&txn, owner, audience, id).await?;
-    let again = took
-        .as_deref()
-        .is_some_and(|took| theirs.newest_taken(took));
-    if !kept
-        && (again
-            || matches!(said, Some((false, _)))
-            || whole.last().is_some_and(|row| row.origin == NODE))
+    // After its row: a forgetting under way was waited for.
+    let forgotten_here =
+        forgotten::among(&txn, owner.user, forgotten::MEMORY, &[id.to_string()]).await?;
+    let (digest, mark) = state::held(&txn, owner.user, object).await?;
+    let each: Vec<&Row> = rows.iter().collect();
+    let mut bodies = opened(&txn, root, owner, audience, &each).await?;
+    let mut sources = Vec::new();
+    for source in bodies
+        .values()
+        .filter_map(|body| body["source"].as_str())
+        .collect::<BTreeSet<_>>()
     {
-        // Deleted here, whether her log was told it or not: it does not come
-        // back with what was written before that.
-        state::taken_beside(&txn, owner.user, object, &theirs.whole()).await?;
-        txn.commit().await?;
-        return Ok(false);
+        if site_source(&txn, source).await? {
+            sources.push(source.to_string());
+        }
     }
-    let bodies = store::bodies(&txn, root, owner.user, audience, &whole).await?;
-    let Some(folded) = fold(&whole, &bodies) else {
-        // Its words, or what retired it, have not come yet: taken when they do.
-        return Ok(false);
+    let answer = ends::take_in(ends::TakeIn {
+        here: NODE.into(),
+        rows: as_rows(&rows, &mut bodies),
+        local: memory.as_ref().map(|memory| memory.local.clone()),
+        state: digest.map(|digest| ends::State { digest, mark }),
+        follows: false,
+        forgotten_here: !forgotten_here.is_empty(),
+        sources,
+        now: crate::clock::now().timestamp_millis(),
+    })?;
+    let (state, kept) = match answer {
+        ends::Taken::Nothing => return Ok(false),
+        ends::Taken::Forget => {
+            forget_taken_in(db, txn, owner, object).await?;
+            return Ok(true);
+        }
+        ends::Taken::Mark { state, words_at } => {
+            if let (Some(memory), Some(at)) = (&memory, words_at) {
+                keep_words_at(&txn, memory, at).await?;
+            }
+            (state, false)
+        }
+        ends::Taken::Keep {
+            memory: as_said,
+            words_from,
+            words_changed,
+            drop_derived,
+            speaker,
+            source,
+            origin,
+            at,
+            state,
+            ..
+        } => {
+            match &memory {
+                Some(memory) => {
+                    write_over(
+                        &txn,
+                        memory,
+                        &as_said,
+                        words_from,
+                        words_changed,
+                        drop_derived,
+                        speaker,
+                    )
+                    .await?;
+                }
+                None => {
+                    let origin = origin.unwrap_or_else(|| NODE.into());
+                    let told = Told {
+                        speaker,
+                        source,
+                        origin: &origin,
+                        at: at.unwrap_or(as_said.words_at),
+                    };
+                    if !write_new(&txn, owner, audience, id, &as_said, told).await? {
+                        return Ok(false);
+                    }
+                }
+            }
+            (state, true)
+        }
     };
-    let (mut elsewhere, all_here) = cues_elsewhere(&whole, &bodies);
-    let mark = if all_here {
-        theirs.whole()
-    } else {
-        theirs.but_some(&whole, &bodies)
-    };
-    if took.as_deref() == Some(&mark) {
-        return Ok(false);
+    state::taken_in(
+        &txn,
+        owner.user,
+        object,
+        &state.digest,
+        state.mark.as_deref(),
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(kept)
+}
+
+/// The memory `object`, forgotten on another end, goes from here with what
+/// goes with one forgotten here, and is kept as forgotten.
+async fn forget_taken_in(
+    db: &DatabaseConnection,
+    txn: DatabaseTransaction,
+    owner: &Owner,
+    object: &str,
+) -> Result<(), Error> {
+    use crate::services::agent::memory::{manage, origins};
+    let id = id_of(object);
+    // The words it came from go with it, as when it is forgotten here: the
+    // lines it quotes and her answers, the same words in her chat diary and
+    // queued work (`memory::origins`).
+    let took = origins::forget_taken_in(&txn, owner.user, OWN_VENUE, id).await?;
+    // What rests on it goes with it, as when it is forgotten here
+    // (`memory::manage`): what lines of hers that went taught her, the
+    // entries naming it or those lines, and the versions of her views, of
+    // what is open and of how their life stands (「现在」) resting on it become
+    // stubs. In this transaction: if that fails, nothing here goes and the
+    // next batch tries again (the caller logs why).
+    let memory = [id.to_string()];
+    let mut cascade = manage::gather(&txn, &[], took.lines).await?;
+    cascade.diary.extend(took.diary);
+    manage::finish(&txn, Some(owner.user), &cascade, &memory).await?;
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM agent_memories WHERE id = $2 AND venue NOT LIKE 'group:%' \
+         AND (user_id = $1 OR (user_id IS NULL AND venue = $3))",
+        [owner.user.into(), id.into(), OWN_VENUE.into()],
+    ))
+    .await?;
+    state::drop_known(&txn, owner.user, object).await?;
+    // Kept as forgotten here too, so no copy elsewhere brings it back
+    // (`memory::forgotten`).
+    forgotten::keep(&txn, owner.user, forgotten::MEMORY, &memory).await?;
+    txn.commit().await?;
+    manage::after_kept(&cascade, Some(owner.user));
+    // In her log too: every line that went.
+    super::talk::forget_lines(db, &cascade.lines).await;
+    Ok(())
+}
+
+/// Writes `memory`, which the site keeps, as it is to be kept (`said`). What
+/// stays as it was is not written: its words here have other names beside
+/// them that no log carries, its times are finer than a log's.
+async fn write_over(
+    txn: &DatabaseTransaction,
+    memory: &Memory,
+    said: &ends::Kept,
+    words_from: ends::Side,
+    words_changed: bool,
+    drop_derived: bool,
+    speaker: Option<MemorySpeaker>,
+) -> Result<(), Error> {
+    let was = &memory.local;
+    let mut row = agent_memories::ActiveModel::default();
+    if words_from == ends::Side::There {
+        row.content = Set(said.text.clone());
+        row.kind = Set(said.kind.clone());
+        row.concepts = Set(concepts_of(&said.cues));
     }
-    if !kept
-        && said.is_some()
-        && whole
-            .iter()
-            .rfind(|row| row.kind == "memory.write")
-            .is_some_and(|row| row.id != folded.row)
-    {
-        // Deleted here, and written again there with words that have not
-        // come: those before them are not brought back in their place.
-        return Ok(false);
+    if words_changed {
+        row.updated_at = Set(crate::clock::now().fixed_offset());
     }
-    if !kept && said.is_some() && folded.retired.is_some() {
-        // Deleted here, and written again there only as retired: nothing of
-        // it is in use anywhere.
-        state::taken_beside(&txn, owner.user, object, &mark).await?;
-        txn.commit().await?;
-        return Ok(false);
+    if was.words_at != Some(said.words_at) {
+        row.words_at = Set(Some(at(said.words_at)));
     }
-    let here = if kept {
-        memories_of(&txn, owner, Some(id)).await?.pop()
-    } else {
-        None
-    };
-    // The words here stay when her log has no newer ones: those it has the
-    // site was in step with already, or they were changed here after that.
-    let base = here.as_ref().map_or(Base::Unknown, |here| {
-        in_step(&rows, took.as_deref(), here, &bodies)
-    });
-    let in_step = base.is(&folded.row);
-    let stands = here.as_ref().filter(|here| {
-        let written = whole.iter().find(|row| row.id == folded.row);
-        in_step || written.is_some_and(|row| newer_here(here, had.as_deref(), &base, &bodies, row))
-    });
+    if was.evidence != said.evidence {
+        row.evidence = Set(said.evidence.clone());
+    }
+    if was.refs != said.refs {
+        row.refs = Set(provenance::refs_kept(&said.refs));
+    }
+    if was.happened != said.happened {
+        row.happened = Set(provenance::happened_kept(said.happened.as_ref()));
+    }
+    if was.retired != said.retired {
+        let gone = said.retired.as_ref();
+        row.invalid_at = Set(gone.map(|gone| at(gone.at)));
+        row.invalid_reason = Set(gone.map(|gone| gone.why.clone()));
+        row.superseded_by = Set(gone
+            .and_then(|gone| gone.by.as_deref())
+            .map(|by| id_of(by).to_string()));
+    }
+    if let Some(speaker) = speaker {
+        row.speaker = Set(speaker_word(speaker).into());
+    }
+    if sea_orm::ActiveModelTrait::is_changed(&row) {
+        agent_memories::Entity::update_many()
+            .set(row)
+            .filter(agent_memories::Column::Id.eq(memory.id.clone()))
+            .exec(txn)
+            .await?;
+    }
+    if drop_derived || was.when != said.when {
+        unified::put_cues(txn, &memory.id, &said.when).await?;
+    }
+    if drop_derived || words_changed {
+        unified::drop_vector(txn, &memory.id).await?;
+    }
+    Ok(())
+}
+
+/// What her log says of a new memory beside what it is.
+struct Told<'a> {
+    speaker: Option<MemorySpeaker>,
+    source: Option<String>,
+    /// The end that wrote it first.
+    origin: &'a str,
+    at: i64,
+}
+
+/// Writes a memory the site keeps none of yet. Whether it was: not when
+/// there is one under its id by now.
+async fn write_new(
+    txn: &DatabaseTransaction,
+    owner: &Owner,
+    audience: &str,
+    id: &str,
+    said: &ends::Kept,
+    told: Told<'_>,
+) -> Result<bool, Error> {
     let own = audience == Owner::OWN;
-    let source = match folded.write.source.as_deref() {
-        Some(word) if site_source(&txn, word).await? => word.to_string(),
-        _ => SYNC_SOURCE.to_string(),
-    };
-    let speaker = speaker_here(folded.write.speaker, own);
-    // What they asked of her, that holds her back, is heard by no one,
-    // here too.
+    let source = told.source.unwrap_or_else(|| SYNC_SOURCE.to_string());
+    // What they asked of her, that holds her back, is heard by no one, here
+    // too.
     let heard_by = if own {
         json!([])
     } else if HOLDS_BACK.contains(&source.as_str()) {
@@ -1164,183 +1017,47 @@ async fn take_in_one(
     } else {
         json!([owner.user])
     };
-    // Kept as it came; what goes out of it again is checked as it goes.
-    let evidence = evidence_in(folded.write.evidence.clone());
-    let mut memory = Memory {
-        id: id.to_string(),
-        audience: audience.to_string(),
-        kind: folded.write.kind.chars().take(16).collect(),
-        text: folded.write.text.trim().to_string(),
-        cues: folded.write.cues.clone(),
-        speaker: speaker_of(speaker),
-        source: source_out(&source),
-        when: Vec::new(),
-        evidence: evidence_out(evidence.clone()),
-        refs: provenance::refs_of(Some(&json!(folded.write.refs))),
-        happened: folded
-            .write
-            .happened
-            .clone()
-            .filter(|happened| happened.check().is_ok()),
-        retired: folded.retired.as_ref().map(|retired| {
-            (
-                retired.at,
-                retired.why.chars().take(16).collect(),
-                retired
-                    .by
-                    .as_deref()
-                    .map(|by| by.trim_start_matches("memory:").to_string()),
-            )
-        }),
-        written_at: folded.write.at,
-        changed_at: 0,
-    };
-    // Retired or put back here, and her log not told yet: that stands, and
-    // the next comparison writes it. Its digest is of what the log has. One
-    // the log has nothing of from here is taken as it comes, unless it is
-    // retired here.
-    let unsaid = here.as_ref().is_some_and(|here| {
-        here.retired.is_some() != said.is_some_and(|(retired, _)| retired)
-            && (said.is_some() || here.retired.is_some())
-    });
-    let retired = match &here {
-        Some(here) if unsaid => &here.retired,
-        _ => &memory.retired,
-    };
-    let (invalid_at, why, by) = match retired.clone() {
-        Some((ms, why, by)) => (Some(at(ms)), Some(why), by),
-        None => (None, None, None),
-    };
-    if let Some(here) = stands {
-        if !unsaid {
-            txn.execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE agent_memories SET invalid_at = $2, invalid_reason = $3, \
-                 superseded_by = $4 WHERE id = $1",
-                [id.into(), invalid_at.into(), why.into(), by.into()],
-            ))
-            .await?;
-        }
-        for when in &elsewhere {
-            unified::merge_cues(&txn, id, when).await?;
-        }
-        memory.speaker = here.speaker;
-        memory.source = here.source.clone();
-        memory.when = myriad_merope::cues::clean(&folded.write.when);
-        let words = match said {
-            Some((_, words)) if in_step => words.to_string(),
-            _ => memory.words(),
-        };
-        let digest = in_use(memory.retired.is_some(), &words);
-        state::taken_in(&txn, owner.user, object, &digest, &mark).await?;
-        txn.commit().await?;
-        // While their words are still to come, only whether it is in use may
-        // have been.
-        return Ok(all_here || (!unsaid && here.retired.is_some() != memory.retired.is_some()));
-    }
-    let concepts: Vec<Value> = memory
-        .cues
-        .iter()
-        .map(|cue| json!({ "name": cue, "aliases": [] }))
-        .collect();
-    let origin = whole
-        .iter()
-        .rfind(|row| row.origin != NODE)
-        .map_or(NODE, |row| row.origin.as_str());
-    // What else came with words forgotten since goes with them.
-    let forgot = matches!(base, Base::Forgotten);
-    // A row already here keeps its own speaker and source, and the
-    // path that wrote it first (`written_by`, by which a path's own
-    // rows are found again): what is kept, as it comes back, is what
-    // its digest is made of.
-    let kept = txn
-        .query_one_raw(Statement::from_sql_and_values(
+    let gone = said.retired.as_ref();
+    let written = txn
+        .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
-         concepts, valid_from, invalid_at, invalid_reason, superseded_by, created_at, \
-         updated_at, origin, speaker, evidence, refs, happened, written_by) \
-         VALUES ($1, $2, $3, $4, $15, $5, $6, $7, $8, $9, $10, $11, $8, $12, $13, $14, \
-         $16, $17, $18, $19) \
-         ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind, content = EXCLUDED.content, \
-         concepts = EXCLUDED.concepts, invalid_at = EXCLUDED.invalid_at, \
-         invalid_reason = EXCLUDED.invalid_reason, superseded_by = EXCLUDED.superseded_by, \
-         updated_at = EXCLUDED.updated_at, \
-         evidence = CASE WHEN $20 THEN EXCLUDED.evidence \
-           ELSE COALESCE(EXCLUDED.evidence, agent_memories.evidence) END, \
-         refs = CASE WHEN $20 THEN EXCLUDED.refs \
-           ELSE COALESCE(EXCLUDED.refs, agent_memories.refs) END, \
-         happened = CASE WHEN $20 THEN EXCLUDED.happened \
-           ELSE COALESCE(EXCLUDED.happened, agent_memories.happened) END \
-         WHERE agent_memories.user_id IS NOT DISTINCT FROM EXCLUDED.user_id \
-           AND agent_memories.venue = EXCLUDED.venue \
-         RETURNING speaker, source, evidence, refs, happened",
+             concepts, valid_from, invalid_at, invalid_reason, superseded_by, created_at, \
+             updated_at, origin, speaker, evidence, refs, happened, written_by, words_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $9, $13, $14, $15, $16, \
+             $17, $18, $19, $20) ON CONFLICT (id) DO NOTHING",
             [
                 id.into(),
                 // Her own are kept with no account, as `unified::own` writes them.
                 (!own).then_some(owner.user).into(),
-                memory.kind.clone().into(),
-                memory.text.clone().into(),
+                said.kind.clone().into(),
+                said.text.clone().into(),
+                source.into(),
                 if own { OWN_VENUE } else { "private" }.into(),
                 heard_by.into(),
-                Value::from(concepts).into(),
-                at(memory.written_at).into(),
-                invalid_at.into(),
-                why.into(),
-                by.into(),
+                concepts_of(&said.cues).into(),
+                at(told.at).into(),
+                gone.map(|gone| at(gone.at)).into(),
+                gone.map(|gone| gone.why.clone()).into(),
+                gone.and_then(|gone| gone.by.as_deref())
+                    .map(|by| id_of(by).to_string())
+                    .into(),
                 crate::clock::now().fixed_offset().into(),
-                origin.chars().take(64).collect::<String>().into(),
-                speaker.into(),
-                source.into(),
-                evidence.into(),
-                provenance::refs_kept(&memory.refs).into(),
-                provenance::happened_kept(memory.happened.as_ref()).into(),
+                told.origin.chars().take(64).collect::<String>().into(),
+                speaker_here(told.speaker, own, told.origin).into(),
+                said.evidence.clone().into(),
+                provenance::refs_kept(&said.refs).into(),
+                provenance::happened_kept(said.happened.as_ref()).into(),
                 provenance::written_by::LOG.into(),
-                forgot.into(),
+                at(said.words_at).into(),
             ],
         ))
-        .await?;
-    // When it comes to mind, as that end's extraction gave it, put
-    // together with what the site has for it: neither end's stands
-    // over the other's. Its digest is of what that end wrote, so
-    // when what is kept now says more (those, or why it is kept,
-    // what it rests on and when it happened where that end said
-    // none), the next comparison writes it and that end has it too. Never
-    // for a row under the same id that is not this one (another person's, a
-    // group's).
-    if let Some(kept) = kept {
-        let speaker: Option<String> = kept.try_get("", "speaker")?;
-        let source: Option<String> = kept.try_get("", "source")?;
-        memory.speaker = speaker.as_deref().and_then(speaker_of);
-        memory.source = source.as_deref().and_then(source_out);
-        (memory.evidence, memory.refs, memory.happened) = beside(&kept)?;
-        if folded.write.evidence.is_none() {
-            memory.evidence = None;
-        }
-        if folded.write.refs.is_empty() {
-            memory.refs = Vec::new();
-        }
-        if folded.write.happened.is_none() {
-            memory.happened = None;
-        }
-        if forgot {
-            for table in ["agent_memory_cues", "agent_memory_embeddings"] {
-                txn.execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
-                    format!("DELETE FROM {table} WHERE memory_id = $1"),
-                    [id.into()],
-                ))
-                .await?;
-            }
-        }
-        // Its words may be the site's own, put back in use elsewhere.
-        elsewhere.push(folded.write.when.clone());
-        for when in &elsewhere {
-            unified::merge_cues(&txn, id, when).await?;
-        }
-        memory.when = myriad_merope::cues::clean(&folded.write.when);
+        .await?
+        .rows_affected();
+    if written == 0 {
+        return Ok(false);
     }
-    state::taken_in(&txn, owner.user, object, &memory.digest(), &mark).await?;
-    txn.commit().await?;
+    unified::put_cues(txn, id, &said.when).await?;
     Ok(true)
 }
 
@@ -1351,6 +1068,10 @@ mod asked_tests;
 #[cfg(test)]
 #[path = "memories_carried_tests.rs"]
 pub(super) mod carried_tests;
+
+#[cfg(test)]
+#[path = "memories_ends_tests.rs"]
+pub(super) mod ends_tests;
 
 #[cfg(test)]
 #[path = "memories_forget_tests.rs"]

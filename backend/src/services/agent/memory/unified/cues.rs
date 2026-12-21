@@ -75,13 +75,53 @@ pub async fn merge_cues(
         .await?;
         both
     };
+    drop_vector(txn, memory_id).await?;
+    Ok(both)
+}
+
+/// Keep exactly `cues` for the memory `memory_id`, in place of what is kept
+/// (none: none are), and let its vector go: it reads differently. The caller
+/// holds the memory, so nobody gives it some meanwhile ([`keep_cues`]).
+pub async fn put_cues(
+    txn: &sea_orm::DatabaseTransaction,
+    memory_id: &str,
+    cues: &[String],
+) -> Result<(), DbErr> {
+    let cues = clean_cues(cues);
+    if cues.is_empty() {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM agent_memory_cues WHERE memory_id = $1",
+            [memory_id.into()],
+        ))
+        .await?;
+    } else {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO agent_memory_cues (memory_id, cues, created_at) \
+             VALUES ($1, $2, $3::timestamptz) \
+             ON CONFLICT (memory_id) DO UPDATE SET cues = EXCLUDED.cues",
+            [
+                memory_id.into(),
+                cues.join("\n").into(),
+                crate::clock::now().into(),
+            ],
+        ))
+        .await?;
+    }
+    drop_vector(txn, memory_id).await
+}
+
+/// The vector of a memory that reads differently now goes, so it is given one
+/// again (`memory::meaning_fill`).
+pub async fn drop_vector(txn: &sea_orm::DatabaseTransaction, memory_id: &str) -> Result<(), DbErr> {
     txn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "DELETE FROM agent_memory_embeddings WHERE memory_id = $1",
         [memory_id.into()],
     ))
     .await?;
-    Ok(both)
+    Ok(())
 }
 
 /// The cues kept for `ids`, one per line, by memory id.

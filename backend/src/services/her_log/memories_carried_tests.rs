@@ -12,7 +12,7 @@ use super::super::{state, store};
 use super::{TransactionTrait, memories, take_in};
 
 pub(in super::super) const OWNER: i32 = 41;
-const PARTNER: &str = "partner_019b76daa80000112233445566778899";
+pub(in super::super) const PARTNER: &str = "partner_019b76daa80000112233445566778899";
 
 pub(in super::super) async fn site(name: &str) -> Option<crate::db::IsolatedSchema> {
     let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
@@ -69,7 +69,7 @@ pub(in super::super) async fn from_the_mac(db: &DatabaseConnection, objects: &[&
     }
 }
 
-async fn one(db: &DatabaseConnection, sql: &str) -> sea_orm::QueryResult {
+pub(in super::super) async fn one(db: &DatabaseConnection, sql: &str) -> sea_orm::QueryResult {
     db.query_one_raw(Statement::from_string(
         DatabaseBackend::Postgres,
         sql.to_string(),
@@ -170,8 +170,9 @@ async fn a_memory_goes_out_and_comes_in_with_what_it_carries() {
 
 /// What another end wrote comes only after the site wrote the memory again,
 /// or retired it: the site's newer row stands, but when that end would have
-/// it come to mind is not lost with it. Put together with the site's once,
-/// and said to her log, so both ends come to the same.
+/// it come to mind is not lost with it. Put together with the site's once;
+/// her log has both already, each in its end's own row, and every end puts
+/// them together as the site does, so nothing is said for it.
 #[tokio::test]
 async fn cues_that_came_late_are_not_lost_under_the_sites_newer_row() {
     let Some(schema) = site("her_log_cues_late").await else {
@@ -183,7 +184,7 @@ async fn cues_that_came_late_are_not_lost_under_the_sites_newer_row() {
     let personal = owner.personal();
     let both = myriad_merope::cues::merge(&["说起宠物时".into()], &["聊到旅行时".into()]);
     for (id, then) in [
-        ("late_again", "content = '养了一只橘猫'"),
+        ("late_again", "content = '养了一只橘猫', words_at = now()"),
         (
             "late_retired",
             "invalid_at = now(), invalid_reason = 'faded'",
@@ -269,7 +270,7 @@ async fn cues_that_came_late_are_not_lost_under_the_sites_newer_row() {
         for _ in 0..2 {
             state::sync(db, &root, OWNER).await.unwrap();
             take_in(db, &root, &owner).await.unwrap();
-            assert_eq!(said().await, 1, "{id}");
+            assert_eq!(said().await, 0, "{id}");
         }
     }
     schema.drop().await;
@@ -369,7 +370,7 @@ async fn words_that_came_late_stand_under_the_sites_newer_retiring() {
 }
 
 /// `body` as `kind` of `object`, written now by the end `origin`.
-async fn by_another(
+pub(in super::super) async fn by_another(
     db: &DatabaseConnection,
     root: &TestRoot,
     (object, origin): (&str, &str),
@@ -498,7 +499,7 @@ async fn what_was_done_here_and_not_said_yet_is_not_lost_to_another_ends_row() {
 
 /// What the end `origin` wrote is not here yet: its rows and their bodies,
 /// or (`bodies`) the bodies alone, until [`come`].
-async fn hold(db: &DatabaseConnection, origin: &str, bodies: bool) {
+pub(in super::super) async fn hold(db: &DatabaseConnection, origin: &str, bodies: bool) {
     db.execute_unprepared(&format!(
         "CREATE TABLE IF NOT EXISTS held_bodies AS SELECT * FROM agent_log_payloads WHERE false; \
          CREATE TABLE IF NOT EXISTS held_rows AS SELECT * FROM agent_log_rows WHERE false; \
@@ -519,7 +520,7 @@ async fn hold(db: &DatabaseConnection, origin: &str, bodies: bool) {
 }
 
 /// What [`hold`] held is here now.
-async fn come(db: &DatabaseConnection) {
+pub(in super::super) async fn come(db: &DatabaseConnection) {
     db.execute_unprepared(
         "INSERT INTO agent_log_rows SELECT * FROM held_rows; DELETE FROM held_rows; \
          INSERT INTO agent_log_payloads SELECT * FROM held_bodies; DELETE FROM held_bodies",
@@ -529,7 +530,7 @@ async fn come(db: &DatabaseConnection) {
 }
 
 /// The site's `id` as a fact `text`, kept now, her log not told yet.
-async fn kept_now(db: &DatabaseConnection, id: &str, text: &str) {
+pub(in super::super) async fn kept_now(db: &DatabaseConnection, id: &str, text: &str) {
     db.execute_unprepared(&format!(
         "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
          concepts, valid_from, created_at, updated_at) VALUES \
@@ -540,7 +541,7 @@ async fn kept_now(db: &DatabaseConnection, id: &str, text: &str) {
 }
 
 /// What the site has of `id`: its text, and whether it is in use.
-async fn kept_as(db: &DatabaseConnection, id: &str) -> (String, bool) {
+pub(in super::super) async fn kept_as(db: &DatabaseConnection, id: &str) -> (String, bool) {
     let row = one(
         db,
         &format!(
@@ -569,7 +570,8 @@ async fn words_changed_here_and_not_said_yet_are_not_lost_either() {
     let edit = async |id: &str, text: &str, ago: i32| {
         db.execute_unprepared(&format!(
             "UPDATE agent_memories SET content = '{text}', \
-             updated_at = now() - interval '{ago} seconds' WHERE id = '{id}'"
+             updated_at = now() - interval '{ago} seconds', \
+             words_at = now() - interval '{ago} seconds' WHERE id = '{id}'"
         ))
         .await
         .unwrap();
@@ -638,8 +640,10 @@ async fn words_changed_here_and_not_said_yet_are_not_lost_either() {
     schema.drop().await;
 }
 
-/// Retired here before her log ever had it: it stays so. Deleted here and
-/// her log not told yet: it does not come back.
+/// Retired here before her log ever had it, and written since by another
+/// end: as her log has it, the site never having told it anything of it
+/// (`core/docs/SHARED_CORE.md`). Deleted here and her log not told yet: it
+/// does not come back.
 #[tokio::test]
 async fn what_went_here_before_her_log_knew_stays_gone() {
     let Some(schema) = site("her_log_unsaid_gone").await else {
@@ -668,14 +672,17 @@ async fn what_went_here_before_her_log_knew_stays_gone() {
         .await;
     }
     take_in(db, &root, &owner).await.unwrap();
-    assert_eq!(kept_as(db, "new").await, ("养了两只猫".to_string(), false));
+    assert_eq!(kept_as(db, "new").await, ("养了两只猫".to_string(), true));
     for _ in 0..2 {
         state::sync(db, &root, OWNER).await.unwrap();
         assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
     }
-    for object in ["memory:new", "memory:gone"] {
+    for (object, last) in [
+        ("memory:new", "memory.write"),
+        ("memory:gone", "memory.retire"),
+    ] {
         let rows = written(db, &root, &owner.personal(), object).await;
-        assert_eq!(rows.last().unwrap().0.kind, "memory.retire", "{object}");
+        assert_eq!(rows.last().unwrap().0.kind, last, "{object}");
     }
     let here = one(
         db,
@@ -687,10 +694,11 @@ async fn what_went_here_before_her_log_knew_stays_gone() {
 }
 
 /// A row may be here before its body. What else the site has of the memory
-/// does not go out as newer than words still to come, and they are taken
-/// when they do; so is a retiring.
+/// goes out beside the words it has, said to be as old as they are, so the
+/// ones still to come stand over them when they do; a retiring counts before
+/// it says why.
 #[tokio::test]
-async fn what_is_still_to_come_is_waited_for() {
+async fn what_is_still_to_come_stands_when_it_comes() {
     let Some(schema) = site("her_log_bodies_late").await else {
         return;
     };
@@ -718,13 +726,14 @@ async fn what_is_still_to_come_is_waited_for() {
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
     state::sync(db, &root, OWNER).await.unwrap();
     come(db).await;
-    assert_eq!(rows().await, 2, "not said over them");
+    let said = written(db, &root, &personal, "memory:late").await;
+    assert_eq!(said.len(), 3);
+    assert_eq!(said[2].1["text"], "养了一只猫");
+    assert_eq!(said[2].1["wordsAt"], said[0].1["wordsAt"], "no newer");
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
     assert_eq!(kept_as(db, "late").await, ("养了两只猫".to_string(), true));
     state::sync(db, &root, OWNER).await.unwrap();
-    let said = written(db, &root, &personal, "memory:late").await;
-    assert_eq!(said.len(), 3);
-    assert_eq!(said[2].1["text"], "养了两只猫");
+    assert_eq!(rows().await, 3, "nothing written back");
     assert_eq!(said[2].1["refs"], json!(["message:1"]));
 
     by_another(
@@ -736,13 +745,28 @@ async fn what_is_still_to_come_is_waited_for() {
     )
     .await;
     hold(db, "dev_mac", true).await;
-    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
-    state::sync(db, &root, OWNER).await.unwrap();
-    come(db).await;
+    // Only the retiring's: the words came before.
+    db.execute_unprepared(
+        "INSERT INTO agent_log_payloads SELECT * FROM held_bodies WHERE row_id IN \
+           (SELECT id FROM agent_log_rows WHERE kind = 'memory.write'); \
+         DELETE FROM held_bodies WHERE row_id IN \
+           (SELECT id FROM agent_log_rows WHERE kind = 'memory.write')",
+    )
+    .await
+    .unwrap();
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
     assert_eq!(kept_as(db, "late").await, ("养了两只猫".to_string(), false));
     state::sync(db, &root, OWNER).await.unwrap();
-    assert_eq!(rows().await, 4);
+    come(db).await;
+    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
+    assert_eq!(kept_as(db, "late").await, ("养了两只猫".to_string(), false));
+    state::sync(db, &root, OWNER).await.unwrap();
+    let said: Vec<String> = written(db, &root, &personal, "memory:late")
+        .await
+        .into_iter()
+        .map(|(row, body)| format!("{} {} {body}", row.kind, row.origin))
+        .collect();
+    assert_eq!(said.len(), 4, "{said:#?}");
     schema.drop().await;
 }
 
@@ -804,6 +828,7 @@ async fn words_that_came_late_before_an_earlier_version_are_taken() {
     let words = |text: &str| json!({"at": 1, "kind": "fact", "text": text});
     let mac = ("memory:m7", "dev_mac");
     by_another(db, &root, mac, "memory.write", words("养了一只猫")).await;
+    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
     let third = ("memory:m7", "dev_old");
     by_another(db, &root, third, "memory.write", words("养了两只猫")).await;
     let retire = json!({"at": 3, "why": "faded"});
@@ -868,7 +893,7 @@ async fn words_forgotten_since_are_not_taken_for_the_sites_own() {
 }
 
 /// Makes the newest row of `object` a stub, as a forget of that row alone does.
-async fn forget_newest(db: &DatabaseConnection, object: &str, kind: &str) {
+pub(in super::super) async fn forget_newest(db: &DatabaseConnection, object: &str, kind: &str) {
     db.execute_unprepared(&format!(
         "DELETE FROM agent_log_payloads WHERE row_id = (SELECT id FROM agent_log_rows \
            WHERE object = '{object}' AND envelope->>'kind' = '{kind}' ORDER BY hlc DESC LIMIT 1); \
@@ -913,7 +938,7 @@ async fn forgotten_words_are_not_written_to_her_log_again() {
     assert_eq!(kept_as(db, "m9").await, ("养了一只猫".to_string(), true));
     let here = memories(db, &owner).await.unwrap().pop().unwrap();
     assert!(
-        here.when.is_empty() && here.refs.is_empty(),
+        here.local.when.is_empty() && here.local.refs.is_empty(),
         "nor what came with them"
     );
     state::sync(db, &root, OWNER).await.unwrap();
@@ -922,7 +947,8 @@ async fn forgotten_words_are_not_written_to_her_log_again() {
     // The site's own words forgotten on their own: changed here after that is
     // taken in, it is said again.
     db.execute_unprepared(
-        "UPDATE agent_memories SET content = '养了三只猫', updated_at = now() WHERE id = 'm9'",
+        "UPDATE agent_memories SET content = '养了三只猫', updated_at = now(), words_at = now() \
+         WHERE id = 'm9'",
     )
     .await
     .unwrap();
@@ -938,7 +964,8 @@ async fn forgotten_words_are_not_written_to_her_log_again() {
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
     assert_eq!(kept_as(db, "m9").await, ("养了一只猫".to_string(), true));
     db.execute_unprepared(
-        "UPDATE agent_memories SET content = '养了四只猫', updated_at = now() WHERE id = 'm9'",
+        "UPDATE agent_memories SET content = '养了四只猫', updated_at = now(), words_at = now() \
+         WHERE id = 'm9'",
     )
     .await
     .unwrap();
@@ -953,6 +980,7 @@ async fn forgotten_words_are_not_written_to_her_log_again() {
     // Theirs alone, and only a retiring of theirs left.
     let mac = ("memory:m10", "dev_mac");
     by_another(db, &root, mac, "memory.write", words("学了钢琴")).await;
+    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
     let retire = json!({"at": 3, "why": "faded"});
     by_another(db, &root, mac, "memory.retire", retire).await;
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
@@ -965,10 +993,11 @@ async fn forgotten_words_are_not_written_to_her_log_again() {
     schema.drop().await;
 }
 
-/// A memory her log has only another end's words of, which never came, retired
-/// here before the two were ever compared: that is said, its words are not.
+/// A memory her log has only another end's words of, which have not come,
+/// retired here before the two were ever compared: that is said, with the
+/// words the site has, and those stand over the older ones when they come.
 #[tokio::test]
-async fn a_retiring_goes_out_beside_words_that_never_came() {
+async fn a_retiring_goes_out_with_its_words_though_others_never_came() {
     let Some(schema) = site("her_log_retired_beside").await else {
         return;
     };
@@ -988,7 +1017,7 @@ async fn a_retiring_goes_out_beside_words_that_never_came() {
         state::sync(db, &root, OWNER).await.unwrap();
         let rows = written(db, &root, &owner.personal(), "memory:m12").await;
         let kinds: Vec<&str> = rows.iter().map(|(row, _)| row.kind.as_str()).collect();
-        assert_eq!(kinds, ["memory.write", "memory.retire"]);
+        assert_eq!(kinds, ["memory.write", "memory.write", "memory.retire"]);
     }
     // Put back in use before they come: that is said, and no more.
     db.execute_unprepared(
@@ -999,11 +1028,11 @@ async fn a_retiring_goes_out_beside_words_that_never_came() {
     .unwrap();
     state::sync(db, &root, OWNER).await.unwrap();
     let rows = written(db, &root, &owner.personal(), "memory:m12").await;
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[2].0.kind, "memory.restore");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3].0.kind, "memory.restore");
     come(db).await;
-    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
-    assert_eq!(kept_as(db, "m12").await, ("养了两只猫".to_string(), true));
+    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
+    assert_eq!(kept_as(db, "m12").await, ("养了一只猫".to_string(), true));
     schema.drop().await;
 }
 
@@ -1024,7 +1053,8 @@ async fn words_changed_and_then_retired_before_the_upgrade_stand() {
         "UPDATE agent_her_state_rows SET took = (SELECT id FROM agent_log_rows \
            WHERE object = 'memory:m13') WHERE object = 'memory:m13'; \
          UPDATE agent_memories SET content = '养了三只猫', invalid_at = now(), \
-           invalid_reason = 'faded', updated_at = now() + interval '1 second' WHERE id = 'm13'",
+           invalid_reason = 'faded', updated_at = now() + interval '1 second', words_at = NULL \
+         WHERE id = 'm13'",
     )
     .await
     .unwrap();
@@ -1038,10 +1068,11 @@ async fn words_changed_and_then_retired_before_the_upgrade_stand() {
     schema.drop().await;
 }
 
-/// A memory deleted here and written again there: while those words have not
-/// come, the ones deleted do not come back in their place.
+/// A memory deleted here and written again there: the ones deleted do not come
+/// back while those words have not come, nor do those when they do. A write
+/// does not put a memory back in use; a restore does.
 #[tokio::test]
-async fn deleted_words_do_not_stand_in_for_those_still_to_come() {
+async fn a_memory_deleted_here_is_not_back_by_being_written_again_there() {
     let Some(schema) = site("her_log_deleted_not_back").await else {
         return;
     };
@@ -1063,6 +1094,11 @@ async fn deleted_words_do_not_stand_in_for_those_still_to_come() {
         assert_eq!(here.try_get::<i64>("", "n").unwrap(), 0);
     }
     come(db).await;
+    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
+    let here = one(db, "SELECT COUNT(*)::BIGINT AS n FROM agent_memories").await;
+    assert_eq!(here.try_get::<i64>("", "n").unwrap(), 0);
+    let mac = ("memory:gone", "dev_mac");
+    by_another(db, &root, mac, "memory.restore", json!({"at": 3})).await;
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
     assert_eq!(kept_as(db, "gone").await, ("养了两只猫".to_string(), true));
     schema.drop().await;
@@ -1119,7 +1155,7 @@ async fn late_cues_are_taken_while_other_words_are_still_to_come() {
     take_in(db, &root, &owner).await.unwrap();
     assert_eq!(kept_as(db, "m11").await, ("养了一只猫".to_string(), true));
     let memory = memories(db, &owner).await.unwrap().pop().unwrap();
-    let mut when = memory.when.clone();
+    let mut when = memory.local.when.clone();
     when.sort();
     let mut both = vec!["看到猫粮".to_string(), "说起宠物".to_string()];
     both.sort();
@@ -1273,7 +1309,8 @@ async fn a_third_ends_older_row_that_came_late_is_put_together_too() {
     }
     assert_eq!(
         written(db, &root, &personal, object).await.len(),
-        before + 1
+        before,
+        "her log has both"
     );
 
     // As one taken in before: only that end's newest row kept, its cues never
@@ -1283,7 +1320,7 @@ async fn a_third_ends_older_row_that_came_late_is_put_together_too() {
          UPDATE agent_her_state_rows SET took = (SELECT id FROM agent_log_rows \
            WHERE object = 'memory:m6' AND origin = 'dev_mac') WHERE object = 'memory:m6'; \
          UPDATE agent_memory_cues SET cues = '说起宠物时' WHERE memory_id = 'm6'; \
-         UPDATE agent_memories SET content = '养了三只猫' WHERE id = 'm6'",
+         UPDATE agent_memories SET content = '养了三只猫', words_at = NULL WHERE id = 'm6'",
     )
     .await
     .unwrap();
@@ -1490,16 +1527,15 @@ async fn what_another_end_did_not_say_stays_as_the_site_has_it() {
         kept.try_get::<Option<Value>>("", "happened").unwrap(),
         Some(json!({"from": "2026-10"}))
     );
-    // Her log's newest words have none of them: the site says them once.
+    // Her log has them already, in an older write: nothing is said again.
     for _ in 0..2 {
         state::sync(db, &root, OWNER).await.unwrap();
         let rows = written(db, &root, &personal, "memory:m3").await;
-        let (last, body) = rows.last().unwrap();
-        assert_ne!(last.origin, "dev_mac");
+        let body = &rows[0].1;
         assert_eq!(body["evidence"], json!("我周五考试"));
         assert_eq!(body["refs"], json!(["message:12"]));
         assert_eq!(body["happened"], json!({"from": "2026-10"}));
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 2);
     }
 
     let kept = from_the_mac_with(json!({"at": 3, "kind": "fact", "text": "周五考数学",
