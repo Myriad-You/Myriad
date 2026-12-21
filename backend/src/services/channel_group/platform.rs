@@ -382,7 +382,19 @@ pub(super) async fn send_sticker(
                 None => false,
             }
         }
-        ChannelPlatform::Qq | ChannelPlatform::Feishu => false,
+        ChannelPlatform::Qq => match crate::services::qq_bot::outbound_auth_header().await {
+            Ok(auth) => crate::services::qq_work::send_group_image(
+                &db,
+                &auth,
+                &message.chat,
+                &prepared.bytes,
+                Some(&message.message_id),
+            )
+            .await
+            .is_ok(),
+            Err(_) => false,
+        },
+        ChannelPlatform::Feishu => false,
     };
     if sent {
         stickers::sent(&db, &sticker).await;
