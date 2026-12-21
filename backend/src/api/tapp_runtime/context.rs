@@ -99,11 +99,12 @@ pub async fn get_context_user(
             .await
         {
             display_name = row.try_get("", "display_name").ok();
-            // tapp 沙箱同样只该拿到可显示地址（防盗链直链在 iframe 里一样裂）
-            avatar_url = crate::services::avatar::proxied_avatar(
+            // 沙箱只放行本站图片：外站头像（OAuth 头像等）换成本站转发的地址
+            avatar_url = crate::services::signed_image::same_origin_image(
                 row.try_get::<Option<String>>("", "avatar_url")
                     .ok()
                     .flatten(),
+                &crate::federation::types::get_base_url().await,
             );
         }
     }

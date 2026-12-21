@@ -869,6 +869,11 @@ pub(super) fn build_authenticated_router(
         )
         // Image proxy route
         .route("/api/proxy/image", get(api::proxy::proxy_image))
+        // Pictures on other sites, at addresses this server signed
+        .route(
+            crate::services::signed_image::SIGNED_IMAGE_PATH,
+            get(api::proxy::proxy_signed_image),
+        )
         // Client geo location route
         .route("/api/proxy/client-geo", get(api::proxy::get_client_geo))
         // Hitokoto proxy route

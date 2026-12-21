@@ -68,6 +68,9 @@ describe('proxyImageUrl', () => {
   it('does not double-proxy', () => {
     const once = proxyImageUrl('https://i0.hdslb.com/bfs/face/x.jpg')!
     assert.equal(proxyImageUrl(once), once)
+    // Addresses the server signed for avatars on other sites.
+    const signed = '/api/proxy/image/signed?url=https%3A%2F%2Fi0.hdslb.com%2Fa.jpg&sig=00'
+    assert.equal(proxyImageUrl(signed), signed)
   })
 
   it('upgrades protocol-relative and http', () => {

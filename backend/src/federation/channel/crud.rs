@@ -5,6 +5,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, T
 use serde_json::json;
 
 use crate::federation::types::*;
+use crate::services::signed_image::same_origin_image;
 
 use super::e2e::load_e2e_session;
 use super::outbound::record;
@@ -105,7 +106,7 @@ pub async fn create_channel(
                 .display_name
                 .clone()
                 .or_else(|| remote.username.clone()),
-            remote_actor_avatar: remote.avatar_url.clone(),
+            remote_actor_avatar: same_origin_image(remote.avatar_url.clone(), &base_url),
             channel_type: channel_type.to_string(),
             status: row.try_get::<String>("", "status").unwrap_or_default(),
             transport: row.try_get::<String>("", "transport").unwrap_or_default(),
@@ -197,7 +198,7 @@ pub async fn create_channel(
                     .display_name
                     .clone()
                     .or_else(|| remote.username.clone()),
-                remote_actor_avatar: remote.avatar_url.clone(),
+                remote_actor_avatar: same_origin_image(remote.avatar_url.clone(), &base_url),
                 channel_type: channel_type.to_string(),
                 status: existing.try_get::<String>("", "status").unwrap_or_default(),
                 transport: existing
@@ -265,7 +266,7 @@ pub async fn create_channel(
             .display_name
             .clone()
             .or_else(|| remote.username.clone()),
-        remote_actor_avatar: remote.avatar_url.clone(),
+        remote_actor_avatar: same_origin_image(remote.avatar_url.clone(), &base_url),
         channel_type: channel_type.to_string(),
         status: "pending".to_string(),
         transport: transport.to_string(),
@@ -315,9 +316,11 @@ pub async fn list_channels(
             remote_actor_name: row
                 .try_get::<Option<String>>("", "remote_actor_name")
                 .unwrap_or(None),
-            remote_actor_avatar: row
-                .try_get::<Option<String>>("", "avatar_url")
-                .unwrap_or(None),
+            remote_actor_avatar: same_origin_image(
+                row.try_get::<Option<String>>("", "avatar_url")
+                    .unwrap_or(None),
+                &base_url,
+            ),
             channel_type: row.try_get("", "channel_type").unwrap_or_default(),
             status: row.try_get("", "status").unwrap_or_default(),
             transport: row.try_get("", "transport").unwrap_or_default(),
@@ -372,9 +375,11 @@ pub async fn get_channel(
         remote_actor_name: row
             .try_get::<Option<String>>("", "remote_actor_name")
             .unwrap_or(None),
-        remote_actor_avatar: row
-            .try_get::<Option<String>>("", "avatar_url")
-            .unwrap_or(None),
+        remote_actor_avatar: same_origin_image(
+            row.try_get::<Option<String>>("", "avatar_url")
+                .unwrap_or(None),
+            &get_base_url().await,
+        ),
         channel_type: row.try_get("", "channel_type").unwrap_or_default(),
         status: row.try_get("", "status").unwrap_or_default(),
         transport: row.try_get("", "transport").unwrap_or_default(),

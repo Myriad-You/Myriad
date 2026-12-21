@@ -205,13 +205,37 @@ fn get_domain_key(url: &str) -> String {
 /// 等待获取代理许可
 /// 如果获取成功返回 Ok(()), 超时返回 Err(())
 async fn wait_for_proxy_permit(url: &str) -> Result<(), ()> {
-    let domain = get_domain_key(url);
+    wait_for_permit(get_domain_key(url)).await
+}
+
+/// 限流表最多记多少个域名。名单内的域名就十来个；签名转发按来源主机各记一个。
+const MAX_PROXY_LIMITERS: usize = 512;
+
+/// 已经攒满的桶和新桶没有区别，表满时先清掉它们；还是满的就清空，宁可放松一次限流。
+fn make_room_for_limiter(limiters: &mut HashMap<String, TokenBucket>) {
+    if limiters.len() < MAX_PROXY_LIMITERS {
+        return;
+    }
+    limiters.retain(|_, bucket| {
+        bucket.refill();
+        bucket.tokens < bucket.capacity
+    });
+    if limiters.len() >= MAX_PROXY_LIMITERS {
+        limiters.clear();
+    }
+}
+
+/// 按 `domain` 这个键排队取令牌。
+pub(super) async fn wait_for_permit(domain: String) -> Result<(), ()> {
     let start = Instant::now();
     let timeout = Duration::from_secs(15); // 最多等待15秒
 
     loop {
         let wait_duration = {
             let mut limiters = PROXY_LIMITERS.lock().await;
+            if !limiters.contains_key(&domain) {
+                make_room_for_limiter(&mut limiters);
+            }
             let bucket = limiters.entry(domain.clone()).or_insert_with(|| {
                 // 针对不同域名设置不同的限流策略
                 match domain.as_str() {
@@ -360,6 +384,25 @@ pub async fn proxy_image(Query(params): Query<ImageProxyQuery>) -> Response {
         }
     };
 
+    // Cache-Control max-age=604800
+    relay_image(
+        &url,
+        response,
+        "public, max-age=604800, immutable",
+        MAX_IMAGE_BYTES,
+    )
+    .await
+}
+
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// 把取到的上游图片回给浏览器：拒 SVG，非图片给占位图，超过 `max_bytes` 就中断。
+pub(super) async fn relay_image(
+    url: &str,
+    response: reqwest::Response,
+    cache_control: &'static str,
+    max_bytes: usize,
+) -> Response {
     // 获取内容类型
     let content_type = response
         .headers()
@@ -381,38 +424,32 @@ pub async fn proxy_image(Query(params): Query<ImageProxyQuery>) -> Response {
     // 非 `image/*` → soft-fail 占位图，不是 400。
     if !content_type.starts_with("image/") {
         tracing::debug!(%url, %content_type, "Image proxy rejected non-image content");
-        return soft_fail_placeholder("non-image content-type", &url);
+        return soft_fail_placeholder("non-image content-type", url);
     }
 
-    // `read_limited_body` 逐块累加、一超限就中断（MAX_IMAGE_BYTES = 10 MiB）。
-    const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-    let image_data = match crate::services::outbound_security::read_limited_body(
-        response,
-        MAX_IMAGE_BYTES,
-    )
-    .await
-    {
-        Ok(data) => data,
-        Err(e) => {
-            tracing::warn!(%url, error = %e, "🚨 Image proxy body rejected");
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Image size exceeds the 10MB limit or could not be read",
-            )
-                .into_response();
-        }
-    };
+    // `read_limited_body` 逐块累加、一超限就中断。
+    let image_data =
+        match crate::services::outbound_security::read_limited_body(response, max_bytes).await {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::warn!(%url, error = %e, "🚨 Image proxy body rejected");
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Image size exceeds the {}MB limit or could not be read",
+                        max_bytes / (1024 * 1024)
+                    ),
+                )
+                    .into_response();
+            }
+        };
 
     // 返回图片
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, content_type),
-            // Cache-Control max-age=604800
-            (
-                header::CACHE_CONTROL,
-                "public, max-age=604800, immutable".to_string(),
-            ),
+            (header::CACHE_CONTROL, cache_control.to_string()),
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
         ],
         image_data,
@@ -534,6 +571,32 @@ mod image_proxy_tests {
         assert_eq!(&TRANSPARENT_1X1_PNG[0..8], b"\x89PNG\r\n\x1a\n");
         // IHDR width/height = 1
         assert_eq!(&TRANSPARENT_1X1_PNG[16..24], &[0, 0, 0, 1, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_full_limiter_table_forgets_the_hosts_that_are_idle_first() {
+        // 不回填的桶：取过令牌的一直算在用，没取过的一直是满的。
+        let table = |used: usize| -> HashMap<String, TokenBucket> {
+            (0..MAX_PROXY_LIMITERS)
+                .map(|n| {
+                    let mut bucket = TokenBucket::new(0.0, 2.0);
+                    if n < used {
+                        assert!(bucket.try_acquire().is_none());
+                    }
+                    (format!("signed:{n}.example"), bucket)
+                })
+                .collect()
+        };
+        let mut limiters = table(3);
+        make_room_for_limiter(&mut limiters);
+        assert_eq!(limiters.len(), 3);
+        assert!(limiters.contains_key("signed:0.example"));
+        make_room_for_limiter(&mut limiters);
+        assert_eq!(limiters.len(), 3, "有空位时不动");
+
+        let mut busy = table(MAX_PROXY_LIMITERS);
+        make_room_for_limiter(&mut busy);
+        assert!(busy.is_empty());
     }
 
     #[tokio::test]
