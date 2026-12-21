@@ -129,6 +129,7 @@ fn memory_row(id: &str, content: &str) -> agent_memories::Model {
         happened: None,
         refs: None,
         written_by: None,
+        words_at: None,
     }
 }
 

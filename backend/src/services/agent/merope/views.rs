@@ -270,6 +270,7 @@ mod tests {
             happened: None,
             refs: None,
             written_by: None,
+            words_at: None,
         }
     }
 
@@ -364,6 +365,7 @@ mod tests {
                 happened: None,
                 refs: None,
                 written_by: None,
+                words_at: None,
             })
             .collect();
         // Newest first in: own_0 is the newest, own_299 the oldest.
@@ -422,6 +424,7 @@ mod tests {
             happened: None,
             refs: None,
             written_by: None,
+            words_at: None,
         };
         assert_eq!(
             view_of(&row),

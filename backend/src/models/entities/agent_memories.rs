@@ -54,6 +54,12 @@ pub struct Model {
     /// (`unified::provenance::written_by`); none for rows from before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_by: Option<String>,
+    /// When its words (`content` and `kind`) last changed, not when it was
+    /// last touched: whose words stand between her ends goes by it
+    /// (`myriad_memory::ends`). None where that was never kept (rows from
+    /// before); nothing is filled in for them but what her log says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -206,6 +206,7 @@ fn row(id: &str, content: &str, importance: f64, age_secs: i64) -> agent_memorie
         happened: None,
         refs: None,
         written_by: None,
+        words_at: None,
     }
 }
 

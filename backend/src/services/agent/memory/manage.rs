@@ -16,7 +16,7 @@
 
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    TransactionTrait,
+    TransactionTrait, sea_query::Expr,
 };
 
 use crate::models::entities::{agent_memories, agent_messages, agent_sessions};
@@ -92,6 +92,13 @@ pub async fn list_all<C: ConnectionTrait>(
         .await
 }
 
+/// When the words of a row changed, as it is given `$1` to say, `$2` being
+/// now: later than whatever was kept before, though the clock is slow, so
+/// the change never reads as older than the words it was made of. One saved
+/// as it was has changed nothing.
+const CHANGED_AT: &str = "CASE WHEN btrim(content, E' \\t\\r\\n') = $1 THEN words_at \
+    ELSE GREATEST($2::timestamptz, words_at + interval '1 millisecond') END";
+
 /// Edit any active memory. Returns whether a row changed.
 pub async fn update_any<C: ConnectionTrait>(
     db: &C,
@@ -102,12 +109,17 @@ pub async fn update_any<C: ConnectionTrait>(
     if content.is_empty() {
         return Ok(false);
     }
+    let now = crate::clock::now().fixed_offset();
     let result = agent_memories::Entity::update_many()
         .set(agent_memories::ActiveModel {
-            content: Set(content),
-            updated_at: Set(crate::clock::now().fixed_offset()),
+            content: Set(content.clone()),
+            updated_at: Set(now),
             ..Default::default()
         })
+        .col_expr(
+            agent_memories::Column::WordsAt,
+            Expr::cust_with_values(CHANGED_AT, [sea_orm::Value::from(content), now.into()]),
+        )
         .filter(agent_memories::Column::InvalidAt.is_null())
         .filter(agent_memories::Column::Id.eq(id))
         // Until when they are to be left alone is in what it rests on, not
@@ -730,6 +742,7 @@ mod tests {
             happened: None,
             refs: None,
             written_by: None,
+            words_at: None,
         }
     }
 

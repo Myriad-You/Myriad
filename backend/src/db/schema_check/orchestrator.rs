@@ -176,7 +176,9 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 2026.12.15.1：记忆加三个可空列：说的事什么时候发生 `agent_memories.happened`、它靠的原话
 /// `refs`（`message:<id>`，只记以后写下的，老行不回填）、写它的是哪条写入路径的哪一版 `written_by`
 /// （随 004 一起建，旧库走通用 ADD，已有行为空）。旧二进制不认识它们也照常启动。
-pub const SCHEMA_VERSION: &str = "2026.12.15.1";
+/// 2026.12.22.1：记忆加一个可空列 `agent_memories.words_at`：正文和种类上次改的时刻，两端谁的字算数看它
+/// （随 004 一起建，旧库走通用 ADD，建列时不回填，以后照她的日志补）。旧二进制不认识它也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.12.22.1";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);

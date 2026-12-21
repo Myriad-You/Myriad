@@ -318,6 +318,7 @@ mod tests {
             happened: None,
             refs: None,
             written_by: None,
+            words_at: None,
         }
     }
 

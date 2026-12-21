@@ -729,7 +729,7 @@ ALTER TABLE agent_persona DROP COLUMN zone, DROP COLUMN field_revs;
 INSERT INTO agent_memories (id, kind, content, source, venue, valid_from, created_at, updated_at)
 VALUES ('own_schema_fixture', 'doing', '去河边走了一圈', 'own', 'own', NOW(), NOW(), NOW());
 ALTER TABLE agent_memories DROP COLUMN superseded_by, DROP COLUMN origin, DROP COLUMN happened,
-    DROP COLUMN refs, DROP COLUMN written_by;
+    DROP COLUMN refs, DROP COLUMN written_by, DROP COLUMN words_at;
 INSERT INTO agent_proactive_messages (user_id, role, content, created_at)
 VALUES (2147483647, 'assistant', '在忙吗？', NOW());
 DROP TRIGGER trg_agent_proactive_messages_conversation_updated ON agent_proactive_messages;
@@ -945,7 +945,7 @@ ALTER TABLE agent_proactive_messages DROP COLUMN say_id, DROP COLUMN metadata;
     let memory = db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT origin, superseded_by, happened, refs, written_by FROM agent_memories \
+            "SELECT origin, superseded_by, happened, refs, written_by, words_at FROM agent_memories \
              WHERE id = 'own_schema_fixture'",
         ))
         .await
@@ -970,6 +970,12 @@ ALTER TABLE agent_proactive_messages DROP COLUMN say_id, DROP COLUMN metadata;
     }
     assert_eq!(
         memory.try_get::<Option<String>>("", "written_by").unwrap(),
+        None
+    );
+    assert_eq!(
+        memory
+            .try_get::<Option<chrono::DateTime<chrono::FixedOffset>>>("", "words_at")
+            .unwrap(),
         None
     );
     // A line she said before lines kept their `say`: the columns come back, empty.
@@ -2102,4 +2108,70 @@ async fn an_unfinished_media_upgrade_is_refused() {
         "{error}"
     );
     finished.expect("a finished media upgrade migrates");
+}
+
+/// 旧版本标记过的库（标记了 2026.12.15.1，没有 `words_at`）启动一次：这一列有了，
+/// 已有的行是空的，版本记上新的。自己建一个库：检查只看 `public`。
+#[tokio::test]
+async fn a_database_marked_at_an_older_version_gets_when_words_changed() {
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, Statement};
+    let Some(url) =
+        crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL", "MYRIAD_SCHEMA_DRIFT_DB"])
+    else {
+        eprintln!("skipping: set MYRIAD_MEDIA_TEST_DATABASE_URL to run the upgrade check");
+        return;
+    };
+    let _turn = crate::db::SCHEMA_WORK
+        .acquire()
+        .await
+        .expect("never closed");
+    let name = format!("myriad_upgrade_test_{}", uuid::Uuid::new_v4().simple());
+    let admin = Database::connect(&url).await.expect("connect test db");
+    admin
+        .execute_unprepared(&format!("CREATE DATABASE {name} TEMPLATE template0"))
+        .await
+        .expect("create the test's own database");
+    let mut own = url::Url::parse(&url).expect("a database url");
+    own.set_path(&name);
+    let mut options = ConnectOptions::new(own.to_string());
+    options.max_connections(4).sqlx_logging(false);
+    let db = Database::connect(options).await.expect("connect to it");
+    crate::db::Migrator::up(&db, None).await.expect("migrate");
+    db.execute_unprepared(
+        "ALTER TABLE agent_memories DROP COLUMN words_at;
+         CREATE TABLE IF NOT EXISTS _schema_versions (
+             version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+         INSERT INTO _schema_versions (version) VALUES ('2026.12.15.1');
+         INSERT INTO agent_memories (id, kind, content, speaker, source, venue, audience, \
+             concepts, valid_from, created_at, updated_at) VALUES ('old', 'fact', '旧的一条', \
+             'agent', 'doing', 'own', '[]', '[]', NOW(), NOW(), NOW())",
+    )
+    .await
+    .expect("as the older version left it");
+
+    let started = ensure_schema(&db).await;
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!(
+                "SELECT (SELECT words_at FROM agent_memories WHERE id = 'old') AS words_at, \
+                 EXISTS (SELECT 1 FROM _schema_versions WHERE version = '{}') AS marked",
+                super::orchestrator::SCHEMA_VERSION
+            ),
+        ))
+        .await;
+    db.close().await.expect("close");
+    admin
+        .execute_unprepared(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .await
+        .expect("drop the test's own database");
+    started.expect("an older database starts");
+    let row = row.expect("the column is there").expect("one row");
+    assert_eq!(
+        row.try_get::<Option<chrono::DateTime<chrono::FixedOffset>>>("", "words_at")
+            .expect("read"),
+        None,
+        "not filled when it is made"
+    );
+    assert!(row.try_get::<bool>("", "marked").expect("read"));
 }

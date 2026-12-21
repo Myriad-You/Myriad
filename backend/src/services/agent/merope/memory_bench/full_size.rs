@@ -163,6 +163,7 @@ pub(super) async fn her_memory_at_its_full_size() {
                         happened: Set(None),
                         refs: Set(None),
                         written_by: Set(None),
+                        words_at: Set(None),
                     }
                 })
                 .collect();

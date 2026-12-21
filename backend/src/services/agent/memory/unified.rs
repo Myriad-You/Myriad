@@ -532,6 +532,7 @@ async fn insert_new<C: ConnectionTrait>(
         happened: Set(None),
         refs: Set(None),
         written_by: Set(Some(provenance::written_by::REMEMBER.into())),
+        words_at: Set(Some(now)),
     }
     .insert(db)
     .await?;
@@ -705,3 +706,5 @@ fn fade_order(left: &agent_memories::Model, right: &agent_memories::Model) -> st
 mod db_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod words_at_tests;

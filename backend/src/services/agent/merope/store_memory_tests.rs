@@ -32,6 +32,7 @@ async fn seed_fact_at(
         happened: Set(None),
         refs: Set(None),
         written_by: Set(None),
+        words_at: Set(None),
     }
     .insert(db)
     .await

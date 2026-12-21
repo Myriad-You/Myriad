@@ -1,7 +1,7 @@
 use super::*;
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 
-async fn temp_db() -> Option<DatabaseConnection> {
+pub(super) async fn temp_db() -> Option<DatabaseConnection> {
     let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
     let mut options = sea_orm::ConnectOptions::new(url);
     options.max_connections(1).sqlx_logging(false);
@@ -13,7 +13,7 @@ async fn temp_db() -> Option<DatabaseConnection> {
     Some(db)
 }
 
-fn fact(user_id: i32, content: &str) -> NewMemory {
+pub(super) fn fact(user_id: i32, content: &str) -> NewMemory {
     NewMemory {
         user_id,
         kind: MemoryKind::Fact,
