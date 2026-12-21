@@ -5,7 +5,7 @@
 //! (`myriad_merope::settle_raw::box_is_full`, counted as production counts
 //! it: each line of theirs, and her answer to it) and once it is over (its
 //! turns a minute apart, it never goes quiet before). Each time in passes,
-//! as production's job goes on (`settle_raw::pass_end`), and tried again as
+//! as production's job goes on (`settle_raw::this_pass`), and tried again as
 //! production tries a stretch again.
 
 use super::*;
@@ -84,7 +84,7 @@ pub(in super::super) async fn session(
         let s_end = turn_parts[stretch.end - 1].1;
         let mut start = s_start;
         while start < s_end {
-            let end = start + settle_raw::pass_end(&parts[start..s_end]);
+            let end = start + settle_raw::this_pass(&parts[start..s_end]).end;
             let before =
                 &parts[start.saturating_sub(myriad_merope::settle_raw::BEFORE_SHOWN)..start];
             let pass = &parts[start..end];
