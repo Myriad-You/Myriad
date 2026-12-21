@@ -22,10 +22,7 @@
 //!   was said on, written again from what is left ([`traces`]).
 //! - a day with them (`day_with`): written from that whole day of private
 //!   talk, and written again for any day without one, so the day's lines and
-//!   chat diary go. Only when it is forgotten here: another end's forget of
-//!   one ([`forget_taken_in`]) names the day's line alone, which goes there
-//!   too when one line said that day is forgotten, and the rest of the day
-//!   stays.
+//!   chat diary go.
 //!
 //! What cannot go, and why:
 //!
@@ -177,8 +174,7 @@ pub async fn forget<C: ConnectionTrait>(
                 }
             }
             CameFrom::Day(start, end) => {
-                took.lines
-                    .extend(delete_day(db, user_id, start, end).await?);
+                took.lines.extend(delete_day(db, user_id, start, end).await?);
                 notes.push((user_id, delete_diary(db, user_id, None, start, end).await?));
             }
         }
@@ -260,9 +256,7 @@ async fn came_from_lines<C: ConnectionTrait>(
 /// `own_venue` with no person) that another end forgot, taken in here:
 /// the memory-work lock first, then the row, then the words it came from,
 /// on the caller's transaction. The lines deleted, and the notes of her
-/// diary; none when there is no such row here, it is a group's, or it is the
-/// line of a day with them: that end lets it go with one line said that day,
-/// or alone, and deletes none of the day's talk for it.
+/// diary; none when there is no such row here or it is a group's.
 pub async fn forget_taken_in<C: ConnectionTrait>(
     db: &C,
     user_id: i32,
@@ -278,7 +272,6 @@ pub async fn forget_taken_in<C: ConnectionTrait>(
         .await?
         .filter(|row| {
             !row.venue.starts_with("group:")
-                && row.source != chat_days::SOURCE
                 && (row.user_id == Some(user_id)
                     || (row.user_id.is_none() && row.venue == own_venue))
         });
