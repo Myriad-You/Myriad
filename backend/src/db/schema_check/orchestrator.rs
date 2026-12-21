@@ -174,7 +174,7 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 2026.12.8.1：名字怎么念 `agent_name_readings`（她从聊天里学到、自己查到的读法，只在送去语音的文字里替换；
 /// `name_readings.sql`，随 004 与 `ensure_name_readings_table` 一起建）。旧二进制不认识它也照常启动。
 /// 2026.12.15.1：记忆加三个可空列：说的事什么时候发生 `agent_memories.happened`、它靠的原话
-/// `refs`（`message:<id>`，站点自己的老行启动时由 `old_rows` 按 `agent_messages.metadata.told` 补上）、写它的是哪条写入路径的哪一版 `written_by`
+/// `refs`（`message:<id>`，只记以后写下的，老行不回填）、写它的是哪条写入路径的哪一版 `written_by`
 /// （随 004 一起建，旧库走通用 ADD，已有行为空）。旧二进制不认识它们也照常启动。
 pub const SCHEMA_VERSION: &str = "2026.12.15.1";
 
