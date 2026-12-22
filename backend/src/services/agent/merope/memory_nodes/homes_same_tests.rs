@@ -9,7 +9,7 @@
 //! [`super::homes`]'s own tests; this only says that none of the rest moved.
 
 use chrono::NaiveDate;
-use myriad_nodes::trust::view_may_change;
+use myriad_nodes::hang::{day_bounds, row_intent};
 use myriad_persona_sync::canonical::sha256_hex;
 use serde_json::{Value, json};
 
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::models::entities::agent_memories;
 use crate::services::agent::memory::unified::OWN_VENUE;
-use crate::services::agent::merope::clock::{self, Zone};
+use crate::services::agent::merope::clock::Zone;
 
 const SOURCES: [&str; 13] = [
     "about_me",
@@ -142,19 +142,17 @@ fn said(home: Option<Home>, counts: bool) -> String {
     )
 }
 
-/// The site's own reading of whether a row counts for a view.
-fn site_counts(row: &agent_memories::Model) -> bool {
-    let cite = format!("memory:{}", row.id);
-    view_may_change(std::slice::from_ref(&cite), &hanging::known_for(row, &cite))
-}
-
 #[test]
 fn every_row_still_goes_where_it_went() {
     let mut got = Vec::new();
     for source in SOURCES {
         let (mut all, mut homed) = (String::new(), 0);
         each(source, |row, before, owner| {
-            let line = said(homes::home(row, before, owner), site_counts(row));
+            let home = homes::home(row, before, owner);
+            let counts = home
+                .as_ref()
+                .is_some_and(|home| homes::counts(row, &home.audience));
+            let line = said(home, counts);
             homed += usize::from(line != "-\n");
             all.push_str(&line);
         });
@@ -181,93 +179,6 @@ fn every_row_still_goes_where_it_went() {
             ": 0 353c1926133c3dc1",
         ]
     );
-}
-
-/// Where the core puts the row, asked as the site asks it.
-fn in_core(
-    row: &agent_memories::Model,
-    before: Option<&Before>,
-    owner: Option<i32>,
-) -> (Option<Home>, bool) {
-    use super::audience;
-    use myriad_nodes::hang as core;
-    let them = row.user_id.filter(|user_id| *user_id > 0);
-    let place = if row.venue == OWN_VENUE {
-        owner.map(|owner| (owner, audience::OWN.to_string()))
-    } else if let Some(group) = row.venue.strip_prefix("group:") {
-        owner
-            .filter(|_| !group.is_empty())
-            .map(|owner| (owner, audience::group(group)))
-    } else {
-        them.map(|user_id| (user_id, audience::private_talk(user_id, owner)))
-    };
-    let Some((user_id, talk)) = place else {
-        return (None, false);
-    };
-    let asked = core::Row {
-        id: &row.id,
-        source: &row.source,
-        speaker: &row.speaker,
-        content: &row.content,
-        evidence: row.evidence.as_deref(),
-    };
-    let person = them.map(|user_id| audience::person_key(&talk, user_id));
-    let was = before.map(|before| core::Before {
-        id: &before.id,
-        source: &before.source,
-        reason: before.reason.as_deref(),
-    });
-    // A venue the site does not know is no evidence for a view: the site
-    // judges that (`hanging::known_for`), the core does not.
-    let counts = (row.venue == "private" || row.venue == OWN_VENUE) && core::counts(&asked, &talk);
-    let home = core::home(
-        &asked,
-        &talk,
-        person
-            .as_deref()
-            .and_then(|key| key.strip_prefix("person:")),
-        was.as_ref(),
-    )
-    .map(|home| Home {
-        user_id,
-        named: match home.named {
-            core::Named::Person => Named::Person(them.unwrap()),
-            core::Named::Group => Named::Group(talk["group:".len()..].to_string()),
-            core::Named::Her => Named::Her,
-        },
-        hang: match home.hang {
-            core::Hang::Entry { said_by } => Hang::Entry { said_by },
-            core::Hang::Span { said_by, day } => Hang::Span { said_by, day },
-            core::Hang::View { view, instead } => Hang::View { view, instead },
-            core::Hang::Open { follows, closed } => Hang::Open { follows, closed },
-        },
-        audience: talk,
-        key: home.key,
-        text: home.text,
-    });
-    (home, counts)
-}
-
-/// The site's rules and the core's, one row at a time.
-#[test]
-fn the_core_puts_every_row_where_the_site_does() {
-    let (mut rows, mut other) = (0usize, Vec::new());
-    for source in SOURCES {
-        each(source, |row, before, owner| {
-            rows += 1;
-            let site = said(homes::home(row, before, owner), site_counts(row));
-            let (home, counts) = in_core(row, before, owner);
-            let core = said(home, counts);
-            if site != core && other.len() < 5 {
-                other.push(format!(
-                    "{source} in {} by {}:\n  site {site}  core {core}",
-                    row.venue, row.speaker
-                ));
-            }
-        });
-    }
-    assert!(other.is_empty(), "of {rows}:\n{}", other.join("\n"));
-    println!("{rows} rows the same");
 }
 
 /// Nodes with sore spots on them in every way they come to be, and what
@@ -323,37 +234,8 @@ fn a_sore_spot_is_still_kept_on_the_same_item() {
     assert_eq!(&sha256_hex(all.as_bytes())[..16], "0615a841e0ebfb16");
 }
 
-#[test]
-fn the_core_keeps_a_sore_spot_on_the_same_item() {
-    use myriad_nodes::hang::{OpenItem, sore_item};
-    each_item(|head, follows, memory| {
-        let mut items = Vec::new();
-        for (id, item) in head
-            .and_then(|head| head["open"].as_object())
-            .into_iter()
-            .flatten()
-        {
-            let because = std::iter::once(item)
-                .chain(item["history"].as_array().into_iter().flatten())
-                .chain(item["rivals"].as_array().into_iter().flatten())
-                .flat_map(|version| version["value"]["because"].as_array().into_iter().flatten())
-                .filter_map(|cite| cite.as_str().map(str::to_string))
-                .collect();
-            items.push(OpenItem {
-                id: id.clone(),
-                because,
-            });
-        }
-        assert_eq!(
-            sore_item(&items, follows, memory),
-            hanging::item_of(head, follows, memory),
-            "{head:?} {follows:?} {memory}"
-        );
-    });
-}
-
 /// Three years of days in zones that turn at, before and after midnight.
-async fn each_day(mut on: impl FnMut(Zone, NaiveDate)) {
+fn each_day(mut on: impl FnMut(Zone, NaiveDate)) {
     for zone in [
         Zone::Named(chrono_tz::Asia::Shanghai),
         Zone::Named(chrono_tz::America::New_York),
@@ -370,58 +252,11 @@ async fn each_day(mut on: impl FnMut(Zone, NaiveDate)) {
     }
 }
 
-#[tokio::test]
-async fn a_day_still_runs_from_its_midnight_to_the_next() {
-    let mut days = Vec::new();
-    each_day(|zone, day| days.push((zone, day))).await;
+#[test]
+fn a_day_still_runs_from_its_midnight_to_the_next() {
     let mut all = String::new();
-    for (zone, day) in days {
-        let bounds = clock::in_zone(zone, async { hanging::day_bounds(day) }).await;
-        assert_eq!(bounds, myriad_nodes::hang::day_bounds(day, &zone), "{day}");
-        all.push_str(&format!("{day} {bounds:?}\n"));
-    }
+    each_day(|zone, day| all.push_str(&format!("{day} {:?}\n", day_bounds(day, &zone))));
     assert_eq!(&sha256_hex(all.as_bytes())[..16], "2b855d912c2d8b83");
-}
-
-/// What a thread's or a want's row said as her intent, as
-/// `home_intents::as_intent` had it.
-fn intent_before(
-    source: &str,
-    content: &str,
-    evidence: Option<&str>,
-) -> Option<(String, Option<i64>)> {
-    let cut = |text: &str| {
-        homes::clean(text)
-            .chars()
-            .take(myriad_nodes::limits::TEXT_CHARS)
-            .collect::<String>()
-            .trim()
-            .to_string()
-    };
-    let content = cut(content);
-    if content.is_empty() {
-        return None;
-    }
-    if source == "want" {
-        return Some((content, None));
-    }
-    let evidence: Value = evidence
-        .and_then(|evidence| serde_json::from_str(evidence).ok())
-        .unwrap_or(Value::Null);
-    let about = evidence["about"]
-        .as_str()
-        .map(homes::clean)
-        .unwrap_or_default();
-    let text = if about.is_empty() {
-        content
-    } else {
-        cut(&format!("{about} — {content}"))
-    };
-    let due = evidence["due"]
-        .as_str()
-        .and_then(|due| chrono::DateTime::parse_from_rfc3339(due).ok())
-        .map(|due| due.timestamp_micros());
-    Some((text, due))
 }
 
 fn each_intent(mut on: impl FnMut(&str, &str, Option<&str>)) {
@@ -457,41 +292,8 @@ fn each_intent(mut on: impl FnMut(&str, &str, Option<&str>)) {
 fn a_row_still_says_the_same_as_her_intent() {
     let mut all = String::new();
     each_intent(|source, content, evidence| {
-        let before = intent_before(source, content, evidence);
-        let core = myriad_nodes::hang::row_intent(source, content, evidence)
-            .map(|said| (said.text, said.due));
-        assert_eq!(core, before, "{source} {content} {evidence:?}");
-        all.push_str(&format!("{core:?}\n"));
+        let said = row_intent(source, content, evidence).map(|said| (said.text, said.due));
+        all.push_str(&format!("{said:?}\n"));
     });
     assert_eq!(&sha256_hex(all.as_bytes())[..16], "c6b9199eb5012fb6");
-}
-
-#[test]
-fn an_intent_still_ends_as_its_row_does() {
-    use super::home_intents::status_of;
-    for source in ["thread", "want"] {
-        for reason in [
-            None,
-            Some("reached_out"),
-            Some("taken_up"),
-            Some("came_true"),
-            Some("let_go"),
-            Some("superseded"),
-            Some("faded"),
-            Some("intent_said"),
-            Some("intent_done"),
-            Some("intent_dropped"),
-            Some("intent_waiting"),
-            Some("intent_"),
-            Some("intent_lost"),
-            Some("forgiven"),
-            Some(""),
-        ] {
-            assert_eq!(
-                myriad_nodes::hang::row_intent_status(source, reason),
-                status_of(source, reason),
-                "{source} {reason:?}"
-            );
-        }
-    }
 }
