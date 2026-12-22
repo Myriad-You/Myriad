@@ -851,6 +851,39 @@ async fn older_versions_of_one_forgotten_elsewhere_are_not_kept_when_they_come()
     schema.drop().await;
 }
 
+/// What replaced a memory is here, and an old mark of one forgotten here is
+/// under its id too (an earlier one of that id): an older version naming it
+/// comes, and is kept, replaced by it, with no mark of its own. One here is
+/// asked of before one forgotten here.
+#[tokio::test]
+async fn older_versions_of_one_here_are_kept_though_its_id_was_forgotten_before() {
+    let Some(schema) = site("her_log_ends_by_here_first").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    kept_now(db, "c", "养了三只猫").await;
+    run(
+        db,
+        &format!(
+            "INSERT INTO agent_forgotten (user_id, what, mark, forgotten_at) \
+             VALUES ({OWNER}, 'memory', 'c', now() - interval '1 day')"
+        ),
+    )
+    .await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    written_there(db, "a", "养了一只猫", Some("c")).await;
+    take_in(db, &ROOT, &owner).await.unwrap();
+    assert_eq!(kept_as(db, "a").await, ("养了一只猫".to_string(), false));
+    assert_eq!(cell(db, "a", "superseded_by").await.as_deref(), Some("c"));
+    assert_eq!(kept_as(db, "c").await, ("养了三只猫".to_string(), true));
+    assert_eq!(
+        count(db, "agent_forgotten WHERE what = 'memory' AND mark = 'a'").await,
+        0
+    );
+    schema.drop().await;
+}
+
 /// Three versions of one memory another end wrote, the first two replaced,
 /// come in one batch, none of them ever here: all three are kept, the
 /// replaced ones as replaced (by what, and why), so the line is whole; and
