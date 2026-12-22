@@ -36,8 +36,15 @@ use crate::{
 
 const PROFILE_VERSION: u8 = 1;
 const PROMPT_VERSION: &str = "anime25d-part-inventory-v2";
+/// The most parts a vision model is asked to list, and the most of its answer kept.
 const MAX_PARTS: usize = 12;
 const MAX_NAME: usize = 40;
+/// The most parts a package's profile may hold, and the longest name of one: the player's own
+/// limits for a package (its format, §5.10). A profile holds more than a vision model lists:
+/// each piece split out of a garment has a part of its own, named by the piece. The length is in
+/// UTF-16 code units, as the player counts it.
+const MAX_PROFILE_PARTS: usize = 64;
+const MAX_PROFILE_NAME: usize = 512;
 const MAX_MATERIAL: usize = 20;
 /// A vision model gets this long to answer.
 const INVENTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
@@ -495,14 +502,15 @@ fn valid_profile(profile: &Value, context: &Context) -> bool {
             .get("parts")
             .and_then(Value::as_array)
             .is_some_and(|parts| {
-                parts.len() <= MAX_PARTS
+                parts.len() <= MAX_PROFILE_PARTS
                     && parts.iter().all(|part| {
                         let bounds = part.get("box").and_then(Value::as_array);
                         let anchor = part.get("anchor").and_then(Value::as_array);
                         part.get("name")
                             .and_then(Value::as_str)
                             .is_some_and(|name| {
-                                !name.is_empty() && name.chars().count() <= MAX_NAME
+                                !name.trim().is_empty()
+                                    && name.encode_utf16().count() <= MAX_PROFILE_NAME
                             })
                             && part.get("layer").is_some_and(|layer| {
                                 layer.is_null()
@@ -643,6 +651,57 @@ mod tests {
         assert_eq!(
             carried["partProfile"]["source"], "none",
             "an invalid one is replaced"
+        );
+    }
+
+    #[test]
+    fn a_profile_holds_more_parts_than_a_model_lists() {
+        let context = context(&playback()).unwrap();
+        let part = |name: &str| {
+            json!({ "name": name, "layer": "bottomwear", "separate": true, "box": [300, 900, 700, 1200],
+                "anchor": [500, 900], "bone": "hips", "motion": "sway", "material": "cotton",
+                "stiffness": 0.4, "weight": 0.4 })
+        };
+        let profile =
+            |parts: Vec<Value>| json!({ "version": 1, "source": "ai-vision", "parts": parts });
+        // A piece's part is named by the piece: a layer, a slug of up to 32 and a side.
+        let piece = format!("bottomwear:{}@l", "a".repeat(32));
+        let with_pieces: Vec<Value> = (0..MAX_PARTS)
+            .map(|at| part(&format!("part {at}")))
+            .chain([part(&piece)])
+            .collect();
+        assert!(with_pieces.len() > MAX_PARTS && piece.chars().count() > MAX_NAME);
+        assert!(valid_profile(&profile(with_pieces.clone()), &context));
+        let mut carried = playback();
+        carried["partProfile"] = profile(with_pieces.clone());
+        assert!(ensure_profile(&mut carried));
+        assert_eq!(
+            carried["partProfile"]["parts"].as_array().map(Vec::len),
+            Some(with_pieces.len()),
+            "the pieces' parts stay beside the listed ones"
+        );
+        assert!(has_inventory(&carried));
+        let full: Vec<Value> = (0..64).map(|at| part(&format!("part {at}"))).collect();
+        assert!(valid_profile(&profile(full.clone()), &context));
+        let over: Vec<Value> = full.into_iter().chain([part("one more")]).collect();
+        assert!(!valid_profile(&profile(over), &context));
+        // A name's length is in UTF-16 code units: this one is a character of two each.
+        for name in ["n".repeat(513), "\u{1F338}".repeat(257), " ".to_string()] {
+            assert!(!valid_profile(&profile(vec![part(&name)]), &context));
+        }
+        assert!(valid_profile(
+            &profile(vec![part(&"n".repeat(512))]),
+            &context
+        ));
+        // What a model lists is still cut to its own limit.
+        let listed: AiInventory = serde_json::from_value(json!({ "parts": (0..MAX_PARTS + 3).map(|at| json!({
+            "name": format!("part {at}"), "layer": "bottomwear", "box": [0.3, 0.45, 0.7, 0.6], "anchor": [0.5, 0.45],
+            "bone": "hips", "motion": "sway", "material": "cotton", "stiffness": 0.4, "weight": 0.4 })).collect::<Vec<_>>() })).unwrap();
+        assert_eq!(
+            profile_from(&context, listed)["parts"]
+                .as_array()
+                .map(Vec::len),
+            Some(MAX_PARTS)
         );
     }
 
