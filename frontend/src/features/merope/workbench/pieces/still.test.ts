@@ -1,7 +1,7 @@
 import type { StillLayer } from './still.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { atlasPointOf, cutOf, pickAt, restLayers, shiftPixel, stillOf } from './still.ts'
+import { atlasPointOf, cutOf, pickAt, restLayers, shiftPixel, stillOf, tintFactors } from './still.ts'
 
 function layer(name: string, extra: Partial<StillLayer> = {}): StillLayer {
   return { name, x: 10, y: 20, w: 40, h: 80, atlas: { x: 0.25, y: 0.5, w: 0.1, h: 0.2 }, ...extra }
@@ -51,4 +51,15 @@ test('a colour turns as the edit program turns it; a grey only gets lighter or d
   assert.deepEqual(shiftPixel(200, 100, 50, 0, -100, 0), [125, 125, 125])
   assert.deepEqual(shiftPixel(200, 100, 50, 0, 0, -100), [0, 0, 0])
   assert.deepEqual(shiftPixel(200, 100, 50, 0, 0, 0), [200, 100, 50])
+})
+
+test('a tint multiplies what the shift made, as the edit program does', () => {
+  const rose = (strength: number) => tintFactors({ color: '#e67896', strength })
+  assert.deepEqual(shiftPixel(255, 255, 255, 0, 0, 0, rose(100)), [230, 120, 150])
+  assert.deepEqual(shiftPixel(128, 128, 128, 0, 0, 0, rose(100)), [115, 60, 75])
+  assert.deepEqual(shiftPixel(0, 0, 0, 0, 0, 0, rose(100)), [0, 0, 0])
+  assert.deepEqual(shiftPixel(0, 0, 0, 0, 0, 50, rose(100)), [115, 60, 75])
+  assert.deepEqual(shiftPixel(255, 255, 255, 0, 0, 0, rose(50)), [243, 188, 203])
+  // Rounded once: rounded before the tint too, its green is 43.
+  assert.deepEqual(shiftPixel(2, 2, 2, 0, -100, 30, tintFactors({ color: '#3a6ea5', strength: 80 })), [30, 42, 56])
 })

@@ -29,6 +29,7 @@ pub mod data_paths;
 pub mod enka_assets; // Enka character metadata for Hoyoverse cards
 pub mod federation_gate; // Egress-location decision: may this server federate?
 pub mod fetcher;
+pub mod figure_studio_keys; // The Figure Studio apps connected to the site and their keys
 pub mod gemini_media; // Gemini generateContent image + speech
 pub mod governed_text; // Governed AI text sink (scheduler + declared-API builtins)
 pub mod her_log; // Her log on the server: relay between host cores, her lease (off by default)

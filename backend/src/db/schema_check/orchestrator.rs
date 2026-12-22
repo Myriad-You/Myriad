@@ -173,7 +173,9 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 但接手时不等退避、也不限租约过期后的重跑次数。
 /// 2026.12.8.1：名字怎么念 `agent_name_readings`（她从聊天里学到、自己查到的读法，只在送去语音的文字里替换；
 /// `name_readings.sql`，随 004 与 `ensure_name_readings_table` 一起建）。旧二进制不认识它也照常启动。
-pub const SCHEMA_VERSION: &str = "2026.12.8.1";
+/// 2026.12.21.1：连到站点的 Figure Studio `figure_studio_keys`（一台一行：名字、密钥的哈希和公开前缀、上次使用；
+/// 移除就删行；`figure_studio_keys.sql`，随 004 与 `ensure_figure_studio_keys_table` 一起建）。旧二进制不认识它也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.12.21.1";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -446,6 +448,7 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
     ensure_memory_nodes_tables(db).await?;
     ensure_rig_jobs_tables(db).await?;
     ensure_rig_api_tables(db).await?;
+    ensure_figure_studio_keys_table(db).await?;
     // Once: what she said of herself, kept as hers before it was kept by
     // where she said it, goes where she said it. Not worth keeping the site
     // down for: a failure is logged and tried again at the next start.

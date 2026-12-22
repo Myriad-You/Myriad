@@ -173,6 +173,14 @@ pub(crate) async fn ensure_rig_api_tables(db: &DatabaseConnection) -> Result<(),
     Ok(())
 }
 
+/// The Figure Studio apps connected to the site (`migrations/figure_studio_keys.sql`),
+/// for databases that ran 004 before it was in it. Same file as 004.
+pub(crate) async fn ensure_figure_studio_keys_table(db: &DatabaseConnection) -> Result<(), DbErr> {
+    db.execute_unprepared(include_str!("../../../migrations/figure_studio_keys.sql"))
+        .await?;
+    Ok(())
+}
+
 /// User lifecycle owned by the schema (`migrations/user_lifecycle.sql`): FK
 /// cascades for account-owned rows; for subject-keyed tables an insert-side
 /// guard plus an AFTER DELETE trigger on `users`. Unlike the federation candidates below this heal always applies:

@@ -97,6 +97,31 @@ test('a change undone leaves nothing behind; a colour of no shift is no step', (
   assert.deepEqual(recordFrom(draft, rows, 'p').steps, [])
 })
 
+test('a tint made in the desktop studio is kept when anything else changes, and drawn', () => {
+  const rows = pieceRows(split)
+  const tint = { color: '#e6a0b4', strength: 70 }
+  const stored = {
+    recordVersion: 1 as const,
+    basis: { sourceMasterAssetId: 'p' },
+    steps: [
+      { op: 'recolor' as const, target: 'topwear:bow', hue: 0, saturation: 0, lightness: 0, tint },
+      { op: 'recolor' as const, target: 'topwear:cardigan', hue: 5, saturation: 0, lightness: 0, tint: { ...tint, strength: 0 } },
+    ],
+  }
+  let draft = draftFrom(stored, rows)
+  const bow = draft.changes['topwear:bow']
+  draft = withChange(draft, 'topwear:bow', { ...bow, recolor: { ...bow.recolor!, lightness: 20 } })
+  draft = withChange(draft, 'earwear:birdcage@l', { removed: true })
+  assert.deepEqual(recordFrom(draft, rows, 'p').steps, [
+    { op: 'recolor', target: 'topwear:cardigan', hue: 5, saturation: 0, lightness: 0 },
+    { op: 'recolor', target: 'topwear:bow', hue: 0, saturation: 0, lightness: 20, tint },
+    { op: 'remove', target: 'earwear:birdcage@l' },
+  ])
+  assert.deepEqual(previewFrom(draftFrom(stored, rows), rows, null).recolor.find(entry => entry.layers.includes('topwear:bow'))?.tint, tint)
+  // The tint alone is a change: it stays a step.
+  assert.deepEqual(recordFrom(draftFrom(stored, rows), rows, 'p').steps.at(-1), stored.steps[0])
+})
+
 test('the preview hides what is off, shifts what is recoloured and marks the chosen piece', () => {
   const rows = pieceRows(split)
   let draft = withChange(draftFrom(undefined, rows), 'topwear:cardigan', { recolor: { hue: 30, saturation: 10, lightness: 0 } })
