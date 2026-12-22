@@ -640,10 +640,8 @@ async fn words_changed_here_and_not_said_yet_are_not_lost_either() {
     schema.drop().await;
 }
 
-/// Retired here before her log ever had it, and written since by another
-/// end: as her log has it, the site never having told it anything of it
-/// (`core/docs/SHARED_CORE.md`). Deleted here and her log not told yet: it
-/// does not come back.
+/// Retired here before her log ever had it: it stays so. Deleted here and
+/// her log not told yet: it does not come back.
 #[tokio::test]
 async fn what_went_here_before_her_log_knew_stays_gone() {
     let Some(schema) = site("her_log_unsaid_gone").await else {
@@ -672,17 +670,14 @@ async fn what_went_here_before_her_log_knew_stays_gone() {
         .await;
     }
     take_in(db, &root, &owner).await.unwrap();
-    assert_eq!(kept_as(db, "new").await, ("养了两只猫".to_string(), true));
+    assert_eq!(kept_as(db, "new").await, ("养了两只猫".to_string(), false));
     for _ in 0..2 {
         state::sync(db, &root, OWNER).await.unwrap();
         assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0);
     }
-    for (object, last) in [
-        ("memory:new", "memory.write"),
-        ("memory:gone", "memory.retire"),
-    ] {
+    for object in ["memory:new", "memory:gone"] {
         let rows = written(db, &root, &owner.personal(), object).await;
-        assert_eq!(rows.last().unwrap().0.kind, last, "{object}");
+        assert_eq!(rows.last().unwrap().0.kind, "memory.retire", "{object}");
     }
     let here = one(
         db,
@@ -828,7 +823,6 @@ async fn words_that_came_late_before_an_earlier_version_are_taken() {
     let words = |text: &str| json!({"at": 1, "kind": "fact", "text": text});
     let mac = ("memory:m7", "dev_mac");
     by_another(db, &root, mac, "memory.write", words("养了一只猫")).await;
-    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
     let third = ("memory:m7", "dev_old");
     by_another(db, &root, third, "memory.write", words("养了两只猫")).await;
     let retire = json!({"at": 3, "why": "faded"});
@@ -980,7 +974,6 @@ async fn forgotten_words_are_not_written_to_her_log_again() {
     // Theirs alone, and only a retiring of theirs left.
     let mac = ("memory:m10", "dev_mac");
     by_another(db, &root, mac, "memory.write", words("学了钢琴")).await;
-    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
     let retire = json!({"at": 3, "why": "faded"});
     by_another(db, &root, mac, "memory.retire", retire).await;
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);

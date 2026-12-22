@@ -712,6 +712,87 @@ async fn beside_put_back_to_an_older_write_is_taken_again_at_once() {
     schema.drop().await;
 }
 
+/// Three versions of one memory another end wrote, the first two replaced,
+/// come in one batch, none of them ever here: all three are kept, the
+/// replaced ones as replaced (by what, and why), so the line is whole; and
+/// forgetting the newest here forgets all three, here and in her log.
+#[tokio::test]
+async fn versions_that_come_replaced_are_kept_and_go_with_the_newest() {
+    let Some(schema) = site("her_log_ends_replaced_come").await else {
+        return;
+    };
+    super::super::test_settings::set(super::super::Settings {
+        enabled: true,
+        ..super::super::Settings::default()
+    });
+    let db = &schema.db;
+    let owner = owner(db).await;
+    for (id, text, by) in [
+        ("a", "养了一只猫", Some("b")),
+        ("b", "养了两只猫", Some("c")),
+        ("c", "养了三只猫", None),
+    ] {
+        let object = format!("memory:{id}");
+        let mac = (object.as_str(), "dev_mac");
+        by_another(db, &ROOT, mac, "memory.write", says(text)).await;
+        if let Some(by) = by {
+            let retire = json!({"at": 2, "why": "superseded", "by": format!("memory:{by}")});
+            by_another(db, &ROOT, mac, "memory.retire", retire).await;
+        }
+    }
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 3);
+    for (id, by) in [("a", Some("b")), ("b", Some("c")), ("c", None)] {
+        assert_eq!(cell(db, id, "superseded_by").await.as_deref(), by, "{id}");
+        assert_eq!(
+            cell(db, id, "invalid_reason").await.as_deref(),
+            by.map(|_| "superseded"),
+            "{id}"
+        );
+        assert_eq!(
+            cell(db, id, "invalid_at IS NOT NULL").await.as_deref(),
+            Some(if by.is_some() { "true" } else { "false" }),
+            "{id}"
+        );
+    }
+    for _ in 0..2 {
+        state::sync(db, &ROOT, OWNER).await.unwrap();
+        assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    }
+    for id in ["a", "b", "c"] {
+        assert_eq!(
+            rows(db, id).await.len(),
+            if id == "c" { 1 } else { 2 },
+            "{id}"
+        );
+    }
+
+    let txn = sea_orm::TransactionTrait::begin(db).await.unwrap();
+    crate::services::agent::merope::api::store::lock_persona_on(&txn)
+        .await
+        .unwrap();
+    let ids = ["c".to_string()];
+    let cascade = crate::services::agent::memory::manage::gather(&txn, &ids, Vec::new())
+        .await
+        .unwrap();
+    crate::services::agent::memory::manage::finish(&txn, Some(OWNER), &cascade, &[])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(count(db, "agent_memories").await, 0);
+    assert_eq!(
+        count(
+            db,
+            "agent_log_rows WHERE object LIKE 'memory:%' AND kind <> 'forget' AND NOT forgotten"
+        )
+        .await,
+        0
+    );
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    assert_eq!(count(db, "agent_memories").await, 0);
+    schema.drop().await;
+}
+
 /// The site's `id`, replaced by `by` (which may not be here).
 async fn replaced_by(db: &DatabaseConnection, id: &str, by: &str) {
     kept_now(db, id, "养了一只猫").await;
