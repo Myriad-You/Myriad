@@ -557,11 +557,9 @@ async fn save_moving_parts(
 ) {
     let parts = profile["parts"].as_array().map_or(0, Vec::len);
     let saved = match rewrite_playback(asset_id, master, |playback| {
-        playback
-            .as_object_mut()
-            .ok_or_else(|| bad_request("Anime2.5D playback is missing"))?
-            .insert("partProfile".to_string(), profile);
-        Ok(())
+        rig_part_analysis::replace_inventory(playback, profile)
+            .then_some(())
+            .ok_or_else(|| bad_request("Anime2.5D playback is missing"))
     })
     .await
     {
