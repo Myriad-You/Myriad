@@ -675,6 +675,80 @@ async fn cues_given_meanwhile_are_not_lost() {
 
 /// Her log, taken in and compared by several at once while something else is
 /// at her memories (`persona_sync::lease::order`).
+/// The site's `id`, replaced by `by` (which may not be here).
+async fn replaced_by(db: &DatabaseConnection, id: &str, by: &str) {
+    kept_now(db, id, "养了一只猫").await;
+    run(
+        db,
+        &format!(
+            "UPDATE agent_memories SET invalid_at = now(), invalid_reason = 'superseded', \
+             superseded_by = '{by}' WHERE id = '{id}'"
+        ),
+    )
+    .await;
+}
+
+/// What the site's retiring of `id` in her log says replaced it.
+async fn retired_by(db: &DatabaseConnection, id: &str) -> Value {
+    let retired = rows(db, id)
+        .await
+        .into_iter()
+        .find(|(kind, ..)| kind == "memory.retire")
+        .expect("retired in her log");
+    retired.2.get("by").cloned().unwrap_or(Value::Null)
+}
+
+/// What took its place is not here (not come yet, or forgotten here): it is
+/// named all the same, or another end would read it as surely taken back.
+#[tokio::test]
+async fn a_memory_replaced_by_one_not_here_goes_out_naming_it() {
+    let Some(schema) = site("her_log_ends_by_missing").await else {
+        return;
+    };
+    let db = &schema.db;
+    replaced_by(db, "old", "not_here").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(retired_by(db, "old").await, json!("memory:not_here"));
+    schema.drop().await;
+}
+
+/// What took its place is one her log keeps too: named.
+#[tokio::test]
+async fn a_memory_replaced_by_one_her_log_keeps_goes_out_naming_it() {
+    let Some(schema) = site("her_log_ends_by_kept").await else {
+        return;
+    };
+    let db = &schema.db;
+    kept_now(db, "new", "养了两只猫").await;
+    replaced_by(db, "old", "new").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(retired_by(db, "old").await, json!("memory:new"));
+    schema.drop().await;
+}
+
+/// What took its place is here but not her log's to tell (a group's): not
+/// named, as before.
+#[tokio::test]
+async fn a_memory_replaced_by_one_not_its_to_tell_goes_out_without_it() {
+    let Some(schema) = site("her_log_ends_by_group").await else {
+        return;
+    };
+    let db = &schema.db;
+    run(
+        db,
+        &format!(
+            "INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
+             concepts, valid_from, created_at, updated_at) VALUES ('in_group', {OWNER}, 'fact', \
+             '群里说养了两只猫', 'chat', 'group:7', '[{OWNER}]', '[]', now(), now(), now())"
+        ),
+    )
+    .await;
+    replaced_by(db, "old", "in_group").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(retired_by(db, "old").await, Value::Null);
+    schema.drop().await;
+}
+
 pub(crate) mod racing {
     use super::*;
 

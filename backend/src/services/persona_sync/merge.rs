@@ -716,7 +716,6 @@ async fn land(
             );
         }
     }
-    super::import::unname_missing(txn, &landed).await?;
     crate::services::her_log::state::look_again(txn, owner, &landed).await?;
     let mut vectors = 0u64;
     if let Some(model) = vectors_fit(txn, other.model.as_ref()).await? {

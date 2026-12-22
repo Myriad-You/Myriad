@@ -2016,7 +2016,6 @@ async fn land(
         count(Kind::Memory);
     }
     let landed: Vec<String> = landing.into_iter().collect();
-    unname_missing(&txn, &landed).await?;
     crate::services::her_log::state::look_again(&txn, owner, &landed).await?;
     let mut vectors = 0u64;
     if let Some(model) = vectors_fit(db, whole.model.as_ref()).await? {
@@ -2729,21 +2728,6 @@ pub(crate) async fn keep_files(
         }
     }
     Ok(urls)
-}
-
-/// Of the memories `ids`, just landed, one that names what took its place
-/// names it no more when that is not here (it did not come, or was
-/// forgotten here): a name of nothing reads as one taken back
-/// (`memory_nodes::known`).
-pub(super) async fn unname_missing(txn: &DatabaseTransaction, ids: &[String]) -> Result<(), DbErr> {
-    txn.execute_raw(statement(
-        "UPDATE agent_memories m SET superseded_by = NULL \
-         WHERE m.id = ANY($1) AND m.superseded_by IS NOT NULL \
-         AND NOT EXISTS (SELECT 1 FROM agent_memories b WHERE b.id = m.superseded_by)",
-        vec![ids.to_vec().into()],
-    ))
-    .await?;
-    Ok(())
 }
 
 /// The site's model, when the vectors that came were made with it (H3c-13):

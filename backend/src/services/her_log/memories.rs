@@ -204,7 +204,11 @@ async fn memories<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<Vec<Memor
     memories_of(db, owner, None).await
 }
 
-/// [`memories`], or the one of them `id`.
+/// [`memories`], or the one of them `id`. What took one's place is named as
+/// it is kept, when that is not here (not come yet, or forgotten here: an end
+/// that reads no name reads it as surely taken back, `memory_nodes::known`),
+/// or is one her log keeps too; not when it is here and not hers to tell
+/// (another account's, a group's).
 async fn memories_of<C: ConnectionTrait>(
     db: &C,
     owner: &Owner,
@@ -218,8 +222,10 @@ async fn memories_of<C: ConnectionTrait>(
                 "SELECT m.id, m.kind, m.content, m.venue, m.concepts, m.invalid_at, \
                  m.invalid_reason, m.created_at, m.updated_at, m.words_at, m.speaker, m.source, \
                  m.evidence, m.refs, m.happened, c.cues AS when_for, \
-                 (SELECT b.id FROM agent_memories b \
-                  WHERE b.id = m.superseded_by AND {}) AS superseded_by \
+                 CASE WHEN EXISTS (SELECT 1 FROM agent_memories b WHERE b.id = m.superseded_by) \
+                   AND NOT EXISTS (SELECT 1 FROM agent_memories b \
+                                   WHERE b.id = m.superseded_by AND {}) \
+                 THEN NULL ELSE m.superseded_by END AS superseded_by \
                  FROM agent_memories m LEFT JOIN agent_memory_cues c ON c.memory_id = m.id \
                  WHERE {} AND ($3::text IS NULL OR m.id = $3) \
                  ORDER BY m.created_at, m.id",

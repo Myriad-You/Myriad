@@ -263,18 +263,26 @@ async fn a_merge_lands_what_the_plan_says() {
     assert_eq!(landed["theirs"]["wordsAt"], json!(SEEDED + 3 * DAY));
     assert_eq!(landed["new"]["wordsAt"], json!(SEEDED + 9 * DAY + 123));
     assert_eq!(cell(db, "path", "evidence").await.as_deref(), Some(stays));
-    // What neither side said of when, is not made up; nor what took a
-    // memory's place that did not come.
+    // What neither side said of when, is not made up.
     assert_eq!(cell(db, "m_owner", "words_at").await, None);
-    assert_eq!(cell(db, "new", "superseded_by").await, None);
     site.close().await;
 }
 
-/// What was forgotten here and does not come with a merge or an import is
-/// not named by what does: a memory said to be replaced by one that is not
-/// there would read as one taken back.
+/// Whether `id`, as her nodes read it, is held, was taken back, was
+/// replaced, and whether that it was taken back is sure.
+async fn named(db: &DatabaseConnection, id: &str) -> (bool, bool, bool, bool) {
+    let named = crate::services::agent::merope::memory_nodes::known::named(db, vec![id.into()])
+        .await
+        .unwrap()[id];
+    (named.held, named.taken_back, named.replaced, named.sure)
+}
+
+/// What took a memory's place and does not come with a merge or an import,
+/// forgotten here, is still named by what does: a name of nothing reads as
+/// taken back, and as surely so, as forgetting kept its mark
+/// (`memory_nodes::known`); none would read as never replaced.
 #[tokio::test]
-async fn what_does_not_land_is_not_named() {
+async fn what_did_not_land_is_still_named() {
     let Some(site) = crate::federation::test_db::SchemaDb::new_or_media().await else {
         return;
     };
@@ -327,15 +335,20 @@ async fn what_does_not_land_is_not_named() {
         cell(db, "older", "evidence").await.as_deref(),
         Some("她说的")
     );
-    assert_eq!(cell(db, "older", "superseded_by").await, None);
+    assert_eq!(
+        cell(db, "older", "superseded_by").await.as_deref(),
+        Some("newer")
+    );
     assert_eq!(
         cell(db, "older", "invalid_reason").await.as_deref(),
         Some("superseded")
     );
+    assert_eq!(named(db, "older").await, (false, true, true, true));
     assert_eq!(
         cell(db, "other", "superseded_by").await.as_deref(),
         Some("stays")
     );
+    assert_eq!(named(db, "other").await, (false, false, true, true));
 
     site.close().await;
 
@@ -361,11 +374,82 @@ async fn what_does_not_land_is_not_named() {
     )
     .await;
     assert_eq!(count, 0);
-    assert_eq!(cell(db, "older", "superseded_by").await, None);
+    assert_eq!(
+        cell(db, "older", "superseded_by").await.as_deref(),
+        Some("newer")
+    );
+    assert_eq!(named(db, "older").await, (false, true, true, true));
     assert_eq!(
         cell(db, "other", "superseded_by").await.as_deref(),
         Some("stays")
     );
+    empty.close().await;
+}
+
+/// What took a memory's place and has not come yet (not forgotten anywhere
+/// here) is named still: taken back until it comes, not surely; once it
+/// comes the line is whole again, and forgetting the newest of it forgets
+/// the version it replaced as well.
+#[tokio::test]
+async fn one_whose_next_has_not_come_is_joined_to_it_when_it_does() {
+    let Some(site) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &site.db;
+    seed(db).await;
+    kept(db, "older", "养了一只猫", 0, 0).await;
+    run(
+        db,
+        "UPDATE agent_memories SET invalid_at = now(), invalid_reason = 'superseded', \
+         superseded_by = 'newer' WHERE id = 'older'",
+    )
+    .await;
+    let file = super::super::export::export(db, OWNER, "雨天的伞".into())
+        .await
+        .unwrap();
+    site.close().await;
+
+    let Some(empty) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &empty.db;
+    owner_only(db).await;
+    from_file(db, &file.bytes).await;
+    assert_eq!(
+        cell(db, "older", "superseded_by").await.as_deref(),
+        Some("newer")
+    );
+    assert_eq!(named(db, "older").await, (false, true, true, false));
+    // It comes (from another end, as her log brings it).
+    kept(db, "newer", "养了两只猫", 1, 1).await;
+    assert_eq!(named(db, "older").await, (false, false, true, true));
+    let txn = db.begin().await.unwrap();
+    crate::services::agent::merope::api::store::lock_persona_on(&txn)
+        .await
+        .unwrap();
+    let ids = ["newer".to_string()];
+    let cascade = crate::services::agent::memory::manage::gather(&txn, &ids, Vec::new())
+        .await
+        .unwrap();
+    crate::services::agent::memory::manage::finish(&txn, Some(OWNER), &cascade, &[])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let left: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_memories WHERE id IN ('older', 'newer')",
+        "n",
+    )
+    .await;
+    assert_eq!(left, 0);
+    let kept_forgotten: i64 = one(
+        db,
+        "SELECT COUNT(*)::BIGINT AS n FROM agent_forgotten \
+         WHERE what = 'memory' AND mark IN ('older', 'newer')",
+        "n",
+    )
+    .await;
+    assert_eq!(kept_forgotten, 2);
     empty.close().await;
 }
 
