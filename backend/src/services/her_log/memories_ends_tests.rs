@@ -673,8 +673,6 @@ async fn cues_given_meanwhile_are_not_lost() {
     schema.drop().await;
 }
 
-/// Her log, taken in and compared by several at once while something else is
-/// at her memories (`persona_sync::lease::order`).
 /// Why a memory is kept, put back here to what an older write said (by
 /// hand, as a restore from a copy would): comparing writes nothing for it
 /// and lets its mark go, and what another end wrote last is taken in again
@@ -913,6 +911,36 @@ async fn a_taking_in_that_failed_is_done_again_at_the_next_comparison() {
     schema.drop().await;
 }
 
+/// A memory the site keeps as replaced by one not here, and another end's
+/// retiring of it that names nothing in its place (one written before the
+/// name went out): taken in, the name stays.
+#[tokio::test]
+async fn a_name_of_one_not_here_stays_when_a_retiring_without_one_comes() {
+    let Some(schema) = site("her_log_ends_by_kept_here").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    replaced_by(db, "old", "not_here").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let retire = json!({"at": 2, "why": "superseded"});
+    by_another(
+        db,
+        &ROOT,
+        ("memory:old", "dev_mac"),
+        "memory.retire",
+        retire,
+    )
+    .await;
+    take_in(db, &ROOT, &owner).await.unwrap();
+    assert_eq!(
+        cell(db, "old", "superseded_by").await.as_deref(),
+        Some("not_here")
+    );
+    assert_eq!(kept_as(db, "old").await, ("养了一只猫".to_string(), false));
+    schema.drop().await;
+}
+
 /// The site's `id`, replaced by `by` (which may not be here).
 async fn replaced_by(db: &DatabaseConnection, id: &str, by: &str) {
     kept_now(db, id, "养了一只猫").await;
@@ -987,6 +1015,8 @@ async fn a_memory_replaced_by_one_not_its_to_tell_goes_out_without_it() {
     schema.drop().await;
 }
 
+/// Her log, taken in and compared by several at once while something else is
+/// at her memories (`persona_sync::lease::order`).
 pub(crate) mod racing {
     use super::*;
 
