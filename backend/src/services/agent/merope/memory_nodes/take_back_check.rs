@@ -560,6 +560,9 @@ async fn settle(
 async fn confirm(db: &DatabaseConnection, user_id: i32, claimed: &Claimed) -> Result<(), Error> {
     let memory = claimed.memory.as_str();
     let txn = db.begin().await?;
+    // The locks forgetting takes, before the memory's row: a forgetting
+    // here (`memory::manage::finish`) takes them first, then the rows.
+    super::forget::lock_for_taken_back(&txn, &[memory.to_string()]).await?;
     let asked = txn
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
