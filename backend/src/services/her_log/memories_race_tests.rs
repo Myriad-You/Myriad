@@ -8,6 +8,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, T
 
 use super::super::keys::test_root::TestRoot;
 use super::super::{Owner, Settings, state, store, test_settings};
+use myriad_persona_log::row::Author;
 
 const ROOT: TestRoot = TestRoot([9; 32]);
 /// Not the other tests' owner: her log's locks are the database's, not a
@@ -44,11 +45,12 @@ async fn until_waiting(
     panic!("{what} never waited");
 }
 
-/// A memory of hers from before the upgrade (no time its words changed),
-/// her log told of it, and new cues since: comparing writes it again, and
-/// keeps when its words changed. Forgetting it meanwhile holds her log and
-/// is held, once there, until comparing waits too; then both go through,
-/// and it is gone here and in her log.
+/// One of the site owner's memories, with why it is kept, her log told of
+/// it; then, as before the upgrade, no time its words changed, and a cue
+/// given since: comparing writes it again and keeps when its words changed.
+/// Forgetting it meanwhile holds her log and is held, once there, until
+/// comparing waits too; then both go through, and it is gone here and in
+/// her log.
 #[tokio::test]
 async fn a_forgetting_and_comparing_at_once_both_go_through() {
     let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
@@ -180,6 +182,164 @@ async fn a_forgetting_and_comparing_at_once_both_go_through() {
         )
         .await,
         0
+    );
+    watch.close().await.unwrap();
+    schema.drop().await;
+}
+
+/// The backend pid of `txn`'s connection.
+async fn pid_of(txn: &sea_orm::DatabaseTransaction) -> i32 {
+    txn.query_one_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT pg_backend_pid() AS pid",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "pid")
+    .unwrap()
+}
+
+/// Until the backend `pid` waits for a lock, or a while.
+async fn until_stuck(watch: &DatabaseConnection, what: &str, pid: i32) {
+    until_waiting(
+        watch,
+        what,
+        "SELECT COUNT(*)::BIGINT AS n FROM pg_stat_activity \
+         WHERE pid = $1 AND wait_event_type = 'Lock'",
+        vec![pid.into()],
+    )
+    .await;
+}
+
+/// A forgetting of a memory and of a line of hers, whose record of what she
+/// said is in a group's audience of her log, and a writer of that group's
+/// audience at once: the forgetting holds the server's clock once it forgot
+/// the memory there, and the writer holds the group's audience as it waits
+/// for the clock. Both go through, and what she said is forgotten in her
+/// log with the rest (a forgetting that lost would leave it for after).
+#[tokio::test]
+async fn a_forgetting_and_a_writer_of_a_group_at_once_both_go_through() {
+    const USER: i32 = 4242;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788ac";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    test_settings::set(Settings {
+        enabled: true,
+        ..Settings::default()
+    });
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_race_group").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({USER}, 'owner', true); \
+         INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
+           concepts, valid_from, created_at, updated_at) VALUES \
+         ('old', {USER}, 'fact', '养了一只猫', 'chat', 'private', '[{USER}]', '[]', \
+          now(), now(), now())"
+    ))
+    .await
+    .unwrap();
+    store::start(db, USER).await.unwrap();
+    super::super::test_partner::give(db, USER, PARTNER).await;
+    let owner = super::super::owner(db, USER).await.unwrap();
+    state::sync(db, &ROOT, USER).await.unwrap();
+    let group = "group:7";
+    let says = |text: &str| serde_json::json!({"at": 1, "kind": "fact", "text": text});
+    let said = "memory:said_in_group";
+    let txn = db.begin().await.unwrap();
+    let author = (Author::Owner, None);
+    store::write_row_on(
+        &txn,
+        &ROOT,
+        &owner,
+        group,
+        None,
+        said,
+        "memory.write",
+        &says("群里说过一句"),
+        author,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    // What was last said of it: where the forgetting is held.
+    state::keep(db, USER, said, "d").await.unwrap();
+
+    let watch = sea_orm::Database::connect(&url).await.unwrap();
+    let holding = db.begin().await.unwrap();
+    holding
+        .execute_unprepared(&format!(
+            "SELECT 1 FROM agent_her_state_rows WHERE user_id = {USER} AND object = '{said}' \
+             FOR UPDATE"
+        ))
+        .await
+        .unwrap();
+    let line = crate::services::agent::memory::origins::Gone {
+        id: 1,
+        session_id: "ses_none".into(),
+        role: "assistant".into(),
+        log_row: None,
+        taught: Vec::new(),
+        alike: Vec::new(),
+        records: vec![said.to_string()],
+    };
+    let forgetting_txn = db.begin().await.unwrap();
+    let forgetting_pid = pid_of(&forgetting_txn).await;
+    let forgetting = tokio::spawn(async move {
+        let txn = forgetting_txn;
+        crate::services::agent::merope::api::store::lock_persona_on(&txn)
+            .await
+            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+        let ids = ["old".to_string()];
+        let cascade =
+            crate::services::agent::memory::manage::gather(&txn, &ids, vec![line]).await?;
+        crate::services::agent::memory::manage::finish(&txn, Some(USER), &cascade, &[]).await?;
+        txn.commit().await
+    });
+    until_stuck(&watch, "the forgetting", forgetting_pid).await;
+    let writing_txn = db.begin().await.unwrap();
+    let writing_pid = pid_of(&writing_txn).await;
+    let writing = tokio::spawn(async move {
+        let txn = writing_txn;
+        let says = serde_json::json!({"at": 1, "kind": "fact", "text": "群里又说了一句"});
+        store::write_row_on(
+            &txn,
+            &ROOT,
+            &owner,
+            group,
+            None,
+            "memory:another",
+            "memory.write",
+            &says,
+            author,
+        )
+        .await?;
+        txn.commit().await.map_err(super::super::Error::from)
+    });
+    until_stuck(&watch, "the writer", writing_pid).await;
+    holding.rollback().await.unwrap();
+
+    let forgot = tokio::time::timeout(Duration::from_secs(60), forgetting)
+        .await
+        .expect("the forgetting ends")
+        .unwrap();
+    let wrote = tokio::time::timeout(Duration::from_secs(60), writing)
+        .await
+        .expect("the writer ends")
+        .unwrap();
+    assert!(forgot.is_ok(), "the forgetting went through: {forgot:?}");
+    assert!(wrote.is_ok(), "the writer went through: {wrote:?}");
+    assert_eq!(
+        number(
+            db,
+            "SELECT COUNT(*)::BIGINT AS n FROM agent_log_rows \
+             WHERE object = $1 AND kind <> 'forget' AND NOT forgotten",
+            vec![said.into()]
+        )
+        .await,
+        0,
+        "what she said is forgotten in her log"
     );
     watch.close().await.unwrap();
     schema.drop().await;

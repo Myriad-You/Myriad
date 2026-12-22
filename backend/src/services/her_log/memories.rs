@@ -555,12 +555,17 @@ impl Forgotten {
 }
 
 /// Before a forgetting (`memory::manage::finish`) changes anything her log
-/// may wait for: both of the site owner's audiences in her log, as
-/// comparing takes them ([`store::lock_hers`]). After the node locks, while
-/// her log is on and they sync it.
+/// may wait for, and before the server's clock: every audience of the site
+/// owner's log it may write a forget in, by name. Both of theirs, as
+/// comparing takes them ([`store::lock_hers`]), and those of what she said
+/// in the lines that go (`said`, her log's records beside them: a group's,
+/// another person's private talk), which it forgets after the memories,
+/// holding the clock by then. After the node locks, while her log is on and
+/// they sync it.
 pub async fn before_forgetting(
     txn: &DatabaseTransaction,
     site_owner: Option<i32>,
+    said: &[String],
 ) -> Result<(), Error> {
     let Some(user) = site_owner.filter(|_| super::currently_enabled()) else {
         return Ok(());
@@ -572,7 +577,24 @@ pub async fn before_forgetting(
         return Ok(());
     }
     let owner = super::owner(txn, user).await?;
-    store::lock_hers(txn, &owner).await
+    let mut audiences: BTreeSet<String> = [Owner::OWN.to_string(), owner.personal()].into();
+    if !said.is_empty() {
+        for row in txn
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT DISTINCT audience FROM agent_log_rows \
+                 WHERE user_id = $1 AND object = ANY($2) AND NOT forgotten",
+                [user.into(), said.to_vec().into()],
+            ))
+            .await?
+        {
+            audiences.insert(row.try_get("", "audience")?);
+        }
+    }
+    for audience in &audiences {
+        store::lock_audience(txn, user, audience).await?;
+    }
+    Ok(())
 }
 
 /// The owner has her forget memories `ids` (`memory::manage::forget_any`):

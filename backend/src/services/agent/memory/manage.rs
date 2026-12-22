@@ -312,9 +312,14 @@ pub(crate) async fn finish(
     forget_locks::lock_for(txn, site_owner, &named, &cascade.lines)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
-    // Her log's, before a row it may wait for goes (what was last said of
-    // them, the memories): comparing holds those as it writes to it.
-    crate::services::her_log::memories::before_forgetting(txn, site_owner)
+    let said: Vec<String> = (cascade.lines.iter())
+        .flat_map(|line| line.records.iter().cloned())
+        .collect();
+    // Her log's, every audience it is written a forget in here, before a row
+    // it may wait for goes (what was last said of them, the memories) and
+    // before the server's clock: comparing holds those as it writes to it,
+    // and a writer of a group's holds its own as it waits for the clock.
+    crate::services::her_log::memories::before_forgetting(txn, site_owner, &said)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
     let forgotten = crate::services::her_log::memories::forget_on(txn, site_owner, &cascade.doomed)
@@ -331,9 +336,6 @@ pub(crate) async fn finish(
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
     }
-    let said: Vec<String> = (cascade.lines.iter())
-        .flat_map(|line| line.records.iter().cloned())
-        .collect();
     crate::services::her_log::talk::forget_said_on(txn, site_owner, &said).await;
     crate::services::her_log::talk::forget_lines_on(txn, site_owner, &cascade.lines).await;
     nodes::forget(txn, &named, &ids)
