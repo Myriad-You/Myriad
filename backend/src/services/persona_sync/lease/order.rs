@@ -1,42 +1,49 @@
 //! The order of the locks her moves and her parts are changed under. A
-//! transaction that takes more than one of them takes them in this order;
-//! taken the other way round, two can wait on each other for good, and
-//! Postgres fails one of them:
+//! transaction that takes more than one of them is to take them in this
+//! order; taken the other way round, two can wait on each other for good,
+//! and Postgres fails one of them:
 //!
 //! 1. the imports ([`one_at_a_time`](crate::services::persona_sync::import)),
 //!    then their rows (`agent_host_import`);
 //! 2. what her log has of her records (`her_log::state::one_at_a_time`):
-//!    comparing her memories with it, taking them in from it, and a merge or
-//!    an import that lands;
+//!    comparing her records and her memories with it, taking either in from
+//!    it, and a merge or an import that lands;
 //! 3. queued memory work (`merope::store::memory_jobs::lock`, which every
 //!    write of her persona takes through `lock_persona_on`);
 //! 4. her lease (`her_log::lease::lock`);
-//! 5. the other rows: her copy, her moves, her persona, her memories.
+//! 5. her nodes, an audience's (`memory_nodes::write::lock`), by account and
+//!    name when more than one;
+//! 6. her log, an audience's (`her_log::store::lock`), by name when more than
+//!    one;
+//! 7. the server's clock (`agent_log_clock`);
+//! 8. the other rows: her copy, her moves, her persona, her memories, what
+//!    was last said of her records.
 //!
-//! Her lease is last of the four: it is held often and for a moment (her
-//! deputies, the relay, where she is), queued memory work for as long as it
-//! writes. Her records come before memory work, not after: taking in a memory
-//! forgotten elsewhere holds the first as it finds the memory forgotten, and
-//! only then lets it go as one forgotten here does (`memory::origins`), which
-//! begins with the second.
+//! Her lease is last of the first four: it is held often and for a moment
+//! (her deputies, the relay, where she is), queued memory work for as long
+//! as it writes. Her records come before memory work, not after: taking in a
+//! memory forgotten elsewhere holds the first as it finds the memory
+//! forgotten, and only then lets it go as one forgotten here does
+//! (`memory::origins`), which begins with the second.
 //!
-//! Her log's own locks come after these, and after a node's
-//! (`memory_nodes`): each audience of an account's log
-//! (`her_log::store::lock`), then the server's clock (`agent_log_clock`),
-//! which is taken after every audience it is taken with, never before one.
-//! What writes in more than one audience takes them by name (`own:` before
-//! `personal:`), and before a row the log may wait for: comparing her records
-//! and her memories with her log (`her_log::state::sync`) writes her memories
-//! and what was last said of them, and a forgetting
-//! (`memory::manage::finish`) deletes them, so both take the two first
-//! (`her_log::store::lock_hers`). Taking a memory in writes to her log only
-//! as a forgetting, through `finish`; a merge and an import that land write
-//! nothing to it in their transaction (an import's log pages are taken after
-//! it, in their own). None of them holds a row and then waits for her log.
+//! Of the last four, what is known to take more than one takes them so:
+//! comparing (`her_log::state::sync`: `own:` and `personal:` first,
+//! `her_log::store::lock_hers`), a forgetting (`memory::manage::finish`:
+//! node locks first, `forget_locks::lock_for`, then every audience of her
+//! log it writes a forget in, `her_log::memories::before_forgetting`), what
+//! forgets on her nodes alone (`memory_nodes::forget::lock_ahead`, and
+//! `lock_for_taken_back` before a confirmed taking back locks its memory),
+//! what forgets her records of what she said again (`her_log::talk`), and a
+//! row of her nodes that goes into her log (the log's lock before the
+//! clock). A merge and an import that land write nothing to her log in
+//! their transaction (an import's log pages are taken after it, in their
+//! own). Not every path is held to this by a test: [`check`] watches the
+//! first three only, and what takes the last four has tests of its own
+//! where they were found taken the other way round.
 //!
-//! A test build panics when one of them is asked for too late ([`check`]).
-//! The rows are not checked: what takes one and then her lease has its own
-//! test.
+//! A test build panics when one of the first three is asked for too late
+//! ([`check`]). The rows are not checked: what takes one and then her lease
+//! has its own test.
 
 /// A lock whose place is checked as it is asked for.
 #[cfg(test)]
