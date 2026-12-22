@@ -393,10 +393,11 @@ mod tests {
     }
 
     #[test]
-    fn the_edits_every_version_takes_are_accepted() {
+    fn the_edits_the_studio_makes_are_accepted() {
         let accepted = accepted_edits();
         for name in [
-            "remove", "recolor", "order", "motion", "add", "assign", "joint",
+            "remove", "recolor", "tint", "order", "motion", "add", "assign", "joint", "replace",
+            "rename",
         ] {
             assert!(accepted.contains(&name), "{name}: {accepted:?}");
         }

@@ -7,7 +7,7 @@ import type { FigureSlot, FigureVersion, Outcome, SavedFigure } from './piecesAp
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../../contexts/I18nContext'
 import { userFacingError } from '../../../../utils/userFacingError'
-import { draftFrom, pieceRows, recordFrom, sameDraft, withChange } from './edits'
+import { draftFrom, named, pieceRows, recordFrom, rowOfLayer, sameDraft, withChange } from './edits'
 import { rowName } from './pieceNames'
 import { listFigureVersions, loadPackageManifest, saveFigureEdits, switchFigureVersion } from './piecesApi'
 
@@ -67,6 +67,7 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
   const savedRecord = shown?.editRecord
   const saved = useMemo(() => draftFrom(savedRecord, rows), [savedRecord, rows])
   const [draft, setDraft] = useState<Draft>(EMPTY)
+  const shownRows = useMemo(() => named(rows, draft.changes), [rows, draft.changes])
   // Each package opened, and each base read, starts from the record it was saved with.
   useEffect(() => setDraft(saved), [saved])
 
@@ -122,8 +123,9 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
 
   const skips = (outcomes: Outcome[], steps: EditRecord['steps']) => outcomes.flatMap((outcome, index) => {
     if (outcome.status !== 'skipped') return []
-    const target = steps[index]?.target ?? ''
-    const row = rows.find(row => row.target === target)
+    const step = steps[index]
+    const target = step?.target ?? ''
+    const row = step?.op === 'replace' ? rowOfLayer(shownRows, target) : shownRows.find(row => row.target === target)
     const reason = (words.reasons as Record<string, string>)[outcome.reason] ?? outcome.reason
     return [words.skipped.replace('{name}', row ? rowName(row, words) : target).replace('{reason}', reason)]
   })
@@ -143,7 +145,8 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
 
   return {
     base,
-    rows,
+    /** The pieces, under the names the draft gives them. */
+    rows: shownRows,
     draft,
     dirty,
     busy,

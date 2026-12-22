@@ -1025,7 +1025,7 @@
     "reasons": {
       "target-missing": "das Teil ist nicht da",
       "not-editable": "dieses Teil lässt sich nicht ändern",
-      "shared-cut": "es teilt sein Bild mit anderen Teilen, eine neue Farbe würde auch diese ändern",
+      "shared-cut": "es teilt sein Bild mit anderen Teilen, eine Änderung würde auch diese ändern",
       "reference-missing": "das Teil, vor oder hinter das es soll, ist nicht da",
       "would-empty": "es bliebe nichts übrig",
       "out-of-range": "die Position liegt außerhalb des Bereichs",
@@ -1035,7 +1035,10 @@
       "atlas-full": "im Atlas ist kein Platz mehr für ein neues Teil",
       "too-many-layers": "zu viele Ebenen, um eine weitere hinzuzufügen",
       "mask-empty": "unter dem Gemalten liegt nichts von dieser Ebene",
-      "too-many-pieces": "zu viele Teile in der Figur"
+      "too-many-pieces": "zu viele Teile in der Figur",
+      "picture-changed": "die Ebene hat sich seit dem Neuzeichnen geändert; bitte in Figure Studio neu zeichnen",
+      "picture-size": "das neu gezeichnete Bild hat nicht die Größe der Ebene",
+      "holds-pieces": "in dieser Ebene liegt etwas von anderen Teilen, das sich mitändern würde"
     },
     "roles": {
       "headwear": "Kopfschmuck",

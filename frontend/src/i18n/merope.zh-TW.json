@@ -1025,7 +1025,7 @@
     "reasons": {
       "target-missing": "找不到這一件",
       "not-editable": "這一件不能改",
-      "shared-cut": "它和別的部分共用一塊圖，換色會連帶改到別處",
+      "shared-cut": "它和別的部分共用一塊圖，改它會連帶改到別處",
       "reference-missing": "找不到要比前後的那一件",
       "would-empty": "拿掉後什麼都不剩了",
       "out-of-range": "前後位置超出範圍",
@@ -1035,7 +1035,10 @@
       "atlas-full": "貼圖集已經放不下新的圖案了",
       "too-many-layers": "圖層太多了，加不進新的一層",
       "mask-empty": "塗的範圍裡沒有那一層能分出來的像素",
-      "too-many-pieces": "配件數量達到上限，再加不進了"
+      "too-many-pieces": "配件數量達到上限，再加不進了",
+      "picture-changed": "補畫以後這一層的圖又變了，要在 Figure Studio 裡重新補",
+      "picture-size": "補畫的圖和這一層大小不一樣",
+      "holds-pieces": "這一層裡還有別的配件的部分，換圖會連帶改到它們"
     },
     "roles": {
       "headwear": "頭飾",

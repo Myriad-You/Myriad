@@ -56,7 +56,7 @@ export interface PieceRow {
   /** What a step names (docs/edit-record.md §2). */
   target: string
   role: EditableRole
-  /** Its own name from the package's piece table, when it has one. */
+  /** Its own name from the package's piece table, or the one it is given instead; absent, it has none. */
   label?: string
   /** 1-based among the rows of its role, when there are several. */
   ordinal?: number
@@ -82,8 +82,18 @@ export interface Recolor {
   tint?: Tint
 }
 
+/** A layer's picture drawn over (docs/edit-record.md §4.9): `of` is the fingerprint of the one it was made from. */
+export interface Redrawn {
+  of: string
+  image: string
+}
+
 export interface Change {
   removed?: boolean
+  /** What it is called from now on. Given in the desktop studio: kept and shown, not changed here. */
+  name?: string
+  /** Its layers drawn over, by the layer's name. Made in the desktop studio: kept, not changed here. */
+  redrawn?: Record<string, Redrawn>
   recolor?: Recolor
   order?: { above: string } | { below: string }
   /** How it moves from now on; `null`: it does not move on its own. Absent: as it is. */
@@ -108,6 +118,9 @@ export type Step =
   | ({ op: 'recolor', target: string } & Recolor)
   | { op: 'order', target: string, above?: string, below?: string }
   | { op: 'motion', target: string, motion: Motion | null }
+  /** `target` is a layer's name. */
+  | { op: 'replace', target: string, of: string, image: string }
+  | { op: 'rename', target: string, label: string }
   /** Made in the desktop studio (docs/edit-record.md §4.5–§4.7); kept here as they are. */
   | { op: 'add' | 'assign' | 'joint', target: string, [field: string]: unknown }
 
@@ -271,7 +284,13 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
       draft.unmatched.push(step)
       continue
     }
-    const known = step.op === 'motion' || step.op === 'remove' || step.op === 'recolor' || (step.op === 'order' && (step.above !== undefined || step.below !== undefined))
+    const drawn = step.op === 'replace' ? rowOfLayer(rows, step.target) : undefined
+    if (step.op === 'replace' && drawn) {
+      const change = (draft.changes[drawn.target] ??= {})
+      change.redrawn = { ...change.redrawn, [step.target]: { of: step.of, image: step.image } }
+      continue
+    }
+    const known = step.op === 'motion' || step.op === 'remove' || step.op === 'recolor' || step.op === 'rename' || (step.op === 'order' && (step.above !== undefined || step.below !== undefined))
     if (!known || !targets.has(step.target)) {
       draft.unmatched.push(step)
       continue
@@ -279,6 +298,7 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
     const change = (draft.changes[step.target] ??= {})
     if (step.op === 'motion') change.motion = isMotion(step.motion) ? motionOf(step.motion) : null
     else if (step.op === 'remove') change.removed = true
+    else if (step.op === 'rename') change.name = step.label
     else if (step.op === 'recolor') change.recolor = shiftOf(step)
     else if (step.above !== undefined) change.order = { above: step.above }
     else if (step.below !== undefined) change.order = { below: step.below }
@@ -288,28 +308,36 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
 
 /**
  * The whole record a draft is, in the desktop studio's order: pieces added and pixels moved into
- * pieces first (kept as loaded), then colours, then places, then how pieces move, then what is
- * taken off (so a place or motion given against a piece taken off still finds it), then joints
- * moved (kept as loaded), then the steps kept from the loaded record that name nothing here. A
- * target has at most one step of each kind (§4.2).
+ * pieces first (kept as loaded), then places, then how pieces move and their names, then what is
+ * taken off (so a place or motion given against a piece taken off still finds it), then the layers
+ * drawn over (§4.9: what painted in a hole must not be there before the step that makes the hole,
+ * nor after a colour), then colours, then joints moved (kept as loaded), then the steps kept from
+ * the loaded record that name nothing here. A target has at most one step of each kind (§4.2).
  */
 export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMasterAssetId: string): EditRecord {
+  const redrawn: Step[] = []
   const recolors: Step[] = []
+  const renames: Step[] = []
   const orders: Step[] = []
   const motions: Step[] = []
   const removes: Step[] = []
-  for (const { target } of rows) {
+  for (const { target, layers } of rows) {
     const change = draft.changes[target]
     if (!change) continue
     if (change.removed) {
       removes.push({ op: 'remove', target })
       continue
     }
+    for (const layer of layers) {
+      const picture = change.redrawn?.[layer]
+      if (picture) redrawn.push({ op: 'replace', target: layer, ...picture })
+    }
+    if (change.name?.trim()) renames.push({ op: 'rename', target, label: change.name.trim() })
     if (isShift(change.recolor)) recolors.push({ op: 'recolor', target, ...shiftOf(change.recolor) })
     if (change.order) orders.push({ op: 'order', target, ...change.order })
     if (change.motion !== undefined) motions.push({ op: 'motion', target, motion: change.motion })
   }
-  const steps = [...draft.added ?? [], ...draft.assigned ?? [], ...recolors, ...orders, ...motions, ...removes, ...draft.joints ?? [], ...draft.unmatched]
+  const steps = [...draft.added ?? [], ...draft.assigned ?? [], ...orders, ...motions, ...renames, ...removes, ...redrawn, ...recolors, ...draft.joints ?? [], ...draft.unmatched]
   return { recordVersion: 1, basis: { sourceMasterAssetId }, steps }
 }
 
@@ -331,9 +359,17 @@ export function rowOfLayer(rows: readonly PieceRow[], layer: string): PieceRow |
   return rows.find(row => row.layers.includes(layer))
 }
 
+/** `rows` under the names the draft gives them; a row not renamed is the same object. */
+export function named(rows: readonly PieceRow[], changes: Draft['changes']): PieceRow[] {
+  return rows.map((row) => {
+    const name = changes[row.target]?.name?.trim()
+    return name ? { ...row, label: name, ordinal: undefined } : row
+  })
+}
+
 export function withChange(draft: Draft, target: string, change: Change | undefined): Draft {
   const changes = { ...draft.changes }
-  if (change === undefined || (!change.removed && !isShift(change.recolor) && !change.order && change.motion === undefined)) delete changes[target]
+  if (change === undefined || (!change.removed && !isShift(change.recolor) && !change.order && change.motion === undefined && change.name === undefined && Object.keys(change.redrawn ?? {}).length === 0)) delete changes[target]
   else changes[target] = change
   return { ...draft, changes }
 }

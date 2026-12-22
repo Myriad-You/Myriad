@@ -1025,7 +1025,7 @@
     "reasons": {
       "target-missing": "이 파츠를 찾을 수 없어요",
       "not-editable": "이 파츠는 바꿀 수 없어요",
-      "shared-cut": "다른 부분과 같은 그림을 써서, 색을 바꾸면 그쪽도 바뀌어요",
+      "shared-cut": "다른 부분과 같은 그림을 써서, 바꾸면 그쪽도 바뀌어요",
       "reference-missing": "앞뒤를 비교할 파츠를 찾을 수 없어요",
       "would-empty": "빼면 아무것도 남지 않아요",
       "out-of-range": "앞뒤 위치가 범위를 벗어났어요",
@@ -1035,7 +1035,10 @@
       "atlas-full": "아틀라스에 새 그림을 넣을 공간이 없어요",
       "too-many-layers": "레이어가 너무 많아서 더 추가할 수 없어요",
       "mask-empty": "칠한 범위에 그 레이어에서 떼어낼 픽셀이 없어요",
-      "too-many-pieces": "파츠 수가 한도에 도달했어요"
+      "too-many-pieces": "파츠 수가 한도에 도달했어요",
+      "picture-changed": "다시 그린 뒤에 이 레이어의 그림이 바뀌어서, Figure Studio에서 다시 그려야 해요",
+      "picture-size": "다시 그린 그림의 크기가 레이어와 달라요",
+      "holds-pieces": "이 레이어에 다른 파츠의 일부가 있어서, 그림을 바꾸면 그쪽도 바뀌어요"
     },
     "roles": {
       "headwear": "머리 장식",

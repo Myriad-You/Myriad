@@ -1025,7 +1025,7 @@
     "reasons": {
       "target-missing": "la pièce est introuvable",
       "not-editable": "cette pièce ne peut pas être modifiée",
-      "shared-cut": "elle partage son image avec d’autres parties, qu’une nouvelle couleur changerait aussi",
+      "shared-cut": "elle partage son image avec d’autres parties, que la modification changerait aussi",
       "reference-missing": "la pièce devant ou derrière laquelle la placer est introuvable",
       "would-empty": "il ne resterait rien",
       "out-of-range": "la position est hors limites",
@@ -1035,7 +1035,10 @@
       "atlas-full": "l’atlas n’a plus de place pour une nouvelle pièce",
       "too-many-layers": "trop de calques pour en ajouter un autre",
       "mask-empty": "rien de ce calque n’est sous la zone peinte",
-      "too-many-pieces": "trop de pièces dans la figure"
+      "too-many-pieces": "trop de pièces dans la figure",
+      "picture-changed": "le calque a changé depuis qu’il a été redessiné ; redessinez-le dans Figure Studio",
+      "picture-size": "l’image redessinée n’a pas la taille du calque",
+      "holds-pieces": "ce calque contient des parties d’autres pièces, qui changeraient aussi"
     },
     "roles": {
       "headwear": "Coiffe",
