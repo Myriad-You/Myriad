@@ -662,6 +662,26 @@ pub async fn take_in(
     root: &dyn keys::Root,
     site_owner: i32,
 ) -> Result<usize, Error> {
+    for _ in 0..TAKE_IN_TRIES {
+        if let Some(taken) = take_in_once(db, root, site_owner).await? {
+            return Ok(taken);
+        }
+    }
+    // Compared each time meanwhile: left for the next time.
+    Ok(0)
+}
+
+/// How many times [`take_in`] reads her records again from the start when a
+/// comparison wrote what it had read while it waited for their lock.
+const TAKE_IN_TRIES: usize = 3;
+
+/// [`take_in`], once: `None` when what it read of them before their lock had
+/// changed once it held it, and nothing was written.
+async fn take_in_once(
+    db: &DatabaseConnection,
+    root: &dyn keys::Root,
+    site_owner: i32,
+) -> Result<Option<usize>, Error> {
     let owner = super::owner(db, site_owner).await?;
     let known = known(db, site_owner).await?;
     let took = took(db, site_owner).await?;
@@ -825,7 +845,7 @@ pub async fn take_in(
         taken_in(db, site_owner, object, "", Some(row)).await?;
     }
     if objects.is_empty() && forgotten.is_empty() && newly.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     let mut touched: BTreeSet<Kind> = entities.keys().map(|(kind, _)| *kind).collect();
@@ -896,6 +916,21 @@ pub async fn take_in(
     // As comparing does, before her records and what was last said of them:
     // the two write the same rows, each in an order of its own.
     one_at_a_time(&txn, site_owner).await?;
+    // What was known and taken of them was read before the lock: a comparison
+    // that held it meanwhile may have written a newer one of the site's own
+    // (and what it last said of it), which an older one from another end is
+    // not to be written over. Read again; changed, all of it is read again.
+    let (known_now, took_now) = (
+        self::known(&txn, site_owner).await?,
+        self::took(&txn, site_owner).await?,
+    );
+    let mut looked = objects.keys().chain(&forgotten).chain(refused.keys());
+    if looked.any(|object| {
+        known_now.get(object) != known.get(object) || took_now.get(object) != took.get(object)
+    }) {
+        txn.rollback().await?;
+        return Ok(None);
+    }
     let rig = crate::services::persona_sync::merge::land_records(
         &txn, site_owner, plan, writes, removes, &urls, &rigs,
     )
@@ -972,7 +1007,7 @@ pub async fn take_in(
     if let Some(Some(rig)) = rig {
         crate::services::merope_rig::mirror_active_asset(Some(rig)).await;
     }
-    Ok(objects.len() + forgotten.len())
+    Ok(Some(objects.len() + forgotten.len()))
 }
 
 /// Whether a row's body says its record is gone (a persona field, null, is a

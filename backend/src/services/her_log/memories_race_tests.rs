@@ -532,3 +532,124 @@ async fn taking_her_records_in_waits_for_comparing_them() {
     watch.close().await.unwrap();
     schema.drop().await;
 }
+
+/// Her diary entry `d9`, saying `content`, written into her log in the owner's
+/// talk with her on `txn`, as the site writes one.
+async fn diary_row(txn: &sea_orm::DatabaseTransaction, owner: &Owner, content: &str) {
+    let at = crate::clock::now().timestamp_millis();
+    let entry = serde_json::json!({
+        "at": at,
+        "format": myriad_persona_sync::FORMAT_VERSION,
+        "kind": "diary",
+        "id": "d9",
+        "state": "live",
+        "body": {"content": content, "source": "chat", "createdAt": at, "subject": "owner"},
+    });
+    store::write_row_on(
+        txn,
+        &ROOT,
+        owner,
+        &owner.personal(),
+        None,
+        "state:diary:d9",
+        "state.write",
+        &entry,
+        (Author::Owner, None),
+    )
+    .await
+    .unwrap();
+}
+
+/// Every row of `d9` but those of another end, made another end's.
+const DIARY_FROM_ANOTHER: &str = "UPDATE agent_log_rows SET origin = 'dev_mac', \
+     envelope = jsonb_set(envelope, '{origin}', '\"dev_mac\"') \
+     WHERE object = 'state:diary:d9' AND origin <> 'dev_mac'";
+
+/// A diary entry changed here, and an older one of it from another end in her
+/// log: taking it in waits for her records' lock while a comparison holds it
+/// and writes the one changed here into her log. Once taking in holds the
+/// lock, what it read before is read again: the site's own is newest now,
+/// and it stays as it was changed here.
+#[tokio::test]
+async fn taking_her_records_in_reads_again_what_comparing_wrote_meanwhile() {
+    const USER: i32 = 4545;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788b2";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_race_records_again").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({USER}, 'owner', true)"
+    ))
+    .await
+    .unwrap();
+    store::start(db, USER).await.unwrap();
+    super::super::test_partner::give(db, USER, PARTNER).await;
+    let owner = super::super::owner(db, USER).await.unwrap();
+    state::sync(db, &ROOT, USER).await.unwrap();
+    // Written on another end, taken in here, then changed here.
+    let txn = db.begin().await.unwrap();
+    diary_row(&txn, &owner, "下雨的那天").await;
+    txn.commit().await.unwrap();
+    db.execute_unprepared(DIARY_FROM_ANOTHER).await.unwrap();
+    assert_eq!(state::take_in(db, &ROOT, USER).await.unwrap(), 1);
+    let changed = "下雨的那天，带了伞";
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE agent_diary SET content = $1 WHERE id = 'd9'",
+        [changed.into()],
+    ))
+    .await
+    .unwrap();
+    // Another end writes it again, not knowing of the change here.
+    let txn = db.begin().await.unwrap();
+    diary_row(&txn, &owner, "下雨的那天，没带伞").await;
+    txn.commit().await.unwrap();
+    db.execute_unprepared(DIARY_FROM_ANOTHER).await.unwrap();
+
+    // A comparison holds her records' lock; taking in waits for it.
+    let holding = db.begin().await.unwrap();
+    state::one_at_a_time(&holding, USER).await.unwrap();
+    let taking = {
+        let db = db.clone();
+        tokio::spawn(async move { state::take_in(&db, &ROOT, USER).await })
+    };
+    let watch = sea_orm::Database::connect(&url).await.unwrap();
+    until_waiting(
+        &watch,
+        "taking in",
+        "SELECT COUNT(*)::BIGINT AS n FROM pg_locks l, \
+           (SELECT hashtextextended('myriad-her-records:' || $1, 0) AS key) k \
+         WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 \
+           AND l.classid::bigint = ((k.key >> 32) & 4294967295) \
+           AND l.objid::bigint = (k.key & 4294967295)",
+        vec![USER.to_string().into()],
+    )
+    .await;
+    // The comparison writes the one changed here, and what it said of it.
+    diary_row(&holding, &owner, changed).await;
+    state::keep(&holding, USER, "state:diary:d9", "written meanwhile")
+        .await
+        .unwrap();
+    holding.commit().await.unwrap();
+    let taken = tokio::time::timeout(Duration::from_secs(60), taking)
+        .await
+        .expect("taking in ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(taken, 0);
+    let content: String = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT content FROM agent_diary WHERE id = 'd9'",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "content")
+        .unwrap();
+    assert_eq!(content, changed);
+    watch.close().await.unwrap();
+    schema.drop().await;
+}
