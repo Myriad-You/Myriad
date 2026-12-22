@@ -1022,8 +1022,9 @@
     "unmatched": "{n} modifications antérieures ne correspondent à aucune pièce de cette figure ; elles restent à l’enregistrement.",
     "clearUnmatched": "Les effacer",
     "skipped": "{name} n’a pas été modifiée : {reason}",
-    "arm": "bras",
-    "hand": "position de la main",
+    "arm": "L’image du bras",
+    "hand": "La position de la main",
+    "sleeve": "La manche de {name}",
     "reasons": {
       "target-missing": "la pièce est introuvable",
       "not-editable": "cette pièce ne peut pas être modifiée",

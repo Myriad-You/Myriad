@@ -1022,8 +1022,9 @@
     "unmatched": "{n} earlier changes name no piece of this figure; they stay when you save.",
     "clearUnmatched": "Clear them",
     "skipped": "{name} wasn’t changed: {reason}",
-    "arm": "arm",
-    "hand": "hand position",
+    "arm": "The arm",
+    "hand": "The hand position",
+    "sleeve": "The sleeve of {name}",
     "reasons": {
       "target-missing": "the piece isn’t there",
       "not-editable": "this piece can’t be changed",

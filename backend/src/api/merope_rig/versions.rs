@@ -108,7 +108,13 @@ struct PlaybackHead {
 #[derive(Deserialize)]
 struct RecordHead {
     #[serde(default)]
-    steps: Vec<serde::de::IgnoredAny>,
+    steps: Vec<StepHead>,
+}
+
+#[derive(Deserialize)]
+struct StepHead {
+    #[serde(default)]
+    op: String,
 }
 
 fn summary_of(manifest: &[u8], made: SystemTime) -> Option<Summary> {
@@ -122,7 +128,14 @@ fn summary_of(manifest: &[u8], made: SystemTime) -> Option<Summary> {
         steps: head
             .anime25d_playback
             .and_then(|playback| playback.edit_record)
-            .map_or(0, |record| record.steps.len()),
+            // A sleeve marked goes with its garment's colour: no change a person made of its own.
+            .map_or(0, |record| {
+                record
+                    .steps
+                    .iter()
+                    .filter(|step| step.op != "region")
+                    .count()
+            }),
         made,
     })
 }
@@ -379,7 +392,8 @@ mod tests {
         assert!(descends_from(&plain, &master()));
         assert_eq!(plain.steps, 0);
         let record = json!({ "recordVersion": 1, "basis": { "sourceMasterAssetId": "portrait" },
-            "steps": [{ "op": "remove", "target": "earwear" }, { "op": "remove", "target": "x" }] });
+            "steps": [{ "op": "remove", "target": "earwear" }, { "op": "remove", "target": "x" },
+                { "op": "region", "target": "topwear", "layer": "handwear-l" }] });
         assert_eq!(
             summary_of(&head("portrait", Some(record)), at)
                 .unwrap()

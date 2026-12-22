@@ -1,4 +1,4 @@
-//! 编辑记录用到的图：`add` 的件图、`assign` 的遮罩、`replace` 补画过的图。
+//! 编辑记录用到的图：`add` 的件图、`assign` 和 `region` 的遮罩、`replace` 补画过的图。
 //!
 //! 记录里只写图的 SHA-256（docs/edit-record.md §1），图本身先单独传上来，按内容存在
 //! `merope/edit-images/<hash>.png`，和桌面工作室的 `images/` 一样从不删除：保存时照记录做要用，

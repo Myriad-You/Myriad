@@ -1024,6 +1024,7 @@
     "skipped": "「{name}」は変えられませんでした：{reason}",
     "arm": "腕",
     "hand": "手の位置",
+    "sleeve": "{name}の袖",
     "reasons": {
       "target-missing": "このパーツが見つかりません",
       "not-editable": "このパーツは変えられません",

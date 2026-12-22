@@ -122,15 +122,23 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
     }
   }, [])
 
-  const skips = (outcomes: Outcome[], steps: EditRecord['steps']) => outcomes.flatMap((outcome, index) => {
+  // Each once: a garment's sleeve is in several pictures of her arm.
+  const skips = (outcomes: Outcome[], steps: EditRecord['steps']) => [...new Set(outcomes.flatMap((outcome, index) => {
     if (outcome.status !== 'skipped') return []
     const step = steps[index]
     const target = step?.target ?? ''
     const row = step?.op === 'replace' ? rowOfLayer(shownRows, target) : shownRows.find(row => row.target === target)
-    const reason = (words.reasons as Record<string, string>)[outcome.reason] ?? outcome.reason
-    const name = step?.op === 'hold' ? words.hand : step?.op === 'replace' && arms.includes(target) ? words.arm : row ? rowName(row, words) : target
-    return [words.skipped.replace('{name}', name).replace('{reason}', reason)]
-  })
+    let name = row ? rowName(row, words) : target
+    let { reason } = outcome
+    if (step?.op === 'hold') name = words.hand
+    if (step?.op === 'replace' && arms.includes(target)) name = words.arm
+    if (step?.op === 'region') {
+      name = words.sleeve.replace('{name}', name)
+      // The arm's picture it is in, which the words for this reason would call a piece to go in front of.
+      if (reason === 'reference-missing') reason = 'target-missing'
+    }
+    return [words.skipped.replace('{name}', name).replace('{reason}', (words.reasons as Record<string, string>)[reason] ?? reason)]
+  }))]
 
   const save = () => run(async () => {
     if (!record) return []

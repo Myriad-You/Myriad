@@ -1024,6 +1024,7 @@
     "skipped": "「{name}」沒有改成：{reason}",
     "arm": "手臂",
     "hand": "手的位置",
+    "sleeve": "{name}的袖子",
     "reasons": {
       "target-missing": "找不到這一件",
       "not-editable": "這一件不能改",

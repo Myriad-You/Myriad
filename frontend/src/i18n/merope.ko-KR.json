@@ -1024,6 +1024,7 @@
     "skipped": "「{name}」은(는) 바뀌지 않았어요: {reason}",
     "arm": "팔",
     "hand": "손 위치",
+    "sleeve": "{name}의 소매",
     "reasons": {
       "target-missing": "이 파츠를 찾을 수 없어요",
       "not-editable": "이 파츠는 바꿀 수 없어요",
@@ -1041,8 +1042,8 @@
       "picture-changed": "다시 그린 뒤에 이 레이어의 그림이 바뀌어서, Figure Studio에서 다시 그려야 해요",
       "picture-size": "다시 그린 그림의 크기가 레이어와 달라요",
       "holds-pieces": "이 레이어에 다른 파츠의 일부가 있어서, 그림을 바꾸면 그쪽도 바뀌어요",
-      "old-version": "이 모델의 버전이 오래되어 이렇게 바꿀 수 없습니다",
-      "no-model": "이 제스처에는 입체 팔이 없어 손을 옮길 수 없습니다"
+      "old-version": "이 피규어는 버전이 오래돼서 이렇게 바꿀 수 없어요",
+      "no-model": "이 제스처에는 입체 팔이 없어서 손을 옮길 수 없어요"
     },
     "roles": {
       "headwear": "머리 장식",

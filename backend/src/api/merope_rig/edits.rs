@@ -1,7 +1,7 @@
-//! 编辑记录：删、换色、调前后、改动法、加件、把像素划给件、补画、改名、挪关节，照记录改形象包，另存为新包并换上。
+//! 编辑记录：删、换色、调前后、改动法、加件、把像素划给件、补画、改名、挪关节、标出袖子、挪手，照记录改形象包，另存为新包并换上。
 //!
-//! 改包程序是播放器仓库里的 `myriad-figure-edit`（docs/edit-record.md），各端共用这一份。加件的图、划像素的
-//! 遮罩和补画的图按内容另存（`edit_images.rs`），记录里只写它们的 hash。记录总是整份作用在
+//! 改包程序是播放器仓库里的 `myriad-figure-edit`（docs/edit-record.md），各端共用这一份。加件的图、划像素和标袖子的
+//! 遮罩、补画的图按内容另存（`edit_images.rs`），记录里只写它们的 hash。记录总是整份作用在
 //! 底包（建好时的包）上；做出来的包带着记录和底包 id（`editRecord`、`editBase`），所以：保存＝整份记录作用在
 //! 底包上；重建形象＝把被替换的包带的记录作用到新包上（`bind_imported`）；记录以外的改动（姿势修形、找部件、
 //! 站姿）先改底包再照记录做（`pose::rewrite_playback`）。
@@ -241,8 +241,8 @@ fn base_missing() -> ApiError {
 
 /// Applies `record` with the images kept in `images`. The record and its basis are checked before
 /// any image is read, so an image is only asked for by a record that could otherwise be applied.
-/// Every image the record names must be here, a step skipped or not: `add`, `assign` and
-/// `replace` read theirs first.
+/// Every image the record names must be here, a step skipped or not: `add`, `assign`,
+/// `replace` and `region` read theirs first.
 fn apply_record(
     source: &[u8],
     atlas: &[u8],

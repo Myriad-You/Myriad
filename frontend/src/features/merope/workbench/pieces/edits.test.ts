@@ -277,7 +277,7 @@ test('what the studio does to her arms is kept where it puts it: a sleeve marked
   assert.deepEqual(rows.map(row => row.target), ['topwear:a', 'headwear:c'], 'no arm is a row')
   const redraw = (target: string) => ({ op: 'replace' as const, target, of: '1'.repeat(64), image: '2'.repeat(64) })
   const region = (target: string, layer: string) => ({ op: 'region' as const, target, layer, mask: '3'.repeat(64), x: 1, y: 2 })
-  const hold = (side: string, up: number) => ({ op: 'hold' as const, target: 'wave', side, out: 0.1, up })
+  const hold = (side: string, up: number, target = 'wave') => ({ op: 'hold' as const, target, side, out: 0.1, up })
   const colour = { op: 'recolor' as const, target: 'topwear:a', hue: 10, saturation: 0, lightness: 0 }
   const stored = { recordVersion: 1 as const, basis: { sourceMasterAssetId: 'p' }, steps: [
     { op: 'remove' as const, target: 'headwear:c' },
@@ -306,9 +306,10 @@ test('what the studio does to her arms is kept where it puts it: a sleeve marked
   assert.deepEqual(recordFrom(off, rows, 'p').steps.map(step => step.op), ['remove', 'remove', 'replace', 'joint', 'hold', 'hold'])
   assert.deepEqual(recordFrom(withChange(off, 'topwear:a', change), rows, 'p'), stored)
 
-  // A hand held twice is held once, at its last place; what names no arm or garment here is said so.
+  // A hand held twice is held once, at its last place, and an arm drawn over twice is drawn once; what names no arm or garment here is said so.
   const gone = [region('topwear:gone', 'handwear-l'), region('topwear:a', 'handwear-r'), redraw('handwear-r')]
-  const twice = draftFrom({ ...stored, steps: [hold('L', 0.2), hold('R', 0), hold('L', 0.1), ...gone] }, rows, arms)
-  assert.deepEqual(twice.holds, [hold('L', 0.1), hold('R', 0)])
+  const twice = draftFrom({ ...stored, steps: [hold('L', 0.2), hold('R', 0), hold('L', 0, 'chin'), hold('L', 0.1), redraw('handwear-l'), { ...redraw('handwear-l'), image: '4'.repeat(64) }, ...gone] }, rows, arms)
+  assert.deepEqual(twice.holds, [hold('L', 0.1), hold('R', 0), hold('L', 0, 'chin')])
+  assert.deepEqual(twice.arms, [{ ...redraw('handwear-l'), image: '4'.repeat(64) }])
   assert.deepEqual(twice.unmatched, gone)
 })

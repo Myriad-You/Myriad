@@ -1022,8 +1022,9 @@
     "unmatched": "{n} frühere Änderungen passen zu keinem Teil dieser Figur; sie bleiben beim Speichern erhalten.",
     "clearUnmatched": "Entfernen",
     "skipped": "{name} wurde nicht geändert: {reason}",
-    "arm": "Arm",
-    "hand": "Handposition",
+    "arm": "Der Arm",
+    "hand": "Die Handposition",
+    "sleeve": "Der Ärmel von {name}",
     "reasons": {
       "target-missing": "das Teil ist nicht da",
       "not-editable": "dieses Teil lässt sich nicht ändern",
