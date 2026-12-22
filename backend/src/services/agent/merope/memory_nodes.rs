@@ -234,6 +234,9 @@ mod partner_tests;
 mod logged_tests;
 
 #[cfg(test)]
+mod logged_clock_tests;
+
+#[cfg(test)]
 mod resting_on_tests;
 
 #[cfg(test)]
