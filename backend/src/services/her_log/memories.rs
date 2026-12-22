@@ -65,6 +65,10 @@ pub struct Compared {
     /// Memories whose words the log does not take (an empty text…): left
     /// out, as on any other side.
     pub skipped: usize,
+    /// Memories whose mark the core let go of, so what another end wrote
+    /// beside their words is taken again ([`take_in`]): once this
+    /// comparison is kept (`state::sync`), not at the next batch.
+    pub to_look_at: usize,
 }
 
 /// One memory as the site has it.
@@ -365,11 +369,12 @@ pub(super) async fn compare(
         {
             keep_words_at(txn, memory, *at).await?;
         }
+        let had_mark = marks.contains_key(&object);
         said(
             txn,
             root,
             owner,
-            (&memory.audience, &object),
+            (&memory.audience, &object, had_mark),
             epoch,
             answer,
             &mut compared,
@@ -402,7 +407,7 @@ pub(super) async fn compare(
             txn,
             root,
             owner,
-            (&audience, object),
+            (&audience, object, marks.contains_key(object)),
             epoch,
             answer,
             &mut compared,
@@ -412,13 +417,13 @@ pub(super) async fn compare(
     Ok(compared)
 }
 
-/// Writes what the core says of one memory (`audience`, `object`) to her
-/// log, and what the log has of it then.
+/// Writes what the core says of one memory (`audience`, `object`, whether
+/// it had a mark) to her log, and what the log has of it then.
 async fn said(
     txn: &DatabaseTransaction,
     root: &dyn keys::Root,
     owner: &Owner,
-    (audience, object): (&str, &str),
+    (audience, object, had_mark): (&str, &str, bool),
     epoch: u64,
     answer: ends::Compared,
     compared: &mut Compared,
@@ -453,6 +458,9 @@ async fn said(
             state
         }
     };
+    if had_mark && state.mark.is_none() {
+        compared.to_look_at += 1;
+    }
     state::taken_in(
         txn,
         owner.user,
