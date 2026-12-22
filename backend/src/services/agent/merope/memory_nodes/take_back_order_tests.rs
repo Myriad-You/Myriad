@@ -188,3 +188,74 @@ async fn confirming_a_taking_back_waits_for_memory_work_first() {
     watch.close().await.unwrap();
     schema.drop().await;
 }
+
+/// What waits for the second look is confirmed while another holds her
+/// nodes in their talk, where a fact rests on the memory: the confirming
+/// waits for them before it holds the memory's row, which is free
+/// meanwhile; then it goes through.
+#[tokio::test]
+async fn confirming_a_taking_back_waits_for_her_nodes_before_the_memory() {
+    const OWNER: i32 = 7;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788b1";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "take_back_order_nodes").await;
+    let db = &schema.db;
+    let talk = format!("personal:{PARTNER}");
+    taken_back(db, OWNER, PARTNER, &talk).await;
+    let watch = sea_orm::Database::connect(&url).await.unwrap();
+    let (one, pid) = one_connection(&url, schema.name()).await;
+
+    let holding = db.begin().await.unwrap();
+    holding
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended('myriad-memory-nodes:' || $1 || ':' || $2, 0))",
+            [OWNER.to_string().into(), talk.clone().into()],
+        ))
+        .await
+        .unwrap();
+    let confirming = {
+        let one = one.clone();
+        tokio::spawn(async move { take_back_check::confirmed_now(&one, OWNER).await })
+    };
+    let lock = node_lock(&watch, OWNER, &talk).await;
+    until_waiting_for(&watch, "the confirming", pid, lock).await;
+    // While it waits, the memory's row is no one's.
+    let other = db.begin().await.unwrap();
+    let free = other
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 AS one FROM agent_memories WHERE id = $1 FOR UPDATE NOWAIT",
+            [MEMORY.into()],
+        ))
+        .await
+        .map(|row| row.is_some());
+    other.rollback().await.unwrap();
+    holding.rollback().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(60), confirming)
+        .await
+        .expect("the confirming ends")
+        .unwrap();
+    assert!(
+        matches!(free, Ok(true)),
+        "the memory's row is free while the confirming waits: {free:?}"
+    );
+    let state: String = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT state FROM agent_takeback_check WHERE user_id = $1 AND memory_id = $2",
+            [OWNER.into(), MEMORY.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "state")
+        .unwrap();
+    assert_eq!(state, take_back_check::CONFIRMED);
+    one.close().await.unwrap();
+    watch.close().await.unwrap();
+    schema.drop().await;
+}
