@@ -124,7 +124,10 @@ async fn playing(slot: &Slot<'_>) -> ApiResult<Option<(String, String)>> {
         return Ok(None);
     };
     if !manifest_matches_master(&manifest, &slot.master)
-        || !matches!(package_identity_matches(&asset_id, &manifest).await, Ok(true))
+        || !matches!(
+            package_identity_matches(&asset_id, &manifest).await,
+            Ok(true)
+        )
     {
         return Ok(None);
     }
@@ -135,10 +138,74 @@ async fn playing(slot: &Slot<'_>) -> ApiResult<Option<(String, String)>> {
     Ok(Some((asset_id, base)))
 }
 
+/// Whether the edit program linked here reads `step`.
+fn takes(step: &Value) -> bool {
+    serde_json::from_value::<myriad_figure_edit::EditRecord>(json!({
+        "recordVersion": 1,
+        "basis": { "sourceMasterAssetId": "portrait" },
+        "steps": [step],
+    }))
+    .is_ok()
+}
+
+/// The kinds of change the edit program linked here takes, by the step's `op` (`tint`: a `recolor`
+/// with one). A record with any other is refused whole, so a studio whose own program is newer
+/// says so before saving instead. Asked of the program, so an upgrade of it is all it takes.
+fn accepted_edits() -> &'static [&'static str] {
+    static ACCEPTED: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        let hash = "0".repeat(64);
+        let recolor =
+            json!({ "op": "recolor", "target": "a", "hue": 0, "saturation": 0, "lightness": 0 });
+        let mut tint = recolor.clone();
+        tint["tint"] = json!({ "color": "#000000", "strength": 100 });
+        [
+            ("remove", json!({ "op": "remove", "target": "a" })),
+            ("recolor", recolor),
+            ("tint", tint),
+            (
+                "order",
+                json!({ "op": "order", "target": "a", "above": "b" }),
+            ),
+            (
+                "motion",
+                json!({ "op": "motion", "target": "a", "motion": null }),
+            ),
+            (
+                "add",
+                json!({ "op": "add", "target": "a", "label": "a", "image": hash, "x": 0, "y": 0,
+                "mount": "b", "above": "b" }),
+            ),
+            (
+                "assign",
+                json!({ "op": "assign", "target": "a", "from": "b", "mask": hash, "x": 0, "y": 0 }),
+            ),
+            (
+                "joint",
+                json!({ "op": "joint", "target": "elbowL", "x": 0, "y": 0 }),
+            ),
+            (
+                "replace",
+                json!({ "op": "replace", "target": "a", "of": hash, "image": hash }),
+            ),
+            (
+                "rename",
+                json!({ "op": "rename", "target": "a", "label": "b" }),
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, step)| takes(step))
+        .map(|(name, _)| name)
+        .collect()
+    });
+    &ACCEPTED
+}
+
 fn routes(slot: MasterSlot<'_>) -> (String, String) {
     let prefix = match slot {
         MasterSlot::WornBust => "/api/merope/rig".to_owned(),
-        MasterSlot::FullBody(id) => format!("/api/merope/rig/full-body/{}", urlencoding::encode(id)),
+        MasterSlot::FullBody(id) => {
+            format!("/api/merope/rig/full-body/{}", urlencoding::encode(id))
+        }
     };
     (format!("{prefix}/edits"), format!("{prefix}/versions"))
 }
@@ -172,7 +239,9 @@ pub async fn studio_figures(
             "versions": versions,
         }));
     }
-    Ok(Json(json!({ "figures": figures })))
+    Ok(Json(
+        json!({ "figures": figures, "acceptedEdits": accepted_edits() }),
+    ))
 }
 
 /// GET `/studio/packages/{asset_id}/manifest`: a package of one of the figures listed (any of
@@ -196,7 +265,12 @@ pub async fn studio_manifest(
             .iter()
             .any(|slot| manifest_matches_master(&manifest, &slot.master))
     });
-    if !ours || !matches!(package_identity_matches(&asset_id, &manifest).await, Ok(true)) {
+    if !ours
+        || !matches!(
+            package_identity_matches(&asset_id, &manifest).await,
+            Ok(true)
+        )
+    {
         return Err(missing());
     }
     let bytes = served_manifest_bytes(manifest, &asset_id).map_err(internal_error)?;
@@ -316,6 +390,22 @@ mod tests {
         // The file as the site stores it hashes otherwise: what served bytes are for.
         let stored = serde_json::to_string_pretty(&manifest).unwrap();
         assert_ne!(id_of_file(&atlas, stored.as_bytes()), listed);
+    }
+
+    #[test]
+    fn the_edits_every_version_takes_are_accepted() {
+        let accepted = accepted_edits();
+        for name in [
+            "remove", "recolor", "order", "motion", "add", "assign", "joint",
+        ] {
+            assert!(accepted.contains(&name), "{name}: {accepted:?}");
+        }
+        // A change it has not heard of, or a part of one, is not taken for one it knows.
+        assert!(!takes(&json!({ "op": "of a later version", "target": "a" })));
+        assert!(!takes(
+            &json!({ "op": "recolor", "target": "a", "hue": 0, "saturation": 0, "lightness": 0,
+            "of a later version": 1 })
+        ));
     }
 
     #[test]

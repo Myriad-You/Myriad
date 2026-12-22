@@ -11,6 +11,8 @@ Base URL:
 
 多数管理 / 写接口需要登录后的 **JWT**（`Authorization: Bearer …`，或同源 cookie 会话，视前端调用约定）。
 
+桌面程序 Figure Studio 用站长在设置里生成的钥匙（`Authorization: Bearer mfs_…`），只能看和改站长的形象（`/api/merope/rig` 下的 `edits`、`edit-images`、`versions`、`studio/figures`、`studio/packages`、`studio/connection`），别的接口一概不认它。
+
 | 能力 | 路径前缀 / 说明 |
 | --- | --- |
 | 健康检查 | `GET /health`（公开，存活）；`GET /ready`（公开，业务就绪，未就绪 503）。经 proxy / 开发代理转发，也可直连 backend。 |

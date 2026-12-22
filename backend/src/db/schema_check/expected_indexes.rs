@@ -1083,5 +1083,18 @@ pub(crate) fn get_expected_indexes() -> Vec<IndexDef> {
             columns: vec!["created_by_user_id".into()],
             is_unique: false,
         },
+        // 连到站点的 Figure Studio
+        IndexDef {
+            name: "idx_figure_studio_keys_token".into(),
+            table: "figure_studio_keys".into(),
+            columns: vec!["token_hash".into()],
+            is_unique: true,
+        },
+        IndexDef {
+            name: "idx_figure_studio_keys_user".into(),
+            table: "figure_studio_keys".into(),
+            columns: vec!["user_id".into(), "created_at".into()],
+            is_unique: false,
+        },
     ]
 }

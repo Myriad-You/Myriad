@@ -42,6 +42,9 @@ mod pose;
 mod skeleton;
 mod staged_parts;
 mod studio;
+mod studio_keys;
+#[cfg(test)]
+mod studio_keys_tests;
 mod style_source;
 #[cfg(test)]
 mod style_source_tests;
@@ -101,6 +104,8 @@ type ApiError = (StatusCode, Json<Value>);
 type ApiResult<T> = Result<T, ApiError>;
 
 pub fn create_routes(app_state: AppState) -> Router<AppState> {
+    // A route added here is added to `OWNERS_ONLY` (studio_keys_tests.rs) as well, where a Figure
+    // Studio key is checked to open none of them.
     let owner = Router::new()
         .route("/", get(package::get_site_rig))
         .route("/portrait", post(portrait::generate_portrait))
@@ -271,6 +276,29 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             patch(pose::save_pose_corrections).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
+            "/studio/keys",
+            get(studio_keys::list_keys).post(studio_keys::add_key),
+        )
+        .route("/studio/keys/{key_id}", delete(studio_keys::remove_key))
+        .route(
+            "/import",
+            post(import::import_site_rig)
+                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
+        )
+        .route(
+            "/import/preview",
+            post(import::preview_site_rig)
+                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
+        )
+        .route_layer(from_fn_with_state(
+            app_state.clone(),
+            crate::middleware::auth::auth_middleware,
+        ));
+
+    // What Figure Studio needs to edit her figures, and nothing that spends or imports: these
+    // take its key as well as a session (`middleware::figure_studio`).
+    let editing = Router::new()
+        .route(
             "/edits",
             patch(edits::save_edits).layer(DefaultBodyLimit::max(64 * 1024)),
         )
@@ -294,25 +322,17 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             "/studio/packages/{asset_id}/manifest",
             get(studio::studio_manifest),
         )
-        .route(
-            "/import",
-            post(import::import_site_rig)
-                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
-        )
-        .route(
-            "/import/preview",
-            post(import::preview_site_rig)
-                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
-        )
+        .route("/studio/connection", delete(studio_keys::leave))
         .route_layer(from_fn_with_state(
             app_state.clone(),
-            crate::middleware::auth::auth_middleware,
+            crate::middleware::figure_studio::figure_studio_auth,
         ));
 
     Router::new()
         .route("/active", get(package::get_active_rig))
         .route("/assets/{asset_id}", get(package::get_atlas))
         .merge(owner)
+        .merge(editing)
 }
 
 fn bad_request(message: &str) -> ApiError {
