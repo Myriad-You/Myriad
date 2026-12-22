@@ -675,6 +675,43 @@ async fn cues_given_meanwhile_are_not_lost() {
 
 /// Her log, taken in and compared by several at once while something else is
 /// at her memories (`persona_sync::lease::order`).
+/// Why a memory is kept, put back here to what an older write said (by
+/// hand, as a restore from a copy would): comparing writes nothing for it
+/// and lets its mark go, and what another end wrote last is taken in again
+/// then and there, not at the next batch. Once.
+#[tokio::test]
+async fn beside_put_back_to_an_older_write_is_taken_again_at_once() {
+    let Some(schema) = site("her_log_ends_put_back").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    let (older, newer) = ("他说养了猫", "他说家里有只橘猫");
+    let put = |evidence: &str| {
+        format!("UPDATE agent_memories SET evidence = '{evidence}' WHERE id = 'm'")
+    };
+    kept_now(db, "m", "养了一只猫").await;
+    run(db, &put(older)).await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let mut body = says("养了一只猫");
+    body["evidence"] = json!(newer);
+    by_another(db, &ROOT, ("memory:m", "dev_mac"), "memory.write", body).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(cell(db, "m", "evidence").await.as_deref(), Some(newer));
+    let marked = state_of(db, "m").await.1;
+    assert!(marked.is_some());
+
+    run(db, &put(older)).await;
+    let synced = state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(synced.memories.to_look_at, 1);
+    assert_eq!(cell(db, "m", "evidence").await.as_deref(), Some(newer));
+    assert_eq!(state_of(db, "m").await.1, marked);
+    let synced = state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(synced.memories.to_look_at, 0);
+    assert_eq!(rows(db, "m").await.len(), 2);
+    schema.drop().await;
+}
+
 /// The site's `id`, replaced by `by` (which may not be here).
 async fn replaced_by(db: &DatabaseConnection, id: &str, by: &str) {
     kept_now(db, id, "养了一只猫").await;
