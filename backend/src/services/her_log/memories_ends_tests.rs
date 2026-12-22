@@ -712,6 +712,102 @@ async fn beside_put_back_to_an_older_write_is_taken_again_at_once() {
     schema.drop().await;
 }
 
+/// The owner has her forget `id` here, with every version of it, as
+/// `memory::manage::forget_any` does (her log on, for the site owner).
+async fn forget_here(db: &DatabaseConnection, id: &str) {
+    super::super::test_settings::set(super::super::Settings {
+        enabled: true,
+        ..super::super::Settings::default()
+    });
+    let txn = sea_orm::TransactionTrait::begin(db).await.unwrap();
+    crate::services::agent::merope::api::store::lock_persona_on(&txn)
+        .await
+        .unwrap();
+    let ids = [id.to_string()];
+    let cascade = crate::services::agent::memory::manage::gather(&txn, &ids, Vec::new())
+        .await
+        .unwrap();
+    crate::services::agent::memory::manage::finish(&txn, Some(OWNER), &cascade, &[])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+}
+
+/// Another end's `id`, written as `text`, and replaced by `by` when given.
+async fn written_there(db: &DatabaseConnection, id: &str, text: &str, by: Option<&str>) {
+    let object = format!("memory:{id}");
+    let mac = (object.as_str(), "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says(text)).await;
+    if let Some(by) = by {
+        let retire = json!({"at": 2, "why": "superseded", "by": format!("memory:{by}")});
+        by_another(db, &ROOT, mac, "memory.retire", retire).await;
+    }
+}
+
+/// The newest of a memory forgotten here, and older versions of it come from
+/// another end after: none of them is kept, whether they come one batch at a
+/// time (each names the one after it, the last the one forgotten) or in one.
+#[tokio::test]
+async fn older_versions_of_one_forgotten_here_are_not_kept_when_they_come() {
+    let Some(schema) = site("her_log_ends_older_of_forgotten").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    // One batch at a time.
+    written_there(db, "c", "养了三只猫", None).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    forget_here(db, "c").await;
+    written_there(db, "b", "养了两只猫", Some("c")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    written_there(db, "a", "养了一只猫", Some("b")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    assert_eq!(count(db, "agent_memories").await, 0);
+    // In one.
+    written_there(db, "z", "学了钢琴", None).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    forget_here(db, "z").await;
+    written_there(db, "x", "学了吉他", Some("y")).await;
+    written_there(db, "y", "学了小提琴", Some("z")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    assert_eq!(count(db, "agent_memories").await, 0);
+    // And not at the next batch either.
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 0);
+    assert_eq!(count(db, "agent_memories").await, 0);
+    schema.drop().await;
+}
+
+/// Older versions of a memory come after another was forgotten here, one
+/// they have nothing to do with: kept, replaced as they were, whether what
+/// replaced them is here or has not come.
+#[tokio::test]
+async fn older_versions_come_as_ever_when_another_was_forgotten() {
+    let Some(schema) = site("her_log_ends_older_of_other").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    kept_now(db, "u", "喜欢下雨天").await;
+    kept_now(db, "here", "养了两只猫").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    forget_here(db, "u").await;
+    written_there(db, "a", "养了一只猫", Some("here")).await;
+    written_there(db, "p", "学了吉他", Some("not_come")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 2);
+    assert_eq!(kept_as(db, "a").await, ("养了一只猫".to_string(), false));
+    assert_eq!(
+        cell(db, "a", "superseded_by").await.as_deref(),
+        Some("here")
+    );
+    assert_eq!(kept_as(db, "p").await, ("学了吉他".to_string(), false));
+    assert_eq!(
+        cell(db, "p", "superseded_by").await.as_deref(),
+        Some("not_come")
+    );
+    schema.drop().await;
+}
+
 /// Three versions of one memory another end wrote, the first two replaced,
 /// come in one batch, none of them ever here: all three are kept, the
 /// replaced ones as replaced (by what, and why), so the line is whole; and
@@ -766,18 +862,7 @@ async fn versions_that_come_replaced_are_kept_and_go_with_the_newest() {
         );
     }
 
-    let txn = sea_orm::TransactionTrait::begin(db).await.unwrap();
-    crate::services::agent::merope::api::store::lock_persona_on(&txn)
-        .await
-        .unwrap();
-    let ids = ["c".to_string()];
-    let cascade = crate::services::agent::memory::manage::gather(&txn, &ids, Vec::new())
-        .await
-        .unwrap();
-    crate::services::agent::memory::manage::finish(&txn, Some(OWNER), &cascade, &[])
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
+    forget_here(db, "c").await;
     assert_eq!(count(db, "agent_memories").await, 0);
     assert_eq!(
         count(

@@ -802,6 +802,70 @@ async fn ids_here<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<BTreeSet<
     .collect()
 }
 
+/// How far [`replaced_by_one_forgotten`] follows what took a memory's place:
+/// as far as her nodes follow a line of corrections (`memory_nodes::known`).
+const BY_STEPS: usize = 64;
+
+/// Whether `by` (`memory:<id>`), what took the place of a memory new here,
+/// or what took its place, and so on as her log in `audience` says, was
+/// forgotten here. One here ends it, as does one her log says nothing more
+/// of (no retiring that names what took its place), or a line that comes
+/// round to itself.
+async fn replaced_by_one_forgotten(
+    txn: &DatabaseTransaction,
+    root: &dyn keys::Root,
+    owner: &Owner,
+    audience: &str,
+    by: &str,
+) -> Result<bool, Error> {
+    let mut by = by.to_string();
+    let mut seen = BTreeSet::new();
+    for _ in 0..BY_STEPS {
+        if !seen.insert(by.clone()) {
+            return Ok(false);
+        }
+        let id = id_of(&by).to_string();
+        let gone = forgotten::among(
+            txn,
+            owner.user,
+            forgotten::MEMORY,
+            std::slice::from_ref(&id),
+        )
+        .await?;
+        if !gone.is_empty() {
+            return Ok(true);
+        }
+        let here = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS here FROM agent_memories WHERE id = $1",
+                [id.into()],
+            ))
+            .await?;
+        if here.is_some() {
+            return Ok(false);
+        }
+        let rows = rows_of(txn, owner, audience, &by).await?;
+        let Some(retired) = rows
+            .iter()
+            .rev()
+            .find(|row| row.kind == "memory.retire" && !row.forgotten)
+        else {
+            return Ok(false);
+        };
+        let bodies = opened(txn, root, owner, audience, &[retired]).await?;
+        let Some(next) = bodies
+            .get(&retired.id)
+            .and_then(|body| body["by"].as_str())
+            .filter(|next| next.starts_with("memory:"))
+        else {
+            return Ok(false);
+        };
+        by = next.to_string();
+    }
+    Ok(false)
+}
+
 /// Takes in one memory, in a transaction of its own, reading its rows and
 /// what the site has of it again once it is its turn. Whether it was taken
 /// in or went.
@@ -844,7 +908,7 @@ async fn take_in_one(
             sources.push(source.to_string());
         }
     }
-    let answer = ends::take_in(ends::TakeIn {
+    let mut asked = ends::TakeIn {
         here: NODE.into(),
         rows: as_rows(&rows, &mut bodies),
         local: memory.as_ref().map(|memory| memory.local.clone()),
@@ -853,7 +917,27 @@ async fn take_in_one(
         forgotten_here: !forgotten_here.is_empty(),
         sources,
         now: crate::clock::now().timestamp_millis(),
-    })?;
+    };
+    let mut answer = ends::take_in(asked.clone())?;
+    // A version, new here, of one forgotten here (what took its place, or
+    // what took that one's, was): forgotten here too, as it would have gone
+    // with it had it been here first.
+    if let ends::Taken::Keep {
+        new: true,
+        memory: as_said,
+        ..
+    } = &answer
+        && let Some(by) = as_said.retired.as_ref().and_then(|gone| gone.by.clone())
+        && replaced_by_one_forgotten(&txn, root, owner, audience, &by).await?
+    {
+        forgotten::keep(&txn, owner.user, forgotten::MEMORY, &[id.to_string()]).await?;
+        asked.forgotten_here = true;
+        answer = ends::take_in(asked)?;
+        if matches!(answer, ends::Taken::Nothing | ends::Taken::Keep { .. }) {
+            txn.commit().await?;
+            return Ok(false);
+        }
+    }
     let (state, kept) = match answer {
         ends::Taken::Nothing => return Ok(false),
         ends::Taken::Forget => {
