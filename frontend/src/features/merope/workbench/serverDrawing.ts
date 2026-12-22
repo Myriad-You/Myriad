@@ -66,3 +66,14 @@ export function drawingFailures<K extends string>(
     return now && now !== kept.before(key) ? [] : [lost()]
   })
 }
+
+/**
+ * What a picture has kept, known before anything is drawn (and paid for): its
+ * list, being read since the picture was shown, is waited for, and one that
+ * could not be read is read again. A second failure is the drawing's: taking
+ * it for "none kept" would draw, and pay for, what is already there.
+ */
+export async function keptKnown(listed: Promise<void>, known: () => boolean, reread: () => Promise<void>): Promise<void> {
+  await listed
+  if (!known()) await reread()
+}

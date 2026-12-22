@@ -2,7 +2,7 @@ import type { ArmVariantSource } from '@myriad/figure/rig'
 import type { ArmVariantKey, SiteArmVariants } from '../armVariantsApi'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ARM_VARIANT_KEYS, armVariantLost, listSiteArmVariants, startSiteArmVariants } from '../armVariantsApi'
-import { drawingFailures, untilNoneDrawn } from './serverDrawing'
+import { drawingFailures, keptKnown, untilNoneDrawn } from './serverDrawing'
 import { useServerGeneration } from './useServerGeneration'
 
 const keyOf = (variant: ArmVariantSource): ArmVariantKey => `${variant.gesture}-${variant.side}`
@@ -21,12 +21,15 @@ export function useArmVariants(portraitUrl: string | null, outfitId?: string) {
   // Why the ones the server could not draw were not kept, as the list read last has it.
   const failedRef = useRef<SiteArmVariants['failed']>({})
   const listedRef = useRef<Promise<void>>(Promise.resolve())
+  // Whether this picture's list was read: one that failed says nothing of what is kept.
+  const knownRef = useRef(false)
   const waitersRef = useRef<Array<() => void>>([])
   // The picture the lists above are of: gestures still being drawn for another one are not taken into them.
   const pictureRef = useRef('')
   pictureRef.current = `${outfitId ?? ''}|${portraitUrl ?? ''}`
 
   const take = useCallback((listed: SiteArmVariants) => {
+    knownRef.current = true
     variantsRef.current = listed.variants
     drawingRef.current = listed.drawing
     failedRef.current = listed.failed
@@ -41,6 +44,7 @@ export function useArmVariants(portraitUrl: string | null, outfitId?: string) {
   useEffect(() => {
     let cancelled = false
     // Another picture's gestures are not this one's, not even until its own are listed.
+    knownRef.current = false
     variantsRef.current = []
     drawingRef.current = []
     failedRef.current = {}
@@ -89,7 +93,7 @@ export function useArmVariants(portraitUrl: string | null, outfitId?: string) {
     // What this picture has kept is known first, or ones it has would be drawn (and paid for) again.
     const picture = pictureRef.current
     const gone = () => pictureRef.current !== picture
-    await listedRef.current
+    await keptKnown(listedRef.current, () => knownRef.current || gone(), () => rereadRef.current())
     // Asked for a picture the panel no longer shows: nothing is drawn for it.
     if (gone()) return
     const before = new Map(variantsRef.current.map((variant) => [keyOf(variant), variant.url]))
