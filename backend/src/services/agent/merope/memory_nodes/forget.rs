@@ -44,7 +44,8 @@ pub(crate) use taken_back::left_to_sweep_holds;
 use taken_back::of_a_life;
 pub(super) use taken_back::resting_on_what_went;
 pub(crate) use taken_back::{
-    Failures, before_reading, failures, forget_taken_back, hide_taken_back, taken_back_here,
+    Failures, before_reading, failures, forget_taken_back, hide_taken_back, lock_for_taken_back,
+    taken_back_here,
 };
 pub(crate) use taken_back::{error_kind, sweep_again};
 
@@ -390,9 +391,43 @@ pub(super) fn refs_of(memories: &[String], lines: &[i32]) -> Vec<String> {
         .collect()
 }
 
+/// Takes, in one order, every lock forgetting `memories` and `lines` on her
+/// nodes takes, with those of `also`: each audience's node lock, by account
+/// and name, then her log's of those her log keeps, by name. Before any row
+/// of it is written, and before the server's clock, which a forget written
+/// into her log takes: a lock asked for after the clock waits on a writer
+/// that holds it and waits for the clock (`persona_sync::lease::order`).
+pub(crate) async fn lock_ahead<C: ConnectionTrait>(
+    db: &C,
+    memories: &[String],
+    lines: &[i32],
+    also: impl IntoIterator<Item = (i32, String)>,
+) -> Result<(), Error> {
+    let refs = refs_of(memories, lines);
+    let mut at: BTreeSet<(i32, String)> = also.into_iter().collect();
+    if !refs.is_empty() {
+        for (user_id, audience, _, _) in citing(db, &refs, OF_A_MEMORY).await? {
+            at.insert((user_id, audience));
+        }
+        at.extend(intent_grounds::citing(db, &refs).await?);
+    }
+    let mut logs = BTreeSet::new();
+    for (user_id, audience) in &at {
+        write::lock(db, *user_id, audience).await?;
+        if logged::into_log(db, *user_id, audience).await?.is_some() {
+            logs.insert((*user_id, audience.clone()));
+        }
+    }
+    for (user_id, audience) in &logs {
+        her_log::store::lock_audience(db, *user_id, audience).await?;
+    }
+    Ok(())
+}
+
 /// Forgets on her nodes what goes with the memories `memories` (ids) and
 /// the lines `lines` (`agent_messages.id`) being forgotten, on `db`'s
-/// transaction ([module docs](self)).
+/// transaction ([module docs](self)). Every lock it takes first
+/// ([`lock_ahead`]), then the rows.
 pub(crate) async fn forget<C: ConnectionTrait>(
     db: &C,
     memories: &[String],
@@ -402,6 +437,7 @@ pub(crate) async fn forget<C: ConnectionTrait>(
     if refs.is_empty() {
         return Ok(());
     }
+    lock_ahead(db, memories, lines, []).await?;
     inbox::forget_citing(db, &refs).await?;
     // What they showed to still hold goes too.
     super::kept::forget(db, memories).await?;
