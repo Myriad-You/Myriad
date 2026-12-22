@@ -83,21 +83,20 @@ thread_local! {
     };
 }
 
+#[cfg(not(test))]
 fn with<T>(change: impl FnOnce(&mut Due) -> T) -> T {
-    #[cfg(not(test))]
-    {
-        let mut due = DUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        change(&mut due)
-    }
-    #[cfg(test)]
-    {
-        DUE.with(|cell| {
-            let mut due = cell.get();
-            let out = change(&mut due);
-            cell.set(due);
-            out
-        })
-    }
+    let mut due = DUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    change(&mut due)
+}
+
+#[cfg(test)]
+fn with<T>(change: impl FnOnce(&mut Due) -> T) -> T {
+    DUE.with(|cell| {
+        let mut due = cell.get();
+        let out = change(&mut due);
+        cell.set(due);
+        out
+    })
 }
 
 /// To be taken in again after the next comparison.
