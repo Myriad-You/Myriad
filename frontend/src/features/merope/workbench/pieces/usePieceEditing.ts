@@ -7,7 +7,7 @@ import type { FigureSlot, FigureVersion, Outcome, SavedFigure } from './piecesAp
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../../contexts/I18nContext'
 import { userFacingError } from '../../../../utils/userFacingError'
-import { draftFrom, named, pieceRows, recordFrom, rowOfLayer, sameDraft, withChange } from './edits'
+import { armLayers, draftFrom, named, pieceRows, recordFrom, rowOfLayer, sameDraft, withChange } from './edits'
 import { rowName } from './pieceNames'
 import { listFigureVersions, loadPackageManifest, saveFigureEdits, switchFigureVersion } from './piecesApi'
 
@@ -64,8 +64,9 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
 
   const basePlayback = base.state === 'ready' ? playbackOf(base.manifest) : null
   const rows = useMemo<PieceRow[]>(() => (basePlayback ? pieceRows(basePlayback) : []), [basePlayback])
+  const arms = useMemo(() => (basePlayback ? armLayers(basePlayback) : []), [basePlayback])
   const savedRecord = shown?.editRecord
-  const saved = useMemo(() => draftFrom(savedRecord, rows), [savedRecord, rows])
+  const saved = useMemo(() => draftFrom(savedRecord, rows, arms), [savedRecord, rows, arms])
   const [draft, setDraft] = useState<Draft>(EMPTY)
   const shownRows = useMemo(() => named(rows, draft.changes), [rows, draft.changes])
   // Each package opened, and each base read, starts from the record it was saved with.
@@ -127,7 +128,8 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
     const target = step?.target ?? ''
     const row = step?.op === 'replace' ? rowOfLayer(shownRows, target) : shownRows.find(row => row.target === target)
     const reason = (words.reasons as Record<string, string>)[outcome.reason] ?? outcome.reason
-    return [words.skipped.replace('{name}', row ? rowName(row, words) : target).replace('{reason}', reason)]
+    const name = step?.op === 'hold' ? words.hand : step?.op === 'replace' && arms.includes(target) ? words.arm : row ? rowName(row, words) : target
+    return [words.skipped.replace('{name}', name).replace('{reason}', reason)]
   })
 
   const save = () => run(async () => {

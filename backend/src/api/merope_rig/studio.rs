@@ -191,6 +191,14 @@ fn accepted_edits() -> &'static [&'static str] {
                 "rename",
                 json!({ "op": "rename", "target": "a", "label": "b" }),
             ),
+            (
+                "region",
+                json!({ "op": "region", "target": "a", "layer": "b", "mask": hash, "x": 0, "y": 0 }),
+            ),
+            (
+                "hold",
+                json!({ "op": "hold", "target": "a", "side": "L", "out": 0, "up": 0 }),
+            ),
         ]
         .into_iter()
         .filter(|(_, step)| takes(step))
@@ -397,7 +405,7 @@ mod tests {
         let accepted = accepted_edits();
         for name in [
             "remove", "recolor", "tint", "order", "motion", "add", "assign", "joint", "replace",
-            "rename",
+            "rename", "region", "hold",
         ] {
             assert!(accepted.contains(&name), "{name}: {accepted:?}");
         }

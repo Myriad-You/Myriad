@@ -1022,6 +1022,8 @@
     "unmatched": "以前有 {n} 处改动在这套形象上找不到对应的配件，保存时会留着。",
     "clearUnmatched": "清掉",
     "skipped": "「{name}」没有改成：{reason}",
+    "arm": "手臂",
+    "hand": "手的位置",
     "reasons": {
       "target-missing": "找不到这一件",
       "not-editable": "这一件不能改",
@@ -1038,7 +1040,9 @@
       "too-many-pieces": "配件数量达到上限，再加不进了",
       "picture-changed": "补画以后这一层的图又变了，要在 Figure Studio 里重新补",
       "picture-size": "补画的图和这一层大小不一样",
-      "holds-pieces": "这一层里还有别的配件的部分，换图会连带改到它们"
+      "holds-pieces": "这一层里还有别的配件的部分，换图会连带改到它们",
+      "old-version": "这套形象的版本太旧，还不能这样改",
+      "no-model": "这个手势没有立体手臂，手挪不了"
     },
     "roles": {
       "headwear": "头饰",
