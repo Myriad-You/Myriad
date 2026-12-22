@@ -249,11 +249,11 @@ pub async fn sync(
     if synced.memories.to_look_at > 0 {
         super::again::ask();
     }
-    if super::again::take() {
+    if let Some(taking) = super::again::take() {
         match super::memories::take_in(db, root, &owner).await {
-            Ok(_) => super::again::went(),
+            Ok(_) => taking.went(),
             Err(error) => {
-                super::again::failed();
+                taking.failed();
                 tracing::warn!(%error, "[her-log] her memories were not all taken in again");
             }
         }

@@ -8,7 +8,8 @@
 //! again, so a memory that always fails is not read again and again.
 //!
 //! Kept in the process, for the one site owner. A test's own, on its thread,
-//! and not asked to begin with.
+//! and not asked to begin with: in a test whose runtime has more than one
+//! thread (`multi_thread`), what one task asks another may not see.
 
 use std::time::{Duration, Instant};
 
@@ -104,19 +105,49 @@ pub(crate) fn ask() {
     with(Due::ask);
 }
 
-/// Whether to take in now ([`Due::take`]).
-pub(crate) fn take() -> bool {
-    with(|due| due.take(Instant::now()))
+/// Whether to take in now ([`Due::take`]): if so, the taking in, to be
+/// said to have gone through or not.
+pub(crate) fn take() -> Option<Taking> {
+    // Not made unless taken: one let go says it failed.
+    if with(|due| due.take(Instant::now())) {
+        Some(Taking { said: false })
+    } else {
+        None
+    }
 }
 
-/// The taking in did not all go through: tried again later.
+/// A taking in [`take`] gave. Let go before it is said how it went (its task
+/// dropped, or a panic), it did not go through.
+#[must_use]
+pub(crate) struct Taking {
+    said: bool,
+}
+
+impl Taking {
+    /// It went through.
+    pub(crate) fn went(mut self) {
+        self.said = true;
+        with(Due::went);
+    }
+
+    /// It did not all go through: tried again later.
+    pub(crate) fn failed(mut self) {
+        self.said = true;
+        failed();
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        if !self.said {
+            failed();
+        }
+    }
+}
+
+/// A taking in did not all go through: tried again later.
 pub(crate) fn failed() {
     with(|due| due.failed(Instant::now(), RETRY_FIRST));
-}
-
-/// The taking in went through.
-pub(crate) fn went() {
-    with(Due::went);
 }
 
 /// As the server has just started, on this test's thread.
@@ -155,5 +186,23 @@ mod tests {
         due.went();
         due.failed(now, minute);
         assert_eq!(due.retry_at, Some(now + minute));
+    }
+
+    /// A taking in let go before it was said how it went, dropped or in a
+    /// panic, is tried again (at once, in a test).
+    #[test]
+    fn a_taking_in_let_go_unsaid_is_tried_again() {
+        start();
+        drop(take().expect("asked as the server starts"));
+        assert!(take().map(Taking::went).is_some());
+        assert!(take().is_none());
+        start();
+        let panicked = std::panic::catch_unwind(|| {
+            let _taking = take().expect("asked as the server starts");
+            panic!("a taking in that panics");
+        });
+        assert!(panicked.is_err());
+        assert!(take().map(Taking::went).is_some());
+        assert!(take().is_none());
     }
 }

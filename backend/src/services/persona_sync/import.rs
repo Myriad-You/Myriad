@@ -1467,11 +1467,13 @@ pub async fn open_file(
     let logs = opened.logs;
     let partner = opened.header.partner;
     let mut landed = land(db, owner, Some(id), whole, replace).await?;
+    // Her memories it wrote are taken in again after the next comparison:
+    // asked as soon as they landed, should taking its pages stop half way,
+    // and again once they are in, with what her log has of them now.
+    crate::services::her_log::again::ask();
     if !logs.is_empty() {
         landed.log = Some(take_logs(db, owner, partner.as_deref(), logs).await);
     }
-    // Her memories it wrote are taken in again after the next comparison,
-    // with what her log has of them now: after its pages are in.
     crate::services::her_log::again::ask();
     forget_files(id).await;
     Ok(landed)
