@@ -344,3 +344,120 @@ async fn a_forgetting_and_a_writer_of_a_group_at_once_both_go_through() {
     watch.close().await.unwrap();
     schema.drop().await;
 }
+
+/// Her log's records of what she said in a line forgotten here, forgotten
+/// there again once the rest is kept (`talk::forget_lines`), and a
+/// comparison that writes one of them again, at once: comparing holds her
+/// log's audiences as it waits for the server's clock, then writes what was
+/// last said of the record; the forgetting deletes that. Both go through,
+/// and the record is forgotten in her log.
+#[tokio::test]
+async fn forgetting_what_she_said_again_and_comparing_at_once_both_go_through() {
+    const USER: i32 = 4343;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788ad";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    test_settings::set(Settings {
+        enabled: true,
+        ..Settings::default()
+    });
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_race_said").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({USER}, 'owner', true); \
+         INSERT INTO agent_proactive_messages (user_id, role, content, event_key, notified, \
+           created_at) VALUES ({USER}, 'assistant', '想起来问问你，药吃了吗', 'reach', true, \
+           NOW() - INTERVAL '30 minutes')"
+    ))
+    .await
+    .unwrap();
+    store::start(db, USER).await.unwrap();
+    super::super::test_partner::give(db, USER, PARTNER).await;
+    let owner = super::super::owner(db, USER).await.unwrap();
+    state::sync(db, &ROOT, USER).await.unwrap();
+    let copy: String = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 'state:proactive_line:pro_' || id AS copy FROM agent_proactive_messages",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "copy")
+        .unwrap();
+    let held = "SELECT COUNT(*)::BIGINT AS n FROM agent_log_rows \
+                WHERE object = $1 AND kind <> 'forget' AND NOT forgotten";
+    assert_eq!(number(db, held, vec![copy.clone().into()]).await, 1);
+    // Changed since: comparing writes it again.
+    db.execute_unprepared(
+        "UPDATE agent_proactive_messages SET content = '想起来问问你，药按时吃了吗'",
+    )
+    .await
+    .unwrap();
+
+    let watch = sea_orm::Database::connect(&url).await.unwrap();
+    let holding = db.begin().await.unwrap();
+    holding
+        .execute_unprepared(&format!(
+            "SELECT 1 FROM agent_log_clock WHERE node = '{}' FOR UPDATE",
+            super::super::NODE
+        ))
+        .await
+        .unwrap();
+    let holding_pid = pid_of(&holding).await;
+    let comparing = {
+        let db = db.clone();
+        tokio::spawn(async move { state::sync(&db, &ROOT, USER).await.map(|_| ()) })
+    };
+    until_waiting(
+        &watch,
+        "comparing",
+        "SELECT COUNT(*)::BIGINT AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = $1 \
+         WHERE l.locktype = 'transactionid' AND NOT l.granted AND l.transactionid = a.backend_xid",
+        vec![holding_pid.into()],
+    )
+    .await;
+    let line = crate::services::agent::memory::origins::Gone {
+        id: 1,
+        session_id: "ses_none".into(),
+        role: "assistant".into(),
+        log_row: None,
+        taught: Vec::new(),
+        alike: Vec::new(),
+        records: vec![copy.clone()],
+    };
+    let forgetting = {
+        let db = db.clone();
+        tokio::spawn(async move { super::super::talk::forget_lines(&db, &[line]).await })
+    };
+    until_waiting(
+        &watch,
+        "the forgetting",
+        "SELECT COUNT(*)::BIGINT AS n FROM pg_locks l, \
+           (SELECT hashtextextended('myriad-her-log:' || $1 || ':' || $2, 0) AS key) k \
+         WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 \
+           AND l.classid::bigint = ((k.key >> 32) & 4294967295) \
+           AND l.objid::bigint = (k.key & 4294967295)",
+        vec![USER.to_string().into(), owner.personal().into()],
+    )
+    .await;
+    holding.rollback().await.unwrap();
+
+    let compared = tokio::time::timeout(Duration::from_secs(60), comparing)
+        .await
+        .expect("comparing ends")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), forgetting)
+        .await
+        .expect("the forgetting ends")
+        .unwrap();
+    assert!(compared.is_ok(), "comparing went through: {compared:?}");
+    assert_eq!(
+        number(db, held, vec![copy.into()]).await,
+        0,
+        "the record is forgotten in her log"
+    );
+    watch.close().await.unwrap();
+    schema.drop().await;
+}
