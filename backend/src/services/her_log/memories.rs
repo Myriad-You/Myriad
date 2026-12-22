@@ -823,9 +823,9 @@ const BY_STEPS: usize = 64;
 
 /// Whether `by` (`memory:<id>`), what took the place of a memory new here,
 /// or what took its place, and so on as her log in `audience` says, was
-/// forgotten here. One here ends it, as does one her log says nothing more
-/// of (no retiring that names what took its place), or a line that comes
-/// round to itself.
+/// forgotten here. One here ends it (asked before whether it was
+/// forgotten), as does one her log says nothing more of (no retiring that
+/// names what took its place), or a line that comes round to itself.
 async fn replaced_by_one_forgotten(
     txn: &DatabaseTransaction,
     root: &dyn keys::Root,
@@ -840,6 +840,18 @@ async fn replaced_by_one_forgotten(
             return Ok(false);
         }
         let id = id_of(&by).to_string();
+        // One here first: a mark of being forgotten under its id is of an
+        // earlier one, not of this.
+        let here = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS here FROM agent_memories WHERE id = $1",
+                [id.clone().into()],
+            ))
+            .await?;
+        if here.is_some() {
+            return Ok(false);
+        }
         let gone = forgotten::among(
             txn,
             owner.user,
@@ -849,16 +861,6 @@ async fn replaced_by_one_forgotten(
         .await?;
         if !gone.is_empty() {
             return Ok(true);
-        }
-        let here = txn
-            .query_one_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT 1 AS here FROM agent_memories WHERE id = $1",
-                [id.into()],
-            ))
-            .await?;
-        if here.is_some() {
-            return Ok(false);
         }
         let rows = rows_of(txn, owner, audience, &by).await?;
         let Some(retired) = rows
