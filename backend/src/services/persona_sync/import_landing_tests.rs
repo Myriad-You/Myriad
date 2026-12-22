@@ -610,6 +610,45 @@ async fn when_words_changed_goes_and_comes_back_to_the_microsecond() {
     empty.close().await;
 }
 
+/// What a merge wrote of a memory is taken in again from her log after the
+/// next comparison, with nothing new come from another end meanwhile.
+#[tokio::test]
+async fn what_a_merge_wrote_is_taken_in_again_after_the_next_comparison() {
+    use crate::services::her_log;
+    let Some(site) = crate::federation::test_db::SchemaDb::new_or_media().await else {
+        return;
+    };
+    let db = &site.db;
+    seed(db).await;
+    her_log::store::start(db, OWNER).await.unwrap();
+    her_log::test_partner::give(db, OWNER, "partner_019b76daa80000112233445566778899").await;
+    let root = her_log::keys::test_root::TestRoot([9; 32]);
+    let owner = her_log::owner(db, OWNER).await.unwrap();
+    her_log::state::sync(db, &root, OWNER).await.unwrap();
+    her_log::merging_tests::from_another_end(
+        db,
+        "memory:m_owner",
+        json!({"at": 1, "kind": "fact", "text": "她喜欢雨天", "evidence": "她说下雨天最好"}),
+    )
+    .await;
+    her_log::memories::take_in(db, &root, &owner).await.unwrap();
+    let took = async || -> Option<String> {
+        one(
+            db,
+            "SELECT took FROM agent_her_state_rows WHERE object = 'memory:m_owner'",
+            "took",
+        )
+        .await
+    };
+    let taken = took().await;
+    assert!(taken.is_some());
+    Ready::of(db, some).await.land(db).await;
+    assert_eq!(took().await, None);
+    her_log::state::sync(db, &root, OWNER).await.unwrap();
+    assert_eq!(took().await, taken);
+    site.close().await;
+}
+
 /// What a merge wrote of a memory is looked at beside her log again, however
 /// much of it was taken in before; what the log was last told of it stays.
 /// One the merge wrote nothing of is left alone.

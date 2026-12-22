@@ -65,9 +65,9 @@ pub struct Compared {
     /// Memories whose words the log does not take (an empty text…): left
     /// out, as on any other side.
     pub skipped: usize,
-    /// Memories whose mark the core let go of, so what another end wrote
-    /// beside their words is taken again ([`take_in`]): once this
-    /// comparison is kept (`state::sync`), not at the next batch.
+    /// Memories the core said to take in again as soon as this comparison
+    /// is kept (`lookAgain`: what her log has stands over something here),
+    /// not at the next batch (`super::again`).
     pub to_look_at: usize,
 }
 
@@ -375,12 +375,11 @@ pub(super) async fn compare(
         {
             keep_words_at(txn, memory, *at).await?;
         }
-        let had_mark = marks.contains_key(&object);
         said(
             txn,
             root,
             owner,
-            (&memory.audience, &object, had_mark),
+            (&memory.audience, &object),
             epoch,
             answer,
             &mut compared,
@@ -413,7 +412,7 @@ pub(super) async fn compare(
             txn,
             root,
             owner,
-            (&audience, object, marks.contains_key(object)),
+            (&audience, object),
             epoch,
             answer,
             &mut compared,
@@ -423,13 +422,13 @@ pub(super) async fn compare(
     Ok(compared)
 }
 
-/// Writes what the core says of one memory (`audience`, `object`, whether
-/// it had a mark) to her log, and what the log has of it then.
+/// Writes what the core says of one memory (`audience`, `object`) to her
+/// log, and what the log has of it then.
 async fn said(
     txn: &DatabaseTransaction,
     root: &dyn keys::Root,
     owner: &Owner,
-    (audience, object, had_mark): (&str, &str, bool),
+    (audience, object): (&str, &str),
     epoch: u64,
     answer: ends::Compared,
     compared: &mut Compared,
@@ -441,7 +440,15 @@ async fn said(
             compared.skipped += 1;
             state
         }
-        ends::Compared::Write { rows, state, .. } => {
+        ends::Compared::Write {
+            rows,
+            state,
+            look_again,
+            ..
+        } => {
+            if look_again {
+                compared.to_look_at += 1;
+            }
             for row in &rows {
                 store::write_row_on(
                     txn,
@@ -464,9 +471,6 @@ async fn said(
             state
         }
     };
-    if had_mark && state.mark.is_none() {
-        compared.to_look_at += 1;
-    }
     state::taken_in(
         txn,
         owner.user,
@@ -677,7 +681,7 @@ pub async fn take_in(
     let marks = state::took(db, owner.user).await?;
     let known = state::known(db, owner.user).await?;
     let here = ids_here(db, owner).await?;
-    let mut taken = 0;
+    let (mut taken, mut failed) = (0, 0);
     for audience in [owner.personal(), Owner::OWN.to_string()] {
         let mut objects: BTreeMap<String, Vec<Row>> = BTreeMap::new();
         for row in store::rows(db, owner.user, &audience).await? {
@@ -720,10 +724,21 @@ pub async fn take_in(
         )
         .await?;
         for object in objects.keys() {
-            if take_in_one(db, root, owner, &audience, object).await? {
-                taken += 1;
+            // One that fails is left for the next time; the rest go on.
+            match take_in_one(db, root, owner, &audience, object).await {
+                Ok(true) => taken += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(%error, "[her-log] one of her memories was not taken in");
+                }
             }
         }
+    }
+    if failed > 0 {
+        return Err(Error::Refused(format!(
+            "{failed} of her memories were not taken in"
+        )));
     }
     Ok(taken)
 }

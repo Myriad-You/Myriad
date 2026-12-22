@@ -374,6 +374,10 @@ async fn merge_in(
     ))
     .await?;
     txn.commit().await?;
+    // What was taken in of her memories it wrote was let go of
+    // (`her_log::state::look_again`): taken in again after the next
+    // comparison, not at the next batch.
+    crate::services::her_log::again::ask();
     // Memories taken back on the other side came with its times: her nodes
     // are swept again before they are next read.
     crate::services::agent::merope::memory_nodes::forget::sweep_again(owner);

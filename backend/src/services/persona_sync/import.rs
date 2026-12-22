@@ -1223,7 +1223,10 @@ pub async fn commit(
     let landed = if session.is_merge() {
         super::merge::commit(db, owner, &session, whole).await?
     } else {
-        land(db, owner, Some(id), whole, false).await?
+        let landed = land(db, owner, Some(id), whole, false).await?;
+        // As after a merge (`merge::commit`).
+        crate::services::her_log::again::ask();
+        landed
     };
     forget_files(id).await;
     Ok(landed)
@@ -1467,6 +1470,9 @@ pub async fn open_file(
     if !logs.is_empty() {
         landed.log = Some(take_logs(db, owner, partner.as_deref(), logs).await);
     }
+    // Her memories it wrote are taken in again after the next comparison,
+    // with what her log has of them now: after its pages are in.
+    crate::services::her_log::again::ask();
     forget_files(id).await;
     Ok(landed)
 }

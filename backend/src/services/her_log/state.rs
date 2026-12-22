@@ -243,13 +243,20 @@ pub async fn sync(
         synced.memories = super::memories::compare(&txn, root, &owner, epoch, &known, now).await?;
     }
     txn.commit().await?;
-    // A memory whose mark the core let go of is taken again now, with what
-    // another end wrote beside its words: the relay takes in only when a
-    // batch comes. Outside the comparison's transaction and its locks.
-    if synced.memories.to_look_at > 0
-        && let Err(error) = super::memories::take_in(db, root, &owner).await
-    {
-        tracing::warn!(%error, "[her-log] her memories let go of were not taken in again");
+    // Her memories taken in again now when anything asked it (`again`):
+    // the relay takes in only when a batch comes. Outside the comparison's
+    // transaction and its locks.
+    if synced.memories.to_look_at > 0 {
+        super::again::ask();
+    }
+    if super::again::take() {
+        match super::memories::take_in(db, root, &owner).await {
+            Ok(_) => super::again::went(),
+            Err(error) => {
+                super::again::failed();
+                tracing::warn!(%error, "[her-log] her memories were not all taken in again");
+            }
+        }
     }
     // Her nodes too: what was written while the log was off, or before.
     match crate::services::agent::merope::memory_nodes::logged::catch_up_all(db, root, &owner).await

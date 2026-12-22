@@ -878,6 +878,41 @@ async fn versions_that_come_replaced_are_kept_and_go_with_the_newest() {
     schema.drop().await;
 }
 
+/// A taking in that did not all go through (one memory refused, once) is
+/// done again at the next comparison, with no batch from another end; the
+/// rest went through the first time. The first comparison after the server
+/// starts takes in too.
+#[tokio::test]
+async fn a_taking_in_that_failed_is_done_again_at_the_next_comparison() {
+    let Some(schema) = site("her_log_ends_again").await else {
+        return;
+    };
+    let db = &schema.db;
+    written_there(db, "m", "养了一只猫", None).await;
+    written_there(db, "n", "学了钢琴", None).await;
+    run(
+        db,
+        "CREATE SEQUENCE refuse_once; \
+         CREATE FUNCTION refuse_once() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN IF nextval('refuse_once') = 1 THEN RAISE EXCEPTION 'not now'; END IF; \
+              RETURN NEW; END $$; \
+         CREATE TRIGGER refuse_once BEFORE INSERT ON agent_memories FOR EACH ROW \
+           WHEN (NEW.id = 'm') EXECUTE FUNCTION refuse_once();",
+    )
+    .await;
+    super::super::again::start();
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_memories WHERE id = 'm'").await, 0);
+    assert_eq!(count(db, "agent_memories WHERE id = 'n'").await, 1);
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_memories WHERE id = 'm'").await, 1);
+    // Done: the next comparison takes nothing in.
+    written_there(db, "o", "学了吉他", None).await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_memories WHERE id = 'o'").await, 0);
+    schema.drop().await;
+}
+
 /// The site's `id`, replaced by `by` (which may not be here).
 async fn replaced_by(db: &DatabaseConnection, id: &str, by: &str) {
     kept_now(db, id, "养了一只猫").await;
@@ -977,6 +1012,12 @@ pub(crate) mod racing {
                 .unwrap();
         }
         owner
+    }
+
+    /// `body`, a `memory.write` of `object` another end (`dev_mac`) wrote in
+    /// the site owner's (41) talk with her.
+    pub(crate) async fn from_another_end(db: &DatabaseConnection, object: &str, body: Value) {
+        by_another(db, &ROOT, (object, "dev_mac"), "memory.write", body).await;
     }
 
     pub(crate) async fn round(db: &DatabaseConnection, owner: &Owner) {

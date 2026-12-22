@@ -1606,6 +1606,7 @@ async fn rows(
         && came
         && let Err(error) = super::memories::take_in(db, root, owner).await
     {
+        super::again::failed();
         tracing::warn!(%error, "[her-log] her memories from another end were not taken in here");
     }
     // And her nodes, after the memories their entries name.
