@@ -806,6 +806,51 @@ async fn older_versions_come_as_ever_when_another_was_forgotten() {
     schema.drop().await;
 }
 
+/// A memory replaced, then put back in use, by another end, and what
+/// replaced it forgotten here: it and an older version naming it come in one
+/// batch, and both are kept, the older one replaced by it. A line of
+/// replacing stops at one put back.
+#[tokio::test]
+async fn older_versions_of_one_put_back_are_kept_though_what_replaced_it_was_forgotten() {
+    let Some(schema) = site("her_log_ends_by_put_back").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    written_there(db, "c", "养了三只猫", None).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    forget_here(db, "c").await;
+    written_there(db, "b", "养了两只猫", Some("c")).await;
+    let mac = ("memory:b", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.restore", json!({"at": 3})).await;
+    written_there(db, "a", "养了一只猫", Some("b")).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 2);
+    assert_eq!(kept_as(db, "a").await, ("养了一只猫".to_string(), false));
+    assert_eq!(cell(db, "a", "superseded_by").await.as_deref(), Some("b"));
+    assert_eq!(kept_as(db, "b").await, ("养了两只猫".to_string(), true));
+    schema.drop().await;
+}
+
+/// What replaced a memory, never here, forgotten by another end (every row
+/// her log has of it forgotten), and an older version naming it comes in
+/// the same batch: it is not kept, as if it had been forgotten here.
+#[tokio::test]
+async fn older_versions_of_one_forgotten_elsewhere_are_not_kept_when_they_come() {
+    let Some(schema) = site("her_log_ends_by_forgotten_there").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    written_there(db, "c", "养了三只猫", None).await;
+    store::forget(db, &owner, &owner.personal(), "memory:c")
+        .await
+        .unwrap();
+    written_there(db, "a", "养了一只猫", Some("c")).await;
+    take_in(db, &ROOT, &owner).await.unwrap();
+    assert_eq!(count(db, "agent_memories").await, 0);
+    schema.drop().await;
+}
+
 /// Three versions of one memory another end wrote, the first two replaced,
 /// come in one batch, none of them ever here: all three are kept, the
 /// replaced ones as replaced (by what, and why), so the line is whole; and

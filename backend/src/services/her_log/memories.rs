@@ -845,9 +845,12 @@ const BY_STEPS: usize = 64;
 
 /// Whether `by` (`memory:<id>`), what took the place of a memory new here,
 /// or what took its place, and so on as her log in `audience` says, was
-/// forgotten here. One here ends it (asked before whether it was
-/// forgotten), as does one her log says nothing more of (no retiring that
-/// names what took its place), or a line that comes round to itself.
+/// forgotten here. At each step: one here ends it; one forgotten here (its
+/// mark), or whose every row her log has is forgotten, is forgotten; then
+/// the last of its retirings and restorings her log has (not forgotten): a
+/// retiring that names what took its place goes on to that one, anything
+/// else (a restoring, a retiring that names none, none) ends it. A line
+/// that comes round to itself ends too.
 async fn replaced_by_one_forgotten(
     txn: &DatabaseTransaction,
     root: &dyn keys::Root,
@@ -881,20 +884,21 @@ async fn replaced_by_one_forgotten(
             std::slice::from_ref(&id),
         )
         .await?;
-        if !gone.is_empty() {
+        let rows = rows_of(txn, owner, audience, &by).await?;
+        if !gone.is_empty() || (!rows.is_empty() && rows.iter().all(|row| row.forgotten)) {
             return Ok(true);
         }
-        let rows = rows_of(txn, owner, audience, &by).await?;
-        let Some(retired) = rows
-            .iter()
-            .rev()
-            .find(|row| row.kind == "memory.retire" && !row.forgotten)
-        else {
+        let Some(last) = rows.iter().rev().find(|row| {
+            !row.forgotten && matches!(row.kind.as_str(), "memory.retire" | "memory.restore")
+        }) else {
             return Ok(false);
         };
-        let bodies = opened(txn, root, owner, audience, &[retired]).await?;
+        if last.kind != "memory.retire" {
+            return Ok(false);
+        }
+        let bodies = opened(txn, root, owner, audience, &[last]).await?;
         let Some(next) = bodies
-            .get(&retired.id)
+            .get(&last.id)
             .and_then(|body| body["by"].as_str())
             .filter(|next| next.starts_with("memory:"))
         else {
