@@ -27,7 +27,7 @@ export interface StillPlayback {
 /** What a draft changes on the still: `previewFrom` in edits.ts. */
 export interface StillPreview {
   hidden: readonly string[]
-  recolor: readonly { layers: readonly string[], hue: number, saturation: number, lightness: number }[]
+  recolor: readonly { layers: readonly string[], hue: number, saturation: number, lightness: number, tint?: Tint }[]
   selected: readonly string[]
 }
 
@@ -105,6 +105,22 @@ export function pickAt(
   return null
 }
 
+/** A colour the pixels are multiplied by: `#rrggbb`, and how much of it in percent, 0…100. */
+export interface Tint {
+  color: string
+  strength: number
+}
+
+type Factors = [number, number, number]
+
+const UNTINTED: Factors = [1, 1, 1]
+
+/** What a tint multiplies red, green and blue by: `1 − s·(1 − c)`. */
+export function tintFactors({ color, strength }: Tint): Factors {
+  const factor = (at: number) => 1 - strength / 100 * (1 - Number.parseInt(color.slice(at, at + 2), 16) / 255)
+  return [factor(1), factor(3), factor(5)]
+}
+
 /** Moves `value` (0…1) the given percent of the way toward 1 (+) or 0 (−). */
 function toward(value: number, percent: number): number {
   const amount = percent / 100
@@ -125,16 +141,22 @@ function byte(value: number): number {
 
 /**
  * One pixel's colour shifted as a `recolor` step shifts it (docs/edit-record.md §4.2, the edit
- * program's `recolor.rs`, step for step): a grey keeps no hue, only its lightness moves.
+ * program's `recolor.rs`, step for step): a grey keeps no hue, only its lightness moves. `by` is
+ * what the tint multiplies each channel by once shifted (`tintFactors`), before it is rounded.
  */
-export function shiftPixel(r8: number, g8: number, b8: number, hue: number, saturation: number, lightness: number): [number, number, number] {
+export function shiftPixel(r8: number, g8: number, b8: number, hue: number, saturation: number, lightness: number, by: Factors = UNTINTED): [number, number, number] {
+  const [r, g, b] = shifted(r8, g8, b8, hue, saturation, lightness)
+  return [byte(r * by[0]), byte(g * by[1]), byte(b * by[2])]
+}
+
+function shifted(r8: number, g8: number, b8: number, hue: number, saturation: number, lightness: number): Factors {
   const [r, g, b] = [r8 / 255, g8 / 255, b8 / 255]
   const max = Math.max(r, g, b)
   const min = Math.min(r, g, b)
   const light = (max + min) / 2
   const spread = max - min
   if (spread === 0) {
-    const grey = byte(toward(light, lightness))
+    const grey = toward(light, lightness)
     return [grey, grey, grey]
   }
   const sat = light > 0.5 ? spread / (2 - max - min) : spread / (max + min)
@@ -143,20 +165,18 @@ export function shiftPixel(r8: number, g8: number, b8: number, hue: number, satu
   h -= Math.floor(h)
   const s = toward(sat, saturation)
   const l = toward(light, lightness)
-  if (s === 0) {
-    const grey = byte(l)
-    return [grey, grey, grey]
-  }
+  if (s === 0) return [l, l, l]
   const q = l < 0.5 ? l * (1 + s) : l + s - l * s
   const p = 2 * l - q
-  return [byte(channel(p, q, h + 1 / 3)), byte(channel(p, q, h)), byte(channel(p, q, h - 1 / 3))]
+  return [channel(p, q, h + 1 / 3), channel(p, q, h), channel(p, q, h - 1 / 3)]
 }
 
 /** Shifts every pixel of `data` (straight RGBA) with alpha above 0, in place. */
-export function shiftPixels(data: Uint8ClampedArray, hue: number, saturation: number, lightness: number): void {
+export function shiftPixels(data: Uint8ClampedArray, hue: number, saturation: number, lightness: number, tint?: Tint): void {
+  const by = tint ? tintFactors(tint) : UNTINTED
   for (let at = 0; at < data.length; at += 4) {
     if (data[at + 3] === 0) continue
-    const [r, g, b] = shiftPixel(data[at], data[at + 1], data[at + 2], hue, saturation, lightness)
+    const [r, g, b] = shiftPixel(data[at], data[at + 1], data[at + 2], hue, saturation, lightness, by)
     data[at] = r
     data[at + 1] = g
     data[at + 2] = b

@@ -86,14 +86,14 @@ export function PieceStill({ still, atlasUrl, preview, pickable, onPick, label }
     const source = (name: string, cut: ReturnType<typeof cutOf>) => {
       const shift = shiftOf.get(name)
       if (!shift) return null
-      const key = `${name}\n${shift.hue}\n${shift.saturation}\n${shift.lightness}`
+      const key = `${name}\n${shift.hue}\n${shift.saturation}\n${shift.lightness}\n${shift.tint?.color}\n${shift.tint?.strength}`
       let made = shifted.current.get(key)
       if (!made) {
         made = document.createElement('canvas')
         made.width = cut.w
         made.height = cut.h
         const pixels = atlas.context.getImageData(cut.x, cut.y, cut.w, cut.h)
-        shiftPixels(pixels.data, shift.hue, shift.saturation, shift.lightness)
+        shiftPixels(pixels.data, shift.hue, shift.saturation, shift.lightness, shift.tint)
         made.getContext('2d')?.putImageData(pixels, 0, 0)
       }
       kept.set(key, made)
