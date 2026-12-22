@@ -958,7 +958,9 @@ async fn a_taking_in_that_failed_is_done_again_at_the_next_comparison() {
 
 /// A memory the site keeps as replaced by one not here, and another end's
 /// retiring of it that names nothing in its place (one written before the
-/// name went out): taken in, the name stays.
+/// name went out): taken in, the name stays, while it is the same retiring.
+/// Put back in use on another end, then retired again naming nothing, it is
+/// another: the name goes.
 #[tokio::test]
 async fn a_name_of_one_not_here_stays_when_a_retiring_without_one_comes() {
     let Some(schema) = site("her_log_ends_by_kept_here").await else {
@@ -982,6 +984,15 @@ async fn a_name_of_one_not_here_stays_when_a_retiring_without_one_comes() {
         cell(db, "old", "superseded_by").await.as_deref(),
         Some("not_here")
     );
+    assert_eq!(kept_as(db, "old").await, ("养了一只猫".to_string(), false));
+
+    let mac = ("memory:old", "dev_mac");
+    let at = crate::clock::now().timestamp_millis();
+    by_another(db, &ROOT, mac, "memory.restore", json!({"at": at - 1})).await;
+    let retire = json!({"at": at, "why": "superseded"});
+    by_another(db, &ROOT, mac, "memory.retire", retire).await;
+    take_in(db, &ROOT, &owner).await.unwrap();
+    assert_eq!(cell(db, "old", "superseded_by").await, None);
     assert_eq!(kept_as(db, "old").await, ("养了一只猫".to_string(), false));
     schema.drop().await;
 }
