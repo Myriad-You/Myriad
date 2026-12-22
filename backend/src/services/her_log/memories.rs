@@ -466,8 +466,8 @@ async fn said(
 /// `memory`'s words changed at `at` (milliseconds), as it was said to her
 /// log: kept with it and nothing else of it, unless its words changed since
 /// it was read. One another transaction holds is left as it is: her log says
-/// when, and this holds the log's own lock by now, which that one may wait
-/// for.
+/// when, and comparing holds both of her log's audiences by now
+/// (`state::sync`, [`store::lock_hers`]), which that one may wait for.
 async fn keep_words_at(
     txn: &DatabaseTransaction,
     memory: &Memory,
@@ -534,6 +534,27 @@ impl Forgotten {
         }
         Ok(())
     }
+}
+
+/// Before a forgetting (`memory::manage::finish`) changes anything her log
+/// may wait for: both of the site owner's audiences in her log, as
+/// comparing takes them ([`store::lock_hers`]). After the node locks, while
+/// her log is on and they sync it.
+pub async fn before_forgetting(
+    txn: &DatabaseTransaction,
+    site_owner: Option<i32>,
+) -> Result<(), Error> {
+    let Some(user) = site_owner.filter(|_| super::currently_enabled()) else {
+        return Ok(());
+    };
+    if !store::account(txn, user)
+        .await?
+        .is_some_and(|account| account.on())
+    {
+        return Ok(());
+    }
+    let owner = super::owner(txn, user).await?;
+    store::lock_hers(txn, &owner).await
 }
 
 /// The owner has her forget memories `ids` (`memory::manage::forget_any`):
@@ -1076,3 +1097,7 @@ pub(super) mod ends_tests;
 #[cfg(test)]
 #[path = "memories_forget_tests.rs"]
 mod forget_tests;
+
+#[cfg(test)]
+#[path = "memories_race_tests.rs"]
+mod race_tests;

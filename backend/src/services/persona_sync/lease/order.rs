@@ -20,6 +20,20 @@
 //! only then lets it go as one forgotten here does (`memory::origins`), which
 //! begins with the second.
 //!
+//! Her log's own locks come after these, and after a node's
+//! (`memory_nodes`): each audience of an account's log
+//! (`her_log::store::lock`), then the server's clock (`agent_log_clock`),
+//! which is taken after every audience it is taken with, never before one.
+//! What writes in more than one audience takes them by name (`own:` before
+//! `personal:`), and before a row the log may wait for: comparing her records
+//! and her memories with her log (`her_log::state::sync`) writes her memories
+//! and what was last said of them, and a forgetting
+//! (`memory::manage::finish`) deletes them, so both take the two first
+//! (`her_log::store::lock_hers`). Taking a memory in writes to her log only
+//! as a forgetting, through `finish`; a merge and an import that land write
+//! nothing to it in their transaction (an import's log pages are taken after
+//! it, in their own). None of them holds a row and then waits for her log.
+//!
 //! A test build panics when one of them is asked for too late ([`check`]).
 //! The rows are not checked: what takes one and then her lease has its own
 //! test.

@@ -194,6 +194,11 @@ pub async fn sync(
 
     let txn = db.begin().await?;
     one_at_a_time(&txn, site_owner).await?;
+    // Both of her log's audiences, before anything here is written: a
+    // forgetting takes them before it deletes the rows written here (her
+    // memories, what was last said of them), so this never holds one of
+    // those as it waits for the log.
+    store::lock_hers(&txn, &owner).await?;
     let known = known(&txn, site_owner).await?;
     let mut synced = Synced::default();
     for record in records.values() {

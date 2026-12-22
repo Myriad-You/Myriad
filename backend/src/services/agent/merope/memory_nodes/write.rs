@@ -388,6 +388,10 @@ pub(crate) async fn write_with(
     // syncs it: what is not in it yet goes first (`logged`).
     let into_log = logged::into_log(&txn, user_id, audience).await?;
     if let Some(owner) = &into_log {
+        // The log's lock before the server's clock, as every writer of her
+        // log takes them: one that holds the clock waiting for the log's
+        // lock would wait on one that holds the log's and waits for the clock.
+        her_log::store::lock_audience(&txn, user_id, audience).await?;
         logged::catch_up(&txn, her_log::keys::root(), owner, audience).await?;
     }
     if beside.unless_built {

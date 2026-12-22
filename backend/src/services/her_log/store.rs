@@ -383,6 +383,31 @@ async fn lock<C: ConnectionTrait>(db: &C, user: i32, audience: &str) -> Result<(
     Ok(())
 }
 
+/// `user`'s `audience` locked, as a writer of it locks it, for one that
+/// takes the server's clock (`agent_log_clock`) before its count: the clock
+/// is taken after the audiences, never before one (her nodes,
+/// `memory_nodes::write`).
+pub(crate) async fn lock_audience<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    audience: &str,
+) -> Result<(), Error> {
+    lock(db, user, audience).await
+}
+
+/// Her own audience and the owner's talk with her, both locked, by name
+/// (`own:` first), before any row of either and before the server's clock:
+/// what compares her records and her memories with her log, and what has her
+/// forget, write in both, and each holds what the other waits for
+/// (`persona_sync::lease::order`).
+pub(crate) async fn lock_hers<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<(), Error> {
+    let audiences: BTreeSet<String> = [Owner::OWN.to_string(), owner.personal()].into();
+    for audience in &audiences {
+        lock(db, owner.user, audience).await?;
+    }
+    Ok(())
+}
+
 /// One row not taken, and why: an admit reason (`envelope`, `local`,
 /// `audience_changed`, `not_a_member`, `not_held`), `another_audience`
 /// when it is not in the batch's audience, or a clash (`same_id_differs`,

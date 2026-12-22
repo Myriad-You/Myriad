@@ -295,6 +295,8 @@ pub(super) async fn forget_one<C: ConnectionTrait>(
     // into the log too, after what is not in it yet (`logged`).
     let into_log = logged::into_log(db, user_id, audience).await?;
     if let Some(owner) = &into_log {
+        // The log's lock before the server's clock (`write`).
+        her_log::store::lock_audience(db, user_id, audience).await?;
         logged::catch_up(db, her_log::keys::root(), owner, audience).await?;
     }
     let hlc = her_log::store::next_rev(db).await?;

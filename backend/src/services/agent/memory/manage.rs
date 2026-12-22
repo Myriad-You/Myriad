@@ -312,6 +312,11 @@ pub(crate) async fn finish(
     forget_locks::lock_for(txn, site_owner, &named, &cascade.lines)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
+    // Her log's, before a row it may wait for goes (what was last said of
+    // them, the memories): comparing holds those as it writes to it.
+    crate::services::her_log::memories::before_forgetting(txn, site_owner)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
     let forgotten = crate::services::her_log::memories::forget_on(txn, site_owner, &cascade.doomed)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
