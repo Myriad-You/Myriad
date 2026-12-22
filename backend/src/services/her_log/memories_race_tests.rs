@@ -212,6 +212,24 @@ async fn until_stuck(watch: &DatabaseConnection, what: &str, pid: i32) {
     .await;
 }
 
+/// Until a backend waits for a lock `holding` holds, or a while. Her
+/// records' lock is named in one place only (`persona_sync::lease::order`):
+/// what waits for it is found by who holds it up.
+async fn until_held_up_by(
+    watch: &DatabaseConnection,
+    what: &str,
+    holding: &sea_orm::DatabaseTransaction,
+) {
+    until_waiting(
+        watch,
+        what,
+        "SELECT COUNT(*)::BIGINT AS n FROM pg_stat_activity \
+         WHERE $1 = ANY(pg_blocking_pids(pid))",
+        vec![pid_of(holding).await.into()],
+    )
+    .await;
+}
+
 /// A forgetting of a memory and of a line of hers, whose record of what she
 /// said is in a group's audience of her log, while another holds that
 /// audience: the forgetting waits for it before it takes the server's
@@ -502,17 +520,7 @@ async fn taking_her_records_in_waits_for_comparing_them() {
         tokio::spawn(async move { state::take_in(&db, &ROOT, USER).await })
     };
     let watch = sea_orm::Database::connect(&url).await.unwrap();
-    until_waiting(
-        &watch,
-        "taking in",
-        "SELECT COUNT(*)::BIGINT AS n FROM pg_locks l, \
-           (SELECT hashtextextended('myriad-her-records:' || $1, 0) AS key) k \
-         WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 \
-           AND l.classid::bigint = ((k.key >> 32) & 4294967295) \
-           AND l.objid::bigint = (k.key & 4294967295)",
-        vec![USER.to_string().into()],
-    )
-    .await;
+    until_held_up_by(&watch, "taking in", &holding).await;
     holding.rollback().await.unwrap();
     let taken = tokio::time::timeout(Duration::from_secs(60), taking)
         .await
@@ -616,17 +624,7 @@ async fn taking_her_records_in_reads_again_what_comparing_wrote_meanwhile() {
         tokio::spawn(async move { state::take_in(&db, &ROOT, USER).await })
     };
     let watch = sea_orm::Database::connect(&url).await.unwrap();
-    until_waiting(
-        &watch,
-        "taking in",
-        "SELECT COUNT(*)::BIGINT AS n FROM pg_locks l, \
-           (SELECT hashtextextended('myriad-her-records:' || $1, 0) AS key) k \
-         WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 \
-           AND l.classid::bigint = ((k.key >> 32) & 4294967295) \
-           AND l.objid::bigint = (k.key & 4294967295)",
-        vec![USER.to_string().into()],
-    )
-    .await;
+    until_held_up_by(&watch, "taking in", &holding).await;
     // The comparison writes the one changed here, and what it said of it.
     diary_row(&holding, &owner, changed).await;
     state::keep(&holding, USER, "state:diary:d9", "written meanwhile")

@@ -87,20 +87,32 @@ async fn one_connection(url: &str, schema: &str) -> (DatabaseConnection, i32) {
     (one, pid)
 }
 
-/// Until the backend `pid` waits for the advisory lock `(class, object,
-/// sub)`, or a while.
-async fn until_waiting_for(
+/// The backend pid of `txn`'s connection.
+async fn pid_of(txn: &sea_orm::DatabaseTransaction) -> i32 {
+    txn.query_one_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT pg_backend_pid() AS pid",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "pid")
+    .unwrap()
+}
+
+/// Until the backend `pid` waits for a lock `holding` holds, or a while.
+/// The locks are not named here: queued memory work's is named in one place
+/// only (`persona_sync::lease::order`).
+async fn until_held_up(
     watch: &DatabaseConnection,
     what: &str,
     pid: i32,
-    (class, object, sub): (i64, i64, i32),
+    holding: &sea_orm::DatabaseTransaction,
 ) {
     let waiting = Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "SELECT COUNT(*)::BIGINT AS n FROM pg_locks WHERE pid = $1 AND NOT granted \
-           AND locktype = 'advisory' AND classid::bigint = $2 AND objid::bigint = $3 \
-           AND objsubid = $4",
-        [pid.into(), class.into(), object.into(), sub.into()],
+        "SELECT COUNT(*)::BIGINT AS n WHERE $2 = ANY(pg_blocking_pids($1))",
+        [pid.into(), pid_of(holding).await.into()],
     );
     for _ in 0..1500 {
         let n: i64 = watch
@@ -162,7 +174,7 @@ async fn confirming_a_taking_back_waits_for_memory_work_first() {
         let one = one.clone();
         tokio::spawn(async move { take_back_check::confirmed_now(&one, OWNER).await })
     };
-    until_waiting_for(&watch, "the confirming", pid, (1296388170, 1, 2)).await;
+    until_held_up(&watch, "the confirming", pid, &holding).await;
     // While it waits, her nodes there are no one's.
     let (class, object, _) = node_lock(&watch, OWNER, &talk).await;
     let free: bool = watch
@@ -220,8 +232,7 @@ async fn confirming_a_taking_back_waits_for_her_nodes_before_the_memory() {
         let one = one.clone();
         tokio::spawn(async move { take_back_check::confirmed_now(&one, OWNER).await })
     };
-    let lock = node_lock(&watch, OWNER, &talk).await;
-    until_waiting_for(&watch, "the confirming", pid, lock).await;
+    until_held_up(&watch, "the confirming", pid, &holding).await;
     // While it waits, the memory's row is no one's.
     let other = db.begin().await.unwrap();
     let free = other
