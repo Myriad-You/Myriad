@@ -322,7 +322,7 @@ fn sorted(said_by: &[SaidBy]) -> Vec<SaidBy> {
 }
 
 /// `day` from its start to the next in her zone, Unix microseconds.
-fn day_bounds(day: NaiveDate) -> Option<(i64, i64)> {
+pub(super) fn day_bounds(day: NaiveDate) -> Option<(i64, i64)> {
     let zone = crate::services::agent::merope::clock::zone();
     let at = |day: NaiveDate| {
         zone.from_local_datetime(&day.and_hms_opt(0, 0, 0)?)
@@ -340,7 +340,7 @@ fn base_of(head: Option<&Value>, field: &str, id: &str) -> Value {
 
 /// The item on `head` an earlier row `follows` is kept on: the one that
 /// cites it, else one of its own.
-fn item_of(head: Option<&Value>, follows: Option<&str>, memory: &str) -> String {
+pub(super) fn item_of(head: Option<&Value>, follows: Option<&str>, memory: &str) -> String {
     if let Some(follows) = follows {
         let cite = Value::from(format!("{MEMORY_REF}{follows}"));
         // Only among the sore spots' own items: one her upkeep made that
@@ -380,7 +380,7 @@ fn item_of(head: Option<&Value>, follows: Option<&str>, memory: &str) -> String 
 
 /// What `row`, cited as `cite`, is as evidence: her own words in the one
 /// person's private talk, or in her own, count; anything else is seen.
-fn known_for(row: &agent_memories::Model, cite: &str) -> Known {
+pub(super) fn known_for(row: &agent_memories::Model, cite: &str) -> Known {
     let hers_there = row.speaker == "agent" && (row.venue == "private" || row.venue == OWN_VENUE);
     let mut known = Known::default();
     if hers_there {

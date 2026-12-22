@@ -210,6 +210,9 @@ mod intent_tests;
 mod source_tests;
 
 #[cfg(test)]
+mod homes_same_tests;
+
+#[cfg(test)]
 mod migrate_tests;
 
 #[cfg(test)]
