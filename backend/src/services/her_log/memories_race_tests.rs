@@ -213,13 +213,12 @@ async fn until_stuck(watch: &DatabaseConnection, what: &str, pid: i32) {
 }
 
 /// A forgetting of a memory and of a line of hers, whose record of what she
-/// said is in a group's audience of her log, and a writer of that group's
-/// audience at once: the forgetting holds the server's clock once it forgot
-/// the memory there, and the writer holds the group's audience as it waits
-/// for the clock. Both go through, and what she said is forgotten in her
-/// log with the rest (a forgetting that lost would leave it for after).
+/// said is in a group's audience of her log, while another holds that
+/// audience: the forgetting waits for it before it takes the server's
+/// clock, which is free meanwhile. Then it goes through, and what she said
+/// is forgotten in her log with the rest.
 #[tokio::test]
-async fn a_forgetting_and_a_writer_of_a_group_at_once_both_go_through() {
+async fn a_forgetting_waits_for_a_group_of_her_log_before_it_takes_the_clock() {
     const USER: i32 = 4242;
     const PARTNER: &str = "partner_019b76daa800001122334455667788ac";
     let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
@@ -245,10 +244,8 @@ async fn a_forgetting_and_a_writer_of_a_group_at_once_both_go_through() {
     let owner = super::super::owner(db, USER).await.unwrap();
     state::sync(db, &ROOT, USER).await.unwrap();
     let group = "group:7";
-    let says = |text: &str| serde_json::json!({"at": 1, "kind": "fact", "text": text});
     let said = "memory:said_in_group";
     let txn = db.begin().await.unwrap();
-    let author = (Author::Owner, None);
     store::write_row_on(
         &txn,
         &ROOT,
@@ -257,24 +254,17 @@ async fn a_forgetting_and_a_writer_of_a_group_at_once_both_go_through() {
         None,
         said,
         "memory.write",
-        &says("群里说过一句"),
-        author,
+        &serde_json::json!({"at": 1, "kind": "fact", "text": "群里说过一句"}),
+        (Author::Owner, None),
     )
     .await
     .unwrap();
     txn.commit().await.unwrap();
-    // What was last said of it: where the forgetting is held.
-    state::keep(db, USER, said, "d").await.unwrap();
 
     let watch = sea_orm::Database::connect(&url).await.unwrap();
+    // Another holds the group's audience of her log.
     let holding = db.begin().await.unwrap();
-    holding
-        .execute_unprepared(&format!(
-            "SELECT 1 FROM agent_her_state_rows WHERE user_id = {USER} AND object = '{said}' \
-             FOR UPDATE"
-        ))
-        .await
-        .unwrap();
+    store::lock_audience(&holding, USER, group).await.unwrap();
     let line = crate::services::agent::memory::origins::Gone {
         id: 1,
         session_id: "ses_none".into(),
@@ -298,38 +288,28 @@ async fn a_forgetting_and_a_writer_of_a_group_at_once_both_go_through() {
         txn.commit().await
     });
     until_stuck(&watch, "the forgetting", forgetting_pid).await;
-    let writing_txn = db.begin().await.unwrap();
-    let writing_pid = pid_of(&writing_txn).await;
-    let writing = tokio::spawn(async move {
-        let txn = writing_txn;
-        let says = serde_json::json!({"at": 1, "kind": "fact", "text": "群里又说了一句"});
-        store::write_row_on(
-            &txn,
-            &ROOT,
-            &owner,
-            group,
-            None,
-            "memory:another",
-            "memory.write",
-            &says,
-            author,
-        )
-        .await?;
-        txn.commit().await.map_err(super::super::Error::from)
-    });
-    until_stuck(&watch, "the writer", writing_pid).await;
+    // While it waits, the clock is no one's.
+    let clock = db.begin().await.unwrap();
+    let free = clock
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT last FROM agent_log_clock WHERE node = $1 FOR UPDATE NOWAIT",
+            [super::super::NODE.into()],
+        ))
+        .await
+        .map(|row| row.is_some());
+    clock.rollback().await.unwrap();
     holding.rollback().await.unwrap();
 
     let forgot = tokio::time::timeout(Duration::from_secs(60), forgetting)
         .await
         .expect("the forgetting ends")
         .unwrap();
-    let wrote = tokio::time::timeout(Duration::from_secs(60), writing)
-        .await
-        .expect("the writer ends")
-        .unwrap();
+    assert!(
+        matches!(free, Ok(true)),
+        "the clock is free while the forgetting waits: {free:?}"
+    );
     assert!(forgot.is_ok(), "the forgetting went through: {forgot:?}");
-    assert!(wrote.is_ok(), "the writer went through: {wrote:?}");
     assert_eq!(
         number(
             db,
