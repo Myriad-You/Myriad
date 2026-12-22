@@ -633,6 +633,12 @@ async fn migrations_leave_no_schema_drift() {
         return;
     };
 
+    // Both of these migrate `public` itself: two at once make the same types
+    // there and one fails. Every turn, so neither runs beside the other.
+    let _turn = crate::db::SCHEMA_WORK
+        .acquire_many(2)
+        .await
+        .expect("never closed");
     let db = sea_orm::Database::connect(&url)
         .await
         .expect("connect to the drift-check database");
@@ -1892,6 +1898,11 @@ async fn federation_fk_heal_runs_against_real_catalog() {
         return;
     };
 
+    // In `public`, as `migrations_leave_no_schema_drift`: every turn.
+    let _turn = crate::db::SCHEMA_WORK
+        .acquire_many(2)
+        .await
+        .expect("never closed");
     let db = sea_orm::Database::connect(&url)
         .await
         .expect("connect to the drift-check database");
