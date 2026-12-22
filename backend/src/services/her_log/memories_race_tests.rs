@@ -461,3 +461,94 @@ async fn forgetting_what_she_said_again_and_comparing_at_once_both_go_through() 
     watch.close().await.unwrap();
     schema.drop().await;
 }
+
+/// Taking her records in from another end waits for a comparison of them
+/// (her records' lock), as comparing waits for it: the two write the same
+/// rows, each in an order of its own.
+#[tokio::test]
+async fn taking_her_records_in_waits_for_comparing_them() {
+    const USER: i32 = 4444;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788af";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_race_records").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({USER}, 'owner', true)"
+    ))
+    .await
+    .unwrap();
+    store::start(db, USER).await.unwrap();
+    super::super::test_partner::give(db, USER, PARTNER).await;
+    let owner = super::super::owner(db, USER).await.unwrap();
+    state::sync(db, &ROOT, USER).await.unwrap();
+    // A diary entry another end wrote.
+    let at = crate::clock::now().timestamp_millis();
+    let entry = serde_json::json!({
+        "at": at,
+        "format": myriad_persona_sync::FORMAT_VERSION,
+        "kind": "diary",
+        "id": "d9",
+        "state": "live",
+        "body": {"content": "下雨的那天", "source": "chat", "createdAt": at, "subject": "owner"},
+    });
+    let txn = db.begin().await.unwrap();
+    store::write_row_on(
+        &txn,
+        &ROOT,
+        &owner,
+        &owner.personal(),
+        None,
+        "state:diary:d9",
+        "state.write",
+        &entry,
+        (Author::Owner, None),
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    db.execute_unprepared(
+        "UPDATE agent_log_rows SET origin = 'dev_mac', \
+         envelope = jsonb_set(envelope, '{origin}', '\"dev_mac\"') WHERE object = 'state:diary:d9'",
+    )
+    .await
+    .unwrap();
+
+    let holding = db.begin().await.unwrap();
+    state::one_at_a_time(&holding, USER).await.unwrap();
+    let taking = {
+        let db = db.clone();
+        tokio::spawn(async move { state::take_in(&db, &ROOT, USER).await })
+    };
+    let watch = sea_orm::Database::connect(&url).await.unwrap();
+    until_waiting(
+        &watch,
+        "taking in",
+        "SELECT COUNT(*)::BIGINT AS n FROM pg_locks l, \
+           (SELECT hashtextextended('myriad-her-records:' || $1, 0) AS key) k \
+         WHERE l.locktype = 'advisory' AND NOT l.granted AND l.objsubid = 1 \
+           AND l.classid::bigint = ((k.key >> 32) & 4294967295) \
+           AND l.objid::bigint = (k.key & 4294967295)",
+        vec![USER.to_string().into()],
+    )
+    .await;
+    holding.rollback().await.unwrap();
+    let taken = tokio::time::timeout(Duration::from_secs(60), taking)
+        .await
+        .expect("taking in ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(taken, 1);
+    assert_eq!(
+        number(
+            db,
+            "SELECT COUNT(*)::BIGINT AS n FROM agent_diary WHERE id = 'd9'",
+            vec![]
+        )
+        .await,
+        1
+    );
+    watch.close().await.unwrap();
+    schema.drop().await;
+}

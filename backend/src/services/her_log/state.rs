@@ -893,6 +893,9 @@ pub async fn take_in(
 
     let outfits = removes.len();
     let txn = db.begin().await?;
+    // As comparing does, before her records and what was last said of them:
+    // the two write the same rows, each in an order of its own.
+    one_at_a_time(&txn, site_owner).await?;
     let rig = crate::services::persona_sync::merge::land_records(
         &txn, site_owner, plan, writes, removes, &urls, &rigs,
     )
