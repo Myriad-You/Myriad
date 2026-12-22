@@ -293,9 +293,11 @@ async fn one_forgotten_here_does_not_come_back_with_a_later_write() {
     schema.drop().await;
 }
 
-/// Retired here with no reason kept, for one that is not here (or was never
-/// among what her log keeps): the log is told the reason both ends read that
-/// as, and no name it would refuse; its words go out with it.
+/// Retired here with no reason kept, for none, for one that is not here, or
+/// for one here that does not go with her log (a group's): the log is told
+/// the reason both ends read that as, and the name only of the one not here
+/// (a name of one here that does not go with her log is not told); its words
+/// go out with it.
 #[tokio::test]
 async fn a_retiring_without_a_reason_goes_out_with_its_words() {
     let Some(schema) = site("her_log_ends_reason").await else {
@@ -329,7 +331,8 @@ async fn a_retiring_without_a_reason_goes_out_with_its_words() {
         let kinds: Vec<&str> = said.iter().map(|(kind, _, _)| kind.as_str()).collect();
         assert_eq!(kinds, ["memory.write", "memory.retire"], "{id}");
         assert_eq!(said[1].2["why"], "faded", "{id}");
-        assert_eq!(said[1].2.get("by"), None, "{id}");
+        let by = (id == "away").then(|| json!("memory:mem_gone"));
+        assert_eq!(said[1].2.get("by"), by.as_ref(), "{id}");
     }
     // What is here stays as it was.
     assert_eq!(

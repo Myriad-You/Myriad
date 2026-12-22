@@ -369,7 +369,8 @@ async fn words_that_came_late_stand_under_the_sites_newer_retiring() {
     schema.drop().await;
 }
 
-/// `body` as `kind` of `object`, written now by the end `origin`.
+/// `body` as `kind` of `object`, written now by the end `origin`: its
+/// envelope as that end writes one, the clock's node its own too.
 pub(in super::super) async fn by_another(
     db: &DatabaseConnection,
     root: &TestRoot,
@@ -397,7 +398,9 @@ pub(in super::super) async fn by_another(
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "UPDATE agent_log_rows SET origin = $2::text, \
-         envelope = jsonb_set(envelope, '{origin}', to_jsonb($2::text)) \
+         hlc = regexp_replace(hlc, '[^-]+$', $2::text), \
+         envelope = jsonb_set(jsonb_set(envelope, '{origin}', to_jsonb($2::text)), \
+           '{hlc}', to_jsonb(regexp_replace(hlc, '[^-]+$', $2::text))) \
          WHERE object = $1 AND hlc = (SELECT MAX(hlc) FROM agent_log_rows WHERE object = $1)",
         [object.into(), origin.into()],
     ))
@@ -634,7 +637,8 @@ async fn words_changed_here_and_not_said_yet_are_not_lost_either() {
             .collect::<Vec<_>>()
     };
     let (write, retire) = ("memory.write", "memory.retire");
-    assert_eq!(kinds("a").await, [write, retire, write, retire]);
+    // Said retired already: its new words go without a retiring again.
+    assert_eq!(kinds("a").await, [write, retire, write]);
     assert_eq!(kinds("b").await, [write, write, write]);
     assert_eq!(kinds("c").await, [write, write]);
     schema.drop().await;
@@ -924,10 +928,12 @@ async fn forgotten_words_are_not_written_to_her_log_again() {
     forget_newest(db, "memory:m9", "memory.write").await;
     // Before it is taken in, what changed here of it stays.
     db.execute_unprepared(cue).await.unwrap();
-    state::sync(db, &root, OWNER).await.unwrap();
+    let synced = state::sync(db, &root, OWNER).await.unwrap();
     let rows = written(db, &root, &owner.personal(), "memory:m9").await;
     assert_eq!(rows.len(), 2);
-    assert_eq!(take_in(db, &root, &owner).await.unwrap(), 1);
+    // What her log has stands over what is here: taken in as soon as the
+    // comparison is kept (`lookAgain`), and once.
+    assert_eq!(synced.memories.to_look_at, 1);
     assert_eq!(take_in(db, &root, &owner).await.unwrap(), 0, "once");
     assert_eq!(kept_as(db, "m9").await, ("养了一只猫".to_string(), true));
     let here = memories(db, &owner).await.unwrap().pop().unwrap();
