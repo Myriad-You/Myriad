@@ -651,3 +651,78 @@ async fn taking_her_records_in_reads_again_what_comparing_wrote_meanwhile() {
     watch.close().await.unwrap();
     schema.drop().await;
 }
+
+/// A memory another end wrote, new here, forgotten here while taking it in
+/// waits for its turn (her records' lock): it was not forgotten yet when her
+/// log was walked, and is once taking in holds the lock. It does not come.
+#[tokio::test]
+async fn one_forgotten_here_while_it_waits_to_be_taken_in_does_not_come() {
+    use crate::services::agent::memory::forgotten;
+    const USER: i32 = 4646;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788b3";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_race_forgotten_new").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({USER}, 'owner', true)"
+    ))
+    .await
+    .unwrap();
+    store::start(db, USER).await.unwrap();
+    super::super::test_partner::give(db, USER, PARTNER).await;
+    let owner = super::super::owner(db, USER).await.unwrap();
+    let txn = db.begin().await.unwrap();
+    store::write_row_on(
+        &txn,
+        &ROOT,
+        &owner,
+        &owner.personal(),
+        None,
+        "memory:f9",
+        "memory.write",
+        &serde_json::json!({"at": 1, "kind": "fact", "text": "养了一只猫"}),
+        (Author::Owner, None),
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    db.execute_unprepared(
+        "UPDATE agent_log_rows SET origin = 'dev_mac', \
+         hlc = regexp_replace(hlc, '[^-]+$', 'dev_mac'), \
+         envelope = jsonb_set(jsonb_set(envelope, '{origin}', '\"dev_mac\"'), '{hlc}', \
+         to_jsonb(regexp_replace(hlc, '[^-]+$', 'dev_mac'))) WHERE object = 'memory:f9'",
+    )
+    .await
+    .unwrap();
+
+    let holding = db.begin().await.unwrap();
+    state::one_at_a_time(&holding, USER).await.unwrap();
+    let taking = {
+        let (db, owner) = (db.clone(), owner.clone());
+        tokio::spawn(async move { super::take_in(&db, &ROOT, &owner).await })
+    };
+    let watch = sea_orm::Database::connect(&url).await.unwrap();
+    until_held_up_by(&watch, "taking in", &holding).await;
+    forgotten::keep(&holding, USER, forgotten::MEMORY, &["f9".to_string()])
+        .await
+        .unwrap();
+    holding.commit().await.unwrap();
+    let taken = tokio::time::timeout(Duration::from_secs(60), taking)
+        .await
+        .expect("taking in ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(taken, 0);
+    let kept = "SELECT COUNT(*)::BIGINT AS n FROM agent_memories";
+    assert_eq!(number(db, kept, vec![]).await, 0);
+    // It would have come, had it not been forgotten.
+    db.execute_unprepared("DELETE FROM agent_forgotten")
+        .await
+        .unwrap();
+    assert_eq!(super::take_in(db, &ROOT, &owner).await.unwrap(), 1);
+    assert_eq!(number(db, kept, vec![]).await, 1);
+    watch.close().await.unwrap();
+    schema.drop().await;
+}
