@@ -17,6 +17,7 @@
 //! its package is saved again with the parts in.
 
 mod close_up;
+mod pieces;
 
 use std::collections::HashSet;
 
@@ -404,6 +405,13 @@ pub fn inventory_identity(playback: &Value, reference: &[u8]) -> Option<String> 
     Some(hex::encode(hasher.finalize()))
 }
 
+/// Puts what a search found into the rig it was made for in place of what an earlier one had: the
+/// parts of its pieces stay (`pieces::keep`).
+pub fn replace_inventory(playback: &mut Value, profile: Value) -> bool {
+    let profile = pieces::keep(playback, profile, MAX_PROFILE_PARTS);
+    insert_profile(playback, profile)
+}
+
 /// Puts a profile the vision model gave into a playback it is valid for,
 /// exactly as a search ending after the import would save it.
 pub fn carry_inventory(playback: &mut Value, profile: &Value) -> bool {
@@ -411,7 +419,7 @@ pub fn carry_inventory(playback: &mut Value, profile: &Value) -> bool {
         valid_profile(profile, &context)
             && profile.get("source").and_then(Value::as_str) == Some("ai-vision")
     });
-    fits && insert_profile(playback, profile.clone())
+    fits && replace_inventory(playback, profile.clone())
 }
 
 /// Whether a playback's part profile is one the vision model gave.
@@ -703,6 +711,33 @@ mod tests {
                 .map(Vec::len),
             Some(MAX_PARTS)
         );
+    }
+
+    #[test]
+    fn a_search_again_on_a_split_rig_keeps_its_pieces_swinging() {
+        let mut rig = playback();
+        let piece = "bottomwear:charm@l";
+        rig["layers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": piece, "role": "bottomwear",
+            "piece": piece, "x": 300, "y": 900, "w": 400, "h": 300 }));
+        let part = |name: &str, layer: &str, bounds: [i32; 4]| {
+            json!({ "name": name, "layer": layer, "separate": true, "box": bounds,
+                "anchor": [bounds[0], bounds[1]], "bone": "hips", "motion": "sway",
+                "material": "cotton", "stiffness": 0.4, "weight": 0.4 })
+        };
+        let profile =
+            |parts: Vec<Value>| json!({ "version": 1, "source": "ai-vision", "parts": parts });
+        let charm = part(piece, piece, [320, 950, 380, 1050]);
+        let skirt = part("skirt", "bottomwear", [300, 900, 700, 1200]);
+        rig["partProfile"] = profile(vec![
+            part("old skirt", "bottomwear", [300, 900, 700, 1190]),
+            charm.clone(),
+        ]);
+        assert!(replace_inventory(&mut rig, profile(vec![skirt.clone()])));
+        assert_eq!(rig["partProfile"], profile(vec![skirt, charm]));
+        assert!(has_inventory(&rig));
     }
 
     #[test]

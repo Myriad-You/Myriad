@@ -199,24 +199,28 @@ pub async fn get_avatar(
     serve_avatar(&avatar_url, &username, &base_url).await
 }
 
-/// 头像响应的全部决策：本实例地址直接 302，远端地址走缓存，缓存失败回退原始地址。
+/// 头像响应的全部决策：本实例地址直接 302，远端地址走缓存，取不到就 502。
 ///
-/// 与取库、长度校验分开，测试可以直接断言这三种出口的响应。
+/// 任何出口都不带远端原始地址：actor 文档里公开的是本端点，不是它。原始地址能
+/// 认出用户在 GitHub、Google 等处的账号，也可能带签名；放进公开的 `Location`
+/// 就等于交给任何匿名访问者，还会被公共缓存留住。
+///
+/// 与取库、长度校验分开，测试可以直接断言各个出口的响应。
 async fn serve_avatar(avatar_url: &str, username: &str, base_url: &str) -> Response {
     let origin = base_url.trim_end_matches('/');
 
-    if let Some(local_path) = local_avatar_path(avatar_url, origin) {
-        if local_path.starts_with("/users/") {
-            // 指回本端点自身：再跳转就是自循环
-            tracing::warn!(
-                "Rejected federation avatar proxy loop for {}: {}",
-                username,
-                avatar_url
-            );
+    match avatar_source(avatar_url, origin) {
+        // 指回本端点自身：再跳转就是自循环
+        AvatarSource::Local(path) if path.starts_with("/users/") => {
+            tracing::warn!("Rejected federation avatar proxy loop for {username}");
             return (StatusCode::BAD_GATEWAY, "Avatar proxy loop rejected").into_response();
         }
-
-        return avatar_redirect(format!("{origin}{local_path}"));
+        AvatarSource::Local(path) => return avatar_redirect(format!("{origin}{path}")),
+        AvatarSource::Refused => {
+            tracing::warn!("Rejected unsafe local avatar path for {username}");
+            return (StatusCode::BAD_GATEWAY, "Failed to fetch avatar").into_response();
+        }
+        AvatarSource::Remote => {}
     }
 
     let cache = ImageCacheService::new();
@@ -228,11 +232,6 @@ async fn serve_avatar(avatar_url: &str, username: &str, base_url: &str) -> Respo
                 username,
                 e
             );
-            // 缓存失败不再让调用方看到一个没有信息的 502：把原始头像地址给它，
-            // 由它对端直接取。头像地址本来就在 actor 文档里公开。
-            if is_http_url(avatar_url) {
-                return avatar_redirect(avatar_url.to_string());
-            }
             return (StatusCode::BAD_GATEWAY, "Failed to fetch avatar").into_response();
         }
     };
@@ -266,34 +265,59 @@ fn avatar_redirect(location: String) -> Response {
         .into_response()
 }
 
-/// `avatar_url` 指向本实例时返回它的站内路径（`/` 开头），否则返回 `None`（远端地址）。
-///
-/// 前缀判断按整段路径比：`https://site.example.evil.com/a.png` 与 `https://site.example/a.png`
-/// 只共享主机名前缀，不会因此被当成站内地址。
-fn local_avatar_path(avatar_url: &str, origin: &str) -> Option<String> {
-    let path = match avatar_url.strip_prefix(origin) {
-        Some("") => "/",
-        Some(rest) if rest.starts_with('/') => rest,
-        Some(_) => return None,
-        None if avatar_url.starts_with('/') => avatar_url,
-        None => return None,
+/// 头像存在哪里。
+#[derive(Debug, PartialEq, Eq)]
+enum AvatarSource {
+    /// 本实例，站内路径（`/` 开头，含查询串）。
+    Local(String),
+    /// 本实例，但路径不合格。不能当远端去取：那是向自己的域名发请求。
+    Refused,
+    /// 别处，经缓存提供。
+    Remote,
+}
+
+fn avatar_source(avatar_url: &str, origin: &str) -> AvatarSource {
+    let written_as_path = avatar_url.starts_with('/');
+    // 解析会折叠 `..`、把反斜杠当斜杠，所以不合格的写法要看原文。
+    let unsafe_text = has_unsafe_path_chars(avatar_url);
+    if written_as_path && unsafe_text {
+        return AvatarSource::Refused;
+    }
+    let Ok(own) = url::Url::parse(origin) else {
+        return AvatarSource::Remote;
     };
-
-    is_safe_local_path(path).then(|| path.to_string())
+    let parsed = if written_as_path {
+        own.join(avatar_url)
+    } else {
+        url::Url::parse(avatar_url)
+    };
+    let Ok(url) = parsed else {
+        return AvatarSource::Remote;
+    };
+    if !same_site(&url, &own) {
+        return AvatarSource::Remote;
+    }
+    let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    if unsafe_text || !path.starts_with('/') || path.starts_with("//") {
+        return AvatarSource::Refused;
+    }
+    AvatarSource::Local(path.to_string())
 }
 
-/// 只接受站内绝对路径：`//host/...` 是协议相对外链，`..` 反斜杠与控制字符一律拒绝，
-/// 避免把重定向变成指向别处的跳板。
-fn is_safe_local_path(path: &str) -> bool {
-    path.starts_with('/')
-        && !path.starts_with("//")
-        && !path.contains("..")
-        && !path.contains('\\')
-        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
+/// 同一台站点：主机相同，端口相同或都是各自协议的默认端口。`http://` 与 `https://`、
+/// 大小写、写不写 `:443` 都算同一处；另一个端口是另一个服务。
+fn same_site(url: &url::Url, own: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.host_str() == own.host_str()
+        && url.port() == own.port()
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
+/// `..`、反斜杠、空白和控制字符：站点自己存头像不会写出这些，一律不跟。
+fn has_unsafe_path_chars(text: &str) -> bool {
+    text.contains("..")
+        || text.contains('\\')
+        || text.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// GET /users/{username}/followers
@@ -1650,40 +1674,42 @@ mod tests {
 
     #[test]
     fn local_avatars_are_redirected_instead_of_self_fetched() {
-        let origin = "https://site.example";
-
-        // 站内相对路径（本地头像落盘的那种）与 base_url 绝对地址都不该再走网络
-        for url in [
-            "/media/assets/3f2a1b4c-5d6e-7f80-91a2-b3c4d5e6f708/a.png",
-            "/uploads/face.png",
-            "/ui/avatars/alice_2.jpg",
-            "https://site.example/uploads/face.png",
-            "https://site.example",
+        for (url, path) in [
+            // 站内相对路径（本地头像落盘的那种）与本站绝对地址都不该再走网络
+            ("/ui/avatars/alice_2.jpg", "/ui/avatars/alice_2.jpg"),
+            (
+                "https://site.example/uploads/a.png?v=2",
+                "/uploads/a.png?v=2",
+            ),
+            ("https://site.example", "/"),
+            // 同一处的其他写法
+            ("https://SITE.example/uploads/a.png", "/uploads/a.png"),
+            ("https://site.example:443/uploads/a.png", "/uploads/a.png"),
+            ("http://site.example/uploads/a.png", "/uploads/a.png"),
+            ("//site.example/uploads/a.png", "/uploads/a.png"),
+            ("https://x@site.example/uploads/a.png", "/uploads/a.png"),
+            // 点段折叠之后才看得出是不是指回本端点
+            ("/./users/alice/avatar", "/users/alice/avatar"),
+            ("/a/%2e%2e/users/alice/avatar", "/users/alice/avatar"),
         ] {
-            assert!(
-                local_avatar_path(url, origin).is_some(),
+            assert_eq!(
+                avatar_source(url, "https://site.example"),
+                AvatarSource::Local(path.to_string()),
                 "{url} belongs to this instance"
             );
         }
-
         assert_eq!(
-            local_avatar_path("https://site.example/uploads/face.png", origin).as_deref(),
-            Some("/uploads/face.png")
+            avatar_source("http://localhost:1103/a.png", "http://localhost:1103"),
+            AvatarSource::Local("/a.png".to_string())
         );
         assert_eq!(
-            local_avatar_path("https://site.example", origin).as_deref(),
-            Some("/")
-        );
-        assert_eq!(
-            local_avatar_path("/uploads/face.png", origin).as_deref(),
-            Some("/uploads/face.png")
+            avatar_source("https://xn--fsqu00a.test/a.png", "https://例子.test"),
+            AvatarSource::Local("/a.png".to_string())
         );
     }
 
     #[test]
     fn remote_avatars_still_go_through_the_cache() {
-        let origin = "https://site.example";
-
         for url in [
             // 只共享主机名前缀的另一台机器
             "https://site.example.evil.test/uploads/a.png",
@@ -1691,52 +1717,69 @@ mod tests {
             "http://site.example:8443/uploads/a.png",
             // 协议相对地址是外链，不是站内路径
             "//evil.test/uploads/a.png",
+            "https://site.example@evil.test/a.png",
             "avatars/a.png",
         ] {
-            assert!(
-                local_avatar_path(url, origin).is_none(),
+            assert_eq!(
+                avatar_source(url, "https://site.example"),
+                AvatarSource::Remote,
                 "{url} is not this instance"
             );
         }
     }
 
-    #[test]
-    fn unsafe_local_paths_are_not_redirected() {
-        let origin = "https://site.example";
+    const UNSAFE_LOCAL: [&str; 9] = [
+        "/uploads/../../etc/passwd",
+        "https://site.example/media/../secret.png",
+        "/uploads/a\\b.png",
+        "/uploads/a b.png",
+        "/uploads/a\nb.png",
+        "/\\evil.test/a.png",
+        "https:\\\\site.example\\a.png",
+        "https://site.example//evil.test/a.png",
+        "https:site.example/a/../b.png?u=http://x",
+    ];
 
-        for url in [
-            "/uploads/../../etc/passwd",
-            "https://site.example/media/../secret.png",
-            "/uploads/a\\b.png",
-            "/uploads/a b.png",
-            "/uploads/a\nb.png",
-        ] {
-            assert!(
-                local_avatar_path(url, origin).is_none(),
-                "{url} must not be redirected"
+    #[test]
+    fn unsafe_local_paths_are_neither_redirected_nor_fetched() {
+        for url in UNSAFE_LOCAL {
+            assert_eq!(
+                avatar_source(url, "https://site.example"),
+                AvatarSource::Refused,
+                "{url:?}"
             );
         }
     }
 
-    #[test]
-    fn avatar_endpoint_itself_is_still_a_loop() {
-        // 指回本端点的地址即使属于本实例也不能跳转，否则远端会一直跟随重定向
-        for url in [
-            "/users/alice/avatar",
-            "https://site.example/users/alice/avatar",
-        ] {
-            let path = local_avatar_path(url, "https://site.example").expect("local");
-            assert!(path.starts_with("/users/"), "{url} would loop");
+    /// 取不到的头像只说取不到：原始地址不出现在响应的任何地方。
+    #[tokio::test]
+    async fn an_avatar_that_cannot_be_served_never_names_where_it_came_from() {
+        // 内网地址在联网之前就被缓存服务拒绝，前提是没有别的测试正开着实验开关。
+        const LAB: &str = "MYRIAD_FEDERATION_LAB_PRIVATE_OUTBOUND";
+        let _turn = crate::services::outbound_security::tests_lab_env_lock().await;
+        let lab = std::env::var(LAB).ok();
+        unsafe { std::env::remove_var(LAB) };
+        let mut responses = Vec::new();
+        for url in ["http://127.0.0.1/face.png?token=secret"]
+            .into_iter()
+            .chain(UNSAFE_LOCAL)
+        {
+            responses.push((
+                url,
+                serve_avatar(url, "alice", "https://site.example").await,
+            ));
         }
-    }
-
-    #[test]
-    fn cache_fallback_only_redirects_to_http_urls() {
-        assert!(is_http_url("https://cdn.example/a.png"));
-        assert!(is_http_url("http://cdn.example/a.png"));
-        assert!(!is_http_url("/uploads/a.png"));
-        assert!(!is_http_url("//evil.test/a.png"));
-        assert!(!is_http_url("data:image/png;base64,AAAA"));
+        if let Some(lab) = lab {
+            unsafe { std::env::set_var(LAB, lab) };
+        }
+        for (url, response) in responses {
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{url:?}");
+            assert!(!response.headers().contains_key(header::LOCATION));
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], b"Failed to fetch avatar", "{url:?}");
+        }
     }
 
     #[tokio::test]
@@ -1773,6 +1816,8 @@ mod tests {
         for url in [
             "/users/alice/avatar",
             "https://site.example/users/alice/avatar",
+            "/./users/alice/avatar",
+            "/a/%2e%2e/users/alice/avatar",
         ] {
             let response = serve_avatar(url, "alice", "https://site.example").await;
 

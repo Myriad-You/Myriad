@@ -167,6 +167,8 @@ impl ImageCacheService {
         // 下载图片
         tracing::info!(host = %url.split('/').nth(2).unwrap_or("-"), "Caching image");
         let response = client.get(target_url).send().await.map_err(|e| {
+            // reqwest 的错误文字带完整地址，查询串里常有签名。
+            let e = e.without_url();
             tracing::warn!(error = %e, "Failed to download image");
             "Failed to download image".to_string()
         })?;

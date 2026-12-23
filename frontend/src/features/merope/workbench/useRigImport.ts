@@ -104,8 +104,8 @@ export interface RigImportSource {
     preflight: RigAssetPreflight,
     onStage: (event: RigAssetCompileEvent) => void,
   ) => Promise<{ partCount: number; score: number }>
-  /** Redraws the expressions with the image model; absent where they are not offered (full body). */
-  onGenerateAiExpressions?: () => Promise<void>
+  /** Draws the expressions with the image model when the portrait has none (all anew with `again`); absent where they are not offered (full body). */
+  onGenerateAiExpressions?: (again?: boolean) => Promise<void>
   /** Whether redrawn expressions exist for the current portrait already. */
   aiExpressionsReady?: boolean
   /** Expressions being drawn on the server, begun before a reload or in another tab. */
@@ -202,13 +202,17 @@ export function useRigImport({
   const [armVariantsBusy, setArmVariantsBusy] = useState(false)
   const [armVariantsError, setArmVariantsError] = useState<string | null>(null)
   const [mode, setMode] = useState<RigMode>('plain')
-  // What the enhanced rig adds; the body's keys and the expressions only where they are offered.
+  // What the enhanced rig adds. All of it unless a box says otherwise, and each only where it is
+  // offered (the body's keys, the expressions, the gestures), which is read as it is used: they are
+  // not offered yet while the portrait loads, and a choice begun from that would stay off.
   const [enhanceTurn, setEnhanceTurn] = useState(true)
   const [enhanceBody, setEnhanceBody] = useState(true)
-  const [enhanceExpressions, setEnhanceExpressions] = useState(Boolean(onGenerateAiExpressions))
+  const [enhanceExpressions, setEnhanceExpressions] = useState(true)
   const expressionsOffered = Boolean(onGenerateAiExpressions)
-  const [enhanceArms, setEnhanceArms] = useState(Boolean(onGenerateArmVariants))
+  const [enhanceArms, setEnhanceArms] = useState(true)
   const armsOffered = Boolean(onGenerateArmVariants)
+  /** What no box shows is always made: a picked-up job asked for less, and with no box to turn it on again it would stay off. */
+  const allButBoxes = () => [setEnhanceTurn, setEnhanceBody, setEnhanceExpressions].forEach((set) => set(true))
   // A start answered with the portrait's job running with other choices: the user's own choices kept apart.
   const followedSplit = useFollowedSplit({ setTurn: setEnhanceTurn, setBody: setEnhanceBody,
     setExpressions: setEnhanceExpressions, setArms: setEnhanceArms, setFromArchive: setLastFromArchive })
@@ -244,6 +248,7 @@ export function useRigImport({
     importAbortRef.current = null
     // Another portrait: a job followed for the last one is let go, the user's own choices back.
     followedSplit.release()
+    allButBoxes()
     setOperation(null)
     setPreflight(null)
     setStage(null)
@@ -474,6 +479,7 @@ export function useRigImport({
       } finally {
         if (picked && importAbortRef.current === controller && !controller.signal.aborted) {
           importAbortRef.current = null
+          allButBoxes()
           setOperation(null)
         }
       }
@@ -485,7 +491,9 @@ export function useRigImport({
   /**
    * Splits the portrait and preflights it, enhanced: fits the keys chosen (or
    * refits a kept job) and redraws the expressions as chosen, the two at
-   * once, then uses what was made. Only the expressions: one plain split.
+   * once, then uses what was made. Only the expressions: one plain split. A
+   * kept job used again draws nothing, as its buttons say: it goes in with the
+   * drawings the portrait has, any still being drawn (asked for before) included.
    */
   const decomposePsd = async (fromArchive?: TurnArchiveUse, released = followedSplit.release()) => {
     // A followed job's choices on the boxes are not the user's: a start is pressed with their own.
@@ -521,7 +529,7 @@ export function useRigImport({
     // (its first status): a start that follows another job draws nothing it would leave out.
     let drawings: Promise<unknown> | null = null
     const beginDrawings = () => {
-      if (drawings || followed.yes) return
+      if (drawings || followed.yes || fromArchive) return
       // Redrawn once per portrait (kept ones used as they are), and only the gestures the portrait
       // lacks. One that could not be drawn does not throw the split away: the page says it failed.
       drawings = ownDrawings(
@@ -554,12 +562,12 @@ export function useRigImport({
         : onDecomposePlainPsd(controller.signal, onStatus, beside))
       followed.returned = true
       beginDrawings()
-      await drawings
+      await (fromArchive ? Promise.all([awaitAiExpressions?.(), awaitArmVariants?.()]) : drawings)
       splitReturned()
       // A followed job's result goes in as it was made: with the drawings it was
       // asked to carry, the expressions only once there are some (drawn before).
       const made = followed.yes ? besideOfPickedUp(followed.asked, beside) : null
-      const withExpressions = made ? expressionsOffered && made.expressions && aiExpressionsReadyRef.current : expressions
+      const withExpressions = made ? expressionsOffered && made.expressions && aiExpressionsReadyRef.current : expressions && (!fromArchive || aiExpressionsReadyRef.current)
       const withArms = made ? armsOffered && made.arms : arms
       // Its result is in: the boxes say what Start sends next, the notice how it was made and what goes in.
       const told = followed.yes && !cancelAskedRef.current
@@ -602,8 +610,8 @@ export function useRigImport({
   }
 
   /**
-   * Starts anew, with the boxes as they show (a picked-up split set them to
-   * what it was asked) and the kept job it used, a split the server lost.
+   * Starts anew, with the boxes as they show and the kept job it used, a
+   * split the server lost.
    * Only a press does: a lost split is never started again on its own.
    */
   const retrySplit = () => {
@@ -615,6 +623,7 @@ export function useRigImport({
   const cancelPreflight = () => {
     // A followed job's result let go: the boxes are the user's own again.
     followedSplit.release()
+    allButBoxes()
     importAbortRef.current?.abort()
     importAbortRef.current = null
     setOperation(null)
@@ -629,7 +638,7 @@ export function useRigImport({
     setAiExpressionsBusy(true)
     setAiExpressionsError(null)
     try {
-      await onGenerateAiExpressions()
+      await onGenerateAiExpressions(true)
       // Tried at once on the PSD last preflighted with expressions.
       const file = lastRigPsdRef.current
       if (file && lastWithExpressionsRef.current && !importing) void preflightPsd(file, true, lastWithArmsRef.current)

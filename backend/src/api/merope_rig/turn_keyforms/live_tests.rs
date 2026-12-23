@@ -1085,40 +1085,63 @@ async fn a_paid_call_once_sent_is_seen_to_its_end_when_the_job_stops_waiting() {
     )
     .await
     .unwrap();
-    let (sent, answered) = tokio::sync::oneshot::channel();
+    let (began, sent) = tokio::sync::oneshot::channel();
+    let (let_answer, may_answer) = tokio::sync::oneshot::channel::<()>();
+    let (tell, answered) = tokio::sync::oneshot::channel();
     let call = async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = began.send(());
+        // Answered only once nothing waits for it any more.
+        let _ = may_answer.await;
         // Written to the ledger under the job and the call, as the drawing's hook does.
         let attribution = crate::services::ai_cost_ledger::current_ai_attribution();
-        let _ = sent.send(attribution.map(|a| (a.task_id, a.call_id)));
+        let _ = tell.send(attribution.map(|a| (a.task_id, a.call_id)));
         Ok::<(), ()>(())
     };
-    let waiting = for_ledger(&db, &id, rig_jobs::Run::here(1), site_subject(7), async {
-        detached(
-            drawing_attribution().unwrap(),
-            "turn-0",
-            "openai/m",
-            (10, 1000),
-            Result::is_ok,
-            call,
-        )
-        .await
-    });
-    // The job is cancelled while it waits: it stops waiting.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), waiting)
+    let mut waiting = Box::pin(for_ledger(
+        &db,
+        &id,
+        rig_jobs::Run::here(1),
+        site_subject(7),
+        async {
+            detached(
+                drawing_attribution().unwrap(),
+                "turn-0",
+                "openai/m",
+                (10, 1000),
+                Result::is_ok,
+                call,
+            )
             .await
-            .is_err()
-    );
-    let (task, call_id) = tokio::time::timeout(Duration::from_secs(2), answered)
+        },
+    ));
+    // The job is cancelled while it waits, the call sent: it stops waiting.
+    // Cancelled any sooner, the call would rightly not be sent at all, so the
+    // test waits to be told it was. Looked at first, it is past the record and
+    // waiting for the answer by the time it is let go.
+    tokio::select! {
+        biased;
+        out = &mut waiting => panic!("it waits for the answer, not {out:?}"),
+        begun = tokio::time::timeout(Duration::from_secs(10), sent) => {
+            begun.expect("the call is sent").unwrap();
+        }
+    }
+    drop(waiting);
+    let_answer.send(()).unwrap();
+    let (task, call_id) = tokio::time::timeout(Duration::from_secs(10), answered)
         .await
         .expect("the call went on")
         .unwrap()
         .unwrap();
     assert_eq!(task, rig_jobs::ledger_task_id(&id));
     // Recorded before it was sent, settled once it was answered.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let calls = rig_jobs::calls(&db, &id).await.unwrap();
+    let mut calls = rig_jobs::calls(&db, &id).await.unwrap();
+    for _ in 0..100 {
+        if calls.iter().all(|call| call.state != "sent") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        calls = rig_jobs::calls(&db, &id).await.unwrap();
+    }
     assert_eq!(calls.len(), 1);
     assert_eq!(Some(calls[0].id.clone()), call_id);
     assert_eq!(
