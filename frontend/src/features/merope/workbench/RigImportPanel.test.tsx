@@ -41,6 +41,7 @@ export function Harness({ onPreflight, drawings, portrait }) {
     onPreflightRigPsd: onPreflight,
     onGenerateAiExpressions: drawings?.expressions,
     onGenerateArmVariants: drawings?.arms,
+    awaitArmVariants: drawings?.armsSettled,
     onCommitRigPsd: async () => ({ partCount: 1, score: 1 }),
   })
   return createElement(RigImportPanel, { rig, seeThroughTokenConfigured: true, aiExpressions: [], canGenerateAiExpressions: false })
@@ -85,7 +86,7 @@ function format(template: string, values: Record<string, string | number>) {
 }
 
 type Preflight = (file: File, onStage: unknown, signal: AbortSignal, options: { aiExpressions: boolean; armVariants: boolean }) => Promise<unknown>
-interface Drawings { expressions?: () => Promise<void>; arms?: () => Promise<void> }
+interface Drawings { expressions?: () => Promise<void>; arms?: () => Promise<void>; armsSettled?: () => Promise<void> }
 
 async function harness(): Promise<(props: { onPreflight: Preflight; drawings?: Drawings; portrait?: string }) => ReactNode> {
   const bundle = await build({
@@ -821,6 +822,114 @@ it('another portrait while following lets the followed job go', async () => {
   await act(async () => root?.render(createElement(Harness, { onPreflight: () => new Promise(() => {}), portrait: '/media/assets/c/d.png' })))
   await pass(1)
   assert.ok(!text().includes(merope.rigJobFollowingOther))
+})
+
+it('a portrait that loads after the page opened still gets the expressions and gestures drawn', async () => {
+  const drawn: string[] = []
+  const drawings = {
+    expressions: async () => { drawn.push('expressions') },
+    arms: async () => { drawn.push('arms') },
+  }
+  const server = serve({ poll: () => running() })
+  mock.timers.enable({ apis: ['setTimeout'] })
+  root = createRoot(dom.window.document.getElementById('root'))
+  const onPreflight: Preflight = () => new Promise(() => {})
+  // As the site opens: no portrait yet, so nothing to draw on is offered.
+  await act(async () => root?.render(createElement(Harness, { onPreflight, portrait: '' })))
+  await pass(1)
+  await act(async () => root?.render(createElement(Harness, { onPreflight, drawings })))
+  await click(merope.rigModeBustEnhanced)
+  assert.ok(armsBox().checked, 'gestures are chosen unless the user says otherwise')
+  await click(merope.rigEnhanceGenerate)
+  await pass(1)
+  assert.deepEqual(drawn, ['expressions', 'arms'])
+  assert.match(server.starts[0].path, /\?expressions=true&arms=true$/, 'and the job is told of them')
+})
+
+it('gestures unticked are neither drawn nor asked of the job', async () => {
+  const drawn: string[] = []
+  const server = serve({ poll: () => running() })
+  await open(undefined, { expressions: async () => { drawn.push('expressions') }, arms: async () => { drawn.push('arms') } })
+  await click(merope.rigModeBustEnhanced)
+  await act(async () => armsBox().click())
+  await click(merope.rigEnhanceGenerate)
+  await pass(1)
+  assert.deepEqual(drawn, ['expressions'])
+  assert.match(server.starts[0].path, /\?expressions=true&arms=false$/)
+})
+
+it('a standing figure, which has no redrawn expressions, asks for none', async () => {
+  const server = serve({ poll: () => running() })
+  await open(undefined, { arms: async () => {} })
+  await startEnhancing()
+  assert.match(server.starts[0].path, /\?expressions=false&arms=true$/)
+})
+
+it('a kept package put in again draws nothing, and goes in with the drawings there are', async () => {
+  for (const label of [merope.turnArchiveLoad, merope.turnArchiveRefit]) {
+    const drawn: string[] = []
+    const preflighted: unknown[] = []
+    serve({
+      poll: (polls) => (polls < 2 ? running() : { jobId: 'job1', stage: 'done', done: 4, total: 4, seconds: 60 }),
+      archives: [keptOf(1)],
+    })
+    await open(async (_file, _stage, _signal, options) => {
+      preflighted.push(options)
+      return preflightDone()
+    }, { expressions: async () => { drawn.push('expressions') }, arms: async () => { drawn.push('arms') } })
+    await click(merope.rigModeBustEnhanced)
+    await pass(1)
+    await click(label)
+    await pass(5)
+    assert.deepEqual(drawn, [], `${label}: said to generate nothing`)
+    // No expressions are made for this portrait yet: none are said to go in.
+    assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: true }])
+    await act(async () => root?.unmount())
+    root = null
+    mock.timers.reset()
+    mock.restoreAll()
+  }
+})
+
+it('a kept package put in again waits for drawings asked for before', async () => {
+  let settle = () => {}
+  const settled = new Promise<void>((resolve) => { settle = resolve })
+  let preflights = 0
+  serve({
+    poll: (polls) => (polls < 2 ? running() : { jobId: 'job1', stage: 'done', done: 4, total: 4, seconds: 60 }),
+    archives: [keptOf(1)],
+  })
+  await open(async () => {
+    preflights += 1
+    return preflightDone()
+  }, { arms: async () => {}, armsSettled: () => settled })
+  await click(merope.rigModeBustEnhanced)
+  await pass(1)
+  await click(merope.turnArchiveLoad)
+  await pass(5)
+  assert.equal(preflights, 0, 'the gestures are still being drawn')
+  settle()
+  await pass(1)
+  assert.equal(preflights, 1)
+})
+
+it('after a picked-up job that left the expressions out ended, a start draws them all the same', async () => {
+  const drawn: string[] = []
+  let started = false
+  const server = serve({
+    pickUp: { ...running('plain1'), phase: 'plain', asked: plainAsked, sourceMasterAssetId: PORTRAIT, outfitId: null },
+    poll: () => (started ? running() : gone()),
+  })
+  await open(undefined, { expressions: async () => { drawn.push('expressions') }, arms: async () => { drawn.push('arms') } })
+  await pass(3)
+  assert.ok(text().includes(merope.rigJobLostTitle), text())
+  assert.ok(!armsBox().checked, 'the gestures have a box, and it shows what that job was asked')
+  started = true
+  await click(merope.rigEnhanceGenerate)
+  await pass(1)
+  assert.deepEqual(drawn, ['expressions'])
+  assert.ok(!(server.starts[0].body as Record<string, unknown>).plain, 'its turn is keyed too')
+  assert.match(server.starts[0].path, /\?expressions=true&arms=false$/)
 })
 
 it('a job of the page\'s own whose first status is failed begins none of its paid drawings', async () => {
