@@ -3,7 +3,7 @@ import type { SiteExpressions, SiteExpressionUrls } from '../api'
 import { AUTHORED_EXPRESSION_KINDS } from '@myriad/figure/rig'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { expressionLost, listSiteExpressions, startSiteExpression } from '../api'
-import { drawingFailures, untilNoneDrawn } from './serverDrawing'
+import { drawingFailures, keptKnown, untilNoneDrawn } from './serverDrawing'
 import { useServerGeneration } from './useServerGeneration'
 
 /** AI expression enhancement: redraws of the current portrait, kept per portrait. */
@@ -20,9 +20,12 @@ export function useAiExpressions(portraitUrl: string | null) {
   // Why the ones the server could not draw were not kept, as the list read last has it.
   const failedRef = useRef<SiteExpressions['failed']>({})
   const listedRef = useRef<Promise<void>>(Promise.resolve())
+  // Whether this portrait's list was read: one that failed says nothing of what is kept.
+  const knownRef = useRef(false)
   const waitersRef = useRef<Array<() => void>>([])
 
   const take = useCallback((listed: SiteExpressions) => {
+    knownRef.current = true
     urlsRef.current = listed.urls
     drawingRef.current = listed.drawing
     failedRef.current = listed.failed
@@ -36,6 +39,7 @@ export function useAiExpressions(portraitUrl: string | null) {
 
   useEffect(() => {
     let cancelled = false
+    knownRef.current = false
     if (!portraitUrl) {
       setUrls({})
       setDrawing([])
@@ -66,8 +70,16 @@ export function useAiExpressions(portraitUrl: string | null) {
     await new Promise<void>((resolve) => waitersRef.current.push(resolve))
   }, [])
 
-  /** Redraws every expression. The server draws them on its own once asked; this resolves when it draws none any more. */
-  const generate = useCallback(async () => {
+  /**
+   * Draws the expressions when this portrait has none kept (all of them
+   * anew with `again`). The server draws them on its own once asked; this
+   * resolves when it draws none any more.
+   */
+  const generate = useCallback(async (again = false) => {
+    if (!again) {
+      await keptKnown(listedRef.current, () => knownRef.current, reread)
+      if (AUTHORED_EXPRESSION_KINDS.some((kind) => urlsRef.current[kind])) return
+    }
     const before = urlsRef.current
     // Ones the server is drawing already are waited for, not asked again.
     const already = drawingRef.current

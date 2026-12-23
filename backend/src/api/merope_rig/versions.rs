@@ -77,7 +77,7 @@ struct Summary {
     source_master: Option<String>,
     fingerprint: Option<String>,
     canvas: (f32, f32),
-    /// Steps of the record that made it; 0 when none did.
+    /// Steps of the record that made it, sleeve marks not counted; 0 when none did.
     steps: usize,
     made: SystemTime,
 }
