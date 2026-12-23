@@ -1379,6 +1379,9 @@
     "Nothing is playing": "music_not_playing"
   },
   "explicit": [
+    "figure_studio_key_invalid",
+    "figure_studio_key_limit",
+    "figure_studio_name_required",
     "her_log_off",
     "sticker_pack_full",
     "note_too_long",
@@ -1699,6 +1702,8 @@
     "edit_record_basis_changed",
     "edit_image_missing",
     "edit_image_invalid",
+    "edit_image_too_large",
+    "edit_image_timed_out",
     "edit_record_invalid",
     "edit_result_invalid",
     "rig_version_unavailable",

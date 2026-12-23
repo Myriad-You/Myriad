@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::error::status_json_to_http;
 use crate::extract;
 use crate::federation;
+use crate::services::signed_image::same_origin_image;
 
 /// 查询参数 `limit` / `status`。
 /// `limit` 用 `Option<String>`：`limit=abc` / `limit=` 静默回落到默认值，不用
@@ -1667,6 +1668,7 @@ pub(crate) async fn get_follow_list(
         .await
         .map_err(|error| federation_user_error("list follows", error))?;
 
+    let base_url = federation::types::get_base_url().await;
     let list: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
@@ -1676,7 +1678,10 @@ pub(crate) async fn get_follow_list(
                 "username": r.try_get::<Option<String>>("", "username").ok().flatten(),
                 "domain": r.try_get::<String>("", "domain").unwrap_or_default(),
                 "display_name": r.try_get::<Option<String>>("", "display_name").ok().flatten(),
-                "avatar_url": r.try_get::<Option<String>>("", "avatar_url").ok().flatten(),
+                "avatar_url": same_origin_image(
+                    r.try_get::<Option<String>>("", "avatar_url").ok().flatten(),
+                    &base_url,
+                ),
                 "status": r.try_get::<String>("", "status").unwrap_or_default(),
             })
         })
@@ -1805,7 +1810,7 @@ pub(crate) async fn get_federation_timeline(
                         .or(peer_display)
                         .or(remote_username)
                         .or(peer_username),
-                    "avatar_url": remote_avatar.or(local_avatar_proxy),
+                    "avatar_url": same_origin_image(remote_avatar.or(local_avatar_proxy), &base_url),
                 })
             } else {
                 let local_username = r

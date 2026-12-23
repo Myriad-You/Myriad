@@ -177,3 +177,80 @@ describe('主站打开时', () => {
     assert.equal(boot().run('pagereveal'), true)
   })
 })
+
+describe('跳过的过渡', () => {
+  /**
+   * 跳过时 ready 跟浏览器一样拒绝（默认 AbortError），交回拒绝那一刻 ready 是否已被接住，
+   * 以及接住之后还有没有冒出未处理的拒绝。
+   */
+  const skippedReady = async (
+    type: 'pageswap' | 'pagereveal',
+    options: BootOptions,
+    event: Record<string, unknown> = {},
+    reason: unknown = new DOMException('Transition was skipped', 'AbortError'),
+  ) => {
+    let reject!: (reason: unknown) => void
+    const real = new Promise<void>((_, no) => { reject = no })
+    const derived: Promise<unknown>[] = []
+    let handled = false
+    let handledAtSkip: boolean | null = null
+    const ready = {
+      then: (ok?: (value: void) => unknown, no?: (reason: unknown) => unknown) => {
+        if (no) handled = true
+        const next = real.then(ok, no)
+        derived.push(next)
+        return next
+      },
+      catch: (no: (reason: unknown) => unknown) => {
+        handled = true
+        const next = real.catch(no)
+        derived.push(next)
+        return next
+      },
+    }
+    const page = boot(options)
+    page.fire(type, {
+      ...event,
+      viewTransition: {
+        skipTransition: () => {
+          if (handledAtSkip === null) handledAtSkip = handled
+          reject(reason)
+        },
+        finished: new Promise(() => {}),
+        ready,
+      },
+    })
+    page.timers.forEach((timer) => timer())
+    // 没接住时补接一次，免得测试进程另外报未处理的拒绝；接住之后再冒出来的拒绝记下来。
+    real.catch(() => {})
+    const leaked = (await Promise.allSettled(derived)).filter((result) => result.status === 'rejected')
+    return { handledAtSkip, leaked: leaked.length }
+  }
+
+  it('登录回跳这类直接换页的，跳过之前 ready 就已接住，不再冒出来', async () => {
+    assert.deepEqual(await skippedReady('pageswap', {}, swapTo('https://site.test/')), { handledAtSkip: true, leaked: 0 })
+    assert.deepEqual(
+      await skippedReady('pagereveal', { activationFrom: 'https://site.test/login' }),
+      { handledAtSkip: true, leaked: 0 },
+    )
+  })
+
+  it('从博客回来、主站已画好选中项、最后兜底跳过时也接住', async () => {
+    assert.deepEqual(
+      await skippedReady('pagereveal', { activationFrom: 'https://site.test/blog/', ownMark: true }),
+      { handledAtSkip: true, leaked: 0 },
+    )
+  })
+
+  // 真实浏览器里 skipTransition() 只给 AbortError，InvalidStateError 来自浏览器自己放弃；
+  // 这里借 skipTransition 让 ready 拒绝，只为看非 AbortError 不会被吞掉。
+  it('不是被跳过的拒绝照旧冒出来', async () => {
+    const { leaked } = await skippedReady(
+      'pagereveal',
+      { activationFrom: 'https://site.test/login' },
+      {},
+      new DOMException('Duplicate view-transition-name', 'InvalidStateError'),
+    )
+    assert.equal(leaked, 1)
+  })
+})

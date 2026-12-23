@@ -140,13 +140,8 @@ async fn reload_global_config(
     dynamic_config: &std::sync::Arc<tokio::sync::RwLock<crate::config::DynamicConfig>>,
 ) {
     let svc = ConfigService::new(db.clone());
-    match svc.load_config().await {
-        Ok(cfg) => {
-            crate::services::config_service::install_dynamic_config(dynamic_config, cfg).await;
-        }
-        Err(e) => {
-            tracing::warn!("Failed to reload dynamic config after Discord OAuth: {}", e);
-        }
+    if let Err(e) = svc.reload_into(dynamic_config).await {
+        tracing::warn!("Failed to reload dynamic config after Discord OAuth: {}", e);
     }
 }
 

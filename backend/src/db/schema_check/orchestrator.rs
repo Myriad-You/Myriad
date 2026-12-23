@@ -176,6 +176,8 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 2026.12.15.1：记忆加三个可空列：说的事什么时候发生 `agent_memories.happened`、它靠的原话
 /// `refs`（`message:<id>`，只记以后写下的，老行不回填）、写它的是哪条写入路径的哪一版 `written_by`
 /// （随 004 一起建，旧库走通用 ADD，已有行为空）。旧二进制不认识它们也照常启动。
+/// 2026.12.21.1：连到站点的 Figure Studio `figure_studio_keys`（一台一行：名字、密钥的哈希和公开前缀、上次使用；
+/// 移除就删行；`figure_studio_keys.sql`，随 004 与 `ensure_figure_studio_keys_table` 一起建）。旧二进制不认识它也照常启动。
 /// 2026.12.22.1：记忆加一个可空列 `agent_memories.words_at`：正文和种类上次改的时刻，两端谁的字算数看它
 /// （随 004 一起建，旧库走通用 ADD，建列时不回填，以后照她的日志补）。旧二进制不认识它也照常启动。
 pub const SCHEMA_VERSION: &str = "2026.12.22.1";
@@ -451,6 +453,7 @@ async fn do_schema_check(db: &DatabaseConnection) -> Result<(), DbErr> {
     ensure_memory_nodes_tables(db).await?;
     ensure_rig_jobs_tables(db).await?;
     ensure_rig_api_tables(db).await?;
+    ensure_figure_studio_keys_table(db).await?;
     // Once: what she said of herself, kept as hers before it was kept by
     // where she said it, goes where she said it. Not worth keeping the site
     // down for: a failure is logged and tried again at the next start.

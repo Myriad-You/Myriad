@@ -126,8 +126,12 @@ fn core_commit() -> Option<String> {
     Some(commit.trim().chars().take(9).collect())
 }
 
-/// Her, as the scene file says, saved on the site; she is on, here.
-pub(crate) async fn her_on_the_site<C: ConnectionTrait>(db: &C, file: &Value) {
+/// Her, as the scene file says, saved on the site; she is on, here, in the
+/// turn at the site's settings returned, until it ends (her switches go back then).
+pub(crate) async fn her_on_the_site<C: ConnectionTrait>(
+    db: &C,
+    file: &Value,
+) -> crate::config::settings_turn::SettingsTurn {
     let her = &file["her"];
     super::merope::store::upsert_persona_on(
         db,
@@ -145,10 +149,9 @@ pub(crate) async fn her_on_the_site<C: ConnectionTrait>(db: &C, file: &Value) {
     )
     .await
     .unwrap();
-    let mut config = crate::GLOBAL_DYNAMIC_CONFIG.read().await.clone();
-    config.merope_enabled = true;
-    config.pro_enabled = true;
-    *crate::GLOBAL_DYNAMIC_CONFIG.write().await = config;
+    let mut settings = crate::config::settings_turn::SettingsTurn::take().await;
+    settings.her_on().await;
+    settings
 }
 
 /// How she is with the owner, as the scene file says.
@@ -255,7 +258,7 @@ async fn her_private_prompts_recorded() {
         ))
         .await
         .unwrap();
-        her_on_the_site(&db, &file).await;
+        let _her = her_on_the_site(&db, &file).await;
         affect_with(&db, 1, &file, now).await;
         let history = scene["history"].as_array().unwrap();
         let session = talk_so_far(&db, 1, history).await;
@@ -358,7 +361,7 @@ async fn her_real_turns_answered_on_a_bare_site() {
         ))
         .await
         .unwrap();
-        her_on_the_site(&db, &her).await;
+        let _her = her_on_the_site(&db, &her).await;
         affect_with(&db, 1, &her, now).await;
         let history = turn["history"].as_array().unwrap();
         let session = talk_so_far(&db, 1, history).await;

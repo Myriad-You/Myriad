@@ -568,6 +568,9 @@ mod tests {
         assert!(!is_compute_intensive("/api/home/widget-fonts/abc.woff2"));
         // Image proxy is media volume, not compute.
         assert!(is_image_proxy("/api/proxy/image"));
+        assert!(is_image_proxy(
+            crate::services::signed_image::SIGNED_IMAGE_PATH
+        ));
         assert!(!is_compute_intensive("/api/proxy/image"));
         assert!(!is_compute_intensive("/api/proxy/client-geo"));
         assert!(!is_image_proxy("/api/proxy/client-geo"));

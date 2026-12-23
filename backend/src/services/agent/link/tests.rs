@@ -1178,7 +1178,7 @@ async fn the_welcome_gives_the_partner_id_only_to_an_end_that_knows_it() {
 }
 
 /// The site's settings are the whole process's, and other tests turn her on
-/// there (`api::merope_rig`'s, in turns at `DYNAMIC_CONFIG_TURN`): a link of
+/// there (`api::merope_rig`'s, in turns at `SettingsTurn`): a link of
 /// this test is welcomed as its own site has her, off, and told no mood, so
 /// what it asks next is what it hears next.
 #[tokio::test]
@@ -1187,20 +1187,13 @@ async fn her_switch_another_test_turns_on_tells_this_tests_links_nothing() {
         return;
     };
     let (_, token) = device(&site.db, "MacBook").await;
-    let turn = crate::api::merope_rig::DYNAMIC_CONFIG_TURN.lock().await;
-    let saved = {
-        let mut config = crate::GLOBAL_DYNAMIC_CONFIG.write().await;
-        let saved = config.clone();
-        config.merope_enabled = true;
-        config.pro_enabled = true;
-        saved
-    };
+    let mut settings = crate::config::settings_turn::SettingsTurn::take().await;
+    settings.her_on().await;
     let mut mac = Child::open(&site, &token).await;
     mac.hello_with(&["rig"]).await;
     mac.ping_in_turn().await;
     let next = mac.next().await;
-    *crate::GLOBAL_DYNAMIC_CONFIG.write().await = saved;
-    drop(turn);
+    settings.put_back().await;
     assert_eq!(next["t"], "pong", "{next}");
     drop(mac);
     site.close().await;

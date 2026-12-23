@@ -139,21 +139,55 @@ pub async fn send_group(
     if content.is_empty() || group_openid.is_empty() {
         return Ok(());
     }
-    let allowed = {
-        let config = GLOBAL_DYNAMIC_CONFIG.read().await;
-        config.qq_bot_enabled
-            && config.qq_bot_groups_enabled
-            && crate::services::qq_bot::group_allowed(&config.qq_bot_group_ids, group_openid)
-    };
-    if !allowed {
+    if !group_delivery_allowed(group_openid).await {
         return Err(ConnectFailureKind::Permanent);
     }
-    let msg_id = inbound_msg_id.filter(|id| !id.is_empty());
-    let seq = match msg_id {
-        Some(msg_id) => Some(next_seq_in(db, GROUP_SEQ_NAMESPACE, msg_id).await),
-        None => None,
-    };
-    let body = group_body(content, msg_id, seq);
+    let body = serde_json::json!({
+        "content": content,
+        "msg_type": 0,
+    });
+    post_group_message(db, auth_header, group_openid, body, inbound_msg_id).await
+}
+
+/// Send a picture (PNG or JPEG) to an allowlisted group: uploaded to that
+/// group, then sent as `msg_type` 7. Allowed and refused as [`send_group`] is,
+/// and counted with it against the same inbound message.
+pub async fn send_group_image(
+    db: &DatabaseConnection,
+    auth_header: &str,
+    group_openid: &str,
+    bytes: &[u8],
+    inbound_msg_id: Option<&str>,
+) -> Result<(), ConnectFailureKind> {
+    if bytes.is_empty() || group_openid.is_empty() {
+        return Ok(());
+    }
+    if !group_delivery_allowed(group_openid).await {
+        return Err(ConnectFailureKind::Permanent);
+    }
+    let file_info = upload_image(auth_header, &group_files_url(group_openid), bytes).await?;
+    let body = group_image_body(&file_info);
+    post_group_message(db, auth_header, group_openid, body, inbound_msg_id).await
+}
+
+async fn group_delivery_allowed(group_openid: &str) -> bool {
+    let config = GLOBAL_DYNAMIC_CONFIG.read().await;
+    config.qq_bot_enabled
+        && config.qq_bot_groups_enabled
+        && crate::services::qq_bot::group_allowed(&config.qq_bot_group_ids, group_openid)
+}
+
+async fn post_group_message(
+    db: &DatabaseConnection,
+    auth_header: &str,
+    group_openid: &str,
+    mut body: Value,
+    inbound_msg_id: Option<&str>,
+) -> Result<(), ConnectFailureKind> {
+    if let Some(msg_id) = inbound_msg_id.filter(|id| !id.is_empty()) {
+        let seq = next_seq_in(db, GROUP_SEQ_NAMESPACE, msg_id).await;
+        answer_message(&mut body, msg_id, seq);
+    }
     let client = http_client::get_global_client().await;
     let url = group_messages_url(group_openid);
     match client
@@ -194,16 +228,24 @@ fn group_messages_url(group_openid: &str) -> String {
     format!("{API_BASE}/v2/groups/{group_openid}/messages")
 }
 
-fn group_body(content: &str, msg_id: Option<&str>, seq: Option<u32>) -> Value {
-    let mut body = serde_json::json!({
-        "content": content,
-        "msg_type": 0,
-    });
-    if let (Some(msg_id), Some(seq)) = (msg_id, seq) {
-        body["msg_id"] = Value::String(msg_id.to_string());
-        body["msg_seq"] = Value::from(seq);
-    }
-    body
+/// A file uploaded here can only be sent to this group.
+fn group_files_url(group_openid: &str) -> String {
+    format!("{API_BASE}/v2/groups/{group_openid}/files")
+}
+
+fn group_image_body(file_info: &str) -> Value {
+    serde_json::json!({
+        // QQ asks a group's media message for a value here; a space shows none.
+        "content": " ",
+        "msg_type": 7,
+        "media": { "file_info": file_info },
+    })
+}
+
+/// Make `body` the passive reply number `seq` to the message `msg_id`.
+fn answer_message(body: &mut Value, msg_id: &str, seq: u32) {
+    body["msg_id"] = Value::String(msg_id.to_string());
+    body["msg_seq"] = Value::from(seq);
 }
 
 /// Upload bytes as C2C image (`file_type` 1), then send `msg_type` 7 with `file_info`.
@@ -225,7 +267,8 @@ pub async fn send_c2c_image(
     if !enabled {
         return Ok(());
     }
-    let file_info = upload_c2c_image(auth_header, openid, bytes)
+    let files_url = format!("{API_BASE}/v2/users/{openid}/files");
+    let file_info = upload_image(auth_header, &files_url, bytes)
         .await
         .map_err(|_| ConnectFailureKind::Transient)?;
     let mut body = serde_json::json!({
@@ -278,16 +321,25 @@ pub async fn send_c2c_image(
     }
 }
 
-async fn upload_c2c_image(auth_header: &str, openid: &str, bytes: &[u8]) -> Result<String, String> {
-    let client = http_client::get_global_client().await;
-    let url = format!("{API_BASE}/v2/users/{openid}/files");
-    let body = serde_json::json!({
+fn image_upload_body(bytes: &[u8]) -> Value {
+    serde_json::json!({
         "file_type": 1,
         "file_data": BASE64.encode(bytes),
         "srv_send_msg": false,
-    });
+    })
+}
+
+/// Upload an image to `url` (a user's or a group's files) without sending it;
+/// its `file_info`.
+async fn upload_image(
+    auth_header: &str,
+    url: &str,
+    bytes: &[u8],
+) -> Result<String, ConnectFailureKind> {
+    let client = http_client::get_global_client().await;
+    let body = image_upload_body(bytes);
     match client
-        .post(&url)
+        .post(url)
         .timeout(HTTP_TIMEOUT)
         .header("Authorization", auth_header)
         .json(&body)
@@ -297,21 +349,21 @@ async fn upload_c2c_image(auth_header: &str, openid: &str, bytes: &[u8]) -> Resu
         Ok(resp) => {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
-            parse_qq_file_info(status, &text).map_err(|kind| {
+            parse_qq_file_info(status, &text).inspect_err(|kind| {
                 warn!(
                     status,
+                    ?kind,
                     body = %redact_secrets(&text),
-                    "QQ C2C image upload failed"
+                    "QQ image upload failed"
                 );
-                format!("qq image upload {status} {kind:?}")
             })
         }
         Err(error) => {
             warn!(
                 error = %redact_secrets(&error.to_string()),
-                "QQ C2C image upload request failed"
+                "QQ image upload request failed"
             );
-            Err(redact_secrets(&error.to_string()))
+            Err(ConnectFailureKind::Transient)
         }
     }
 }
@@ -366,15 +418,41 @@ mod tests {
 
     #[test]
     fn passive_group_body_carries_message_id_and_sequence() {
-        let body = group_body("你好", Some("m1"), Some(2));
+        let mut body = serde_json::json!({ "content": "你好", "msg_type": 0 });
+        answer_message(&mut body, "m1", 2);
         assert_eq!(body["content"], "你好");
         assert_eq!(body["msg_type"], 0);
         assert_eq!(body["msg_id"], "m1");
         assert_eq!(body["msg_seq"], 2);
+    }
 
-        let active = group_body("你好", None, None);
-        assert!(active.get("msg_id").is_none());
-        assert!(active.get("msg_seq").is_none());
+    #[test]
+    fn a_group_picture_is_uploaded_to_the_group_and_sent_as_media() {
+        assert_eq!(
+            group_files_url("group-a"),
+            "https://api.bot.qq.com/v2/groups/group-a/files"
+        );
+        assert_eq!(
+            image_upload_body(b"png"),
+            serde_json::json!({
+                "file_type": 1,
+                "file_data": "cG5n",
+                // Uploading must not send it by itself: that is an active message.
+                "srv_send_msg": false,
+            })
+        );
+        let mut body = group_image_body("info-1");
+        answer_message(&mut body, "m1", 3);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "content": " ",
+                "msg_type": 7,
+                "media": { "file_info": "info-1" },
+                "msg_id": "m1",
+                "msg_seq": 3,
+            })
+        );
     }
 
     /// A group she may not send to refuses the line before any request, so
@@ -389,5 +467,14 @@ mod tests {
         );
         assert_eq!(send_group(&db, "", "group-a", "", None).await, Ok(()));
         assert_eq!(send_group(&db, "", "", "你好", None).await, Ok(()));
+        // A picture is held to the same.
+        assert_eq!(
+            send_group_image(&db, "", "group-a", b"png", Some("m1")).await,
+            Err(ConnectFailureKind::Permanent)
+        );
+        assert_eq!(
+            send_group_image(&db, "", "group-a", b"", None).await,
+            Ok(())
+        );
     }
 }

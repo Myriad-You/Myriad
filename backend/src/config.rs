@@ -1729,6 +1729,9 @@ impl DynamicConfig {
 }
 
 #[cfg(test)]
+pub(crate) mod settings_turn;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -5,8 +5,10 @@
 //! `GET /gateway/bot`, Hello / Identify / Heartbeat.
 //! Close-code permanence follows the official Node SDK table.
 //! Pairing codes bind C2C openid onto `user_identities`. Paired text starts Work.
-//! `GROUP_AT_MESSAGE_CREATE` only arrives when a member @s the bot; those lines
-//! go to the shared group mind, and replies go back to the group.
+//! Group lines go to the shared group mind, and replies go back to the group.
+//! `GROUP_AT_MESSAGE_CREATE` arrives when a member @s the bot;
+//! `GROUP_MESSAGE_CREATE` carries every line, and only comes to a bot that was
+//! given QQ's "receive all messages" mode.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -41,8 +43,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Identify succeeded but READY never arrived — treat as transient and reconnect.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
-/// Group events arrive only when a member @s the bot.
+/// A member @s the bot.
 const GROUP_AT_MESSAGE_CREATE: &str = "GROUP_AT_MESSAGE_CREATE";
+/// Any line in the group, whoever it speaks to ("receive all messages" mode).
+/// QQ does not say whether a line that @s the bot then comes as both events, nor
+/// whether they would share an id; if they do, the group mind takes it once.
+const GROUP_MESSAGE_CREATE: &str = "GROUP_MESSAGE_CREATE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -486,11 +492,9 @@ async fn handle_payload(
     }
     let payload: GatewayPayload = serde_json::from_str(text).ok()?;
     let is_c2c = payload.op == 0 && payload.t.as_deref() == Some("C2C_MESSAGE_CREATE");
-    let is_group = payload.op == 0 && payload.t.as_deref() == Some(GROUP_AT_MESSAGE_CREATE);
-    let group_line = if is_group {
-        inbound_group_from_dispatch(payload.d.as_ref())
-    } else {
-        None
+    let group_line = match payload.t.as_deref() {
+        Some(event) if payload.op == 0 => inbound_group_from_dispatch(event, payload.d.as_ref()),
+        _ => None,
     };
     let group_ok = match &group_line {
         Some(line) => qq_group_accepts(&line.chat).await,
@@ -498,11 +502,14 @@ async fn handle_payload(
     };
     if let (Some(line), false) = (&group_line, group_ok) {
         // Whether the open platform shows a group's openid is not up to us;
-        // this line lets the owner find the id to put on the allowlist.
-        info!(
-            group_openid = %line.chat,
-            "QQ group message dropped: groups are off or this group is not on the allowlist"
-        );
+        // this line lets the owner find the id to put on the allowlist. Only
+        // for a line that speaks to her: a whole group's talk would flood it.
+        if line.addressed {
+            info!(
+                group_openid = %line.chat,
+                "QQ group message dropped: groups are off or this group is not on the allowlist"
+            );
+        }
     }
     let ingress = if is_c2c || group_ok {
         match crate::services::bot_ingress::try_acquire(
@@ -515,6 +522,12 @@ async fn handle_payload(
                 .saturating_add(auth_header.len()),
         ) {
             Some(permit) => Some(permit),
+            // The group's own talk is not worth dropping the connection for:
+            // she misses a line, as one does in a busy group.
+            None if group_line.as_ref().is_some_and(|line| !line.addressed) => {
+                warn!("QQ ingress busy; a group line that did not call her was dropped");
+                None
+            }
             None => {
                 // QQ replay is upstream-controlled. Reject visibly and reconnect;
                 // do not report the rejected event as the last handled sequence.
@@ -540,11 +553,10 @@ async fn handle_payload(
                         crate::services::qq_pairing::handle_inbound_c2c(event, &auth).await;
                     });
                 }
-            } else if is_group && let (Some(line), Some(permit)) = (group_line, ingress) {
+            } else if let (Some(line), Some(permit)) = (group_line, ingress) {
                 tokio::spawn(async move {
-                    let _permit = permit;
                     mark_inbound().await;
-                    handle_group_line(line).await;
+                    hear_group_line(line, permit).await;
                 });
             }
             None
@@ -556,11 +568,25 @@ async fn handle_payload(
     }
 }
 
-async fn handle_group_line(line: GroupLine) {
+/// A group line: kept in mind; answered when it speaks to her, and otherwise
+/// read with the rest of the talk (see `channel_group::notice`). The ingress
+/// permit is held only while she answers a line that speaks to her.
+async fn hear_group_line<P>(line: GroupLine, permit: P) {
     if !channel_group::record(&line).await {
+        if line.addressed {
+            // Expected when an @ comes as both group events. Were the first of
+            // them not marked as calling her, this is where the call was lost.
+            info!(message_id = %line.message_id, "QQ line that called her was heard already");
+        }
         return;
     }
-    channel_group::handle(line, String::new()).await;
+    if line.addressed {
+        channel_group::handle(line, String::new()).await;
+        drop(permit);
+        return;
+    }
+    drop(permit);
+    channel_group::notice(line, String::new());
 }
 
 /// Groups are opt-in twice: the switch is on, and the `group_openid` is in the
@@ -604,7 +630,15 @@ pub fn normalize_group_ids(raw: &str) -> Result<String, String> {
     Ok(ids.join(","))
 }
 
-fn inbound_group_from_dispatch(data: Option<&Value>) -> Option<GroupLine> {
+/// A human line in a group, from either group event. A line marked as a bot's
+/// drops: two bots would answer each other without end. QQ does not say whether
+/// it sends her own lines back; if it does, that mark is what keeps them out.
+fn inbound_group_from_dispatch(event: &str, data: Option<&Value>) -> Option<GroupLine> {
+    let called = match event {
+        GROUP_AT_MESSAGE_CREATE => true,
+        GROUP_MESSAGE_CREATE => false,
+        _ => return None,
+    };
     let data = data?;
     let msg_id = data.get("id")?.as_str()?.trim();
     if msg_id.is_empty() {
@@ -615,6 +649,9 @@ fn inbound_group_from_dispatch(data: Option<&Value>) -> Option<GroupLine> {
         return None;
     }
     let author = data.get("author")?;
+    if author.get("bot").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     let member_openid = author
         .get("member_openid")
         .or_else(|| author.get("id"))?
@@ -623,7 +660,15 @@ fn inbound_group_from_dispatch(data: Option<&Value>) -> Option<GroupLine> {
     if member_openid.is_empty() {
         return None;
     }
-    let text = strip_qq_mentions(data.get("content").and_then(Value::as_str).unwrap_or(""));
+    let mentions = data
+        .get("mentions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let text = read_qq_mentions(
+        data.get("content").and_then(Value::as_str).unwrap_or(""),
+        mentions,
+    );
     let images = qq_group_images(data);
     if text.is_empty() && images.is_empty() {
         return None;
@@ -636,16 +681,41 @@ fn inbound_group_from_dispatch(data: Option<&Value>) -> Option<GroupLine> {
         from: member_openid.to_string(),
         display_name: group_display_name(author, member_openid),
         text,
-        // The Gateway only delivers this event when the bot is @-ed.
-        addressed: true,
+        addressed: called || mentions.iter().any(mentions_her),
         reply_to: None,
         images,
         shown_as: None,
     })
 }
 
-/// QQ puts the mention in the content as `<@!openid>`; she reads the words.
-fn strip_qq_mentions(text: &str) -> String {
+/// Whether an entry of `mentions` is an @ of her by name, not of everyone.
+fn mentions_her(mention: &Value) -> bool {
+    mention.get("is_you").and_then(Value::as_bool) == Some(true)
+        && mention.get("scope").and_then(Value::as_str) != Some("all")
+}
+
+/// What an @ in the content (the `id` of `<@id>` or `<@!id>`) reads as: others
+/// by name, so who talks to whom still reads; her own and one nobody names, as
+/// nothing.
+fn read_qq_mention(id: &str, mentions: &[Value]) -> String {
+    if id == "all" {
+        return "@全体成员".to_string();
+    }
+    mentions
+        .iter()
+        .find(|mention| {
+            ["member_openid", "id"]
+                .into_iter()
+                .any(|key| mention.get(key).and_then(Value::as_str) == Some(id))
+        })
+        .filter(|mention| !mentions_her(mention))
+        .and_then(group_name)
+        .map(|name| format!("@{name}"))
+        .unwrap_or_default()
+}
+
+/// QQ puts a mention in the content as `<@openid>`; she reads the words.
+fn read_qq_mentions(text: &str, mentions: &[Value]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("<@") {
@@ -656,6 +726,11 @@ fn strip_qq_mentions(text: &str) -> String {
             rest = "";
             break;
         };
+        let id = &after[..end];
+        out.push_str(&read_qq_mention(
+            id.strip_prefix('!').unwrap_or(id),
+            mentions,
+        ));
         rest = &after[end + 1..];
     }
     out.push_str(rest);
@@ -666,24 +741,29 @@ fn strip_qq_mentions(text: &str) -> String {
         .unwrap_or_default()
 }
 
-fn group_display_name(author: &Value, member_openid: &str) -> String {
-    let raw = author
-        .get("nickname")
-        .or_else(|| author.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(member_openid);
+/// What `user` goes by in the group, bounded: their name there first.
+fn group_name(user: &Value) -> Option<String> {
+    ["member_nickname", "nickname", "username", "name"]
+        .into_iter()
+        .filter_map(|key| user.get(key).and_then(Value::as_str))
+        .map(plain_name)
+        .find(|name| !name.is_empty())
+}
+
+fn plain_name(raw: &str) -> String {
     let name: String = raw
+        .trim()
         .chars()
         .filter(|ch| !ch.is_control() && !matches!(ch, '<' | '>' | '：'))
         .take(40)
         .collect();
-    if name.trim().is_empty() {
-        "群成员".to_string()
-    } else {
-        name
-    }
+    name.trim().to_string()
+}
+
+fn group_display_name(author: &Value, member_openid: &str) -> String {
+    group_name(author)
+        .or_else(|| Some(plain_name(member_openid)).filter(|name| !name.is_empty()))
+        .unwrap_or_else(|| "群成员".to_string())
 }
 
 fn qq_group_images(data: &Value) -> Vec<GroupImage> {
@@ -924,13 +1004,16 @@ mod tests {
 
     #[test]
     fn group_dispatch_uses_group_and_member_openids() {
-        let line = inbound_group_from_dispatch(Some(&json!({
-            "id": "gm1",
-            "content": "<@!bot-openid> 帮我查天气",
-            "group_openid": "group-a",
-            "author": { "member_openid": "member-a", "nickname": "小明" },
-            "timestamp": "2026-11-14T12:00:00+08:00"
-        })))
+        let line = inbound_group_from_dispatch(
+            GROUP_AT_MESSAGE_CREATE,
+            Some(&json!({
+                "id": "gm1",
+                "content": "<@!bot-openid> 帮我查天气",
+                "group_openid": "group-a",
+                "author": { "member_openid": "member-a", "nickname": "小明" },
+                "timestamp": "2026-11-14T12:00:00+08:00"
+            })),
+        )
         .expect("group line");
         assert_eq!(line.platform, ChannelPlatform::Qq);
         assert_eq!(line.chat, "group-a");
@@ -945,32 +1028,115 @@ mod tests {
     #[test]
     fn group_dispatch_drops_mentions_only_and_empty_lines() {
         assert!(
-            inbound_group_from_dispatch(Some(&json!({
-                "id": "gm2",
-                "content": "<@!bot-openid>",
-                "group_openid": "group-a",
-                "author": { "member_openid": "member-a" }
-            })))
+            inbound_group_from_dispatch(
+                GROUP_AT_MESSAGE_CREATE,
+                Some(&json!({
+                    "id": "gm2",
+                    "content": "<@!bot-openid>",
+                    "group_openid": "group-a",
+                    "author": { "member_openid": "member-a" }
+                }))
+            )
             .is_none()
         );
         assert!(
-            inbound_group_from_dispatch(Some(&json!({
-                "id": "gm3",
-                "content": "没有组",
-                "group_openid": "",
-                "author": { "member_openid": "member-a" }
-            })))
+            inbound_group_from_dispatch(
+                GROUP_AT_MESSAGE_CREATE,
+                Some(&json!({
+                    "id": "gm3",
+                    "content": "没有组",
+                    "group_openid": "",
+                    "author": { "member_openid": "member-a" }
+                }))
+            )
             .is_none()
         );
-        let line = inbound_group_from_dispatch(Some(&json!({
-            "id": "gm4",
-            "content": "<@!bot-openid> 看 <@!someone> 这个",
-            "group_openid": "group-a",
-            "author": { "member_openid": "member-a" }
-        })))
+        let line = inbound_group_from_dispatch(
+            GROUP_AT_MESSAGE_CREATE,
+            Some(&json!({
+                "id": "gm4",
+                "content": "<@!bot-openid> 看 <@!someone> 这个",
+                "group_openid": "group-a",
+                "author": { "member_openid": "member-a" }
+            })),
+        )
         .expect("group line");
         assert_eq!(line.text, "看 这个");
         assert_eq!(line.display_name, "member-a");
+    }
+
+    fn full_line(extra: Value) -> Option<GroupLine> {
+        let mut data = json!({
+            "id": "gm5",
+            "content": "今晚吃什么",
+            "group_openid": "group-a",
+            "author": {
+                "id": "member-a", "member_openid": "member-a",
+                "member_role": "member", "username": "小明", "bot": false
+            },
+            "message_type": 0,
+            "timestamp": "2026-12-21T12:00:00+08:00"
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        inbound_group_from_dispatch(GROUP_MESSAGE_CREATE, Some(&data))
+    }
+
+    #[test]
+    fn a_line_in_full_mode_is_heard_and_speaks_to_her_only_when_it_names_her() {
+        let line = full_line(json!({})).expect("group line");
+        assert!(!line.addressed);
+        assert_eq!(line.text, "今晚吃什么");
+        assert_eq!(line.display_name, "小明");
+
+        let her = json!({ "member_openid": "bot-a", "is_you": true, "scope": "single" });
+        let called = full_line(json!({ "content": "<@bot-a> 在吗", "mentions": [her] })).unwrap();
+        assert!(called.addressed);
+        assert_eq!(called.text, "在吗");
+
+        // Someone else, or everyone, is not her.
+        let other = full_line(json!({
+            "content": "<@member-b> 你说呢",
+            "mentions": [{
+                "member_openid": "member-b", "member_nickname": "阿<绿>",
+                "username": "green", "is_you": false, "scope": "single"
+            }]
+        }))
+        .unwrap();
+        assert!(!other.addressed);
+        assert_eq!(other.text, "@阿绿 你说呢");
+        let everyone = full_line(json!({
+            "content": "<@all> 开会",
+            "mentions": [{ "id": "all", "is_you": true, "scope": "all" }]
+        }))
+        .unwrap();
+        assert!(!everyone.addressed);
+        assert_eq!(everyone.text, "@全体成员 开会");
+    }
+
+    #[test]
+    fn both_group_events_read_one_message_the_same() {
+        let data = json!({
+            "id": "gm6", "content": "在吗", "group_openid": "group-a",
+            "author": { "member_openid": "member-a" },
+            "mentions": [{ "member_openid": "bot-a", "is_you": true }]
+        });
+        let lines = [GROUP_AT_MESSAGE_CREATE, GROUP_MESSAGE_CREATE]
+            .map(|event| inbound_group_from_dispatch(event, Some(&data)).unwrap());
+        assert_eq!(lines[0], lines[1]);
+        assert!(lines[0].addressed);
+    }
+
+    #[test]
+    fn bots_lines_and_other_events_are_not_group_lines() {
+        let bot = json!({ "author": { "member_openid": "bot-a", "bot": true } });
+        assert!(full_line(bot).is_none());
+        let data = json!({
+            "id": "gm7", "content": "你好", "group_openid": "group-a",
+            "author": { "member_openid": "member-a" }
+        });
+        assert!(inbound_group_from_dispatch("GROUP_ADD_ROBOT", Some(&data)).is_none());
     }
 
     #[test]
@@ -1062,5 +1228,44 @@ mod ingress_tests {
             Some(ConnectFailureKind::Transient)
         ));
         assert_eq!(seq, 7);
+    }
+
+    /// `(answer, seq)` for a group line too large to take in, seq 7 before it.
+    async fn oversized_group_line(event: &str, group: &str) -> (Option<ConnectFailureKind>, u64) {
+        let text = serde_json::json!({"op": 0, "t": event, "s": 99, "d": {
+            "id": "busy-1", "content": "在吗", "group_openid": group,
+            "author": {"member_openid": "member-a"},
+            "dense": vec![0; 300_000],
+        }})
+        .to_string();
+        let mut seq = 7;
+        let answer = handle_payload(&text, &mut seq, "token").await;
+        (answer, seq)
+    }
+
+    #[tokio::test]
+    async fn rejected_ingress_reconnects_only_for_a_group_line_that_called_her() {
+        let mut turn = crate::config::settings_turn::SettingsTurn::take().await;
+        turn.set(|config| &mut config.qq_bot_enabled, true).await;
+        turn.set(|config| &mut config.qq_bot_groups_enabled, true)
+            .await;
+        turn.set(
+            |config| &mut config.qq_bot_group_ids,
+            "group-busy".to_string(),
+        )
+        .await;
+
+        let (answer, seq) = oversized_group_line(GROUP_AT_MESSAGE_CREATE, "group-busy").await;
+        assert!(matches!(answer, Some(ConnectFailureKind::Transient)));
+        assert_eq!(seq, 7, "it is not reported as handled");
+        // The rest of the group's talk is let go, and the connection stays.
+        let (answer, seq) = oversized_group_line(GROUP_MESSAGE_CREATE, "group-busy").await;
+        assert!(answer.is_none());
+        assert_eq!(seq, 99);
+        // A group she is not in takes no room at all.
+        let (answer, seq) = oversized_group_line(GROUP_AT_MESSAGE_CREATE, "group-other").await;
+        assert!(answer.is_none());
+        assert_eq!(seq, 99);
+        turn.put_back().await;
     }
 }

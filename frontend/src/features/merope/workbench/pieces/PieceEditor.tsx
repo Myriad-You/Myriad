@@ -1,4 +1,4 @@
-import type { Change, MotionKind, PieceRow, Recolor } from './edits'
+import type { Change, MotionKind, PieceRow } from './edits'
 import { SelectItem, SettingsButton, SliderItem } from '../../../../components/settings'
 import { useI18n } from '../../../../contexts/I18nContext'
 import { motionFor, NO_SHIFT, stiffer } from './edits'
@@ -28,7 +28,7 @@ export function PieceEditor({ row, name, change, references, disabled, onChange 
     flutter: words.motionFlutter,
   }
   const recolor = change?.recolor ?? NO_SHIFT
-  const setColor = (key: keyof Recolor, value: number) => onChange({ ...change, recolor: { ...recolor, [key]: value } })
+  const setColor = (key: 'hue' | 'saturation' | 'lightness', value: number) => onChange({ ...change, recolor: { ...recolor, [key]: value } })
   const order = change?.order
   const place = order === undefined ? '' : 'above' in order ? `above:${order.above}` : `below:${order.below}`
   const placeLabel = (target: string, isAbove: boolean) => (isAbove ? words.above : words.below).replace('{name}', target)

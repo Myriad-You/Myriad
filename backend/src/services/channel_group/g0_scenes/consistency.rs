@@ -59,7 +59,7 @@ async fn her_group_prompts_recorded() {
         )
         .await
         .unwrap();
-        her_on_the_site(&schema.db, &file).await;
+        let _her = her_on_the_site(&schema.db, &file).await;
         let her = &file["her"];
         let site = {
             let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await;

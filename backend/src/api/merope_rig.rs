@@ -25,6 +25,8 @@ mod arm_variants;
 mod avatar;
 mod decompose;
 mod edit_images;
+#[cfg(test)]
+mod edit_images_tests;
 mod edits;
 mod expressions;
 mod full_body;
@@ -40,10 +42,14 @@ mod pose;
 mod skeleton;
 mod staged_parts;
 mod studio;
+mod studio_keys;
+#[cfg(test)]
+mod studio_keys_tests;
 mod style_source;
 #[cfg(test)]
 mod style_source_tests;
 mod turn_keyforms;
+pub(crate) use edit_images::sweep_partials as prune_edit_image_partials;
 pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
 
 /// How often this process looks for rig jobs waiting for a place.
@@ -80,10 +86,9 @@ mod versions;
 pub(crate) use package::{cleanup_verified_packages, wardrobe_outfit_face};
 pub(crate) use staged_parts::sweep as cleanup_staged_parts;
 
-/// Tests that change the process-wide `GLOBAL_DYNAMIC_CONFIG` take turns
-/// here, so one never reads a switch another set for itself.
+/// The turn at the process's settings, where the tests here have taken it.
 #[cfg(test)]
-pub(crate) static DYNAMIC_CONFIG_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) use crate::config::settings_turn::DYNAMIC_CONFIG_TURN;
 
 /// The generation fingerprint the worn bust's rigs are checked against, as
 /// the rig endpoints read it; for the entry-level tests of what may write
@@ -99,6 +104,8 @@ type ApiError = (StatusCode, Json<Value>);
 type ApiResult<T> = Result<T, ApiError>;
 
 pub fn create_routes(app_state: AppState) -> Router<AppState> {
+    // A route added here is added to `OWNERS_ONLY` (studio_keys_tests.rs) as well, where a Figure
+    // Studio key is checked to open none of them.
     let owner = Router::new()
         .route("/", get(package::get_site_rig))
         .route("/portrait", post(portrait::generate_portrait))
@@ -269,34 +276,10 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             patch(pose::save_pose_corrections).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
-            "/edits",
-            patch(edits::save_edits).layer(DefaultBodyLimit::max(64 * 1024)),
+            "/studio/keys",
+            get(studio_keys::list_keys).post(studio_keys::add_key),
         )
-        .route(
-            "/full-body/{outfit_id}/edits",
-            patch(edits::save_full_body_edits).layer(DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/edit-images/{hash}",
-            put(edit_images::put_edit_image)
-                .layer(DefaultBodyLimit::max(edit_images::EDIT_IMAGE_MAX))
-                .get(edit_images::get_edit_image),
-        )
-        .route("/versions", get(versions::list_versions))
-        .route("/versions/use", post(versions::use_version))
-        .route(
-            "/full-body/{outfit_id}/versions",
-            get(versions::list_full_body_versions),
-        )
-        .route(
-            "/full-body/{outfit_id}/versions/use",
-            post(versions::use_full_body_version),
-        )
-        .route("/studio/figures", get(studio::studio_figures))
-        .route(
-            "/studio/packages/{asset_id}/manifest",
-            get(studio::studio_manifest),
-        )
+        .route("/studio/keys/{key_id}", delete(studio_keys::remove_key))
         .route(
             "/import",
             post(import::import_site_rig)
@@ -312,10 +295,44 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             crate::middleware::auth::auth_middleware,
         ));
 
+    // What Figure Studio needs to edit her figures, and nothing that spends or imports: these
+    // take its key as well as a session (`middleware::figure_studio`).
+    let editing = Router::new()
+        .route(
+            "/edits",
+            patch(edits::save_edits).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/full-body/{outfit_id}/edits",
+            patch(edits::save_full_body_edits).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/edit-images/{hash}", edit_images::routes())
+        .route("/versions", get(versions::list_versions))
+        .route("/versions/use", post(versions::use_version))
+        .route(
+            "/full-body/{outfit_id}/versions",
+            get(versions::list_full_body_versions),
+        )
+        .route(
+            "/full-body/{outfit_id}/versions/use",
+            post(versions::use_full_body_version),
+        )
+        .route("/studio/figures", get(studio::studio_figures))
+        .route(
+            "/studio/packages/{asset_id}/manifest",
+            get(studio::studio_manifest),
+        )
+        .route("/studio/connection", delete(studio_keys::leave))
+        .route_layer(from_fn_with_state(
+            app_state.clone(),
+            crate::middleware::figure_studio::figure_studio_auth,
+        ));
+
     Router::new()
         .route("/active", get(package::get_active_rig))
         .route("/assets/{asset_id}", get(package::get_atlas))
         .merge(owner)
+        .merge(editing)
 }
 
 fn bad_request(message: &str) -> ApiError {

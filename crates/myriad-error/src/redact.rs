@@ -91,23 +91,28 @@ pub fn redact_secrets(input: &str) -> String {
     for key in SECRET_ASSIGNMENT_KEYS {
         out = redact_kv_assignment(&out, key);
     }
-    redact_rig_api_keys(&out)
+    // The rig API's keys (`mrk_` + 12 + `_` + 43 base62) and Figure Studio's
+    // (`mfs_` + 64 hex).
+    for prefix in ["mrk_", "mfs_"] {
+        out = redact_keys(&out, prefix);
+    }
+    out
 }
 
-/// The rig API's keys (`mrk_` + 12 + `_` + 43 base62) wherever they appear,
-/// prefix and all, so a key echoed into a message never reaches a log.
-fn redact_rig_api_keys(input: &str) -> String {
-    const PREFIX: &str = "mrk_";
+/// The keys that start with `prefix` wherever they appear, prefix and all, so
+/// a key echoed into a message never reaches a log.
+fn redact_keys(input: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(idx) = rest.find(PREFIX) {
-        let after = &rest[idx + PREFIX.len()..];
+    while let Some(idx) = rest.find(prefix) {
+        let after = &rest[idx + prefix.len()..];
         let body = prefix_len_while(after, |c| c.is_ascii_alphanumeric() || c == '_');
         out.push_str(&rest[..idx]);
         if body >= 12 {
-            out.push_str("mrk_[REDACTED]");
+            out.push_str(prefix);
+            out.push_str("[REDACTED]");
         } else {
-            out.push_str(&rest[idx..idx + PREFIX.len() + body]);
+            out.push_str(&rest[idx..idx + prefix.len() + body]);
         }
         rest = &after[body..];
     }
@@ -190,6 +195,17 @@ fn prefix_len_while(input: &str, predicate: impl Fn(char) -> bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn figure_studio_keys_are_redacted() {
+        let key = format!("mfs_{}", "0a".repeat(32));
+        let r = redact_secrets(&format!("https://site.example#{key} was refused"));
+        assert_eq!(r, "https://site.example#mfs_[REDACTED] was refused");
+        assert_eq!(
+            redact_secrets("a code has mfs_ in it"),
+            "a code has mfs_ in it"
+        );
+    }
 
     #[test]
     fn redacts_rig_api_keys_anywhere() {

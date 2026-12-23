@@ -29,6 +29,7 @@ pub mod data_paths;
 pub mod enka_assets; // Enka character metadata for Hoyoverse cards
 pub mod federation_gate; // Egress-location decision: may this server federate?
 pub mod fetcher;
+pub mod figure_studio_keys; // The Figure Studio apps connected to the site and their keys
 pub mod gemini_media; // Gemini generateContent image + speech
 pub mod governed_text; // Governed AI text sink (scheduler + declared-API builtins)
 pub mod her_log; // Her log on the server: relay between host cores, her lease (off by default)
@@ -79,6 +80,7 @@ pub mod seo_review; // Scheduled SEO review and owner-confirmed apply
 pub mod server_clock; // The site's own clock, checked against SNTP and HTTPS Date
 pub mod server_location; // Egress location dual-source probe
 pub mod setup_progress; // Whether the site is set up (tables + claimed), for the wizard and the agent
+pub mod signed_image; // Same-origin, signed addresses for pictures on other sites
 pub mod site_owner;
 pub mod site_public_env; // Durable site public origin (DATA_DIR/site_public.env), loaded at startup
 pub mod smart_filter;

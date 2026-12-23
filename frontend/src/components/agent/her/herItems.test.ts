@@ -78,4 +78,32 @@ describe('her life as rows in agent settings', () => {
     assert.equal(items('wants').length, 1)
     assert.equal(items('lately').length, 2)
   })
+
+  it('gives every row its own id even when two of her puzzles read the same', () => {
+    const twice = '深夜，一名男子走进一家餐厅'
+    const rows = herItems({
+      life: {
+        ...life,
+        puzzles: [
+          { surface: twice, played: 2, solved: 1, yours: false },
+          { surface: twice, played: 0, solved: 0, yours: true },
+          ...life.puzzles,
+        ],
+      },
+      filter: 'all',
+      copy: zh.agentPanel.her,
+      format: (template, params) => formatMessage('zh-CN', template, params),
+      ago: () => '3 小时前',
+      onPlay: () => {},
+    })
+    const ids = rows.map((row) => row.id)
+    assert.equal(new Set(ids).size, ids.length)
+    assert.deepEqual(ids.slice(0, 2), [`puzzle:${twice}`, `puzzle:${twice}#2`])
+    assert.equal(rows[1].meta, '还没人玩过')
+    // Rows that do not collide keep the id they had.
+    assert.deepEqual(
+      items('all').map((row) => row.id),
+      rows.slice(2).map((row) => row.id),
+    )
+  })
 })

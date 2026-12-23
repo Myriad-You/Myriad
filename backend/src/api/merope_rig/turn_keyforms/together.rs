@@ -335,6 +335,8 @@ impl<S: TurnedSteps> Turn<'_, S> {
 }
 
 /// Tests that claim the one job slot take this first, so they do not find it taken by each other.
+/// A test that also takes the turn at the process's settings (`DYNAMIC_CONFIG_TURN`) takes this
+/// before it: the other way round, two tests can each wait for the other's.
 #[cfg(test)]
 pub(super) static JOB_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
