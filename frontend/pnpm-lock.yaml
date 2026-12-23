@@ -16,7 +16,7 @@ overrides:
   katex: ^0.18.7
   nanoid: 3.3.18
   postcss: '>=8.5.28'
-  postcss-selector-parser: ^7.1.8
+  postcss-selector-parser: ^7.2.1
   semver: '>=7.8.6'
   source-map-js: ^1.2.2
   svgo: '>=4.1.0'
@@ -499,13 +499,13 @@ packages:
     resolution: {integrity: sha512-JpjNBJFA+4OnAHKRK4AMp8xrYyLhI9XapOeBlP2PhRU/IylSw+1ep3BFNTksBJnrTS3KT6kqKNVfpzLLwZUW5Q==}
     engines: {node: '>=20.19.0'}
     peerDependencies:
-      postcss-selector-parser: ^7.1.8
+      postcss-selector-parser: ^7.2.1
 
   '@csstools/selector-specificity@6.0.1':
     resolution: {integrity: sha512-MBuqFIIvqk4S593MGAskTkPpEUUzZNvGzh8mMxEwl3oHwjQlXmqHEDxNbN3Y0Tsh+xjmem4GZjeg7I0qkwBivg==}
     engines: {node: '>=20.19.0'}
     peerDependencies:
-      postcss-selector-parser: ^7.1.8
+      postcss-selector-parser: ^7.2.1
 
   '@dprint/formatter@0.5.1':
     resolution: {integrity: sha512-cdZUrm0iv/FnnY3CKE2dEcVhNEzrC551aE2h2mTFwQCRBrqyARLDnb7D+3PlXTUVp3s34ftlnGOVCmhLT9DeKA==}
