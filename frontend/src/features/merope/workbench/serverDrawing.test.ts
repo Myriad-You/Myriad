@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { drawingFailures, untilNoneDrawn } from './serverDrawing'
+import { drawingFailures, keptKnown, untilNoneDrawn } from './serverDrawing'
 
 const taken: PromiseSettledResult<unknown> = { status: 'fulfilled', value: undefined }
 
@@ -97,4 +97,15 @@ test('a list that never comes to name none is waited on only so long', async () 
     drawing: () => ['wave-left'],
   }, 20)
   assert.equal(rereads, 0)
+})
+
+test('what is kept is read again when its list could not be, and a second failure is told, not taken for none', async () => {
+  let rereads = 0
+  const reread = async () => { rereads += 1 }
+  let listed = false
+  await keptKnown(Promise.resolve().then(() => { listed = true }), () => listed, reread)
+  assert.equal(rereads, 0, 'read once, it is waited for only')
+  await keptKnown(Promise.resolve(), () => false, reread)
+  assert.equal(rereads, 1)
+  await assert.rejects(keptKnown(Promise.resolve(), () => false, async () => { throw new Error('offline') }), /offline/)
 })
