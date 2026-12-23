@@ -1,4 +1,4 @@
-//! Relay for avatars on other sites, at addresses this server signed.
+//! Relay for avatars on other sites, at addresses this server made.
 //!
 //! See [`crate::services::signed_image`] for what gets such an address and why.
 
@@ -12,8 +12,8 @@ use axum::{
 use myriad_outbound::PublicGetError;
 use serde::Deserialize;
 
-use super::image_music_geo::{relay_image, wait_for_permit};
-use crate::services::signed_image::{MAX_SOURCE_URL_BYTES, is_signed};
+use super::image_music_geo::{ImageProxyQuery, proxy_image, relay_image, wait_for_permit};
+use crate::services::signed_image::{MAX_SOURCE_URL_BYTES, is_signed, open_sealed};
 
 /// An avatar can change behind the same URL, so it is kept for a day, not
 /// marked immutable as CDN covers are.
@@ -27,26 +27,45 @@ const USER_AGENT: &str = "Mozilla/5.0 (compatible; Myriad image relay)";
 
 #[derive(Debug, Deserialize)]
 pub struct SignedImageQuery {
-    url: String,
-    sig: String,
+    /// The URL, encrypted.
+    s: Option<String>,
+    /// Addresses from before it was: the URL and its signature.
+    url: Option<String>,
+    sig: Option<String>,
 }
 
-/// `GET /api/proxy/image/signed?url=…&sig=…`
+impl SignedImageQuery {
+    /// The URL to relay, if this server made the address.
+    fn source(self) -> Option<String> {
+        match self {
+            Self { s: Some(token), .. } => open_sealed(&token),
+            Self {
+                url: Some(url),
+                sig: Some(sig),
+                ..
+            } => (url.len() <= MAX_SOURCE_URL_BYTES && is_signed(&url, &sig)).then_some(url),
+            _ => None,
+        }
+    }
+}
+
+/// `GET /api/proxy/image/signed?s=…`
 ///
-/// Public, because a sandboxed page's `<img>` sends no session: the signature
-/// is what admits a request. Unlike the hotlink proxy it follows redirects,
+/// Public, because a sandboxed page's `<img>` sends no session: only an
+/// address made here is served. Unlike the hotlink proxy it follows redirects,
 /// each hop checked anew against private addresses, since another Myriad
 /// instance answers its avatar address with one. And where that proxy answers
 /// a failure with a blank picture, this one fails: whoever shows an avatar has
 /// something to put in its place (an initial), and does so on an error.
+///
+/// Hosts on the hotlink list are handed to that proxy, and answered as it does.
 pub async fn proxy_signed_image(
     Query(query): Query<SignedImageQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let SignedImageQuery { url, sig } = query;
-    if url.len() > MAX_SOURCE_URL_BYTES || !is_signed(&url, &sig) {
+    let Some(url) = query.source() else {
         return (StatusCode::FORBIDDEN, "Invalid image signature").into_response();
-    }
+    };
     // An avatar that redirects back here would have the relay fetch from
     // itself, over and over until the outermost request times out.
     if headers
@@ -55,7 +74,11 @@ pub async fn proxy_signed_image(
     {
         return (StatusCode::FORBIDDEN, "Image relay loop rejected").into_response();
     }
-    // A signature says where the address came from, not that it is safe to
+    // These want a Referer of their own, which the hotlink proxy knows.
+    if myriad_image_proxy::is_allowed_proxy_url(&url) {
+        return proxy_image(Query(ImageProxyQuery { url })).await;
+    }
+    // Who made the address says nothing about whether the URL is safe to
     // reach: a remote actor names its own avatar.
     if crate::federation::types::is_internal_url(&url) {
         tracing::warn!(%url, "Rejected signed image on an internal address");
@@ -113,7 +136,7 @@ fn names_an_image(response: &reqwest::Response) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::signed_image::same_origin_image;
+    use crate::services::signed_image::{old_signature, same_origin_image};
 
     const LAB: &str = "MYRIAD_FEDERATION_LAB_PRIVATE_OUTBOUND";
 
@@ -158,8 +181,21 @@ mod tests {
         let address = same_origin_image(Some(url.into()), "https://me.example").unwrap();
         let uri: axum::http::Uri = address.parse().unwrap();
         let Query(query) = Query::<SignedImageQuery>::try_from_uri(&uri).unwrap();
-        assert_eq!(query.url, url);
+        assert_eq!(
+            query.s.as_deref().and_then(open_sealed).as_deref(),
+            Some(url)
+        );
+        assert!(query.url.is_none() && query.sig.is_none());
         query
+    }
+
+    /// The address an earlier version gave `url`.
+    fn old_query(url: &str) -> SignedImageQuery {
+        SignedImageQuery {
+            s: None,
+            url: Some(url.into()),
+            sig: Some(old_signature(url)),
+        }
     }
 
     async fn relay(query: SignedImageQuery, agent: Option<&'static str>) -> Response {
@@ -179,16 +215,27 @@ mod tests {
     #[tokio::test]
     async fn only_an_address_signed_here_is_fetched() {
         let _outbound = Outbound::set(false).await;
-        let mut swapped = signed_query("https://other.example/a.png");
-        swapped.url = "https://other.example/b.png".into();
-        let mut unsigned = signed_query("https://other.example/a.png");
-        unsigned.sig.clear();
-        for query in [swapped, unsigned] {
+        let mut swapped = old_query("https://other.example/a.png");
+        swapped.url = Some("https://other.example/b.png".into());
+        let mut unsigned = old_query("https://other.example/a.png");
+        unsigned.sig = None;
+        let mut made_up = signed_query("https://other.example/a.png");
+        made_up.s = Some("AAAA".repeat(20));
+        // A bad `s` is not made good by a signature beside it.
+        let mut both = old_query("https://other.example/a.png");
+        both.s = Some("AAAA".repeat(20));
+        for query in [swapped, unsigned, made_up, both] {
             assert_eq!(
                 refusal(relay(query, None).await).await,
                 "Invalid image signature"
             );
         }
+    }
+
+    #[test]
+    fn an_address_from_before_the_url_was_encrypted_still_works() {
+        let url = "https://other.example/a.png";
+        assert_eq!(old_query(url).source().as_deref(), Some(url));
     }
 
     #[tokio::test]

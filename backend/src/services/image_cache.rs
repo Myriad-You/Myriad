@@ -3,9 +3,11 @@
 //! 把订阅封面和正文里的外链图片下载到本站，按同源地址提供。
 //! Notion 这类带签名的临时链接过期后也还能看。
 
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
@@ -67,6 +69,20 @@ impl ImageCacheService {
         hex::encode(hash)
     }
 
+    /// 头像的缓存文件名，算法带本站密钥。
+    ///
+    /// 这个名字会出现在公开的跳转地址里。只对地址做普通哈希的话，拿着一批候选地址
+    /// 逐个算一遍，就能认出某人用的是哪一个，也就认出了他在别处的账号。
+    fn avatar_cache_filename(url: &str) -> String {
+        static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        let key = KEY.get_or_init(|| {
+            crate::services::data_key::data_key().derive_subkey("avatar-cache-name-v1")
+        });
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a key of any length");
+        mac.update(url.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
     /// 从 URL 推断文件扩展名
     fn infer_extension(url: &str, content_type: Option<&str>) -> &'static str {
         // 优先从 Content-Type 推断
@@ -121,12 +137,14 @@ impl ImageCacheService {
 
     /// 检查缓存是否存在
     pub async fn get_cached_url(&self, original_url: &str) -> Option<String> {
-        let filename = Self::generate_cache_filename(original_url);
+        self.cached_url_for(&Self::generate_cache_filename(original_url))
+    }
 
+    fn cached_url_for(&self, filename: &str) -> Option<String> {
         // 检查常见扩展名
         let extensions = ["jpg", "png", "gif", "webp", "svg", "avif"];
         for ext in extensions {
-            let path = self.get_cache_path(&filename, ext);
+            let path = self.get_cache_path(filename, ext);
             if path.exists() {
                 // 返回相对于服务器的 URL
                 let subdir = &filename[..2.min(filename.len())];
@@ -143,8 +161,46 @@ impl ImageCacheService {
     /// 下载并缓存图片
     /// 返回缓存后的本地 URL 路径
     pub async fn cache_image(&self, url: &str) -> Result<String, String> {
+        self.cache_image_as(url, Self::generate_cache_filename(url))
+            .await
+    }
+
+    /// 同 [`Self::cache_image`]，但文件名认不出原始地址。
+    pub async fn cache_avatar(&self, url: &str) -> Result<String, String> {
+        let filename = Self::avatar_cache_filename(url);
+        self.keep_earlier_avatar(url, &filename).await;
+        self.cache_image_as(url, filename).await
+    }
+
+    /// 以前头像也按 [`Self::generate_cache_filename`] 存。上游的图可能已经没了，
+    /// 所以已有的那份接着用。旧名字不删：正文或封面可能引用着同一个地址。
+    async fn keep_earlier_avatar(&self, url: &str, filename: &str) {
+        if self.cached_url_for(filename).is_some() {
+            return;
+        }
+        let Some(earlier) = self
+            .get_cached_url(url)
+            .await
+            .and_then(|address| self.display_path_for_public_url(&address))
+        else {
+            return;
+        };
+        let Some(ext) = earlier.extension().and_then(|ext| ext.to_str()) else {
+            return;
+        };
+        let path = self.get_cache_path(filename, ext);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent).await;
+        }
+        // 链不上就当没有，后面照常下载。
+        if let Err(error) = fs::hard_link(&earlier, &path).await {
+            tracing::debug!(%error, "earlier avatar file not reused");
+        }
+    }
+
+    async fn cache_image_as(&self, url: &str, filename: String) -> Result<String, String> {
         // 先检查是否已缓存
-        if let Some(cached_url) = self.get_cached_url(url).await {
+        if let Some(cached_url) = self.cached_url_for(&filename) {
             tracing::debug!(cached = %cached_url, "Image already cached");
             return Ok(cached_url);
         }
@@ -194,8 +250,6 @@ impl ImageCacheService {
         // Enforce the existing image limit before buffering the entire response.
         let data = myriad_outbound::read_limited_body(response, MAX_IMAGE_SIZE).await?;
 
-        // 生成文件名
-        let filename = Self::generate_cache_filename(url);
         let ext = Self::infer_extension(url, content_type.as_deref());
         let cache_path = self.get_cache_path(&filename, ext);
 
@@ -406,6 +460,46 @@ fn image_cache_path(url: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_avatars_cache_name_cannot_be_worked_out_from_its_url() {
+        let root = std::env::temp_dir().join(format!("avatar-cache-{}", Uuid::new_v4()));
+        let cache = ImageCacheService::at(root.clone());
+        let url = "https://avatars.githubusercontent.com/u/1?v=4";
+        let name = ImageCacheService::avatar_cache_filename(url);
+        assert_ne!(name, ImageCacheService::generate_cache_filename(url));
+
+        let path = cache.get_cache_path(&name, "png");
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        fs::write(&path, b"picture").await.unwrap();
+
+        // Served from the cache, under a name the routes accept.
+        let address = cache.cache_avatar(url).await.unwrap();
+        assert!(address.ends_with(&format!("/{name}.png")), "{address}");
+        assert_eq!(cache.display_path_for_public_url(&address), Some(path));
+        // Whoever has the URL finds nothing under its plain digest.
+        assert_eq!(cache.get_cached_url(url).await, None);
+        let _ = fs::remove_dir_all(root).await;
+    }
+
+    #[tokio::test]
+    async fn an_avatar_cached_under_its_old_name_is_kept() {
+        let root = std::env::temp_dir().join(format!("avatar-cache-{}", Uuid::new_v4()));
+        let cache = ImageCacheService::at(root.clone());
+        // Refused before any request, so only the earlier file can answer.
+        let url = "http://127.0.0.1/gone.png";
+        let old = cache.get_cache_path(&ImageCacheService::generate_cache_filename(url), "webp");
+        fs::create_dir_all(old.parent().unwrap()).await.unwrap();
+        fs::write(&old, b"picture").await.unwrap();
+
+        let address = cache.cache_avatar(url).await.unwrap();
+        let name = ImageCacheService::avatar_cache_filename(url);
+        assert!(address.ends_with(&format!("/{name}.webp")), "{address}");
+        let kept = cache.display_path_for_public_url(&address).unwrap();
+        assert_eq!(fs::read(kept).await.unwrap(), b"picture");
+        assert!(old.exists(), "an article may still cite the old name");
+        let _ = fs::remove_dir_all(root).await;
+    }
 
     #[test]
     fn test_generate_cache_filename() {

@@ -207,6 +207,15 @@ pub async fn get_avatar(
 ///
 /// 与取库、长度校验分开，测试可以直接断言各个出口的响应。
 async fn serve_avatar(avatar_url: &str, username: &str, base_url: &str) -> Response {
+    serve_avatar_from(&ImageCacheService::new(), avatar_url, username, base_url).await
+}
+
+async fn serve_avatar_from(
+    cache: &ImageCacheService,
+    avatar_url: &str,
+    username: &str,
+    base_url: &str,
+) -> Response {
     let origin = base_url.trim_end_matches('/');
 
     match avatar_source(avatar_url, origin) {
@@ -223,8 +232,7 @@ async fn serve_avatar(avatar_url: &str, username: &str, base_url: &str) -> Respo
         AvatarSource::Remote => {}
     }
 
-    let cache = ImageCacheService::new();
-    let cached_path = match cache.cache_image(avatar_url).await {
+    let cached_path = match cache.cache_avatar(avatar_url).await {
         Ok(path) => path,
         Err(e) => {
             tracing::warn!(
@@ -1780,6 +1788,30 @@ mod tests {
                 .unwrap();
             assert_eq!(&body[..], b"Failed to fetch avatar", "{url:?}");
         }
+    }
+
+    /// 跳转地址里的文件名不能由原始地址算出来。
+    #[tokio::test]
+    async fn a_cached_avatars_address_cannot_be_matched_to_its_source() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!("avatar-serve-{}", uuid::Uuid::new_v4()));
+        let cache = ImageCacheService::at(root.clone());
+        let url = "https://avatars.githubusercontent.com/u/1?v=4";
+        let digest = hex::encode(Sha256::digest(url.as_bytes()));
+        // 按旧名字存着一份，不用联网。
+        let dir = root.join(&digest[..2]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{digest}.png")), b"picture").unwrap();
+
+        let response = serve_avatar_from(&cache, url, "alice", "https://site.example").await;
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(
+            location.starts_with("https://site.example/api/federation/avatar-cache/"),
+            "{location}"
+        );
+        assert!(!location.contains(&digest), "{location}");
     }
 
     #[tokio::test]

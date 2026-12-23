@@ -275,7 +275,7 @@ pub(super) async fn wait_for_permit(domain: String) -> Result<(), ()> {
 
 #[derive(Debug, Deserialize)]
 pub struct ImageProxyQuery {
-    url: String,
+    pub(super) url: String,
 }
 
 /// Classic 1×1 transparent PNG (70 bytes). Soft-fail placeholder so ordinary

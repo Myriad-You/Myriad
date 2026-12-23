@@ -16,7 +16,9 @@
 //! [`list_avatar_sources`]），避免 GitHub 出现两次；存储仍用既有
 //! `identity` / `platform` kind，不新增 DB 类型。
 //!
-//! HTTP JSON 出口走 `proxied_avatar` / `resolve_avatar`（`proxy_image_url`）。
+//! 只有本人或管理员看得到的出口走 `proxied_avatar` / `resolve_avatar`（`proxy_image_url`），
+//! 带着原始地址。别人也看得到的出口走 `resolve_public_avatar` / `signed_image::same_origin_image`，
+//! 原始地址是加密的：它能认出这个人在 GitHub、Google 等处的账号。
 //! 联邦 Actor 文档走 `avatar_snapshot_expr` → `/users/{username}/avatar`，不经代理 URL。
 
 use std::collections::HashMap;
@@ -651,8 +653,13 @@ pub async fn resolve_avatar(db: &DatabaseConnection, user_id: i32) -> Option<Str
     proxied_avatar(resolve_detail(db, db, user_id).await.url)
 }
 
-pub(crate) async fn resolve_avatar_with_context(context: &ProfileReadContext<'_>) -> Option<String> {
-    proxied_avatar(resolve_detail_with_context(context.db, context).await.url)
+/// 给访客看的头像：外站地址换成本站转发的地址，认不出原始地址。
+pub(crate) async fn resolve_public_avatar(
+    context: &ProfileReadContext<'_>,
+    own_base: &str,
+) -> Option<String> {
+    let url = resolve_detail_with_context(context.db, context).await.url;
+    crate::services::signed_image::same_origin_image(url, own_base)
 }
 
 /// 解析并写回 `avatar_resolved_url` 快照，让所有出口一次查询就拿到同一张脸。
