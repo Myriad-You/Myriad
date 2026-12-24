@@ -258,24 +258,24 @@ it('creates independent custom sources with explicit unauthenticated mode', () =
   assert.equal(first.shared_key_ref, null)
   assert.equal(vendorSupports(first, 'text'), true)
   assert.equal(vendorSupports(first, 'image'), false)
+})
 
-  it('treats only Mneme Embedding as embed-only', () => {
-    assert.equal(
-      isEmbedOnlySource({ kind: 'openai_compatible', slug: 'mneme' }),
-      true,
-    )
-    assert.equal(
-      isEmbedOnlySource({
-        kind: 'openai_compatible',
-        slug: 'mneme-2',
-        preset: 'mneme',
-      }),
-      true,
-    )
-    assert.equal(
-      isEmbedOnlySource({ kind: 'openai_compatible', slug: 'ollama' }),
-      false,
-    )
-    assert.equal(isEmbedOnlySource({ kind: 'custom', slug: 'echo' }), false)
-  })
+it('treats only Mneme Embedding as embed-only', () => {
+  assert.equal(
+    isEmbedOnlySource({ kind: 'openai_compatible', slug: 'mneme' }),
+    true,
+  )
+  assert.equal(
+    isEmbedOnlySource({
+      kind: 'openai_compatible',
+      slug: 'mneme-2',
+      preset: 'mneme',
+    }),
+    true,
+  )
+  assert.equal(
+    isEmbedOnlySource({ kind: 'openai_compatible', slug: 'ollama' }),
+    false,
+  )
+  assert.equal(isEmbedOnlySource({ kind: 'custom', slug: 'echo' }), false)
 })
