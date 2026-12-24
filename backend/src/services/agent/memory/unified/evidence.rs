@@ -2,40 +2,14 @@
 
 use super::*;
 
-/// Evidence is a quote or a small record of what it was, not the material.
-pub(super) const MAX_EVIDENCE_CHARS: usize = 4000;
+/// Evidence is a quote or a small record of what it was, not the material:
+/// bounded by `myriad_memory::record`, as on every other end.
+#[cfg(test)]
+pub(super) use myriad_memory::record::MAX_EVIDENCE_CHARS;
+pub use myriad_memory::record::bounded_evidence;
 
 /// Records exactly this long may be cut mid-way (see `mend_cut_evidence`).
 pub(super) const EVIDENCE_ONCE_CUT_AT: i32 = 400;
-
-/// Evidence as kept: whole, since a record cut mid-way cannot be read back.
-/// Past the cap, a JSON object loses its largest fields (never `key` or
-/// `thing`, what it is) until it fits; anything else is cut.
-pub fn bounded_evidence(evidence: &str) -> String {
-    if evidence.chars().count() <= MAX_EVIDENCE_CHARS {
-        return evidence.to_string();
-    }
-    if let Ok(serde_json::Value::Object(mut record)) = serde_json::from_str(evidence) {
-        loop {
-            let text = serde_json::Value::Object(record.clone()).to_string();
-            if text.chars().count() <= MAX_EVIDENCE_CHARS {
-                return text;
-            }
-            let largest = record
-                .iter()
-                .filter(|(field, _)| !matches!(field.as_str(), "key" | "thing"))
-                .max_by_key(|(_, value)| value.to_string().len())
-                .map(|(field, _)| field.clone());
-            match largest {
-                Some(field) => {
-                    record.remove(&field);
-                }
-                None => break,
-            }
-        }
-    }
-    evidence.chars().take(MAX_EVIDENCE_CHARS).collect()
-}
 
 /// A JSON object cut short, made whole by leaving off the field it was cut
 /// in: every field before it stays as it was. None if it cannot be.

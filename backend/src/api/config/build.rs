@@ -153,6 +153,17 @@ pub(super) fn config_response(
                     required: false,
                 },
                 ConfigField {
+                    key: "aux_embedding_source".to_string(),
+                    label: "Embedding source".to_string(),
+                    field_type: "text".to_string(),
+                    value: chosen(
+                        stored.embedding_source_slug(),
+                        &stored.aux_embedding_source,
+                    ),
+                    placeholder: String::new(),
+                    required: false,
+                },
+                ConfigField {
                     key: "aux_embedding_model".to_string(),
                     label: "Embedding Model".to_string(),
                     field_type: "text".to_string(),

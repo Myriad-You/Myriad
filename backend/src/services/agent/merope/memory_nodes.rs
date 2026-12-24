@@ -133,7 +133,6 @@ pub(crate) mod read;
 pub(crate) mod recall;
 pub(crate) mod share;
 pub(crate) mod shown;
-mod since;
 pub(crate) mod sorting;
 pub(crate) mod standing;
 mod standing_batch;
@@ -211,6 +210,9 @@ mod intent_tests;
 mod source_tests;
 
 #[cfg(test)]
+mod homes_same_tests;
+
+#[cfg(test)]
 mod migrate_tests;
 
 #[cfg(test)]
@@ -233,6 +235,12 @@ mod partner_tests;
 
 #[cfg(test)]
 mod logged_tests;
+
+#[cfg(test)]
+mod logged_clock_tests;
+
+#[cfg(test)]
+mod take_back_order_tests;
 
 #[cfg(test)]
 mod resting_on_tests;

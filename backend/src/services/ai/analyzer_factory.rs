@@ -141,7 +141,10 @@ pub async fn create_lite_judge_ai_analyzer_with_timeout(
 }
 
 /// The embedding model (`aux_embedding_model`), when one is set: what a
-/// memory means, as a vector. `None`: recall goes by words alone.
+/// memory means, as a vector. `None`: recall goes by words alone. Only the
+/// memory benches build it so now; recall builds its model from the same
+/// settings in `memory::meaning`.
+#[cfg(test)]
 pub async fn create_lite_embedding_analyzer_with_timeout(
     request_timeout: Option<std::time::Duration>,
 ) -> Option<AiAnalyzer> {
@@ -150,6 +153,22 @@ pub async fn create_lite_embedding_analyzer_with_timeout(
         .await
         .resolve_lite_embedding_ai_config()?;
     lite_analyzer(resolved, request_timeout).await
+}
+
+/// An embedding model resolved from a config held by the caller (the model
+/// in use, or one being made ready), asked under `model`: a model served by
+/// kind of text ([`crate::services::agent::memory::meaning`]) is asked as
+/// `<name>#q` or `<name>#d`, its vectors kept under the bare name.
+pub async fn create_embedding_analyzer_on(
+    resolved: crate::config::ResolvedAiConfig,
+    request_timeout: Option<std::time::Duration>,
+    model: String,
+) -> Option<AiAnalyzer> {
+    lite_analyzer(
+        crate::config::ResolvedAiConfig { model, ..resolved },
+        request_timeout,
+    )
+    .await
 }
 
 async fn lite_analyzer(

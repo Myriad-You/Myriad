@@ -190,9 +190,9 @@ impl Side {
             seq: 0,
             epoch: None,
             now: T0,
-            // A computer whose core reads every row (its hello lists log2).
-            link: relay::Session::new(relay::peer_abi(&["log2".to_string()])),
-            server_abi: 2,
+            // A computer whose core reads every row (its hello lists log8).
+            link: relay::Session::new(relay::peer_abi(&["log8".to_string()])),
+            server_abi: 8,
         }
     }
 
@@ -2075,6 +2075,11 @@ async fn a_body_that_did_not_come_is_asked_for_once_and_taken_when_it_comes() {
     assert!(delivered(&outs[0])["body"].get("ask").is_none());
     assert_eq!(
         count(db, "SELECT COUNT(*) FROM agent_log_payloads").await,
+        1
+    );
+    // What it says is in the site's table with it, no new row needed.
+    assert_eq!(
+        count(db, "SELECT COUNT(*) FROM agent_memories WHERE id = 'tea'").await,
         1
     );
     let mut win = Side::new("dev_win");

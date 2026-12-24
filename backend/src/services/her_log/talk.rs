@@ -564,8 +564,16 @@ async fn forget_said<C: ConnectionTrait>(
     let mut by_audience: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for row in &held {
         let object: String = row.try_get("", "object")?;
-        super::state::drop_known(txn, user, &object).await?;
         (by_audience.entry(row.try_get("", "audience")?).or_default()).push(object);
+    }
+    // Every audience's lock, by name, before what was last said of them goes
+    // and before the server's clock: comparing holds the log's as it writes
+    // what was last said, and each forget takes the clock.
+    for audience in by_audience.keys() {
+        store::lock_audience(txn, user, audience).await?;
+    }
+    for object in by_audience.values().flatten() {
+        super::state::drop_known(txn, user, object).await?;
     }
     for (audience, objects) in &by_audience {
         store::forget_all_on(txn, &owner, audience, objects).await?;

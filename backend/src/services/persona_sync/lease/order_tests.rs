@@ -8,7 +8,7 @@ use sea_orm::{
 
 use super::{Lock, check};
 use crate::services::agent::merope::{api::store::lock_persona_on, retire_her_on};
-use crate::services::her_log::{deputy, lease as grants};
+use crate::services::her_log::{deputy, lease as grants, state as her_records};
 use crate::services::persona_sync::{devices, import, lease, moves};
 use myriad_persona_sync::{
     AssetRef, AssetType, Envelope, archive::Manifest, canonical::sha256_hex,
@@ -219,30 +219,46 @@ async fn a_lock_asked_for_too_late_is_caught() {
     let Some(own) = Own::new(false).await else {
         return;
     };
-    let caught = |db: DatabaseConnection, asked: Lock, memory: bool| async move {
+    #[derive(Clone, Copy)]
+    enum Held {
+        Records,
+        Memory,
+        Lease,
+    }
+    let caught = |db: DatabaseConnection, asked: Lock, first: Held| async move {
         let held = db.begin().await.unwrap();
-        if memory {
-            lock_persona_on(&held).await.unwrap();
-        } else {
-            grants::lock(&held).await.unwrap();
+        match first {
+            Held::Records => her_records::one_at_a_time(&held, 41).await.unwrap(),
+            Held::Memory => lock_persona_on(&held).await.unwrap(),
+            Held::Lease => grants::lock(&held).await.unwrap(),
         }
         tokio::spawn(async move { check(&held, asked).await })
             .await
             .is_err_and(|error| error.is_panic())
     };
-    assert!(caught(own.db.clone(), Lock::MemoryWork, false).await);
-    assert!(caught(own.db.clone(), Lock::Imports, false).await);
-    assert!(caught(own.db.clone(), Lock::Imports, true).await);
+    for (asked, first) in [
+        (Lock::MemoryWork, Held::Lease),
+        (Lock::HerRecords(41), Held::Lease),
+        (Lock::HerRecords(41), Held::Memory),
+        (Lock::Imports, Held::Lease),
+        (Lock::Imports, Held::Memory),
+        (Lock::Imports, Held::Records),
+    ] {
+        assert!(caught(own.db.clone(), asked, first).await, "{asked:?}");
+    }
+    assert!(!caught(own.db.clone(), Lock::MemoryWork, Held::Records).await);
 
     let theirs = own.db.begin().await.unwrap();
     grants::lock(&theirs).await.unwrap();
     let ours = own.db.begin().await.unwrap();
     import::one_at_a_time(&ours).await.unwrap();
+    her_records::one_at_a_time(&ours, 41).await.unwrap();
     lock_persona_on(&ours).await.unwrap();
     theirs.rollback().await.unwrap();
     grants::lock(&ours).await.unwrap();
     // Held already.
     lock_persona_on(&ours).await.unwrap();
+    her_records::one_at_a_time(&ours, 41).await.unwrap();
     import::one_at_a_time(&ours).await.unwrap();
     ours.rollback().await.unwrap();
     // Gone with its transaction: nothing of it is left on the connection.
@@ -273,6 +289,7 @@ fn each_is_taken_in_one_place_and_for_a_transaction() {
     });
     for (name, place) in [
         ("'myriad-her-lease'", "services/her_log/lease.rs"),
+        ("'myriad-her-records:'", "services/her_log/state.rs"),
         ("1296388170", "services/agent/merope/store/memory_jobs.rs"),
         (
             "hashtext('agent_host_import')",
@@ -292,6 +309,83 @@ fn each_is_taken_in_one_place_and_for_a_transaction() {
         assert_eq!(found[0].0, place);
         assert!(found[0].1.contains("pg_advisory_xact_lock("), "{found:?}");
     }
+}
+
+/// A merge waits for what her log is taking in (or is compared with) before
+/// it takes memory work: held the other way round, taking in a memory
+/// forgotten elsewhere, which goes on to that lock, and the merge would wait
+/// on each other for good.
+#[tokio::test]
+async fn a_merge_waits_for_her_records_before_it_takes_memory_work() {
+    let Some(own) = Own::with_her().await else {
+        return;
+    };
+    lease::read(&own.db).await.unwrap().unwrap();
+    let ready = import::landing_tests::Ready::of(&own.db, import::landing_tests::some).await;
+    let holding = own.db.begin().await.unwrap();
+    her_records::one_at_a_time(&holding, 41).await.unwrap();
+    let db = own.db.clone();
+    let merging = tokio::spawn(async move { ready.land(&db).await });
+    own.something_waits().await;
+    // As the one that holds them does next.
+    holding
+        .execute_unprepared("SET LOCAL lock_timeout = '2s'")
+        .await
+        .unwrap();
+    let free = lock_persona_on(&holding).await;
+    holding.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), merging)
+        .await
+        .expect("it goes through")
+        .unwrap();
+    assert!(free.is_ok(), "it holds memory work while it waits for hers");
+    assert_eq!(
+        own.count("SELECT COUNT(*)::BIGINT AS n FROM agent_memories WHERE id = 'm_mac'")
+            .await,
+        1
+    );
+    own.close().await;
+}
+
+/// A merge landing while her log is taken in and compared, over and over,
+/// with memories forgotten on another end among them: every one goes
+/// through, and what was forgotten stays gone.
+#[tokio::test]
+async fn a_merge_and_her_log_at_once_all_go_through() {
+    let Some(own) = Own::with_her().await else {
+        return;
+    };
+    lease::read(&own.db).await.unwrap().unwrap();
+    let owner = crate::services::her_log::merging_tests::start(&own.db, 41).await;
+    let ready = import::landing_tests::Ready::of(&own.db, import::landing_tests::some).await;
+    let mut going = Vec::new();
+    for _ in 0..3 {
+        let (db, owner) = (own.db.clone(), owner.clone());
+        going.push(tokio::spawn(async move {
+            for _ in 0..4 {
+                crate::services::her_log::merging_tests::round(&db, &owner).await;
+            }
+        }));
+    }
+    let db = own.db.clone();
+    going.push(tokio::spawn(async move { ready.land(&db).await }));
+    for one in going {
+        tokio::time::timeout(Duration::from_secs(120), one)
+            .await
+            .expect("it goes through")
+            .unwrap();
+    }
+    assert_eq!(
+        own.count("SELECT COUNT(*)::BIGINT AS n FROM agent_memories WHERE id LIKE 'gone_%'")
+            .await,
+        0
+    );
+    assert_eq!(
+        own.count("SELECT COUNT(*)::BIGINT AS n FROM agent_memories WHERE id = 'm_mac'")
+            .await,
+        1
+    );
+    own.close().await;
 }
 
 /// 「已经搬好，删掉这里的她」: as `devices::let_her_go` does it.

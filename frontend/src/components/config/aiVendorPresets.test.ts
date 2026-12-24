@@ -6,6 +6,7 @@ import {
   credentialModeForSource,
   findVendorPreset,
   isAgoraSource,
+  isEmbedOnlySource,
   isMiniMaxSpeechSource,
   resolveUsedVendorSlug,
   sharedKeyRefForSource,
@@ -40,6 +41,7 @@ describe('AI vendor presets', () => {
         'minimax',
         'agora',
         'ollama',
+        'mneme',
         'cloudflare',
         'cohere',
         'nvidia',
@@ -128,6 +130,7 @@ describe('AI vendor presets', () => {
       minimax: ['speech', 'text'],
       agora: ['realtime'],
       ollama: ['text'],
+      mneme: ['text'],
       cloudflare: ['text'],
       cohere: ['text'],
       nvidia: ['text'],
@@ -155,6 +158,22 @@ describe('AI vendor presets', () => {
     const second = sourceFromPreset(deepseek, [source])
     assert.equal(second.slug, 'deepseek-2')
     assert.equal(second.display_name, 'DeepSeek 2')
+  })
+
+  it('adds the Mneme Embedding model served beside the site with no key', () => {
+    const mneme = AI_VENDOR_PRESETS.find((item) => item.id === 'mneme')
+    assert.ok(mneme)
+    const source = sourceFromPreset(mneme, [])
+    assert.equal(source.slug, 'mneme')
+    assert.equal(source.kind, 'openai_compatible')
+    assert.equal(source.api_format, 'openai')
+    assert.equal(source.credential_mode, 'none')
+    assert.equal(source.shared_key_ref, null)
+    assert.equal(source.base_url, 'http://myriad-mneme:1107/v1')
+    // Other presets still ask for their own key.
+    const deepseek = AI_VENDOR_PRESETS.find((item) => item.id === 'deepseek')
+    assert.ok(deepseek)
+    assert.equal(sourceFromPreset(deepseek, []).credential_mode, 'own')
   })
 
   it('tags usage by slug when the same vendor has two sources', () => {
@@ -239,4 +258,24 @@ it('creates independent custom sources with explicit unauthenticated mode', () =
   assert.equal(first.shared_key_ref, null)
   assert.equal(vendorSupports(first, 'text'), true)
   assert.equal(vendorSupports(first, 'image'), false)
+})
+
+it('treats only Mneme Embedding as embed-only', () => {
+  assert.equal(
+    isEmbedOnlySource({ kind: 'openai_compatible', slug: 'mneme' }),
+    true,
+  )
+  assert.equal(
+    isEmbedOnlySource({
+      kind: 'openai_compatible',
+      slug: 'mneme-2',
+      preset: 'mneme',
+    }),
+    true,
+  )
+  assert.equal(
+    isEmbedOnlySource({ kind: 'openai_compatible', slug: 'ollama' }),
+    false,
+  )
+  assert.equal(isEmbedOnlySource({ kind: 'custom', slug: 'echo' }), false)
 })

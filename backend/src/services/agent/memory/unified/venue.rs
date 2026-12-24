@@ -43,6 +43,10 @@ pub async fn remember_in_venue<C: ConnectionTrait>(
         updated_at: Set(now),
         superseded_by: Set(None),
         origin: Set(super::ORIGIN_SITE.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(super::provenance::written_by::GROUP.into())),
+        words_at: Set(Some(now)),
     };
     agent_memories::Entity::insert(row)
         .exec_without_returning(db)
@@ -94,7 +98,7 @@ pub async fn retire_unowned_in_favor_of<C: ConnectionTrait>(
     let result = agent_memories::Entity::update_many()
         .set(agent_memories::ActiveModel {
             invalid_at: Set(Some(now)),
-            invalid_reason: Set(Some(reason.chars().take(16).collect())),
+            invalid_reason: Set(Some(record::reason(reason))),
             superseded_by: Set(by.map(str::to_string)),
             updated_at: Set(now),
             ..Default::default()

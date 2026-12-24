@@ -314,7 +314,7 @@ CREATE TABLE IF NOT EXISTS agent_her_segments (
 
 -- Her records as her log last has them (b1 of protocol 2): each object's
 -- digest, as the site wrote it or took it in, and the row from another end
--- last taken in of it (taken in once). A record whose digest differs is
+-- last taken in of it (taken in once; of a memory, a mark of all of them). A record whose digest differs is
 -- written again; one gone from the site is written as gone.
 CREATE TABLE IF NOT EXISTS agent_her_state_rows (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

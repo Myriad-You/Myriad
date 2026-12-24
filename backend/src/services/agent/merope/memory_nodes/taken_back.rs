@@ -325,6 +325,19 @@ pub(crate) async fn hide_taken_back<C: ConnectionTrait + TransactionTrait>(
     }
 }
 
+/// Every lock [`forget_taken_back`] of `memories` takes, in one order
+/// ([`super::lock_ahead`]): for a caller that holds a row it may wait on
+/// to take them before it (`take_back_check`).
+pub(crate) async fn lock_for_taken_back<C: ConnectionTrait>(
+    db: &C,
+    memories: &[String],
+) -> Result<(), Error> {
+    let line = with_what_they_replaced(db, memories).await?;
+    let lines = lines_of(db, &line).await?;
+    let hidden = super::super::hidden::citing(db, &[], &lines).await?;
+    super::lock_ahead(db, &line, &[], hidden).await
+}
+
 /// What rests on the memories `memories` they took back, and on each they
 /// replaced ([`with_what_they_replaced`]), forgotten on her nodes in a
 /// savepoint of `db`'s transaction; what rests only on the lines they were
@@ -342,6 +355,7 @@ pub(crate) async fn forget_taken_back<C: ConnectionTrait + TransactionTrait>(
     let result = async {
         let savepoint = db.begin().await?;
         let forgotten = async {
+            lock_for_taken_back(&savepoint, memories).await?;
             let line = with_what_they_replaced(&savepoint, memories).await?;
             let lines = lines_of(&savepoint, &line).await?;
             super::forget(&savepoint, &line, &[]).await?;
@@ -676,6 +690,8 @@ async fn sweep(
         return Ok(());
     }
     let txn = db.begin().await?;
+    // Every lock first, this audience's with them, by name.
+    super::lock_ahead(&txn, &taken_back, &[], [(user_id, audience.to_string())]).await?;
     if !taken_back.is_empty() {
         super::forget(&txn, &taken_back, &[]).await?;
     }

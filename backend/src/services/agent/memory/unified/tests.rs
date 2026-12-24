@@ -203,6 +203,10 @@ fn row(id: &str, content: &str, importance: f64, age_secs: i64) -> agent_memorie
         updated_at: at,
         superseded_by: None,
         origin: super::ORIGIN_SITE.into(),
+        happened: None,
+        refs: None,
+        written_by: None,
+        words_at: None,
     }
 }
 

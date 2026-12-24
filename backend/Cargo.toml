@@ -50,6 +50,7 @@ myriad-tapp-contract = { path = "../tapp/crates/tapp-contract" }
 myriad-error = { path = "../crates/myriad-error" }
 myriad-data-key = { path = "../crates/myriad-data-key" }
 myriad-mcp = { path = "../crates/myriad-mcp" }
+myriad-memory = { path = "../core/crates/myriad-memory" }
 myriad-merope = { path = "../core/crates/myriad-merope" }
 # The one program that applies a figure's edit record (MIT, in the player's repository): every
 # host makes the same package from the same record. Pinned to a commit; raised with the player.

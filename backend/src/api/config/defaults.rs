@@ -293,6 +293,7 @@ mod tests {
         assert_eq!(defaults.ai_config["lite_ai_source"], "");
         assert_eq!(defaults.ai_config["pro_ai_source"], "");
         assert_eq!(defaults.ai_config["aux_ai_source"], "");
+        assert_eq!(defaults.ai_config["aux_embedding_source"], "");
         assert_eq!(defaults.ui_config["merope_voice_mode"], "");
         let factory = factory_config();
         assert_eq!(defaults.ai_config["ai_model"], factory.ai_model);

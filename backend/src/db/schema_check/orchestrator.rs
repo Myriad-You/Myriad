@@ -173,9 +173,14 @@ use super::seeds::{ensure_default_config, ensure_default_platforms};
 /// 但接手时不等退避、也不限租约过期后的重跑次数。
 /// 2026.12.8.1：名字怎么念 `agent_name_readings`（她从聊天里学到、自己查到的读法，只在送去语音的文字里替换；
 /// `name_readings.sql`，随 004 与 `ensure_name_readings_table` 一起建）。旧二进制不认识它也照常启动。
+/// 2026.12.15.1：记忆加三个可空列：说的事什么时候发生 `agent_memories.happened`、它靠的原话
+/// `refs`（`message:<id>`，只记以后写下的，老行不回填）、写它的是哪条写入路径的哪一版 `written_by`
+/// （随 004 一起建，旧库走通用 ADD，已有行为空）。旧二进制不认识它们也照常启动。
 /// 2026.12.21.1：连到站点的 Figure Studio `figure_studio_keys`（一台一行：名字、密钥的哈希和公开前缀、上次使用；
 /// 移除就删行；`figure_studio_keys.sql`，随 004 与 `ensure_figure_studio_keys_table` 一起建）。旧二进制不认识它也照常启动。
-pub const SCHEMA_VERSION: &str = "2026.12.21.1";
+/// 2026.12.22.1：记忆加一个可空列 `agent_memories.words_at`：正文和种类上次改的时刻，两端谁的字算数看它
+/// （随 004 一起建，旧库走通用 ADD，建列时不回填，以后照她的日志补）。旧二进制不认识它也照常启动。
+pub const SCHEMA_VERSION: &str = "2026.12.22.1";
 
 const SCHEMA_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const SCHEMA_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(250);

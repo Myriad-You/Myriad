@@ -65,6 +65,8 @@ mod doing;
 mod first;
 #[cfg(test)]
 pub(crate) mod g0;
+#[cfg(test)]
+pub(crate) mod g0_pins;
 mod io;
 mod ledger;
 mod lent;
