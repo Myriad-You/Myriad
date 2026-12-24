@@ -1,5 +1,8 @@
 //! PostgreSQL contracts; CTE and session-local fixtures perform no persistent writes.
 use super::*;
+use crate::services::signed_image::same_origin_image;
+
+const OWN: &str = "https://me.example";
 
 #[tokio::test]
 async fn profile_projection_preserves_shapes_precedence_and_database_presence() {
@@ -144,9 +147,14 @@ async fn profile_request_shares_profiles_without_cross_request_or_user_staleness
     "#).await.unwrap();
 
     let context = ProfileReadContext::new(&db, 42);
+    let public = resolve_public_avatar(&context, OWN).await.unwrap();
+    assert!(
+        public.starts_with('/') && !public.contains("example.com"),
+        "{public}"
+    );
     assert_eq!(
-        resolve_avatar_with_context(&context).await,
-        proxied_avatar(Some("https://example.com/old-b".into())),
+        resolve_public_avatar(&context, OWN).await,
+        same_origin_image(Some("https://example.com/old-b".into()), OWN),
     );
     db.execute_unprepared(
         r#"
@@ -168,8 +176,8 @@ async fn profile_request_shares_profiles_without_cross_request_or_user_staleness
 
     let other = ProfileReadContext::new(&db, 43);
     assert_eq!(
-        resolve_avatar_with_context(&other).await,
-        proxied_avatar(Some("https://example.com/other".into())),
+        resolve_public_avatar(&other, OWN).await,
+        same_origin_image(Some("https://example.com/other".into()), OWN),
     );
     let text = resolve_profile_text_with_context(&other).await.unwrap();
     assert_eq!(text.name.as_deref(), Some("Other"));
@@ -187,8 +195,8 @@ async fn profile_request_shares_profiles_without_cross_request_or_user_staleness
     assert_eq!(revoked.name.as_deref(), Some("Account"));
     assert_eq!(revoked.source, "account");
     assert_eq!(
-        resolve_avatar_with_context(&context).await,
-        proxied_avatar(Some("https://example.com/account".into())),
+        resolve_public_avatar(&context, OWN).await,
+        same_origin_image(Some("https://example.com/account".into()), OWN),
     );
     db.close().await.unwrap();
 }

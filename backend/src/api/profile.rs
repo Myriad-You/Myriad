@@ -339,13 +339,13 @@ pub async fn get_platform_metadata_status(
 
 /// 站长公开资料（首页信息条 / SEO）。
 ///
-/// - **头像** ← [`crate::services::avatar::resolve_avatar`]（`avatar_source_*`）
+/// - **头像** ← [`crate::services::avatar::resolve_public_avatar`]（`avatar_source_*`）
 /// - **名称/简介/平台标签** ← [`crate::services::profile_text::resolve_profile_text`]
 ///   （`profile_text_source_*`，与画像源独立）
 ///
 /// 两套来源可分别选定。文案 auto：`PLATFORM_ORDER` 上第一个有数据的平台；选定源缺失则回落 auto。
 async fn build_user_info(db: &DatabaseConnection) -> (StatusCode, Value) {
-    use crate::services::avatar::{ProfileReadContext, resolve_avatar_with_context};
+    use crate::services::avatar::{ProfileReadContext, resolve_public_avatar};
     use crate::services::profile_text::resolve_profile_text_with_context;
 
     let user_id = match site_owner_user_id(db).await {
@@ -364,7 +364,8 @@ async fn build_user_info(db: &DatabaseConnection) -> (StatusCode, Value) {
     };
 
     let context = ProfileReadContext::new(db, user_id);
-    let avatar = resolve_avatar_with_context(&context).await;
+    let base_url = crate::federation::types::get_base_url().await;
+    let avatar = resolve_public_avatar(&context, &base_url).await;
     let text = match resolve_profile_text_with_context(&context).await {
         Ok(text) => text,
         Err(error) => {
