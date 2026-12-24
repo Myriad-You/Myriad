@@ -429,13 +429,14 @@ pub use speaking_prompts::{
     format_inner_moment_ago_section, format_mood_section, format_on_your_mind_section,
     format_own_days_section, format_persona, format_playing_section, format_recent_section,
     format_remembered_section, format_self_story_section, format_since_section,
-    format_taste_section, format_us_section, format_views_section, group_speaking_section,
+    format_taste_section, format_us_section, format_views_section, group_speaking_first_section,
+    group_speaking_section,
     guest_speaking_section, mood_tone_instruction,
 };
 
 pub use speaking_context::{
     audience_for, her_openers, her_state_for_anyone, resolve_addressee_label, speaking_prompt,
-    speaking_prompt_for_event,
+    speaking_prompt_for_event, speaking_prompt_first_in_group,
     speaking_prompt_in_group, speaking_prompt_plain, speaking_prompt_to_reach,
     speaking_parts_with_query, their_typing, with_said_unprompted,
     Part,
