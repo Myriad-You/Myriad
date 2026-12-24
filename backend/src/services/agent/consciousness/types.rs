@@ -171,23 +171,10 @@ pub struct SaidUnasked {
     pub they_wrote_since: bool,
 }
 
-/// The persona's own day, as plain facts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct SelfFacts {
-    /// Her local time, `HH:MM`.
-    #[serde(default)]
-    pub local_time: String,
-    /// Different people who talked with her in the last few hours.
-    #[serde(default)]
-    pub people_recently: usize,
-    #[serde(default)]
-    pub hours_since_anyone: Option<f64>,
-    #[serde(default)]
-    pub hours_since_learned: Option<f64>,
-    /// How what happened today has left her, in words; none when even.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub today_left_you: Option<String>,
-}
+/// The persona's own day, as plain facts: the core's
+/// (`myriad_merope::self_state::FactsView`), the same the app hands its
+/// decisions.
+pub use myriad_merope::self_state::FactsView as SelfFacts;
 
 /// Side-effect class selected by the consciousness model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

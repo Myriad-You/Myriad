@@ -29,7 +29,7 @@
 //! node taken back from sync: it takes no home page and writes no
 //! `retract.home`, so every retract is a forget here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 use myriad_nodes::wire::{self, Batch, SendInput, TakeInput, Withheld};
@@ -87,6 +87,44 @@ pub async fn rows<C: ConnectionTrait>(
         ))
         .await?,
     )
+}
+
+/// Every row of one object in `user`'s `audience`.
+pub(super) async fn rows_of_object<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    audience: &str,
+    object: &str,
+) -> Result<Vec<Row>, Error> {
+    rows_of(
+        db.query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT envelope FROM agent_log_rows \
+             WHERE user_id = $1 AND audience = $2 AND object = $3",
+            [user.into(), audience.into(), object.into()],
+        ))
+        .await?,
+    )
+}
+
+/// Which rows of `user`'s memories in `audience` have their body here, by row
+/// id: none is opened.
+pub(super) async fn memories_bodied<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    audience: &str,
+) -> Result<HashSet<String>, Error> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT p.row_id FROM agent_log_payloads p \
+         JOIN agent_log_rows r ON r.user_id = p.user_id AND r.id = p.row_id \
+         WHERE r.user_id = $1 AND r.audience = $2 AND r.object LIKE 'memory:%'",
+        [user.into(), audience.into()],
+    ))
+    .await?
+    .iter()
+    .map(|row| Ok(row.try_get("", "row_id")?))
+    .collect()
 }
 
 /// Every audience `user`'s log holds a row of, sorted.
@@ -345,6 +383,31 @@ async fn lock<C: ConnectionTrait>(db: &C, user: i32, audience: &str) -> Result<(
     Ok(())
 }
 
+/// `user`'s `audience` locked, as a writer of it locks it, for one that
+/// takes the server's clock (`agent_log_clock`) before its count: the clock
+/// is taken after the audiences, never before one (her nodes,
+/// `memory_nodes::write`).
+pub(crate) async fn lock_audience<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    audience: &str,
+) -> Result<(), Error> {
+    lock(db, user, audience).await
+}
+
+/// Her own audience and the owner's talk with her, both locked, by name
+/// (`own:` first), before any row of either and before the server's clock:
+/// what compares her records and her memories with her log, and what has her
+/// forget, write in both, and each holds what the other waits for
+/// (`persona_sync::lease::order`).
+pub(crate) async fn lock_hers<C: ConnectionTrait>(db: &C, owner: &Owner) -> Result<(), Error> {
+    let audiences: BTreeSet<String> = [Owner::OWN.to_string(), owner.personal()].into();
+    for audience in &audiences {
+        lock(db, owner.user, audience).await?;
+    }
+    Ok(())
+}
+
 /// One row not taken, and why: an admit reason (`envelope`, `local`,
 /// `audience_changed`, `not_a_member`, `not_held`), `another_audience`
 /// when it is not in the batch's audience, or a clash (`same_id_differs`,
@@ -388,6 +451,10 @@ pub struct Taken {
     /// Nodes this batch showed to be a person's or a group's in her own
     /// audience: kept, and no body of theirs is kept or sent from now on.
     pub elsewhere: Vec<String>,
+    /// Rows already here whose body came now (asked for again, or a stub
+    /// filled): what waited for it may be taken in.
+    #[serde(skip)]
+    pub bodied: usize,
 }
 
 fn reason_name(value: impl Serialize) -> String {
@@ -645,6 +712,7 @@ async fn take_in<C: ConnectionTrait>(
     // body is new.
     for row in again.iter().filter(|row| !accepted.contains(&row.id)) {
         if let Some(data) = body(row) {
+            taken.bodied += 1;
             keep_payload(txn, root, user, row, &data).await?;
         }
     }
@@ -652,6 +720,7 @@ async fn take_in<C: ConnectionTrait>(
         let row = by_id[id.as_str()];
         restate(txn, user, row).await?;
         if let Some(data) = body(row) {
+            taken.bodied += 1;
             keep_payload(txn, root, user, row, &data).await?;
         }
     }
@@ -1015,6 +1084,8 @@ async fn store_clock<C: ConnectionTrait>(db: &C, rev: &Rev) -> Result<(), Error>
 /// The server's next revision: for a row it writes, or a grant it issues.
 pub async fn next_rev<C: ConnectionTrait>(db: &C) -> Result<Rev, Error> {
     let now = super::now();
+    #[cfg(test)]
+    let now = crate::services::channel_group::g0_pins::log_now(now);
     let last = last_clock(db).await?;
     let next = myriad_persona_log::clock::next(last.as_ref(), now, 0, NODE)?;
     store_clock(db, &next).await?;

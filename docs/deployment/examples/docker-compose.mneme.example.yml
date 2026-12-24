@@ -1,0 +1,43 @@
+# Optional: Mneme Embedding, Myriad's memory recall model, on this host's CPU, beside the official stack (docs/deployment/MNEME.md).
+# Its own Compose project; the updater neither creates nor updates it. It joins the stack's business network so the
+# backend reaches it as http://myriad-mneme:1107/v1, and publishes no port.
+#   docker compose -p myriad-mneme -f docs/deployment/examples/docker-compose.mneme.example.yml up -d --build
+name: myriad-mneme
+services:
+  myriad-mneme:
+    build:
+      context: ../../..
+      dockerfile: docker/mneme/Dockerfile
+    image: myriad-mneme:local
+    container_name: myriad-mneme
+    init: true
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      MNEME_NAME: mneme-embedding-v1
+      MNEME_MODEL_DIR: /weights/mneme-embedding-v1
+      MNEME_SHA256: 680d945fdad4f5f9a90280b78d6c49b0d283dde6a73e5bdd71d16897ce74b374
+      MNEME_HF_REPO: SomekawaHitomi/mneme-embedding-v1
+      MNEME_HF_REVISION: 4266d98e47ccb6adfaca0834a453a6458883563e
+      MNEME_HOST: 0.0.0.0
+      MNEME_PORT: "1107"
+      OMP_NUM_THREADS: ${MNEME_CPUS:-2}
+    volumes:
+      - mneme-weights:/weights
+    networks: [myriad-net]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "2"}
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpus: ${MNEME_CPUS:-2}
+    pids_limit: 128
+volumes:
+  mneme-weights: {}
+networks:
+  myriad-net:
+    name: ${MYRIAD_DOCKER_NETWORK:-myriad-net}
+    external: true

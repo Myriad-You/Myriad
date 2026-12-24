@@ -30,8 +30,6 @@ pub(in crate::services::agent::merope) use known::{Known, what_she_knows};
 use lines::{Lines, lines, read_of};
 pub(super) use lines::{of_a_game, their_message};
 
-/// Lines of a stretch read at once, at most: more is gone over in passes.
-const LINES: i64 = 80;
 /// What she already said of herself shown beside it, at most.
 const YOURS: usize = 5;
 /// Of the time a stretch has, what is left for after the last answer:
@@ -118,33 +116,42 @@ pub(in crate::services::agent::merope) fn up_to(
     stretch: Vec<Spoken>,
     last: chrono::DateTime<chrono::FixedOffset>,
 ) -> Vec<Spoken> {
-    let end = stretch
+    let said: Vec<raw::stretch::Said> = stretch
         .iter()
-        .position(|line| {
-            line.theirs && !line.gone && line.at > last && words_of(&line.text).is_some()
+        .map(|line| raw::stretch::Said {
+            at: line.at,
+            theirs: line.theirs,
+            gone: line.gone,
+            enough: words_of(&line.text).is_some(),
         })
-        .unwrap_or(stretch.len());
+        .collect();
     let mut stretch = stretch;
-    stretch.truncate(end);
+    stretch.truncate(raw::stretch::up_to(&said, last));
     stretch
 }
 
-/// Where the next pass begins, when `lines` is more than one pass.
-pub(in crate::services::agent::merope) fn pass_end(lines: &[Spoken]) -> usize {
-    let at = vec![None; lines.len()];
-    raw::pass_end(&shown(lines, &at))
+/// `lines` as the core tells which of them are gone over now
+/// ([`raw::stretch`]), each of its message (`messages`, [`messages_of`]).
+fn spoken<'a>(lines: &'a [Spoken], messages: &'a [String]) -> Vec<raw::stretch::Spoken<'a>> {
+    lines
+        .iter()
+        .zip(messages)
+        .map(|(line, message)| raw::stretch::Spoken {
+            message,
+            theirs: line.theirs,
+            text: &line.text,
+            at: line.at,
+            gone: line.gone,
+            passed: &line.passed,
+        })
+        .collect()
 }
 
 /// Of `stretch`, what this pass shows: from at most
 /// [`raw::BEFORE_SHOWN`] lines gone over before its first line not gone
 /// over, up to where the pass ends.
 pub(in crate::services::agent::merope) fn this_pass(stretch: &[Spoken]) -> std::ops::Range<usize> {
-    let first = stretch
-        .iter()
-        .position(|line| !line.gone)
-        .unwrap_or(stretch.len());
-    let start = first.saturating_sub(raw::BEFORE_SHOWN);
-    start..start + pass_end(&stretch[start..])
+    raw::stretch::this_pass(&spoken(stretch, &messages_of(stretch)))
 }
 
 /// When a line was said, as she is shown it.
@@ -152,16 +159,6 @@ fn said_at(at: chrono::DateTime<chrono::FixedOffset>) -> String {
     at.with_timezone(&super::super::clock::zone())
         .format("%Y-%m-%d %H:%M")
         .to_string()
-}
-
-/// `lines` a line each, for where a pass ends: one all of which they
-/// passed on is not theirs to count.
-fn shown<'a>(lines: &'a [Spoken], at: &'a [Option<String>]) -> Vec<raw::Line<'a>> {
-    lines
-        .iter()
-        .zip(at)
-        .map(|(line, at)| as_shown(line, at.as_deref(), None, &line.text, line.all_passed()))
-        .collect()
 }
 
 fn as_shown<'a>(
@@ -225,26 +222,18 @@ pub(in crate::services::agent::merope) fn by_part(
     lines: Vec<Spoken>,
     partway: Option<(i32, usize)>,
 ) -> Vec<Spoken> {
-    let mut parts = Vec::new();
-    for line in lines {
-        for (nth, text) in raw::line_parts(&line.text).into_iter().enumerate() {
-            let gone = partway.is_some_and(|(id, done)| line.id == id && nth < done);
-            // Where it begins in the line, so what they passed on is where
-            // it was in it.
-            let from = text.as_ptr() as usize - line.text.as_ptr() as usize;
-            let passed = (line.passed.iter())
-                .filter(|range| range.start < from + text.len() && range.end > from)
-                .map(|range| range.start.max(from) - from..range.end.min(from + text.len()) - from)
-                .collect();
-            parts.push(Spoken {
-                text: text.to_string(),
-                gone: line.gone || gone,
-                passed,
-                ..line.clone()
-            });
-        }
-    }
-    parts
+    let messages = messages_of(&lines);
+    let partway = partway.map(|(id, done)| (id.to_string(), done));
+    let partway = partway.as_ref().map(|(id, done)| (id.as_str(), *done));
+    raw::stretch::by_part(&spoken(&lines, &messages), partway)
+        .into_iter()
+        .map(|part| Spoken {
+            text: part.text.to_string(),
+            gone: part.gone,
+            passed: part.passed,
+            ..lines[part.line].clone()
+        })
+        .collect()
 }
 
 /// Of `lines`, those that say what `evidence` quotes, each part of it on its
@@ -303,7 +292,7 @@ pub(in crate::services::agent::merope) async fn settle_raw(
         line.gone = true;
     }
     // Those read already do not crowd out the ones that were not.
-    let at_most = LINES + read.map_or(0, |read| read.lines.len() as i64);
+    let at_most = raw::stretch::reads(read.map_or(0, |read| read.lines.len())) as i64;
     let found = lines(db, user_id, present, looks_from, Lines::From(at_most)).await?;
     let more = found.len() as i64 >= at_most;
     let found_to = found.last().map(|line| line.at);
@@ -315,10 +304,7 @@ pub(in crate::services::agent::merope) async fn settle_raw(
     let mut stretch = up_to(stretch, last);
     // As many as are read at once, and the stretch does not end among them:
     // the rest of it is gone over next.
-    let next = (more && stretch.len() == here)
-        .then_some(found_to)
-        .flatten()
-        .map(|at| at + chrono::Duration::microseconds(1));
+    let next = raw::stretch::more_after(more, stretch.len() < here, found_to);
     if !stretch.iter().any(|line| line.theirs && !line.gone) {
         return Ok(match next {
             Some(_) => Effect::SettledFromLines {
@@ -335,21 +321,13 @@ pub(in crate::services::agent::merope) async fn settle_raw(
     let was_partway = read.and_then(|read| read.partway);
     stretch = by_part(stretch, was_partway);
     let pass = this_pass(&stretch);
-    let rest = stretch.get(pass.end).map(|line| line.at).or(next);
+    let ids = messages_of(&stretch);
+    let left = raw::stretch::left_after(&spoken(&stretch, &ids), pass.end, next);
+    let rest = left.rest;
     // Ending within a long message: its parts up to there are gone over.
-    let partway = match (
-        pass.end.checked_sub(1).map(|last| stretch[last].id),
-        stretch.get(pass.end),
-    ) {
-        (Some(last), Some(next)) if last == next.id => Some((
-            last,
-            stretch[..pass.end]
-                .iter()
-                .filter(|line| line.id == last)
-                .count(),
-        )),
-        _ => None,
-    };
+    let partway = left
+        .partway
+        .map(|(_, parts)| (stretch[pass.end - 1].id, parts));
     let this = &stretch[pass];
     let site_owner = crate::services::principal::site_owner_id(db)
         .await
@@ -699,3 +677,7 @@ mod tests;
 #[cfg(test)]
 #[path = "settle_raw_db_tests.rs"]
 mod db_tests;
+
+#[cfg(test)]
+#[path = "settle_golden_tests.rs"]
+mod golden;

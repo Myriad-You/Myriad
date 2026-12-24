@@ -53,6 +53,8 @@ export interface AiVendorPreset {
   docs_url?: string
   capabilities: AiVendorCapability[]
   keyPlaceholder?: string
+  /** Sources that take no key at all (a model served beside the site). */
+  credentialMode?: AiCredentialMode
   defaultTextModel?: string
   defaultImageModel?: string
   defaultSttModel?: string
@@ -293,6 +295,21 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     defaultTextModel: 'llama3.2',
   },
   {
+    // Mneme Embedding, Myriad's memory recall model, served beside the site
+    // (docs/deployment/MNEME.md). Embeddings only, no key; the address is the
+    // optional Compose service's.
+    id: 'mneme',
+    defaultSlug: 'mneme',
+    kind: 'openai_compatible',
+    api_format: 'openai',
+    display_name: 'Mneme Embedding',
+    base_url: 'http://myriad-mneme:1107/v1',
+    docs_url:
+      'https://github.com/Myriad-You/Myriad/blob/preview/docs/deployment/MNEME.md',
+    capabilities: ['text'],
+    credentialMode: 'none',
+  },
+  {
     id: 'cloudflare',
     defaultSlug: 'cloudflare',
     kind: 'openai_compatible',
@@ -378,6 +395,15 @@ export function findVendorPreset(source: {
     if (prefixed) return prefixed
   }
   return undefined
+}
+
+/** Sources that only embed (Mneme Embedding): not offered for chat or judgments. */
+export function isEmbedOnlySource(source: {
+  kind?: string
+  slug?: string
+  preset?: string | null
+}): boolean {
+  return findVendorPreset(source)?.id === 'mneme'
 }
 
 export function isAgoraSource(source: {
@@ -517,7 +543,9 @@ export function sourceFromPreset(
     enabled: true,
     preset: preset.id,
     api_format: preset.api_format ?? defaultApiFormat(preset),
-    credential_mode: sharedKeyRefForPreset(preset) ? 'shared' : 'own',
+    credential_mode:
+      preset.credentialMode ??
+      (sharedKeyRefForPreset(preset) ? 'shared' : 'own'),
     shared_key_ref: sharedKeyRefForPreset(preset),
     api_key: '',
     base_url: preset.base_url,

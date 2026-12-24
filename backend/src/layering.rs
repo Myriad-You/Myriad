@@ -380,12 +380,6 @@ const MEROPE_RULES_STILL_HERE: &[(&str, &str)] = &[
          site's speaking_context::sections chooses them, laid out by the core's \
          private_prompt::system; nothing of hers is decided here",
     ),
-    (
-        "services/agent/merope/memory_nodes/since.rs",
-        "hers, to move: how what stands and what ended read on their lines (since when, \
-         told when). Its shape is still being settled against the memory bench; once it \
-         is, it goes to the core, where the app's lines are to read the same",
-    ),
     ("services/agent/merope/motion_preview.rs", "hers, to move"),
     (
         "services/agent/merope/report_dna/evidence.rs",

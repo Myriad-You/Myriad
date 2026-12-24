@@ -29,6 +29,10 @@ async fn seed_fact_at(
         updated_at: Set(at),
         superseded_by: Set(None),
         origin: Set(crate::services::agent::memory::unified::ORIGIN_SITE.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(None),
+        words_at: Set(None),
     }
     .insert(db)
     .await

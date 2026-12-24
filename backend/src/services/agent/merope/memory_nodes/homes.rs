@@ -1,70 +1,28 @@
 //! Where each of her other memory sources goes on her nodes (decisions D1,
 //! N4, N5, N6): one memory row, as it is written today, and what it is on a
-//! node. Pure: the row and what came before it in, a home out.
+//! node. The rules are the shared core's ([`myriad_nodes::hang`], with the
+//! table of sources), the same on every host; here is only what the site
+//! adds to them: which audience a row's `venue` is, whose copy of her that
+//! audience is kept in, and which account a person or a group is.
 //!
-//! | source | where | as |
-//! | --- | --- | --- |
-//! | `about_me` | 「她自己」 (`her`) of the audience it was said in | an entry: the person's words in private, `other_person` in a group (N4) |
-//! | `us` | 「关于你」 (`person:<id>`) in their private talk | her view `us` |
-//! | `lands` | 「关于你」 in private; the group's own node in a group | her view `lands` |
-//! | `sore` | the person's node where it happened (in a group, their node in the group's audience) | something not wrapped up; let go of, closed |
-//! | `bit` | 「关于你」 in private; the group's own node in a group (N6) | an entry |
-//! | `group_day` | the group's own node | a span, one day |
-//! | `jargon` | the group's own node (N6) | an entry |
-//! | `narrative` | 「她自己」 in her own audience | a span, one day |
-//!
-//! A view changes only on evidence that counts (`trust::view_may_change`):
-//! a row is evidence that counts only as her own words in the one person's
-//! private talk, or in her own. What does not count is an entry instead,
-//! tagged who said it there: so how she comes across in a group, which
-//! rests on what people there said, is an entry on the group's node, never
-//! a view (N4).
-//!
-//! Who said it: in a group everyone but her is `other_person`, and what she
-//! made of a group's talk carries them both; in a private talk the one
-//! person is `partner`. Nothing is ever put in another audience than the
-//! one it was said in: the one exception, a person's own words about
-//! themselves in a group, is [`super::group_facts`].
-//!
-//! A row that took the place of a sore spot is the same thing not wrapped
-//! up yet (mended), or, retired as forgiven, the spot let go of. Every
-//! other source, and every source of no audience she keeps nodes for, has
-//! no home here.
+//! Groups and her own are kept with the site owner, so none of them go
+//! anywhere without one. The one exception to nothing being put in another
+//! audience than its own, a person's own words about themselves in a group,
+//! is [`super::group_facts`].
 
+use myriad_nodes::hang::{self, Row};
+pub(crate) use myriad_nodes::hang::{HER_NAME, Hang, clean};
+
+#[cfg(test)]
 use chrono::NaiveDate;
+#[cfg(test)]
 use myriad_nodes::SaidBy;
+#[cfg(test)]
 use serde_json::Value;
 
 use super::audience;
 use crate::models::entities::agent_memories;
 use crate::services::agent::memory::unified::OWN_VENUE;
-
-/// The name of 「她自己」 when she starts it.
-pub(crate) const HER_NAME: &str = "她自己";
-
-/// What a row is on its node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Hang {
-    /// An entry, said by these.
-    Entry { said_by: Vec<SaidBy> },
-    /// A span of experience, said by these, over one day when it is one.
-    Span {
-        said_by: Vec<SaidBy>,
-        day: Option<NaiveDate>,
-    },
-    /// Her view of this id; when the row is no evidence that counts, an
-    /// entry said by `instead`.
-    View {
-        view: &'static str,
-        instead: Vec<SaidBy>,
-    },
-    /// Something not wrapped up: the same as the one kept on the row
-    /// `follows` (a sore mended, or let go of when `closed`), or a new one.
-    Open {
-        follows: Option<String>,
-        closed: bool,
-    },
-}
 
 /// Whom a node is, for its name when it is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,191 +52,76 @@ pub(crate) struct Before {
     pub reason: Option<String>,
 }
 
-/// Where a row was said: one person's private talk, a group, her own.
-enum Said {
-    Private(i32),
-    Group(String),
-    Own,
-}
-
-fn said_in(row: &agent_memories::Model) -> Option<Said> {
+/// Whose copy of her `row` is in, and which audience: a group's, her own,
+/// or, for any other venue, the private talk of the account it is of.
+fn kept_in(row: &agent_memories::Model, site_owner: Option<i32>) -> Option<(i32, String)> {
     if row.venue == OWN_VENUE {
-        return Some(Said::Own);
+        return Some((site_owner?, audience::OWN.to_string()));
     }
     if let Some(group) = row.venue.strip_prefix("group:") {
-        return (!group.is_empty()).then(|| Said::Group(group.to_string()));
+        return (!group.is_empty()).then_some((site_owner?, audience::group(group)));
     }
-    row.user_id
-        .filter(|user_id| *user_id > 0)
-        .map(Said::Private)
+    let user_id = them(row)?;
+    Some((user_id, audience::private_talk(user_id, site_owner)))
 }
 
-/// A row's text as a node keeps it: no space at the ends, no control
-/// character but a line break.
-pub(crate) fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|ch| !ch.is_control() || *ch == '\n')
-        .collect::<String>()
-        .trim()
-        .to_string()
+/// The account a row is of, if any.
+fn them(row: &agent_memories::Model) -> Option<i32> {
+    row.user_id.filter(|user_id| *user_id > 0)
 }
 
-fn evidence(row: &agent_memories::Model) -> Value {
-    row.evidence
-        .as_deref()
-        .and_then(|evidence| serde_json::from_str(evidence).ok())
-        .unwrap_or(Value::Null)
-}
-
-/// A bit's text: its handle with how it goes, as she would say it again.
-fn bit_text(row: &agent_memories::Model) -> String {
-    let how = clean(&row.content);
-    match evidence(row)["handle"].as_str().map(clean) {
-        Some(handle) if !handle.is_empty() && !how.contains(&handle) => {
-            format!("{handle}：{how}")
-        }
-        _ => how,
+fn as_row(row: &agent_memories::Model) -> Row<'_> {
+    Row {
+        id: &row.id,
+        source: &row.source,
+        speaker: &row.speaker,
+        content: &row.content,
+        evidence: row.evidence.as_deref(),
     }
-}
-
-/// The day a day's row is of: its evidence's `day`, or its id (`day_…`).
-fn day_of(row: &agent_memories::Model) -> Option<NaiveDate> {
-    evidence(row)["day"]
-        .as_str()
-        .or_else(|| row.id.strip_prefix("day_"))
-        .and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok())
 }
 
 /// Where `row` goes on her nodes, if anywhere; `before` is the row it took
-/// the place of, if any. Groups and her own are kept with the site owner,
-/// so none of them without one.
+/// the place of, if any. A view is not yet asked whether its row counts for
+/// one ([`counts`], [`Hang::settled`]).
 pub(crate) fn home(
     row: &agent_memories::Model,
     before: Option<&Before>,
     site_owner: Option<i32>,
 ) -> Option<Home> {
-    let said = said_in(row)?;
-    let (user_id, audience) = match &said {
-        Said::Private(user_id) => (*user_id, audience::private_talk(*user_id, site_owner)),
-        Said::Group(group) => (site_owner?, audience::group(group)),
-        Said::Own => (site_owner?, audience::OWN.to_string()),
-    };
-    let them = || row.user_id.filter(|user_id| *user_id > 0);
-    let person = |user_id: i32| (audience::person_key(&audience, user_id), Named::Person(user_id));
-    let the_group = |group: &str| (format!("group:{group}"), Named::Group(group.to_string()));
-    let her_in_group = vec![SaidBy::Her, SaidBy::OtherPerson];
-    let mut text = clean(&row.content);
-    let ((key, named), hang) = match (row.source.as_str(), &said) {
-        ("about_me", Said::Private(_)) => (
-            ("her".to_string(), Named::Her),
-            // What they told her about herself.
-            Hang::Entry {
-                said_by: vec![SaidBy::Partner],
-            },
-        ),
-        ("about_me", Said::Group(_)) => (
-            ("her".to_string(), Named::Her),
-            Hang::Entry {
-                said_by: vec![SaidBy::OtherPerson],
-            },
-        ),
-        ("us", Said::Private(user_id)) => (
-            person(*user_id),
-            Hang::View {
-                view: "us",
-                instead: vec![SaidBy::Her],
-            },
-        ),
-        ("lands", Said::Private(user_id)) => (
-            person(*user_id),
-            Hang::View {
-                view: "lands",
-                instead: vec![SaidBy::Her],
-            },
-        ),
-        ("lands", Said::Group(group)) => (
-            the_group(group),
-            Hang::View {
-                view: "lands",
-                instead: vec![SaidBy::OtherPerson],
-            },
-        ),
-        ("sore", Said::Private(_) | Said::Group(_)) => (
-            person(them()?),
-            Hang::Open {
-                follows: before
-                    .filter(|before| before.source == "sore")
-                    .map(|before| before.id.clone()),
-                closed: false,
-            },
-        ),
-        // A sore spot let go of: what happened, behind them now.
-        ("chat", Said::Private(_) | Said::Group(_))
-            if before.is_some_and(|before| {
-                before.source == "sore" && before.reason.as_deref() == Some("forgiven")
-            }) =>
-        {
-            (
-                person(them()?),
-                Hang::Open {
-                    follows: before.map(|before| before.id.clone()),
-                    closed: true,
-                },
-            )
-        }
-        ("bit", Said::Private(user_id)) => {
-            text = bit_text(row);
-            (
-                person(*user_id),
-                Hang::Entry {
-                    said_by: vec![SaidBy::Her, SaidBy::Partner],
-                },
-            )
-        }
-        ("bit", Said::Group(group)) => {
-            text = bit_text(row);
-            (
-                the_group(group),
-                Hang::Entry {
-                    said_by: her_in_group,
-                },
-            )
-        }
-        ("group_day", Said::Group(group)) => (
-            the_group(group),
-            Hang::Span {
-                said_by: her_in_group,
-                day: day_of(row),
-            },
-        ),
-        ("jargon", Said::Group(group)) => (
-            the_group(group),
-            Hang::Entry {
-                // As someone there told it, or as she made it out there.
-                said_by: if evidence(row).get("told").is_some() {
-                    vec![SaidBy::OtherPerson]
-                } else {
-                    her_in_group
-                },
-            },
-        ),
-        ("narrative", Said::Own) => (
-            ("her".to_string(), Named::Her),
-            Hang::Span {
-                said_by: vec![SaidBy::Her],
-                day: day_of(row),
-            },
-        ),
-        _ => return None,
-    };
-    (!text.is_empty()).then_some(Home {
+    let (user_id, audience) = kept_in(row, site_owner)?;
+    let person = them(row).map(|user_id| audience::person_key(&audience, user_id));
+    let before = before.map(|before| hang::Before {
+        id: &before.id,
+        source: &before.source,
+        reason: before.reason.as_deref(),
+    });
+    let home = hang::home(
+        &as_row(row),
+        &audience,
+        person
+            .as_deref()
+            .and_then(|key| key.strip_prefix("person:")),
+        before.as_ref(),
+    )?;
+    Some(Home {
         user_id,
+        key: home.key,
+        named: match home.named {
+            hang::Named::Person => Named::Person(them(row)?),
+            hang::Named::Group => Named::Group(audience.strip_prefix("group:")?.to_string()),
+            hang::Named::Her => Named::Her,
+        },
+        hang: home.hang,
+        text: home.text,
         audience,
-        key,
-        named,
-        hang,
-        text,
     })
+}
+
+/// Whether `row`, kept in `audience`, is evidence that counts for a view,
+/// as the core says. A venue the site knows no audience by is no one's
+/// private talk to it, though the row is kept with that account's.
+pub(crate) fn counts(row: &agent_memories::Model, audience: &str) -> bool {
+    (row.venue == "private" || row.venue == OWN_VENUE) && hang::counts(&as_row(row), audience)
 }
 
 #[cfg(test)]
@@ -315,6 +158,10 @@ mod tests {
             updated_at: at,
             superseded_by: None,
             origin: "site".into(),
+            happened: None,
+            refs: None,
+            written_by: None,
+            words_at: None,
         }
     }
 

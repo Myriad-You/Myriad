@@ -41,6 +41,11 @@ pub async fn write_own_day<C: ConnectionTrait>(
         updated_at: Set(crate::clock::now().fixed_offset()),
         superseded_by: Set(None),
         origin: Set(super::ORIGIN_SITE.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(super::provenance::written_by::OWN_DAY.into())),
+        // When it is written, not the day it is of.
+        words_at: Set(Some(crate::clock::now().fixed_offset())),
     };
     let inserted = agent_memories::Entity::insert(row)
         .on_conflict(
@@ -79,6 +84,8 @@ pub async fn remember_own<C: ConnectionTrait>(
     }
     let now = crate::clock::now().fixed_offset();
     let id = format!("own_{}", uuid::Uuid::new_v4().simple());
+    #[cfg(test)]
+    let (now, id) = crate::services::channel_group::g0_pins::memory("own", now, id);
     let row = agent_memories::ActiveModel {
         id: Set(id.clone()),
         user_id: Set(None),
@@ -100,6 +107,10 @@ pub async fn remember_own<C: ConnectionTrait>(
         updated_at: Set(now),
         superseded_by: Set(None),
         origin: Set(super::ORIGIN_SITE.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(super::provenance::written_by::OWN.into())),
+        words_at: Set(Some(now)),
     };
     agent_memories::Entity::insert(row)
         .exec_without_returning(db)
@@ -232,7 +243,7 @@ pub async fn retire_own_in_favor_of<C: ConnectionTrait>(
     let result = agent_memories::Entity::update_many()
         .set(agent_memories::ActiveModel {
             invalid_at: Set(Some(now)),
-            invalid_reason: Set(Some(reason.chars().take(16).collect())),
+            invalid_reason: Set(Some(record::reason(reason))),
             superseded_by: Set(by.map(str::to_string)),
             updated_at: Set(now),
             ..Default::default()

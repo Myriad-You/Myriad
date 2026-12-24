@@ -1,8 +1,8 @@
 //! Her records as rows of her log (b1 of protocol 2): her persona, what she
 //! wears, her mood's anchor and each change of it, her state toward the
 //! owner, what she means to do, what she said first, her life (pace, what she is doing, her vitals,
-//! her serials, the game of soup), her stickers and her diary, so another end
-//! her mind moves to has her whole.
+//! her serials, the game of soup), her stickers, her diary and what stays on
+//! her mind, so another end her mind moves to has her whole.
 //!
 //! The rows are written by comparing, not at each place a record changes
 //! ([`sync`]): every record of these kinds as the site has it now
@@ -46,18 +46,20 @@ use myriad_persona_log::{
 };
 use myriad_persona_sync::{EntityVersion, FORMAT_VERSION, Kind, State, persona::PersonaBody};
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, Statement, TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, Statement, TransactionTrait,
 };
 use serde_json::Value;
 
 use super::gone::{self, Refused};
 use super::{Error, NODE, Owner, keys, store};
+#[cfg(test)]
+use crate::services::persona_sync::lease::order;
 use crate::services::persona_sync::{assets, snapshot};
 
 /// The kinds whose records are her log's rows here, in the order they are
 /// compared. Her memories are compared on their own ([`super::memories`]),
 /// her nodes go in as they are written; her talk is D6.
-pub const KINDS: [Kind; 18] = [
+pub const KINDS: [Kind; 19] = [
     Kind::Persona,
     Kind::Outfit,
     Kind::AffectAnchor,
@@ -76,6 +78,7 @@ pub const KINDS: [Kind; 18] = [
     Kind::Sticker,
     Kind::Undertone,
     Kind::Diary,
+    Kind::OnMind,
 ];
 
 /// What the owner changes of her on the site's settings page: compared (as
@@ -88,6 +91,13 @@ const EVERY: usize = i64::MAX as usize;
 
 /// More records than this going in one taking in is logged (counts only).
 const MANY_GONE: usize = 20;
+
+/// How many records and memories one transaction of a comparison writes at
+/// most, or looks up in her log: it holds both of her log's audiences, and
+/// what is said to her meanwhile waits for them a second at most
+/// (`lock_timeout`) before it stays on the site only. An upgrade that has
+/// every one written again would hold them far longer.
+pub(super) const AT_ONCE: usize = 50;
 
 /// A comparison above this is logged: it runs at the end of each turn.
 const SLOW: Duration = Duration::from_millis(100);
@@ -169,11 +179,56 @@ pub async fn sync(
     site_owner: i32,
 ) -> Result<Synced, Error> {
     let started = Instant::now();
-    if !store::account(db, site_owner)
-        .await?
-        .is_some_and(|account| account.on())
-    {
+    if !on(db, site_owner).await? {
         return Ok(Synced::default());
+    }
+    let owner = super::owner(db, site_owner).await?;
+    let mut synced = Synced::default();
+    // Each looked at once, however many transactions it takes.
+    let mut done = BTreeSet::new();
+    let pictures = assets::Pictures::new(db, owner.user);
+    while compare_some(db, root, &owner, &pictures, &mut done, &mut synced).await? {}
+    // Her memories taken in again now when anything asked it (`again`):
+    // the relay takes in only when a batch comes. Outside the comparison's
+    // transaction and its locks.
+    if let Some(taking) = super::again::take() {
+        match super::memories::take_in(db, root, &owner).await {
+            Ok(_) => taking.went(),
+            Err(error) => {
+                taking.failed();
+                tracing::warn!(%error, "[her-log] her memories were not all taken in again");
+            }
+        }
+    }
+    // Her nodes too: what was written while the log was off, or before.
+    match crate::services::agent::merope::memory_nodes::logged::catch_up_all(db, root, &owner).await
+    {
+        Ok(put) => synced.nodes = put,
+        Err(error) => tracing::warn!(%error, "[her-log] her nodes did not all reach her log"),
+    }
+    synced.took = started.elapsed();
+    Ok(synced)
+}
+
+/// Whether the log of `user`'s is on and synced.
+async fn on(db: &DatabaseConnection, user: i32) -> Result<bool, Error> {
+    let account = store::account(db, user).await?;
+    Ok(account.is_some_and(|account| account.on()))
+}
+
+/// Compares what is not `done` yet, [`AT_ONCE`] at most, in a transaction of
+/// its own, and adds what it wrote to `synced`. Whether more is left.
+async fn compare_some(
+    db: &DatabaseConnection,
+    root: &dyn keys::Root,
+    owner: &Owner,
+    pictures: &assets::Pictures,
+    done: &mut BTreeSet<String>,
+    synced: &mut Synced,
+) -> Result<bool, Error> {
+    // Turned off since the last one.
+    if !on(db, owner.user).await? {
+        return Ok(false);
     }
     let grant = super::lease::current(db).await?;
     let author = if grant.held_by(NODE) {
@@ -185,21 +240,51 @@ pub async fn sync(
         .into_iter()
         .filter(|kind| author.0 == Author::Her || THE_OWNERS.contains(kind))
         .collect();
-    let owner = super::owner(db, site_owner).await?;
     let now = crate::clock::now().timestamp_millis();
-    let records = records(db, &owner, &kinds, now).await?;
+    let mut records = records_on(db, pictures, owner, &kinds, now).await?;
 
     let txn = db.begin().await?;
-    let known = known(&txn, site_owner).await?;
-    let mut synced = Synced::default();
+    one_at_a_time(&txn, owner.user).await?;
+    // Both of her log's audiences, before anything here is written: a
+    // forgetting takes them before it deletes the rows written here (her
+    // memories, what was last said of them), so this never holds one of
+    // those as it waits for the log.
+    store::lock_hers(&txn, owner).await?;
+    let known = known(&txn, owner.user).await?;
+    // Gone from here, and her log not told: one gone here already as her
+    // log has it says nothing (`take_in`).
+    let went = |records: &BTreeMap<String, Record>, object: &str, digest: &str| {
+        !records.contains_key(object)
+            && !digest.is_empty()
+            && kind_of(object).is_some_and(|kind| kinds.contains(&kind))
+    };
+    if records
+        .values()
+        .any(|record| known.get(&record.object) != Some(&record.digest))
+        || known
+            .iter()
+            .any(|(object, digest)| went(&records, object, digest))
+    {
+        // Something to write, read before the locks: taken in, merged or
+        // forgotten while this waited, it would be written as it was. Read
+        // again, and nothing changes it now but a change made here, which
+        // the next comparison writes.
+        records = records_on(&txn, pictures, owner, &kinds, now).await?;
+    }
+    let mut room = AT_ONCE;
     for record in records.values() {
-        if known.get(&record.object) == Some(&record.digest) {
+        if known.get(&record.object) == Some(&record.digest) || done.contains(&record.object) {
             continue;
         }
+        if room == 0 {
+            txn.commit().await?;
+            return Ok(true);
+        }
+        room -= 1;
         store::write_row_on(
             &txn,
             root,
-            &owner,
+            owner,
             &record.audience,
             None,
             &record.object,
@@ -208,60 +293,50 @@ pub async fn sync(
             author,
         )
         .await?;
-        keep(&txn, site_owner, &record.object, &record.digest).await?;
+        keep(&txn, owner.user, &record.object, &record.digest).await?;
+        done.insert(record.object.clone());
         synced.written += 1;
     }
-    let compared: BTreeSet<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
     for (object, digest) in &known {
-        // Gone here already as her log has it (`take_in`).
-        if records.contains_key(object) || digest.is_empty() {
-            continue;
-        }
-        let Some(kind) = kind_of(object) else {
+        let Some(kind) = kind_of(object).filter(|_| went(&records, object, digest)) else {
             continue;
         };
-        if !compared.contains(kind.as_str()) {
+        if room == 0 {
+            txn.commit().await?;
+            return Ok(true);
+        }
+        if !gone(&txn, root, owner, object, kind, now, author).await? {
             continue;
         }
-        if !gone(&txn, root, &owner, object, kind, now, author).await? {
-            continue;
-        }
-        drop_known(&txn, site_owner, object).await?;
+        room -= 1;
+        drop_known(&txn, owner.user, object).await?;
         synced.gone += 1;
     }
     // Her memories, while she thinks here.
+    let (mut left, mut look_again) = (false, false);
     if let (Author::Her, Some(epoch)) = author {
-        synced.memories = super::memories::compare(&txn, root, &owner, epoch, &known, now).await?;
+        let mut share = super::memories::Share {
+            done,
+            room,
+            left: false,
+        };
+        let wrote =
+            super::memories::compare(&txn, root, owner, epoch, &known, now, &mut share).await?;
+        left = share.left;
+        look_again = wrote.to_look_at > 0;
+        synced.memories.add(wrote);
     }
     txn.commit().await?;
-    // Her nodes too: what was written while the log was off, or before.
-    match crate::services::agent::merope::memory_nodes::logged::catch_up_all(db, root, &owner).await
-    {
-        Ok(put) => synced.nodes = put,
-        Err(error) => tracing::warn!(%error, "[her-log] her nodes did not all reach her log"),
+    // Asked as soon as it is kept: her log is not to say so again, though a
+    // later transaction of this comparison fails.
+    if look_again {
+        super::again::ask();
     }
-    synced.took = started.elapsed();
-    Ok(synced)
+    Ok(left)
 }
 
-/// Every record of `kinds` as the site has it now, as rows, by object.
-async fn records(
-    db: &DatabaseConnection,
-    owner: &Owner,
-    kinds: &[Kind],
-    now: i64,
-) -> Result<BTreeMap<String, Record>, Error> {
-    records_on(
-        db,
-        &assets::Pictures::new(db, owner.user),
-        owner,
-        kinds,
-        now,
-    )
-    .await
-}
-
-/// [`records`] read on `db` (a transaction too).
+/// Every record of `kinds` as the site has it now, as rows, by object, read
+/// on `db` (a transaction too).
 async fn records_on<C: ConnectionTrait>(
     db: &C,
     pictures: &assets::Pictures,
@@ -304,7 +379,7 @@ fn records_of(owner: &Owner, entity: &EntityVersion, now: i64) -> Vec<Record> {
             .collect();
     }
     let kind = entity.kind.as_str();
-    let Some(audience) = audience_of(owner, entity.kind) else {
+    let Some(audience) = audience_of(owner, entity.kind, &entity.id) else {
         return Vec::new();
     };
     let write = StateWrite {
@@ -324,9 +399,17 @@ fn records_of(owner: &Owner, entity: &EntityVersion, now: i64) -> Vec<Record> {
     }]
 }
 
-/// Whom a record's rows are for. The site's diary is of its talk with the
-/// owner only (every entry is about them), so it is theirs.
-fn audience_of(owner: &Owner, kind: Kind) -> Option<String> {
+/// Whom a record's rows are for, of `kind` under `id`. The site's diary is
+/// of its talk with the owner only (every entry is about them), so it is
+/// theirs. What stays on her mind is hers (`own`) or between her and the
+/// owner (`owner`) by its id, gone or not (`payloads::state_fits`).
+fn audience_of(owner: &Owner, kind: Kind, id: &str) -> Option<String> {
+    if kind == Kind::OnMind {
+        return Some(match id {
+            myriad_persona_sync::entity::ON_MIND_OWNER_ID => owner.personal(),
+            _ => Owner::OWN.to_string(),
+        });
+    }
     Some(match state_audience(kind.as_str())? {
         StateAudience::Own => Owner::OWN.to_string(),
         StateAudience::Partner | StateAudience::Either => owner.personal(),
@@ -379,13 +462,13 @@ async fn gone(
         .await?;
         return Ok(true);
     }
-    let Some(audience) = audience_of(owner, kind) else {
-        return Ok(false);
-    };
     let id = object
         .rsplit_once(':')
         .map(|(_, id)| id)
         .unwrap_or_default();
+    let Some(audience) = audience_of(owner, kind, id) else {
+        return Ok(false);
+    };
     let payload = serde_json::to_value(StateWrite {
         at: now,
         format: FORMAT_VERSION,
@@ -435,6 +518,44 @@ pub(super) async fn known<C: ConnectionTrait>(
     Ok(out)
 }
 
+/// Comparing and taking in one of her memories ([`super::memories`]) wait for
+/// each other, until the transaction ends: what one reads of a memory and of
+/// its digest, the other does not change meanwhile. So do a merge that lands
+/// here and an import (`persona_sync`), which write her memories too. Before
+/// queued memory work and every row (`persona_sync::lease::order`): taking in
+/// a memory forgotten elsewhere takes that lock with this one held.
+pub(crate) async fn one_at_a_time<C: ConnectionTrait>(db: &C, user: i32) -> Result<(), DbErr> {
+    #[cfg(test)]
+    order::check(db, order::Lock::HerRecords(user)).await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "SELECT pg_advisory_xact_lock(hashtextextended('myriad-her-records:' || $1, 0))",
+        vec![user.to_string().into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// What the log last has of `object`, by digest, and what was last taken in
+/// of it from another end.
+pub(super) async fn held<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    object: &str,
+) -> Result<(Option<String>, Option<String>), Error> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT digest, took FROM agent_her_state_rows WHERE user_id = $1 AND object = $2",
+            vec![user.into(), object.into()],
+        ))
+        .await?;
+    Ok(match row {
+        Some(row) => (Some(row.try_get("", "digest")?), row.try_get("", "took")?),
+        None => (None, None),
+    })
+}
+
 /// The log has `object` at `digest` now (written here, or taken in).
 pub(super) async fn keep<C: ConnectionTrait>(
     db: &C,
@@ -452,25 +573,53 @@ pub(super) async fn keep<C: ConnectionTrait>(
     Ok(())
 }
 
-/// The log has `object` at `digest` now, taken in from `row` another end wrote.
+/// The log has `object` at `digest` now, taken in from `row` another end wrote
+/// (of a memory, the core's mark of every row it was taken in with, none yet
+/// when it was only written here: [`super::memories`]).
 pub(super) async fn taken_in<C: ConnectionTrait>(
     db: &C,
     user: i32,
     object: &str,
     digest: &str,
-    row: &str,
+    row: Option<&str>,
 ) -> Result<(), Error> {
     db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         "INSERT INTO agent_her_state_rows (user_id, object, digest, took) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (user_id, object) DO UPDATE SET digest = EXCLUDED.digest, took = EXCLUDED.took",
-        vec![user.into(), object.into(), digest.into(), row.into()],
+        vec![
+            user.into(),
+            object.into(),
+            digest.into(),
+            row.map(str::to_string).into(),
+        ],
     ))
     .await?;
     Ok(())
 }
 
-/// The row from another end last taken in of each object.
+/// The memories `ids` were written here from another side's whole
+/// (`persona_sync`: a merge, an import): what was taken in of them is looked
+/// at again. What came may be without what the site's own rows say, or older
+/// than another end's. What the log was last told stays.
+pub(crate) async fn look_again<C: ConnectionTrait>(
+    db: &C,
+    user: i32,
+    ids: &[String],
+) -> Result<(), DbErr> {
+    let objects: Vec<String> = ids.iter().map(|id| format!("memory:{id}")).collect();
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "UPDATE agent_her_state_rows SET took = NULL \
+         WHERE user_id = $1 AND object = ANY($2) AND took IS NOT NULL",
+        vec![user.into(), objects.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// The row from another end last taken in of each object (of a memory, the
+/// mark of every one of them: [`super::memories`]).
 pub(super) async fn took<C: ConnectionTrait>(
     db: &C,
     user: i32,
@@ -564,6 +713,26 @@ pub async fn take_in(
     root: &dyn keys::Root,
     site_owner: i32,
 ) -> Result<usize, Error> {
+    for _ in 0..TAKE_IN_TRIES {
+        if let Some(taken) = take_in_once(db, root, site_owner).await? {
+            return Ok(taken);
+        }
+    }
+    // Compared each time meanwhile: left for the next time.
+    Ok(0)
+}
+
+/// How many times [`take_in`] reads her records again from the start when a
+/// comparison wrote what it had read while it waited for their lock.
+const TAKE_IN_TRIES: usize = 3;
+
+/// [`take_in`], once: `None` when what it read of them before their lock had
+/// changed once it held it, and nothing was written.
+async fn take_in_once(
+    db: &DatabaseConnection,
+    root: &dyn keys::Root,
+    site_owner: i32,
+) -> Result<Option<usize>, Error> {
     let owner = super::owner(db, site_owner).await?;
     let known = known(db, site_owner).await?;
     let took = took(db, site_owner).await?;
@@ -724,10 +893,10 @@ pub async fn take_in(
         .collect();
     // Settled as they are: not looked at again.
     for (object, row) in &absent {
-        taken_in(db, site_owner, object, "", row).await?;
+        taken_in(db, site_owner, object, "", Some(row)).await?;
     }
     if objects.is_empty() && forgotten.is_empty() && newly.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     let mut touched: BTreeSet<Kind> = entities.keys().map(|(kind, _)| *kind).collect();
@@ -795,6 +964,24 @@ pub async fn take_in(
 
     let outfits = removes.len();
     let txn = db.begin().await?;
+    // As comparing does, before her records and what was last said of them:
+    // the two write the same rows, each in an order of its own.
+    one_at_a_time(&txn, site_owner).await?;
+    // What was known and taken of them was read before the lock: a comparison
+    // that held it meanwhile may have written a newer one of the site's own
+    // (and what it last said of it), which an older one from another end is
+    // not to be written over. Read again; changed, all of it is read again.
+    let (known_now, took_now) = (
+        self::known(&txn, site_owner).await?,
+        self::took(&txn, site_owner).await?,
+    );
+    let mut looked = objects.keys().chain(&forgotten).chain(refused.keys());
+    if looked.any(|object| {
+        known_now.get(object) != known.get(object) || took_now.get(object) != took.get(object)
+    }) {
+        txn.rollback().await?;
+        return Ok(None);
+    }
     let rig = crate::services::persona_sync::merge::land_records(
         &txn, site_owner, plan, writes, removes, &urls, &rigs,
     )
@@ -821,13 +1008,13 @@ pub async fn take_in(
     // writes nothing of it.
     for (object, row) in &objects {
         let digest = now.get(object).map(|record| record.digest.as_str());
-        taken_in(&txn, site_owner, object, digest.unwrap_or(""), row).await?;
+        taken_in(&txn, site_owner, object, digest.unwrap_or(""), Some(row)).await?;
     }
     // One not taken as gone keeps no digest either: the site has it and her
     // log has it gone, so the next comparison writes it live.
     for object in refused.keys() {
         match objects.get(object).or_else(|| stands.get(object)) {
-            Some(row) => taken_in(&txn, site_owner, object, "", row).await?,
+            Some(row) => taken_in(&txn, site_owner, object, "", Some(row)).await?,
             None => keep(&txn, site_owner, object, "").await?,
         }
     }
@@ -871,7 +1058,7 @@ pub async fn take_in(
     if let Some(Some(rig)) = rig {
         crate::services::merope_rig::mirror_active_asset(Some(rig)).await;
     }
-    Ok(objects.len() + forgotten.len())
+    Ok(Some(objects.len() + forgotten.len()))
 }
 
 /// Whether a row's body says its record is gone (a persona field, null, is a
@@ -959,6 +1146,19 @@ async fn remove_here<C: ConnectionTrait>(db: &C, user: i32, object: &str) -> Res
             "DELETE FROM runtime_registry WHERE namespace = $1 AND record_id = $2",
             vec![her::SERIAL_NAMESPACE.into(), format!("work:{id}").into()],
         ),
+        // The one the site keeps, when it is the one gone: about the owner
+        // (`owner`), or her own (`own`). One that came in its place stays.
+        "on_mind" => (
+            "DELETE FROM runtime_registry WHERE namespace = $1 AND record_id = $2 \
+             AND CASE WHEN $3 THEN payload->>'about' = $4 \
+               ELSE jsonb_typeof(payload->'about') IS DISTINCT FROM 'number' END",
+            vec![
+                her::ON_MIND_NAMESPACE.into(),
+                her::ON_MIND_RECORD.into(),
+                (id == myriad_persona_sync::entity::ON_MIND_OWNER_ID).into(),
+                user.to_string().into(),
+            ],
+        ),
         _ => return Ok(()),
     };
     db.execute_raw(Statement::from_sql_and_values(
@@ -969,3 +1169,7 @@ async fn remove_here<C: ConnectionTrait>(db: &C, user: i32, object: &str) -> Res
     .await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "state_on_mind_tests.rs"]
+mod on_mind_tests;

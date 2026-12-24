@@ -14,6 +14,7 @@
 //! - Recalled text is data. Callers inject it through an untrusted block.
 
 use myriad_agent_rules::memory::audience as rules;
+use myriad_memory::{fade, record};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr,
     EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
@@ -27,16 +28,19 @@ mod cues;
 mod evidence;
 mod lookup;
 mod own;
+pub mod provenance;
 mod recall;
 mod said_of_herself;
 mod upkeep;
 mod venue;
 
 pub use asked::*;
-pub use cues::{cues_of, keep_cues, without_cues};
+pub(crate) use cues::with_cues;
+pub use cues::{cues_of, drop_vector, keep_cues, merge_cues, put_cues, without_cues};
 pub use evidence::*;
 pub use lookup::*;
 pub use own::*;
+pub(crate) use provenance::tell_refs;
 pub use recall::*;
 pub use said_of_herself::*;
 pub use upkeep::*;
@@ -44,71 +48,17 @@ pub use venue::*;
 
 /// Active rows kept per person. Past this, the least important and least
 /// recently used rows fade: excluded from recall, free to be learned again.
-pub const MAX_ACTIVE_PER_USER: u64 = 1000;
+pub const MAX_ACTIVE_PER_USER: u64 = record::MAX_ACTIVE;
 /// The side a row comes from when this site writes it (`origin`).
 pub const ORIGIN_SITE: &str = "site";
-/// Stored text is a single fact, not a transcript.
-pub const MAX_CONTENT_CHARS: usize = 400;
-/// A memory is about a few things, not a topic list.
-pub const MAX_CONCEPTS: usize = 5;
-pub const MAX_ALIASES: usize = 5;
-const MAX_CONCEPT_CHARS: usize = 24;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryKind {
-    /// Something true about the person ("works nights", "has a cat").
-    Fact,
-    /// What the person likes or wants done a certain way.
-    Preference,
-    /// How a kind of task went wrong and what to do instead.
-    Lesson,
-    /// A way of doing a task that worked.
-    Pattern,
-    /// A day of her own life, told by her. Belongs to no one else and names
-    /// no one (see [`write_own_day`]).
-    Narrative,
-    /// Something she found out on her own, in her own words. Kept with the
-    /// audience of the conversation that made her curious.
-    Knowledge,
-    /// Something Work did for the person: what was asked and how it ended,
-    /// with the run's record as evidence. One per finished run; recalled
-    /// only when what is asked now names it (see [`named_done`]).
-    Done,
-}
-
-impl MemoryKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fact => "fact",
-            Self::Preference => "preference",
-            Self::Lesson => "lesson",
-            Self::Pattern => "pattern",
-            Self::Narrative => "narrative",
-            Self::Knowledge => "knowledge",
-            Self::Done => "done",
-        }
-    }
-
-    /// Everything a person told us about themselves.
-    pub const ABOUT_PERSON: [Self; 2] = [Self::Fact, Self::Preference];
-    /// How Work should go about things for this person.
-    pub const FOR_WORK: [Self; 4] = [Self::Preference, Self::Fact, Self::Lesson, Self::Pattern];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Speaker {
-    User,
-    Agent,
-}
-
-impl Speaker {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Agent => "agent",
-        }
-    }
-}
+/// What one memory is (its kinds, who said it, how much of each part is
+/// kept, how what is about to be kept is cleaned) is `myriad_memory::record`,
+/// one copy for the site and every other end. Of a kind: a narrative is
+/// written by [`write_own_day`], and what was done is recalled only when what
+/// is asked now names it (see [`named_done`]).
+#[cfg(test)]
+pub use myriad_memory::record::MAX_CONTENT_CHARS;
+pub use myriad_memory::record::{Kind as MemoryKind, Speaker, clean_concepts, normalize_content};
 
 /// Who was present when something was said, and where.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -212,52 +162,6 @@ pub fn audience_admits(original: &[i32], present: &Audience) -> bool {
 
 pub use myriad_agent_rules::Concept;
 
-fn clean_name(text: &str) -> Option<String> {
-    let text: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_CONCEPT_CHARS)
-        .collect();
-    // A lone Latin letter or digit would match inside almost anything.
-    let meaningful = text.chars().filter(|ch| ch.is_alphanumeric()).count() >= 2
-        || text
-            .chars()
-            .any(|ch| ch.is_alphanumeric() && !ch.is_ascii());
-    meaningful.then_some(text)
-}
-
-/// Trim, cap and de-duplicate model-written concepts. Order is kept.
-pub fn clean_concepts(raw: Vec<Concept>) -> Vec<Concept> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for concept in raw {
-        let Some(name) = clean_name(&concept.name) else {
-            continue;
-        };
-        if !seen.insert(name.to_lowercase()) {
-            continue;
-        }
-        let mut aliases: Vec<String> = Vec::new();
-        for alias in concept.aliases.iter().filter_map(|alias| clean_name(alias)) {
-            let key = alias.to_lowercase();
-            if key != name.to_lowercase() && !aliases.iter().any(|kept| kept.to_lowercase() == key)
-            {
-                aliases.push(alias);
-            }
-            if aliases.len() == MAX_ALIASES {
-                break;
-            }
-        }
-        out.push(Concept { name, aliases });
-        if out.len() == MAX_CONCEPTS {
-            break;
-        }
-    }
-    out
-}
-
 fn concepts_of(model: &agent_memories::Model) -> Vec<Concept> {
     serde_json::from_value(model.concepts.clone()).unwrap_or_default()
 }
@@ -321,16 +225,6 @@ impl From<agent_memories::Model> for MemoryRecord {
     }
 }
 
-/// Whitespace-collapsed, capped text used both to store and to compare.
-pub fn normalize_content(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_CONTENT_CHARS)
-        .collect()
-}
-
 fn audience_of(model: &agent_memories::Model) -> Vec<i32> {
     let members: Vec<i32> = model
         .audience
@@ -356,7 +250,7 @@ fn audience_of(model: &agent_memories::Model) -> Vec<i32> {
 /// keeps coming up (see `myriad_agent_rules::memory::strength::short_readiness`);
 /// once the stretch of talk is over, what lasts of it is kept for good under
 /// `chat` (see `merope::chat_remember`).
-pub const SHORT_NOTE_SOURCE: &str = "chat_note";
+pub const SHORT_NOTE_SOURCE: &str = record::SHORT_NOTE_SOURCE;
 
 /// Where a memory another end of hers kept for good is kept, when the site
 /// has no source of its own by the name that end gave it (see
@@ -371,15 +265,26 @@ pub const SYNC_SOURCE: &str = "sync";
 /// about my ex"): a fact of theirs like any other, except that it never
 /// fades, and that she is always shown it when she keeps something of them
 /// ([`asked_not_to_keep`]).
-pub const ASKED_SOURCE: &str = "asked";
+pub const ASKED_SOURCE: &str = myriad_merope::not_to_keep::ASKED_SOURCE;
 
 /// Until when someone asked to be left alone (`merope::left_alone`): never
 /// recalled, and never fades by itself.
-pub const LEFT_ALONE_SOURCE: &str = "left_alone";
+pub const LEFT_ALONE_SOURCE: &str = myriad_merope::not_to_keep::LEFT_ALONE_SOURCE;
 
-/// What someone asked of her, read only where it holds her back, never to
-/// say anything from.
-pub(crate) const HOLDS_BACK: [&str; 2] = [ASKED_SOURCE, LEFT_ALONE_SOURCE];
+/// What someone asked of her ([`ASKED_SOURCE`], [`LEFT_ALONE_SOURCE`]), read
+/// only where it holds her back, never to say anything from; and the sources
+/// of rows recalled on their own, not with ordinary memories (bits, see
+/// `merope::bits`; notes on people outside the community, `merope::strangers`;
+/// what she meant to come back to with someone, `merope::threads`; what a
+/// group told her about herself, `merope::making_sense`; what someone is to
+/// her; what days in a group were like, `merope::bits`; what still stings
+/// with someone, `merope::sore`; whom she takes someone in a group for,
+/// `merope::recognizing`; her speaking up unasked in a group,
+/// `merope::others`; how she comes across, `merope::bits`; the line for each
+/// day with someone, `merope::chat_days`; a group's own words,
+/// `merope::jargon`). Both are columns of the one table of where memories
+/// come from, `myriad_memory::sources`.
+pub(crate) use myriad_memory::sources::{HOLDS_BACK, KEPT_APART};
 
 /// Where a Work lesson or pattern the extraction drew from one run is kept
 /// until it holds: recalled by Work alone, until a run it was shown in is
@@ -450,32 +355,6 @@ pub(crate) async fn rows_with<C: ConnectionTrait>(
         .filter(|row| !KEPT_APART.contains(&row.source.as_str()))
         .collect())
 }
-
-/// Sources of rows recalled on their own, not with ordinary memories: bits
-/// (see `merope::bits`), notes on people outside the community (see
-/// `merope::strangers`), what she meant to come back to with someone (see
-/// `merope::threads`), what a group told her about herself (see
-/// `merope::making_sense`), what someone is to her, what days in a group
-/// were like (see `merope::bits`), what still stings with someone (see
-/// `merope::sore`), whom she takes someone in a group for (see
-/// `merope::recognizing`), her speaking up unasked in a group (see
-/// `merope::others`), how she comes across (see `merope::bits`), the line
-/// for each day with someone (see `merope::chat_days`), and a group's own
-/// words (see `merope::jargon`).
-pub(crate) const KEPT_APART: [&str; 12] = [
-    "bit",
-    "stranger",
-    "thread",
-    "about_me",
-    "us",
-    "group_day",
-    "sore",
-    "maybe_is",
-    "spoke_up",
-    "lands",
-    "day_with",
-    "jargon",
-];
 
 async fn active_rows<C: ConnectionTrait>(
     db: &C,
@@ -627,6 +506,8 @@ async fn insert_new<C: ConnectionTrait>(
 ) -> Result<String, DbErr> {
     let now = crate::clock::now().fixed_offset();
     let id = format!("mem_{}", uuid::Uuid::new_v4().simple());
+    #[cfg(test)]
+    let (now, id) = crate::services::channel_group::g0_pins::memory("mem", now, id);
     agent_memories::ActiveModel {
         id: Set(id.clone()),
         user_id: Set(Some(memory.user_id)),
@@ -638,7 +519,7 @@ async fn insert_new<C: ConnectionTrait>(
         venue: Set(memory.audience.venue()),
         audience: Set(json!(memory.audience.members())),
         concepts: Set(json!(clean_concepts(memory.concepts))),
-        importance: Set(memory.importance.clamp(0.0, 1.0)),
+        importance: Set(record::importance(memory.importance)),
         access_count: Set(0),
         last_accessed_at: Set(None),
         valid_from: Set(now),
@@ -648,6 +529,10 @@ async fn insert_new<C: ConnectionTrait>(
         updated_at: Set(now),
         superseded_by: Set(None),
         origin: Set(origin.into()),
+        happened: Set(None),
+        refs: Set(None),
+        written_by: Set(Some(provenance::written_by::REMEMBER.into())),
+        words_at: Set(Some(now)),
     }
     .insert(db)
     .await?;
@@ -744,7 +629,7 @@ pub async fn retire_in_favor_of<C: ConnectionTrait>(
     let result = agent_memories::Entity::update_many()
         .set(agent_memories::ActiveModel {
             invalid_at: Set(Some(now)),
-            invalid_reason: Set(Some(reason.chars().take(16).collect())),
+            invalid_reason: Set(Some(record::reason(reason))),
             superseded_by: Set(by.map(str::to_string)),
             updated_at: Set(now),
             ..Default::default()
@@ -761,34 +646,65 @@ pub async fn retire_in_favor_of<C: ConnectionTrait>(
 /// [`MAX_ACTIVE_PER_USER`]. Only what the site wrote counts and fades: a
 /// memory another end wrote is that end's to let go.
 async fn fade_excess<C: ConnectionTrait>(db: &C, user_id: i32) -> Result<(), DbErr> {
-    let mut rows = agent_memories::Entity::find()
+    let rows = agent_memories::Entity::find()
         .filter(agent_memories::Column::UserId.eq(user_id))
         .filter(agent_memories::Column::Origin.eq(ORIGIN_SITE))
         .filter(agent_memories::Column::Source.is_not_in(HOLDS_BACK))
         .filter(agent_memories::Column::InvalidAt.is_null())
         .all(db)
         .await?;
-    if rows.len() as u64 <= MAX_ACTIVE_PER_USER {
+    let now = crate::clock::now().fixed_offset();
+    let ids: Vec<String> = fade::excess(
+        &rows.iter().map(fade_row).collect::<Vec<_>>(),
+        now,
+        FADES_HERE,
+    )
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    if ids.is_empty() {
         return Ok(());
     }
-    rows.sort_by(|left, right| fade_order(left, right));
-    let excess = rows.len() - MAX_ACTIVE_PER_USER as usize;
-    let ids: Vec<String> = rows.into_iter().take(excess).map(|row| row.id).collect();
     retire(db, user_id, &ids, "faded").await?;
     Ok(())
 }
 
+/// What counts toward the limit and fades on the site
+/// (`myriad_memory::fade`): only what the site wrote, a short note as ready
+/// as short notes are.
+const FADES_HERE: fade::Whose<'static> = fade::Whose {
+    origin: Some(ORIGIN_SITE),
+    short_notes: true,
+};
+
+fn fade_row(row: &agent_memories::Model) -> fade::Row<'_> {
+    fade::Row {
+        id: &row.id,
+        source: &row.source,
+        origin: Some(&row.origin),
+        importance: row.importance,
+        created_at: row.created_at,
+        access_count: row.access_count,
+        last_accessed_at: row.last_accessed_at,
+    }
+}
+
 /// First to fade: least important, then least ready to come to mind (see
 /// `strength`): seldom recalled, and not lately.
+#[cfg(test)]
 fn fade_order(left: &agent_memories::Model, right: &agent_memories::Model) -> std::cmp::Ordering {
     let now = crate::clock::now().fixed_offset();
-    left.importance
-        .partial_cmp(&right.importance)
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| readiness(left, now).total_cmp(&readiness(right, now)))
+    fade::order(
+        &fade_row(left),
+        &fade_row(right),
+        now,
+        FADES_HERE.short_notes,
+    )
 }
 
 #[cfg(test)]
 mod db_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod words_at_tests;

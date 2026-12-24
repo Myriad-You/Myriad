@@ -36,6 +36,7 @@ use chrono::{DateTime, Utc};
 use myriad_nodes::{
     body::{Action, IntentStatus, Origin, Trigger},
     entries::{self, FactRowsInput, Start, row_id_from},
+    hang::row_intent,
     intents::{self, AdmitInput},
     trust::Known,
 };
@@ -68,21 +69,8 @@ pub(crate) fn intent_id(prefix: &str, id: &str) -> String {
     format!("{prefix}{id}").chars().take(64).collect()
 }
 
-/// What a row retiring as `reason` says of its intent.
-pub(crate) fn status_of(source: &str, reason: Option<&str>) -> IntentStatus {
-    if let Some(word) = reason.and_then(|reason| reason.strip_prefix("intent_"))
-        && let Ok(status) = serde_json::from_value::<IntentStatus>(json!(word))
-        && status != IntentStatus::Waiting
-    {
-        return status;
-    }
-    match (source, reason) {
-        ("thread", Some("reached_out")) => IntentStatus::Said,
-        ("thread", Some("taken_up")) => IntentStatus::Done,
-        ("want", Some("came_true")) => IntentStatus::Done,
-        _ => IntentStatus::Dropped,
-    }
-}
+/// What a row retiring as `reason` says of its intent, as the core has it.
+pub(crate) use myriad_nodes::hang::row_intent_status as status_of;
 
 fn word(status: IntentStatus) -> String {
     serde_json::to_value(status)
@@ -146,15 +134,6 @@ fn evidence(row: &agent_memories::Model) -> Value {
         .as_deref()
         .and_then(|evidence| serde_json::from_str(evidence).ok())
         .unwrap_or(Value::Null)
-}
-
-fn cut(text: &str) -> String {
-    homes::clean(text)
-        .chars()
-        .take(myriad_nodes::limits::TEXT_CHARS)
-        .collect::<String>()
-        .trim()
-        .to_string()
 }
 
 /// One side kept in step: whose and which audience, the node its intents
@@ -369,29 +348,18 @@ async fn as_intent(
     now: DateTime<Utc>,
 ) -> Result<Option<(String, Vec<String>, Option<Trigger>)>, Error> {
     let cite = format!("{}{}", myriad_nodes::body::MEMORY_REF, row.id);
-    let content = cut(&row.content);
-    if content.is_empty() {
+    let Some(said) = row_intent(side.source, &row.content, row.evidence.as_deref()) else {
         return Ok(None);
-    }
+    };
     if side.source == "want" {
         // Hers alone, to say, resting on a live want of her own.
         let rests = row.source == "want"
             && row.venue == unified::OWN_VENUE
             && row.user_id.is_none()
             && row.invalid_at.is_none();
-        return Ok(rests.then(|| (content, vec![cite], None)));
+        return Ok(rests.then(|| (said.text, vec![cite], None)));
     }
-    let evidence = evidence(row);
-    let about = evidence["about"]
-        .as_str()
-        .map(homes::clean)
-        .unwrap_or_default();
-    let text = if about.is_empty() {
-        content
-    } else {
-        cut(&format!("{about} — {content}"))
-    };
-    let from = evidence["from"].as_str().map(str::to_string);
+    let from = evidence(row)["from"].as_str().map(str::to_string);
     let mut known = Known::default();
     if let Some(from) = &from
         && theirs(db, side.user_id, from).await?
@@ -404,10 +372,9 @@ async fn as_intent(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let trigger = evidence["due"]
-        .as_str()
-        .and_then(|due| DateTime::parse_from_rfc3339(due).ok())
-        .map(|due| Trigger::time(due.timestamp_micros(), &intent_store::zone_name(now)));
+    let trigger = said
+        .due
+        .map(|due| Trigger::time(due, &intent_store::zone_name(now)));
     let admitted = intents::admit(AdmitInput {
         origin: Origin::Her,
         action: Some(Action::Say),
@@ -416,7 +383,7 @@ async fn as_intent(
         trigger: trigger.clone(),
         known,
     })?;
-    Ok(admitted.admitted.then_some((text, because, trigger)))
+    Ok(admitted.admitted.then_some((said.text, because, trigger)))
 }
 
 /// One side kept in step at `now`.

@@ -10,7 +10,7 @@
 //!   started the first time.
 //! - **A span**: one of a day, from its start to the next in her zone.
 //! - **A view**: only when the row counts as evidence for one
-//!   (`trust::view_may_change`); else an entry, as [`super::homes`] says.
+//!   ([`homes::counts`]); else an entry.
 //! - **Something not wrapped up**: a sore spot, with each later version of
 //!   it (mended, let go of) written on the same item.
 //!
@@ -29,13 +29,12 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{NaiveDate, TimeZone};
 use myriad_nodes::{
     BODY_VERSION, SaidBy,
     body::MEMORY_REF,
     entries::{self, FactRowsInput, Start, row_id_from},
+    hang::{OpenItem, SORE_ITEM, day_bounds, sore_closed, sore_item},
     key::Key,
-    trust::{Known, view_may_change},
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
@@ -51,8 +50,7 @@ use super::{
     write::{Beside, write_with},
 };
 use crate::models::entities::agent_memories;
-use crate::services::agent::memory::unified::OWN_VENUE;
-use crate::services::agent::merope::sore;
+use crate::services::agent::merope::{clock, sore};
 use crate::services::runtime_registry as registry;
 
 /// Where a memory that could not be put on her nodes is kept until her next
@@ -60,8 +58,6 @@ use crate::services::runtime_registry as registry;
 pub(crate) const LATER_NAMESPACE: &str = "merope_memory_node_hang_later";
 /// How long it is kept at all.
 const LATER_KEPT: i64 = 30 * 86_400;
-/// How the id of an item a sore spot is hung on begins.
-const SORE_ITEM: &str = "sore-";
 
 /// The site owner, with whom groups and her own are kept.
 pub(crate) async fn site_owner(db: &DatabaseConnection) -> Option<i32> {
@@ -161,7 +157,7 @@ pub(crate) async fn hang_later(db: &DatabaseConnection) {
 
 /// Open items of `user_id`'s `audience` that `rows` (her upkeep's) close,
 /// and that are a sore spot she has not let go of (the items a sore spot
-/// is hung on, [`item_of`]; not another that only names one): closed on
+/// is hung on, [`sore_item`]; not another that only names one): closed on
 /// her node, she has let it go, as at night (`sore::let_go`). Any version
 /// of the item counts: closing it names why it is closed, not what stung.
 /// What fails is said in the log; the rows stand.
@@ -185,20 +181,7 @@ pub(crate) async fn closed(db: &DatabaseConnection, user_id: i32, audience: &str
                 continue;
             }
         };
-        let item = &head["open"][item];
-        let versions = std::iter::once(item)
-            .chain(item["history"].as_array().into_iter().flatten())
-            .chain(item["rivals"].as_array().into_iter().flatten());
-        for version in versions {
-            named.extend(
-                version["value"]["because"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|cite| cite.as_str()?.strip_prefix(MEMORY_REF))
-                    .map(str::to_string),
-            );
-        }
+        named.extend(sore_closed(item, &because_of(&head["open"][item])));
     }
     if named.is_empty() {
         return;
@@ -316,77 +299,36 @@ fn entry(home: &Home, memory: &str, said_by: &[SaidBy]) -> Result<Vec<RowIn>, Er
     })?))
 }
 
-fn sorted(said_by: &[SaidBy]) -> Vec<SaidBy> {
-    let set: BTreeSet<SaidBy> = said_by.iter().copied().collect();
-    set.into_iter().collect()
-}
-
-/// `day` from its start to the next in her zone, Unix microseconds.
-fn day_bounds(day: NaiveDate) -> Option<(i64, i64)> {
-    let zone = crate::services::agent::merope::clock::zone();
-    let at = |day: NaiveDate| {
-        zone.from_local_datetime(&day.and_hms_opt(0, 0, 0)?)
-            .earliest()
-            .map(|at| at.timestamp_micros())
-    };
-    Some((at(day)?, at(day.succ_opt()?)?))
-}
-
 /// The `base` of the next write to the item `id` of `field` on `head`.
 fn base_of(head: Option<&Value>, field: &str, id: &str) -> Value {
     head.and_then(|head| head[field][id].get("base").cloned())
         .unwrap_or_else(|| json!([]))
 }
 
-/// The item on `head` an earlier row `follows` is kept on: the one that
-/// cites it, else one of its own.
-fn item_of(head: Option<&Value>, follows: Option<&str>, memory: &str) -> String {
-    if let Some(follows) = follows {
-        let cite = Value::from(format!("{MEMORY_REF}{follows}"));
-        // Only among the sore spots' own items: one her upkeep made that
-        // only names it (an `o…` item, first in the map's order) is not it.
-        // In any version: her upkeep may have closed it since, for its own
-        // reason.
-        let cites = |version: &Value| {
-            version["value"]["because"]
-                .as_array()
-                .is_some_and(|because| because.contains(&cite))
-        };
-        let found = head
-            .and_then(|head| head["open"].as_object())
-            .and_then(|open| {
-                open.iter().find(|(id, item)| {
-                    id.starts_with(SORE_ITEM)
-                        && (cites(item)
-                            || ["history", "rivals"].iter().any(|field| {
-                                item[*field]
-                                    .as_array()
-                                    .is_some_and(|versions| versions.iter().any(cites))
-                            }))
-                })
-            })
-            .map(|(id, _)| id.clone());
-        if let Some(found) = found {
-            return found;
-        }
-    }
-    let of: String = follows
-        .unwrap_or(memory)
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-        .collect();
-    format!("{SORE_ITEM}{of}").chars().take(64).collect()
+/// What every version of `item` rests on: the one that stands, the ones
+/// before it and the ones beside it.
+fn because_of(item: &Value) -> Vec<String> {
+    std::iter::once(item)
+        .chain(item["history"].as_array().into_iter().flatten())
+        .chain(item["rivals"].as_array().into_iter().flatten())
+        .flat_map(|version| version["value"]["because"].as_array().into_iter().flatten())
+        .filter_map(|cite| cite.as_str().map(str::to_string))
+        .collect()
 }
 
-/// What `row`, cited as `cite`, is as evidence: her own words in the one
-/// person's private talk, or in her own, count; anything else is seen.
-fn known_for(row: &agent_memories::Model, cite: &str) -> Known {
-    let hers_there = row.speaker == "agent" && (row.venue == "private" || row.venue == OWN_VENUE);
-    let mut known = Known::default();
-    if hers_there {
-        known.her.insert(cite.to_string());
-    }
-    known
+/// The item on `head` the sore spot of the row `memory`, in the place of
+/// `follows`, is kept on ([`sore_item`]).
+pub(super) fn item_of(head: Option<&Value>, follows: Option<&str>, memory: &str) -> String {
+    let items: Vec<OpenItem> = head
+        .and_then(|head| head["open"].as_object())
+        .into_iter()
+        .flatten()
+        .map(|(id, item)| OpenItem {
+            id: id.clone(),
+            because: because_of(item),
+        })
+        .collect();
+    sore_item(&items, follows, memory)
 }
 
 /// Puts the memory row `memory_id` on her nodes ([module docs](self));
@@ -403,9 +345,10 @@ pub(crate) async fn hang(
         return Ok(false);
     };
     let before = before(db, &row.id).await?;
-    let Some(home) = homes::home(&row, before.as_ref(), site_owner) else {
+    let Some(mut home) = homes::home(&row, before.as_ref(), site_owner) else {
         return Ok(false);
     };
+    home.hang = home.hang.settled(homes::counts(&row, &home.audience));
     let Some(pen) = crate::services::her_log::pen::think() else {
         tracing::info!("[memory-nodes] a memory not put on her nodes: her mind is elsewhere");
         return Ok(false);
@@ -417,10 +360,10 @@ pub(crate) async fn hang(
         Hang::Entry { said_by } => entry(&home, &row.id, said_by)?,
         Hang::Span { said_by, day } => {
             let mut body = json!({
-                "version": BODY_VERSION, "sync": "shared", "saidBy": sorted(said_by),
+                "version": BODY_VERSION, "sync": "shared", "saidBy": said_by,
                 "audience": home.audience, "text": home.text, "refs": [cite],
             });
-            if let Some((from, to)) = day.and_then(day_bounds) {
+            if let Some((from, to)) = day.and_then(|day| day_bounds(day, &clock::zone())) {
                 body["from"] = json!(from);
                 body["to"] = json!(to);
             }
@@ -432,23 +375,17 @@ pub(crate) async fn hang(
                 author: Author::Her,
             }]
         }
-        Hang::View { view, instead } => {
-            if view_may_change(std::slice::from_ref(&cite), &known_for(&row, &cite)) {
-                vec![RowIn {
-                    id: row_id_from("node.view_changed", &node, &cite, ""),
-                    node: node.clone(),
-                    kind: "node.view_changed".into(),
-                    body: json!({
-                        "version": BODY_VERSION, "sync": "shared", "saidBy": ["her"],
-                        "base": base_of(head.as_ref(), "views", view), "view": view,
-                        "text": home.text, "because": [cite],
-                    }),
-                    author: Author::Her,
-                }]
-            } else {
-                entry(&home, &row.id, instead)?
-            }
-        }
+        Hang::View { view, .. } => vec![RowIn {
+            id: row_id_from("node.view_changed", &node, &cite, ""),
+            node: node.clone(),
+            kind: "node.view_changed".into(),
+            body: json!({
+                "version": BODY_VERSION, "sync": "shared", "saidBy": ["her"],
+                "base": base_of(head.as_ref(), "views", view), "view": view,
+                "text": home.text, "because": [cite],
+            }),
+            author: Author::Her,
+        }],
         Hang::Open { follows, closed } => {
             let item = item_of(head.as_ref(), follows.as_deref(), &row.id);
             let mut body = json!({

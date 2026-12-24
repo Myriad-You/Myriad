@@ -336,7 +336,7 @@ impl<'ast> Visit<'ast> for Places<'_> {
 fn code() -> (Vec<File>, Vec<Constant>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let site = scan::code(&root.join("src"));
-    let core: Vec<File> = ["myriad-merope", "myriad-agent-rules"]
+    let core: Vec<File> = ["myriad-merope", "myriad-agent-rules", "myriad-memory"]
         .iter()
         .flat_map(|krate| scan::code(&root.join("../core/crates").join(krate).join("src")))
         .collect();

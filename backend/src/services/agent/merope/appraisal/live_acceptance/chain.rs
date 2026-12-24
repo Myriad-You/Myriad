@@ -222,8 +222,11 @@ pub(super) async fn run(
     ] {
         let soul = format!(
             "你的名字是{}。{}",
-            bounded(&persona.name, 80),
-            bounded(&persona.personality, 1800)
+            myriad_merope::appraisal::bounded(&persona.name, myriad_merope::appraisal::NAME_CHARS),
+            myriad_merope::appraisal::bounded(
+                &persona.personality,
+                myriad_merope::appraisal::PERSONALITY_CHARS
+            )
         );
         let prompt = crate::services::agent::chat_prompt::build_chat_lite_prompt_with_perception(
             &soul,

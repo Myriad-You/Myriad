@@ -1,8 +1,8 @@
 # Third-party models
 
 This document lists the open model weights in Myriad's character layering path
-only, and the pose model the backend runs on the same portraits, with the
-licences their publishers state. Myriad ships none of these weights. Hosted
+only, the pose model the backend runs on the same portraits, and the optional
+local memory recall model, with the licences their publishers state. Myriad ships none of these weights. Hosted
 image-generation and 3D services that the figure pipeline calls have their own
 terms and are not covered here.
 
@@ -61,6 +61,17 @@ is licensed under Apache-2.0.
 | Model | Where it runs | Licence |
 | --- | --- | --- |
 | [DWPose](https://huggingface.co/yzd-v/DWPose) `dw-ll_ucoco_384` | The Myriad backend, to find joints on the portrait (`backend/src/services/pose_estimation.rs`) | Apache-2.0 (as tagged by its publisher). The weights were trained on whole-body keypoint data (COCO-WholeBody and UBody) whose annotations are licensed for research and non-commercial use by their owner. The tag describes the weights' stated licence only. |
+
+## Memory recall (Mneme Embedding, optional)
+
+A site owner may run [Mneme Embedding v1](https://huggingface.co/SomekawaHitomi/mneme-embedding-v1)
+beside the site instead of an embedding API ([MNEME.md](../deployment/MNEME.md)).
+The service downloads it from Hugging Face at a pinned revision on first start;
+the repository ships only the service code.
+
+| Model | Licence as stated by its publisher | Notes |
+| --- | --- | --- |
+| Mneme Embedding v1 | Apache-2.0 (model card and `LICENSE` in its repository) | A fine-tune of [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) (Apache-2.0). Some of its training data is CC BY-SA 4.0 (RealPersonaChat, the Multi-Relational Multi-Party Chat Corpus, CPsyCoun as published on Hugging Face) or includes Wikipedia text (MuSiQue); the model card states whether ShareAlike reaches the weights is unsettled, and lists the dataset credits. |
 
 ## Licence text sources
 

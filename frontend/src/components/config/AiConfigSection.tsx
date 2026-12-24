@@ -28,6 +28,7 @@ import {
   useSettingGuide,
 } from '../settings'
 import {
+  isEmbedOnlySource,
   parseVendorSources,
   resolveUsedVendorSlug,
   speechProviderKindFromSource,
@@ -332,8 +333,14 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
     add(getFieldValue('ai_source'), 'standard')
     if (liteEnabled) add(getFieldValue('lite_ai_source'), 'lite')
     if (proEnabled) add(getFieldValue('pro_ai_source'), 'pro')
-    if (getFieldValue('aux_judge_model') || getFieldValue('aux_embedding_model')) {
+    if (getFieldValue('aux_judge_model')) {
       add(getFieldValue('aux_ai_source'), 'aux')
+    }
+    if (getFieldValue('aux_embedding_model')) {
+      add(
+        getFieldValue('aux_embedding_source') || getFieldValue('aux_ai_source'),
+        'aux',
+      )
     }
     add(getFieldValue('ai_image_source'), 'image')
     add(getFieldValue('speech_source'), 'speech')
@@ -447,10 +454,25 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
     [configFields],
   )
   const auxFields = useMemo(
-    () => fieldsByKey(configFields, ['aux_judge_model', 'aux_embedding_model']),
+    () => fieldsByKey(configFields, ['aux_judge_model']),
+    [configFields],
+  )
+  const embeddingFields = useMemo(
+    () => fieldsByKey(configFields, ['aux_embedding_model']),
     [configFields],
   )
   const textTierOptions = textSourceOptions ?? aiProviderOptions
+  // Mneme Embedding only embeds, so the chat and judgment tiers do not offer it;
+  // with nothing else enabled they fall back to the built-in list, as before.
+  const chatTierOptions = useMemo(() => {
+    const embedOnly = new Set(
+      vendorSources.filter(isEmbedOnlySource).map((source) => source.slug),
+    )
+    const chat = (textSourceOptions ?? []).filter(
+      (option) => !embedOnly.has(option.value),
+    )
+    return chat.length > 0 ? chat : aiProviderOptions
+  }, [textSourceOptions, aiProviderOptions, vendorSources])
 
   const handleSpeechTest = useCallback(async () => {
     setSpeechTesting(true)
@@ -522,7 +544,7 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiProviderHint}
           fields={providerFields}
           onProviderChange={(slug) => updateValue('ai_source', slug)}
@@ -539,7 +561,7 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="lite_ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('lite_ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiLiteProviderHint}
           fields={liteProviderFields}
           onProviderChange={(slug) => updateValue('lite_ai_source', slug)}
@@ -558,7 +580,7 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="pro_ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('pro_ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiProProviderHint}
           fields={proProviderFields}
           enabled={proEnabled}
@@ -583,10 +605,26 @@ export const AiConfigSection: React.FC<AiConfigSectionProps> = ({
           providerItemKey="aux_ai_source"
           providerLabel={t.config.aiProvider}
           provider={getFieldValue('aux_ai_source')}
-          providerOptions={textTierOptions}
+          providerOptions={chatTierOptions}
           providerHint={t.config.aiAuxProviderHint}
           fields={auxFields}
           onProviderChange={(slug) => updateValue('aux_ai_source', slug)}
+          updateValue={updateValue}
+        />
+
+        <ModelTierGroup
+          title={t.config.aiEmbeddingModelTitle}
+          description={t.config.aiEmbeddingModelDesc}
+          providerGuide={providerGuideBinding.guide}
+          providerGuidePath={providerGuideBinding.guidePath}
+          fieldGuideFor={fieldGuideFor}
+          providerItemKey="aux_embedding_source"
+          providerLabel={t.config.aiProvider}
+          provider={getFieldValue('aux_embedding_source')}
+          providerOptions={textTierOptions}
+          providerHint={t.config.aiEmbeddingProviderHint}
+          fields={embeddingFields}
+          onProviderChange={(slug) => updateValue('aux_embedding_source', slug)}
           updateValue={updateValue}
         />
       </SettingGroup>

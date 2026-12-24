@@ -10,28 +10,10 @@ use sea_orm::{DatabaseBackend, Statement};
 
 use super::*;
 
-/// Most cues kept for one memory, and how long each may be.
-pub const MAX_CUES: usize = 3;
-pub const CUE_CHARS: usize = 60;
-
-/// Cues as kept: each on one line, short, each once, at most `MAX_CUES`.
-pub fn clean_cues(cues: &[String]) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for cue in cues {
-        let cue: String = cue
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(CUE_CHARS)
-            .collect();
-        if !cue.is_empty() && !kept.contains(&cue) {
-            kept.push(cue);
-        }
-    }
-    kept.truncate(MAX_CUES);
-    kept
-}
+/// Most cues kept for one memory, how long each may be, and how they are
+/// kept and read with what a memory says: in the core
+/// (`myriad_merope::cues`), so the app reads them the same.
+pub use myriad_merope::cues::clean as clean_cues;
 
 /// Keep `cues` for the memory `memory_id`, unless it has some already.
 /// Whether any were kept.
@@ -53,6 +35,93 @@ pub async fn keep_cues<C: ConnectionTrait>(
         ))
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Put `cues`, another end's for the memory `memory_id`, together with those
+/// kept here (`myriad_merope::cues::merge`): neither stands over the other.
+/// What is kept after. A memory read differently for it lets its vector go,
+/// so it is given one again (`memory::meaning_fill`). In the caller's
+/// transaction, and none are kept in between ([`keep_cues`]): a memory
+/// without any is given these first, and waits for whoever is giving it some.
+pub async fn merge_cues(
+    txn: &sea_orm::DatabaseTransaction,
+    memory_id: &str,
+    cues: &[String],
+) -> Result<Vec<String>, DbErr> {
+    let both = if keep_cues(txn, memory_id, cues).await? {
+        clean_cues(cues)
+    } else {
+        let row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT cues FROM agent_memory_cues WHERE memory_id = $1 FOR UPDATE",
+                [memory_id.into()],
+            ))
+            .await?;
+        let here: Vec<String> = row
+            .map(|row| row.try_get::<String>("", "cues"))
+            .transpose()?
+            .map(|cues| clean_cues(&cues.lines().map(str::to_string).collect::<Vec<_>>()))
+            .unwrap_or_default();
+        let both = myriad_merope::cues::merge(&here, cues);
+        if both == here {
+            return Ok(here);
+        }
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE agent_memory_cues SET cues = $2 WHERE memory_id = $1",
+            [memory_id.into(), both.join("\n").into()],
+        ))
+        .await?;
+        both
+    };
+    drop_vector(txn, memory_id).await?;
+    Ok(both)
+}
+
+/// Keep exactly `cues` for the memory `memory_id`, in place of what is kept
+/// (none: none are), and let its vector go: it reads differently. The caller
+/// holds the memory, so nobody gives it some meanwhile ([`keep_cues`]).
+pub async fn put_cues(
+    txn: &sea_orm::DatabaseTransaction,
+    memory_id: &str,
+    cues: &[String],
+) -> Result<(), DbErr> {
+    let cues = clean_cues(cues);
+    if cues.is_empty() {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM agent_memory_cues WHERE memory_id = $1",
+            [memory_id.into()],
+        ))
+        .await?;
+    } else {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO agent_memory_cues (memory_id, cues, created_at) \
+             VALUES ($1, $2, $3::timestamptz) \
+             ON CONFLICT (memory_id) DO UPDATE SET cues = EXCLUDED.cues",
+            [
+                memory_id.into(),
+                cues.join("\n").into(),
+                crate::clock::now().into(),
+            ],
+        ))
+        .await?;
+    }
+    drop_vector(txn, memory_id).await
+}
+
+/// The vector of a memory that reads differently now goes, so it is given one
+/// again (`memory::meaning_fill`).
+pub async fn drop_vector(txn: &sea_orm::DatabaseTransaction, memory_id: &str) -> Result<(), DbErr> {
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "DELETE FROM agent_memory_embeddings WHERE memory_id = $1",
+        [memory_id.into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 /// The cues kept for `ids`, one per line, by memory id.
@@ -79,7 +148,7 @@ pub async fn cues_of<C: ConnectionTrait>(db: &C, ids: &[String]) -> HashMap<Stri
 
 /// `rows` as recall reads them, each with its cues after what it says, and
 /// what each of those said, to give back (see [`as_said`]).
-pub(super) async fn with_cues<C: ConnectionTrait>(
+pub(crate) async fn with_cues<C: ConnectionTrait>(
     db: &C,
     rows: Vec<agent_memories::Model>,
 ) -> (Vec<agent_memories::Model>, HashMap<String, String>) {
@@ -90,8 +159,9 @@ pub(super) async fn with_cues<C: ConnectionTrait>(
         .into_iter()
         .map(|mut row| {
             if let Some(cues) = cues.get(&row.id) {
-                said.insert(row.id.clone(), row.content.clone());
-                row.content = format!("{}\n{cues}", row.content);
+                let cues: Vec<String> = cues.lines().map(str::to_string).collect();
+                let read = myriad_merope::cues::as_read(&row.content, &cues);
+                said.insert(row.id.clone(), std::mem::replace(&mut row.content, read));
             }
             row
         })
@@ -147,9 +217,9 @@ mod tests {
             "聊到学外语时".into(),
             "第四条".into(),
         ]);
-        assert_eq!(cues.len(), MAX_CUES);
+        assert_eq!(cues.len(), myriad_merope::cues::KEPT);
         assert_eq!(cues[0], "有人问周末 去哪玩时");
-        assert_eq!(cues[1].chars().count(), CUE_CHARS);
+        assert_eq!(cues[1].chars().count(), myriad_merope::cues::CHARS);
         assert_eq!(cues[2], "聊到学外语时");
     }
 }

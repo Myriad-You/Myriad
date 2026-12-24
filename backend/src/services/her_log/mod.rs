@@ -53,6 +53,7 @@
 //! No key, token or secret is in a row, a frame, an answer or an error:
 //! errors say what was refused, never with what.
 
+pub(crate) mod again;
 pub mod assets;
 pub mod cards;
 pub mod deputy;
@@ -80,6 +81,8 @@ pub mod wrote;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use memories::ends_tests::racing as merging_tests;
 
 use std::fmt;
 use std::sync::OnceLock;

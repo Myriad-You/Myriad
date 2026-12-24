@@ -1,7 +1,7 @@
 use super::*;
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 
-async fn temp_db() -> Option<DatabaseConnection> {
+pub(super) async fn temp_db() -> Option<DatabaseConnection> {
     let url = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"])?;
     let mut options = sea_orm::ConnectOptions::new(url);
     options.max_connections(1).sqlx_logging(false);
@@ -13,7 +13,7 @@ async fn temp_db() -> Option<DatabaseConnection> {
     Some(db)
 }
 
-fn fact(user_id: i32, content: &str) -> NewMemory {
+pub(super) fn fact(user_id: i32, content: &str) -> NewMemory {
     NewMemory {
         user_id,
         kind: MemoryKind::Fact,
@@ -646,4 +646,68 @@ async fn the_site_fades_only_what_it_wrote() {
         .await,
         1
     );
+}
+
+/// What a memory carries beside its words (the lines it rests on, when it
+/// happened, the path that wrote it) is never read for what she says:
+/// recall gives back the same with it as without, and what is remembered
+/// is written by `remember` under its own name.
+#[tokio::test]
+async fn what_a_memory_carries_changes_nothing_recalled() {
+    use sea_orm::TransactionTrait;
+    let Some(db) = temp_db().await else {
+        return;
+    };
+    let kept = remember(&db, fact(7, "prefers saffron tea"))
+        .await
+        .unwrap()
+        .unwrap();
+    remember(&db, fact(7, "works night shifts")).await.unwrap();
+    remember(&db, fact(7, "drinks tea after the night shift"))
+        .await
+        .unwrap();
+    let written_by: Option<String> = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT written_by FROM agent_memories WHERE id = $1",
+            [kept.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "written_by")
+        .unwrap();
+    assert_eq!(
+        written_by.as_deref(),
+        Some(provenance::written_by::REMEMBER)
+    );
+    // Read in a transaction rolled back, so the first reading does not
+    // change what the second reads.
+    let recalled = |db: DatabaseConnection| async move {
+        let txn = db.begin().await.unwrap();
+        let mut out = Vec::new();
+        for (asked, kinds) in [
+            (Some("tea"), &MemoryKind::ABOUT_PERSON[..]),
+            (Some("night"), &[][..]),
+            (None, &[][..]),
+        ] {
+            out.push(
+                recall(&txn, 7, &Audience::private(7), asked, kinds, 8)
+                    .await
+                    .unwrap(),
+            );
+        }
+        out.push(active(&txn, 7, &[]).await.unwrap());
+        txn.rollback().await.unwrap();
+        out
+    };
+    let before = recalled(db.clone()).await;
+    assert!(before.iter().any(|rows| !rows.is_empty()));
+    db.execute_unprepared(
+        "UPDATE agent_memories SET refs = '[\"message:1\", \"message:2\"]', \
+         happened = '{\"from\": \"2026-10\"}', written_by = 'later@9'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(recalled(db.clone()).await, before);
 }

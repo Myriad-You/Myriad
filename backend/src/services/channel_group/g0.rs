@@ -72,6 +72,8 @@ pub(crate) struct World {
     pub says: HashMap<String, VecDeque<(f64, Result<String, &'static str>)>>,
     /// Her speaking soul in this world, when not `SOUL`.
     pub soul: Option<String>,
+    /// Times and ids pinned, for a scene compared byte for byte.
+    pub pins: Option<super::g0_pins::Pins>,
     pub log: Vec<Value>,
 }
 
@@ -110,6 +112,7 @@ impl World {
             titles: HashMap::new(),
             says: HashMap::new(),
             soul: None,
+            pins: None,
             log: Vec::new(),
         }
     }

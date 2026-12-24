@@ -26,8 +26,17 @@ use crate::models::entities::agent_memories;
 use crate::services::analyzer::AiAnalyzer;
 use crate::services::retained_cache::RetainedCache;
 
-/// Past this, recall goes by words: a reply does not wait on meaning.
-const ASK_WITHIN: Duration = Duration::from_secs(2);
+// How recall reaches an embedding model, the same on every end
+// (`myriad_agent_rules::memory::meaning`): how long what is asked may take,
+// memories without a vector embedded behind the reply, a batch at a time,
+// and Mneme Embedding (`mneme-…`) asked by kind of text, `<model>#q` for
+// what is asked and `<model>#d` for what is kept, 32 memories a request.
+use myriad_agent_rules::memory::meaning::{
+    ASK_WITHIN, FILL_BEHIND_WITHIN, FILL_PER_ASK, Kind, by_kind, piece_for,
+};
+#[cfg(test)]
+use myriad_agent_rules::memory::meaning::FILL_PIECE_BY_KIND;
+
 /// How long what is asked may take to embed: [`ASK_WITHIN`], but in a
 /// bench longer when a model served on this machine embeds (one process
 /// for every question under way) or meaning alone picks (a slow answer is
@@ -39,17 +48,32 @@ fn ask_within() -> Duration {
     }
     ASK_WITHIN
 }
-/// Memories without a vector embedded in one batch.
-const FILL_PER_ASK: usize = 63;
+
+/// The names `model` is asked under: for what is kept, and, when served by
+/// kind of text, for what is asked (else what is asked goes as what is kept).
+fn asked_as(model: &str) -> (String, Option<String>) {
+    use myriad_agent_rules::memory::meaning::asked_as;
+    let keeping = asked_as(model, Kind::Kept);
+    let asking = by_kind(model).then(|| asked_as(model, Kind::Asked));
+    (keeping, asking)
+}
+
 /// Fewer memories with vectors than this give no sense of the rest.
 use myriad_agent_rules::memory::rank::AT_LEAST;
+
+/// What reaching an embedding model takes ([`Meaning::reached_by`]).
+struct Reached {
+    model: String,
+    keeping: (crate::config::ResolvedAiConfig, String),
+    asking: Option<(crate::config::ResolvedAiConfig, String)>,
+}
 
 /// The embedding model in use, when one is set.
 pub struct Meaning {
     analyzer: AiAnalyzer,
-    /// A model served on this machine for a bench reads what is asked with
-    /// a prefix of its own, so what is asked goes to it through this.
-    #[cfg(test)]
+    /// A model served by kind of text ([`by_kind`]), or on this machine for
+    /// a bench, reads what is asked with a prefix of its own, so what is
+    /// asked goes to it through this.
     asking: Option<AiAnalyzer>,
     model: String,
 }
@@ -67,25 +91,65 @@ impl Meaning {
         let within = current_fill_timeout();
         #[cfg(not(test))]
         let within = ASK_WITHIN;
-        let analyzer =
-            crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(within)).await?;
-        let model = crate::GLOBAL_DYNAMIC_CONFIG
-            .read()
-            .await
-            .aux_embedding_model
-            .trim()
-            .to_string();
-        Some(Self {
-            analyzer,
-            #[cfg(test)]
-            asking: None,
+        Self::on_site(within).await
+    }
+
+    /// The site's embedding model, each request given `within`. What it
+    /// takes is read from the config at once, and the lock let go before
+    /// the model is reached (reaching it reads the config again).
+    async fn on_site(within: Duration) -> Option<Self> {
+        let reached = Self::reached_by(&*crate::GLOBAL_DYNAMIC_CONFIG.read().await)?;
+        Self::reach(reached, within).await
+    }
+
+    /// What reaching the embedding model `config` names takes: the model,
+    /// and its source with the name it is asked under for what is kept and,
+    /// when served by kind of text ([`by_kind`]), for what is asked
+    /// (`<name>#d`, `<name>#q`); any other model is asked under its own name
+    /// for both.
+    fn reached_by(config: &crate::config::DynamicConfig) -> Option<Reached> {
+        let model = config.aux_embedding_model.trim().to_string();
+        let (keeping, asking) = asked_as(&model);
+        let keeping = (config.resolve_lite_embedding_ai_config()?, keeping);
+        let asking = match asking {
+            Some(name) => Some((config.resolve_lite_embedding_ai_config()?, name)),
+            None => None,
+        };
+        Some(Reached {
             model,
+            keeping,
+            asking,
         })
+    }
+
+    async fn reach(reached: Reached, within: Duration) -> Option<Self> {
+        let at = |(resolved, name): (crate::config::ResolvedAiConfig, String)| {
+            crate::services::ai::create_embedding_analyzer_on(resolved, Some(within), name)
+        };
+        let asking = match reached.asking {
+            Some(asking) => Some(at(asking).await?),
+            None => None,
+        };
+        Some(Self {
+            analyzer: at(reached.keeping).await?,
+            asking,
+            model: reached.model,
+        })
+    }
+
+    /// The model in use to keep vectors with no reply waiting on them, each
+    /// request given `within` (not a reply's [`ASK_WITHIN`]); in a bench, a
+    /// model served on this machine as ever.
+    async fn keeping(within: Duration) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(here) = Self::served_here().await {
+            return Some(here);
+        }
+        Self::on_site(within).await
     }
 
     /// Who embeds what is asked; what is kept goes to `analyzer`.
     fn asker(&self) -> &AiAnalyzer {
-        #[cfg(test)]
         if let Some(asking) = &self.asking {
             return asking;
         }
@@ -121,6 +185,11 @@ impl Meaning {
         })
     }
 }
+
+/// Every memory in use given a vector after a change of model.
+#[path = "meaning_fill.rs"]
+mod fill;
+pub(crate) use fill::fill_every;
 
 /// What a memory bench changes here (test builds only; production reads none
 /// of it), read in this one place: the bench labels its report with each
@@ -417,8 +486,6 @@ pub async fn closeness<C: ConnectionTrait>(
 /// Whether memories are being given vectors behind a reply now: one batch at
 /// a time.
 static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// How long a batch behind a reply may take.
-const FILL_BEHIND_WITHIN: Duration = Duration::from_secs(30);
 
 /// Embed `missing` together and keep each vector; the vectors, by memory id.
 async fn embed_and_keep<C: ConnectionTrait, T: Text>(
@@ -433,20 +500,24 @@ async fn embed_and_keep<C: ConnectionTrait, T: Text>(
         .map(|row| row.content().trim().to_string())
         .collect();
     let mut vectors = HashMap::new();
-    match tokio::time::timeout(within, meaning.analyzer.embed(&texts)).await {
-        Ok(Ok(embedded)) => {
-            for (row, vector) in missing.iter().zip(embedded) {
-                let vector = Arc::new(vector);
-                keep(&KNOWN, model, &digest(&row.content()), vector.clone());
-                if let Err(error) = store(db, model, row, &vector).await {
-                    tracing::warn!(%error, "a memory's meaning could not be kept; it is worked out again next time");
+    let piece = piece_for(model, texts.len());
+    for (rows, texts) in missing.chunks(piece).zip(texts.chunks(piece)) {
+        match tokio::time::timeout(within, meaning.analyzer.embed(texts)).await {
+            Ok(Ok(embedded)) => {
+                for (row, vector) in rows.iter().zip(embedded) {
+                    let vector = Arc::new(vector);
+                    keep(&KNOWN, model, &digest(&row.content()), vector.clone());
+                    if let Err(error) = store(db, model, row, &vector).await {
+                        tracing::warn!(%error, "a memory's meaning could not be kept; it is worked out again next time");
+                    }
+                    vectors.insert(row.id().to_string(), vector);
                 }
-                vectors.insert(row.id().to_string(), vector);
             }
-        }
-        answered => {
-            unanswered(&KEEPING, &answered);
-            tracing::debug!("memories not embedded this time; they are next time");
+            answered => {
+                unanswered(&KEEPING, &answered);
+                tracing::debug!("memories not embedded this time; they are next time");
+                break;
+            }
         }
     }
     vectors
@@ -465,7 +536,7 @@ fn fill_behind<T: Text + Send + Sync + 'static>(missing: Vec<T>) {
         let fill = async {
             if let (Ok(db), Some(meaning)) = (
                 crate::services::process_db::database(),
-                Meaning::current().await,
+                Meaning::keeping(FILL_BEHIND_WITHIN).await,
             ) {
                 embed_and_keep(&db, &meaning, &missing, FILL_BEHIND_WITHIN).await;
             }
@@ -608,9 +679,11 @@ pub(crate) async fn embed_to_keep(
             }
         };
     }
-    let analyzer =
-        crate::services::ai::create_lite_embedding_analyzer_with_timeout(Some(within)).await?;
-    let model = model_in_use().await?;
+    // A model served by kind of text is asked for these as what is kept
+    // (`<model>#d`).
+    let Meaning {
+        analyzer, model, ..
+    } = Meaning::keeping(within).await?;
     match tokio::time::timeout(within, analyzer.embed(texts)).await {
         Ok(Ok(vectors)) if vectors.len() == texts.len() => Some((model, vectors)),
         answered => {
@@ -639,6 +712,46 @@ pub const FILL: usize = FILL_PER_ASK;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_served_by_kind_is_asked_with_a_suffix_and_others_as_ever() {
+        // Elsewhere: under its own name, for what is asked too.
+        assert_eq!(
+            asked_as("perplexity/pplx-embed-v1-0.6b"),
+            ("perplexity/pplx-embed-v1-0.6b".to_string(), None)
+        );
+        // Mneme Embedding: kept as #d, asked as #q.
+        assert_eq!(
+            asked_as("mneme-embedding-v1"),
+            (
+                "mneme-embedding-v1#d".to_string(),
+                Some("mneme-embedding-v1#q".to_string())
+            )
+        );
+        assert!(!by_kind("served-here") && !by_kind("g0") && by_kind("mneme-trial"));
+        // Memories: all at once elsewhere, in pieces on this machine.
+        assert_eq!(piece_for("perplexity/pplx-embed-v1-0.6b", 63), 63);
+        assert_eq!(piece_for("mneme-embedding-v1", 63), FILL_PIECE_BY_KIND);
+        assert_eq!(63_usize.div_ceil(FILL_PIECE_BY_KIND), 2);
+    }
+
+    #[tokio::test]
+    async fn a_bench_asks_a_model_served_here_once_suffixed_each_way() {
+        let switches = bench::Switches {
+            served_here: Some(("http://127.0.0.1:9/v1".into(), "mneme-x".into())),
+            ..Default::default()
+        };
+        bench::with(switches, async {
+            let here = Meaning::served_here().await.unwrap();
+            assert_eq!(here.analyzer.model_name(), "mneme-x#d");
+            assert_eq!(here.asker().model_name(), "mneme-x#q");
+            assert_eq!(here.model, "mneme-x");
+            // Keeping with no reply waiting on it goes to the same, as kept.
+            let keeping = Meaning::keeping(FILL_BEHIND_WITHIN).await.unwrap();
+            assert_eq!(keeping.analyzer.model_name(), "mneme-x#d");
+        })
+        .await;
+    }
 
     #[test]
     fn idle_cleanup_releases_expired_question_and_memory_vectors() {
