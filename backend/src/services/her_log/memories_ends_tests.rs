@@ -713,29 +713,22 @@ async fn beside_put_back_to_an_older_write_is_taken_again_at_once() {
     schema.drop().await;
 }
 
-/// [`beside_put_back_to_an_older_write_is_taken_again_at_once`], with more
-/// to compare than one transaction holds, the last of it refused: what the
-/// first one kept is asked for again all the same, at the next comparison.
+/// A memory here no comparison has kept a state of, retired by another end:
+/// comparing keeps a state of it and says only then that what her log has is
+/// to be taken in. With more to compare than one transaction holds, and the
+/// last of it refused, it is taken in all the same at the next comparison.
 #[tokio::test]
-async fn what_is_to_be_taken_again_is_not_lost_when_a_later_transaction_fails() {
+async fn what_is_to_be_taken_in_is_not_lost_when_a_later_transaction_fails() {
     let Some(schema) = site("her_log_ends_later_fails").await else {
         return;
     };
     let db = &schema.db;
-    let owner = owner(db).await;
-    let (older, newer) = ("他说养了猫", "他说家里有只橘猫");
-    let put = |evidence: &str| {
-        format!("UPDATE agent_memories SET evidence = '{evidence}' WHERE id = 'm'")
-    };
-    kept_now(db, "m", "养了一只猫").await;
-    run(db, &put(older)).await;
     state::sync(db, &ROOT, OWNER).await.unwrap();
-    let mut body = says("养了一只猫");
-    body["evidence"] = json!(newer);
-    by_another(db, &ROOT, ("memory:m", "dev_mac"), "memory.write", body).await;
-    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
-
-    run(db, &put(older)).await;
+    kept_now(db, "m", "养了一只猫").await;
+    let mac = ("memory:m", "dev_mac");
+    by_another(db, &ROOT, mac, "memory.write", says("养了一只猫")).await;
+    let retire = json!({"at": 2, "why": "superseded"});
+    by_another(db, &ROOT, mac, "memory.retire", retire).await;
     for n in 0..state::AT_ONCE {
         kept_now(db, &format!("n{n}"), &format!("第{n}件事")).await;
     }
@@ -754,11 +747,11 @@ async fn what_is_to_be_taken_again_is_not_lost_when_a_later_transaction_fails() 
     )
     .await;
     state::sync(db, &ROOT, OWNER).await.unwrap_err();
-    assert_eq!(state_of(db, "m").await.1, None, "looked at in the first");
-    assert_eq!(cell(db, "m", "evidence").await.as_deref(), Some(older));
+    assert!(state_of(db, "m").await.0.is_some(), "kept in the first");
+    assert_eq!(kept_as(db, "m").await, ("养了一只猫".to_string(), true));
     run(db, "DROP TRIGGER refuse_later ON agent_her_state_rows").await;
     state::sync(db, &ROOT, OWNER).await.unwrap();
-    assert_eq!(cell(db, "m", "evidence").await.as_deref(), Some(newer));
+    assert_eq!(kept_as(db, "m").await, ("养了一只猫".to_string(), false));
     schema.drop().await;
 }
 
