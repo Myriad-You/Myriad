@@ -18,37 +18,22 @@
 
 use std::sync::{LazyLock, Mutex};
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
-use serde_json::{Value, json};
 
 use crate::models::entities::agent_memories;
 use crate::services::agent::memory::unified::{self, Concept};
 use myriad_merope::views::{
-    GREW_FROM, MAX_CHANGES, SCHEMA_NAME, parse, same_subject, schema, spread, system, where_from,
+    CALL_WITHIN, Experience, FADE_AFTER, HELD, HeldView, PURGE_AFTER, Replaces, SCHEMA_NAME,
+    TRIES_A_NIGHT, VIEW_FADES_AFTER, WINDOW_ROWS, material, parse, plan, schema, system,
 };
-
-const LOOK_BACK: chrono::Duration = chrono::Duration::days(14);
-/// Read from the whole window (she does up to a few dozen things a day),
-/// then spread down to what one going-over can hold.
-const WINDOW_ROWS: u64 = 600;
-const EXPERIENCES: usize = 60;
-/// Views matched against; the most recent of them go into the prompt.
-const HELD: u64 = 300;
-const HELD_IN_PROMPT: usize = 60;
-/// A view not borne out again for this long fades.
-const VIEW_FADES_AFTER: chrono::Duration = chrono::Duration::days(60);
-/// Her own time older than this fades; the views it grew into stay.
-const FADE_AFTER: chrono::Duration = chrono::Duration::days(30);
-const PURGE_AFTER: chrono::Duration = chrono::Duration::days(90);
 
 /// The night her views were last gone over or tried, and how many tries it
 /// took, so a night does it once and gives up on output it cannot read.
 static DONE_ON: LazyLock<Mutex<Option<(NaiveDate, u32)>>> = LazyLock::new(|| Mutex::new(None));
-/// Tries in a night before she leaves it for the next.
-const TRIES_A_NIGHT: u32 = 3;
 
 /// A view she holds: what it is about, and what she thinks.
+#[cfg(test)]
 fn view_of(row: &agent_memories::Model) -> Option<(String, String)> {
     myriad_merope::views::view_of(&row.content, row.evidence.as_deref())
 }
@@ -67,7 +52,9 @@ pub(super) fn forget() {
 }
 
 /// Go over her own time and let views grow or change. Once a night, and only
-/// when she has done something since she last did.
+/// when she has done something since she last did. What is gone over, when
+/// it is worth asking and what comes of the answer are
+/// `myriad_merope::views`'s; reading and writing the rows are here.
 pub async fn go_over(db: &DatabaseConnection, owner: i32) {
     let today = super::clock::today();
     match DONE_ON.lock() {
@@ -79,19 +66,14 @@ pub async fn go_over(db: &DatabaseConnection, owner: i32) {
         Err(_) => return,
     }
     let now = crate::clock::now();
-    let Ok(experiences) = unified::own_experiences(db, WINDOW_ROWS).await else {
+    let Ok(rows) = unified::own_experiences(db, WINDOW_ROWS as u64).await else {
         return;
     };
-    let experiences: Vec<agent_memories::Model> = spread(
-        experiences
-            .into_iter()
-            .filter(|row| now.signed_duration_since(row.created_at) < LOOK_BACK)
-            .collect(),
-        EXPERIENCES,
-    );
-    let Ok(held) = unified::own_views(db, HELD).await else {
+    let experiences: Vec<Experience> = rows.iter().map(experience_of).collect();
+    let Ok(held) = unified::own_views(db, HELD as u64).await else {
         return;
     };
+    let held: Vec<HeldView> = held.iter().map(held_of).collect();
     // Done for the night once gone over, or once there is nothing to go
     // over; a call that fails is tried again on the next look, a few times.
     let done = || {
@@ -99,48 +81,33 @@ pub async fn go_over(db: &DatabaseConnection, owner: i32) {
             *done = Some((today, TRIES_A_NIGHT));
         }
     };
-    let newest_view = held.iter().map(|row| row.created_at).max();
-    let anything_new = experiences
-        .iter()
-        .any(|row| newest_view.is_none_or(|at| row.created_at > at));
-    if experiences.len() < 2 || !anything_new {
+    let material = material(now, &experiences, &held);
+    if !material.go_over {
         done();
         return;
     }
-    // The views shown, numbered, so she can say which ones hold up.
-    let shown: Vec<(String, String, String)> = held
-        .iter()
-        .take(HELD_IN_PROMPT)
-        .filter_map(|row| view_of(row).map(|(about, view)| (row.id.clone(), about, view)))
-        .collect();
-    let input = going_over_input(&experiences, &shown);
     let soul: String = crate::services::agent::identity::get_speaking_soul()
         .await
         .unwrap_or_default();
     let raw = super::call::Ask::new(super::call::Voice::Hers, owner, SCHEMA_NAME)
-        .within(std::time::Duration::from_secs(60))
-        .json_raw(&system(&soul), &input, SCHEMA_NAME, &schema())
+        .within(CALL_WITHIN)
+        .json_raw(&system(&soul), &material.input, SCHEMA_NAME, &schema())
         .await;
     let Some(changes) = raw.ok().and_then(|raw| parse(&raw)) else {
         tracing::info!("[Merope] could not go over her own time");
         return;
     };
     done();
+    let plan = plan(&material, &experiences, &held, &changes);
     // Views the experiences bear out again stay fresh; the rest age.
-    let borne_out: Vec<String> = changes
-        .borne_out
-        .iter()
-        .filter(|borne| borne.from.iter().any(|index| *index < experiences.len()))
-        .filter_map(|borne| shown.get(borne.i).map(|(id, _, _)| id.clone()))
-        .collect();
-    if !borne_out.is_empty() {
+    if !plan.refresh.is_empty() {
         let now = crate::clock::now().fixed_offset();
         if let Err(error) = agent_memories::Entity::update_many()
             .col_expr(
                 agent_memories::Column::UpdatedAt,
                 sea_orm::sea_query::Expr::value(now),
             )
-            .filter(agent_memories::Column::Id.is_in(borne_out.clone()))
+            .filter(agent_memories::Column::Id.is_in(plan.refresh.clone()))
             .filter(agent_memories::Column::Venue.eq(unified::OWN_VENUE))
             .exec(db)
             .await
@@ -148,122 +115,56 @@ pub async fn go_over(db: &DatabaseConnection, owner: i32) {
             tracing::warn!(%error, "[Merope] could not keep her borne-out views fresh");
         }
     }
-    // What she holds, kept current as this pass changes it.
-    let mut holding: Vec<(String, String, String)> = held
-        .iter()
-        .filter_map(|row| view_of(row).map(|(about, view)| (row.id.clone(), about, view)))
-        .collect();
+    // The row each view of this plan was kept as, if it was.
+    let mut written: Vec<Option<String>> = Vec::new();
     let mut kept = 0;
-    for change in changes.views.into_iter().take(MAX_CHANGES) {
-        let about: String = change.about.trim().chars().take(40).collect();
-        let view = super::ingest::compact_summary(&change.view);
-        let sources: Vec<&agent_memories::Model> = change
-            .from
-            .iter()
-            .filter_map(|index| experiences.get(*index))
-            .collect();
-        // A view comes out of something she did, or it is not hers.
-        if about.is_empty() || view.is_empty() || sources.is_empty() {
-            continue;
-        }
-        // What she thought before she changed her mind stays with the new
-        // view: she knows she used to think otherwise.
-        let mut was = None;
-        let mut changed_from = None;
-        if let Some(at) = holding
-            .iter()
-            .position(|(_, subject, _)| same_subject(subject, &about))
-        {
-            if holding[at].2 == view {
-                continue;
-            }
-            let (id, _, old) = holding.remove(at);
-            changed_from = Some(id);
-            was = Some(old);
-        }
-        let mut concepts = vec![Concept {
-            name: about.clone(),
-            aliases: Vec::new(),
-        }];
-        for source in &sources {
-            concepts.extend(
-                serde_json::from_value::<Vec<Concept>>(source.concepts.clone()).unwrap_or_default(),
-            );
-        }
-        concepts.truncate(5);
-        // What it grew out of, so she knows where it came from.
-        let grew_from: Vec<Value> = sources
-            .iter()
-            .take(GREW_FROM)
-            .filter_map(|row| {
-                Some(json!({ "id": row.id, "what": super::doing::experience_line(row)? }))
-            })
-            .collect();
+    for view in plan.views {
         let new = unified::remember_own(
             db,
-            &view,
-            &json!({
-                "about": about,
-                "changed": change.changed,
-                "grewFrom": grew_from,
-                "was": was,
-            })
-            .to_string(),
-            concepts,
+            &view.view,
+            &view.evidence,
+            view.concepts,
             unified::OWN_VIEW,
         )
         .await;
+        let new = new.ok().flatten();
         // She changed her mind: the view she held goes, pointing at this one.
-        if let Some(old) = &changed_from {
-            let by = new.as_ref().ok().and_then(Option::as_deref);
-            let _ = unified::retire_own_in_favor_of(db, old, "changed_mind", by).await;
+        let old = match &view.replaces {
+            Some(Replaces::Held(id)) => Some(id.clone()),
+            Some(Replaces::Kept(at)) => written.get(*at).cloned().flatten(),
+            None => None,
+        };
+        if let Some(old) = &old {
+            let _ = unified::retire_own_in_favor_of(db, old, "changed_mind", new.as_deref()).await;
         }
-        if let Ok(Some(id)) = new {
-            holding.push((id, about, view));
+        if new.is_some() {
             kept += 1;
         }
+        written.push(new);
     }
     tracing::info!(kept, "[Merope] went over her own time");
 }
 
-/// What a going-over is given: her experiences, each with its site where it
-/// names one, how many different works, artists or authors, and sites they
-/// come from in all, and the views shown, numbered.
-fn going_over_input(
-    experiences: &[agent_memories::Model],
-    shown: &[(String, String, String)],
-) -> String {
-    // Where they came from, as a fact for her to weigh: each one's site, and
-    // how many different works, artists or authors, and sites in all.
-    let evidence: Vec<Option<&str>> = experiences
-        .iter()
-        .map(|row| row.evidence.as_deref())
-        .collect();
-    let came_from = where_from(&evidence);
-    json!({
-        "experiences": experiences
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                let mut experience = json!({
-                    "index": index,
-                    "what": super::doing::experience_line(row)?,
-                    "stayed": row.content,
-                });
-                if let Some(Some(site)) = came_from.sites.get(index) {
-                    experience["site"] = json!(site);
-                }
-                Some(experience)
-            })
-            .collect::<Vec<_>>(),
-        "apart": came_from.apart,
-        "views": shown
-            .iter()
-            .enumerate()
-            .map(|(i, (_, about, view))| json!({ "i": i, "about": about, "view": view }))
-            .collect::<Vec<_>>(),
-    })
-    .to_string()
+/// A row of her own experience as a going-over reads it.
+fn experience_of(row: &agent_memories::Model) -> Experience {
+    Experience {
+        id: row.id.clone(),
+        at: row.created_at.with_timezone(&Utc),
+        stayed: row.content.clone(),
+        evidence: row.evidence.clone(),
+        concepts: serde_json::from_value::<Vec<Concept>>(row.concepts.clone()).unwrap_or_default(),
+        line: super::doing::experience_line(row),
+    }
+}
+
+/// A view she holds as a going-over reads it.
+fn held_of(row: &agent_memories::Model) -> HeldView {
+    HeldView {
+        id: row.id.clone(),
+        at: row.created_at.with_timezone(&Utc),
+        content: row.content.clone(),
+        evidence: row.evidence.clone(),
+    }
 }
 
 /// Her own time older than a month fades once its views are drawn; faded
@@ -290,7 +191,7 @@ pub async fn touched(db: &DatabaseConnection, words: &str, limit: usize) -> Vec<
     if words.trim().is_empty() {
         return Vec::new();
     }
-    let Ok(rows) = unified::own_views(db, HELD).await else {
+    let Ok(rows) = unified::own_views(db, HELD as u64).await else {
         return Vec::new();
     };
     let concepts: Vec<Vec<Concept>> = rows
@@ -322,7 +223,7 @@ pub async fn held(db: &DatabaseConnection, limit: u64) -> Vec<String> {
 
 /// The going-over call as production sends it, for the semantic suite.
 #[cfg(test)]
-pub(crate) fn probe_contract(soul: &str) -> (String, Value) {
+pub(crate) fn probe_contract(soul: &str) -> (String, serde_json::Value) {
     (system(soul), schema())
 }
 
@@ -341,6 +242,8 @@ pub(crate) fn parse_views(raw: &str) -> Option<Vec<(String, String)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use myriad_merope::views::{same_subject, spread};
+    use serde_json::{Value, json};
     fn view_row(evidence: Value) -> agent_memories::Model {
         let now = crate::clock::now().fixed_offset();
         agent_memories::Model {
@@ -364,6 +267,10 @@ mod tests {
             updated_at: now,
             superseded_by: None,
             origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+            happened: None,
+            refs: None,
+            written_by: None,
+            words_at: None,
         }
     }
 
@@ -397,7 +304,7 @@ mod tests {
                 "artist": artist, "album": "", "cover": "", "durationMs": 200000,
             })
         };
-        let experiences = vec![
+        let experiences = [
             experience("a", song("晴天", "周杰伦")),
             experience("b", song("晴天", "周杰伦")),
             experience("c", song("夜に駆ける", "YOASOBI")),
@@ -409,14 +316,23 @@ mod tests {
                 }),
             ),
         ];
-        let shown = vec![("v".into(), "周杰伦".into(), "他的歌很暖".into())];
-        let input: Value = serde_json::from_str(&going_over_input(&experiences, &shown)).unwrap();
+        let shown = view_row(json!({ "about": "周杰伦" }));
+        let shown = agent_memories::Model {
+            content: "他的歌很暖".into(),
+            created_at: shown.created_at - chrono::Duration::hours(1),
+            ..shown
+        };
+        let experiences: Vec<Experience> = experiences.iter().map(experience_of).collect();
+        let material = material(crate::clock::now(), &experiences, &[held_of(&shown)]);
+        assert!(material.go_over);
+        let input: Value = serde_json::from_str(&material.input).unwrap();
         assert_eq!(
             input["apart"],
             json!({ "works": 3, "makers": 3, "sites": 2 })
         );
-        assert_eq!(input["experiences"][0]["site"], "netease");
-        assert_eq!(input["experiences"][3]["site"], "gutenberg.org");
+        // Oldest first: read newest first, as they come from her memory.
+        assert_eq!(input["experiences"][0]["site"], "gutenberg.org");
+        assert_eq!(input["experiences"][3]["site"], "netease");
         assert_eq!(input["experiences"].as_array().unwrap().len(), 4);
         assert_eq!(input["views"][0]["about"], "周杰伦");
         assert!(system("你是小灯。").contains("apart says how many different works"));
@@ -446,6 +362,10 @@ mod tests {
                 updated_at: crate::clock::now().fixed_offset(),
                 superseded_by: None,
                 origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+                happened: None,
+                refs: None,
+                written_by: None,
+                words_at: None,
             })
             .collect();
         // Newest first in: own_0 is the newest, own_299 the oldest.
@@ -501,6 +421,10 @@ mod tests {
             updated_at: crate::clock::now().fixed_offset(),
             superseded_by: None,
             origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+            happened: None,
+            refs: None,
+            written_by: None,
+            words_at: None,
         };
         assert_eq!(
             view_of(&row),

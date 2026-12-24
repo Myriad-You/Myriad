@@ -290,7 +290,7 @@ async fn a_stretch_longer_than_is_read_at_once_goes_on() {
     };
     let db = &schema.db;
     session(db, "mine", OTHER, CHAT, false).await;
-    for minutes in (2..=LINES as i32 + 6).rev() {
+    for minutes in (2..=raw::stretch::READ_AT_ONCE as i32 + 6).rev() {
         line(db, "mine", "assistant", "她一直在说", minutes, None).await;
     }
     let id = line(db, "mine", "user", "我下周要搬家了", 1, None).await;
@@ -308,7 +308,7 @@ async fn a_stretch_longer_than_is_read_at_once_goes_on() {
         panic!("goes on");
     };
     assert_eq!((asked, updates.updates.len()), (0, 0));
-    assert_eq!(read.len(), LINES as usize);
+    assert_eq!(read.len(), raw::stretch::READ_AT_ONCE);
     let read = Read::default().with(&read);
     let (effect, asked) = over(db, rest, last, Some(&read), &[moving]).await;
     let Effect::SettledFromLines {

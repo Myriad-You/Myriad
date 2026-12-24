@@ -473,6 +473,71 @@ async fn telling_keeps_what_is_noted_of_the_line_meanwhile() {
     schema.drop().await;
 }
 
+/// The lines a memory is told by are noted on each line as before, and
+/// named on the memory the site wrote (`refs`, `message:<id>`, once each in
+/// byte order); one another end wrote names none of the site's lines.
+#[tokio::test]
+async fn telling_names_the_lines_on_the_memory_too() {
+    let Some(schema) = schema("origins_refs").await else {
+        return;
+    };
+    let db = &schema.db;
+    let ids = talk(db).await;
+    tell(db, &[ids[2], ids[0]], "exam").await.unwrap();
+    tell(db, &[ids[0], ids[4]], "exam").await.unwrap();
+    for (at, told) in ids.iter().enumerate() {
+        let noted: Option<String> = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT metadata::text AS noted FROM agent_messages WHERE id = $1",
+                [(*told).into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "noted")
+            .unwrap();
+        let expected = [0, 2, 4]
+            .contains(&at)
+            .then(|| serde_json::json!({ "told": ["exam"] }));
+        assert_eq!(
+            noted.map(|noted| serde_json::from_str::<serde_json::Value>(&noted).unwrap()),
+            expected,
+            "line {at}"
+        );
+    }
+    let refs = |id: &'static str| async move {
+        db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT refs FROM agent_memories WHERE id = $1",
+            [id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<Option<serde_json::Value>>("", "refs")
+        .unwrap()
+    };
+    let mut named: Vec<String> = [0, 2, 4]
+        .iter()
+        .map(|at| format!("message:{}", ids[*at]))
+        .collect();
+    named.sort();
+    assert_eq!(refs("exam").await, Some(serde_json::json!(named)));
+    db.execute_unprepared(
+        "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
+           venue, audience, concepts, importance, access_count, valid_from, created_at, \
+           updated_at, origin) \
+         VALUES ('theirs', 7, 'fact', '周五考试', '我周五考试', 'user', 'chat', 'private', \
+           '[7]', '[]', 0.5, 0, NOW(), NOW(), NOW(), 'dev_mac')",
+    )
+    .await
+    .unwrap();
+    tell(db, &[ids[0]], "theirs").await.unwrap();
+    assert_eq!(refs("theirs").await, None);
+    schema.drop().await;
+}
+
 /// Two that quote the same few words go together: the line that says only
 /// them goes, and gone for the one is not taken for the other's to be in
 /// another line. Forgetting that line, too.

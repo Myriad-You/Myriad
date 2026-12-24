@@ -50,6 +50,9 @@ pub mod strangers {
 /// kept, and what her mood settles toward.
 pub mod sync {
     pub(crate) use crate::services::agent::merope::doing::PRESENT_NAMESPACE;
+    pub(crate) use crate::services::agent::merope::on_mind::{
+        KEEP_DAYS as ON_MIND_KEEP_DAYS, NAMESPACE as ON_MIND_NAMESPACE, RECORD as ON_MIND_RECORD,
+    };
     pub(crate) use crate::services::agent::merope::pace::NAMESPACE as PACE_NAMESPACE;
     pub(crate) use crate::services::agent::merope::serial::NAMESPACE as SERIAL_NAMESPACE;
     pub(crate) use crate::services::agent::merope::soup::GAMES_NAMESPACE as SOUP_NAMESPACE;

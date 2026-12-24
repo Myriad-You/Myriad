@@ -280,7 +280,11 @@ async fn her_log_failing_on_what_she_said_leaves_the_forgetting_kept() {
         .expect("the forgetting is kept")
         .unwrap();
     assert_eq!(gone.iter().map(|line| line.id).collect::<Vec<_>>(), [901]);
-    assert!(texts(db, "SELECT content FROM agent_messages").await.is_empty());
+    assert!(
+        texts(db, "SELECT content FROM agent_messages")
+            .await
+            .is_empty()
+    );
     assert!(
         texts(db, "SELECT content FROM agent_proactive_messages")
             .await

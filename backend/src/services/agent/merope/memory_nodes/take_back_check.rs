@@ -560,6 +560,14 @@ async fn settle(
 async fn confirm(db: &DatabaseConnection, user_id: i32, claimed: &Claimed) -> Result<(), Error> {
     let memory = claimed.memory.as_str();
     let txn = db.begin().await?;
+    // Queued memory work first, as a forgetting here takes it
+    // (`persona_sync::lease::order`); then the locks forgetting takes, before
+    // the memory's row: a forgetting here (`memory::manage::finish`) takes
+    // them first, then the rows.
+    crate::services::agent::merope::store::lock_persona_on(&txn)
+        .await
+        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+    super::forget::lock_for_taken_back(&txn, &[memory.to_string()]).await?;
     let asked = txn
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,

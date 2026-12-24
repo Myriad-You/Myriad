@@ -438,6 +438,12 @@ async fn close(
         return Ok(());
     }
     let tx = db.begin().await?;
+    // Queued memory work first, as every write of her persona takes it
+    // (`persona_sync::lease::order`): before the locks of her nodes that
+    // hiding what rests on them takes.
+    store::lock_persona_on(&tx)
+        .await
+        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
     for row in rows {
         match row.user_id {
             Some(user_id) => {

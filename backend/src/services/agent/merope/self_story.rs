@@ -25,21 +25,21 @@
 //! reactions stay independent evidence, so a claim that only ever comes true
 //! when she can read it can be told apart from one that holds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 
+use crate::models::entities::agent_memories;
 use crate::services::agent::memory::unified::{self, Concept};
-pub use myriad_merope::self_story::{CORRECTED, Claim, Corrected, Record, SOURCE};
 use myriad_merope::self_story::{
-    EVERY, FEWEST, LONGEST, SCHEMA_NAME, checked, clip, input, parse, schema, system, took_line,
+    CALL_WITHIN, CORRECTED_READ, DAYS_READ, ENDED_READ, EVERY, Experience, FEWEST, Gathered,
+    LONGEST, MADE_READ, Row, SCHEMA_NAME, TRIES, VIEWS_READ, WINDOW_ROWS, checked, input, parse,
+    schema, system,
 };
-
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+pub use myriad_merope::self_story::{CORRECTED, Claim, Corrected, Record, SOURCE};
 
 /// The night she last tried to look back, so a night tries once.
 static TRIED_ON: LazyLock<Mutex<Option<chrono::NaiveDate>>> = LazyLock::new(|| Mutex::new(None));
@@ -50,10 +50,6 @@ pub(super) fn forget() {
         *tried = None;
     }
 }
-/// Her own time read back over a window at most, and how much of it she
-/// reads through, spread over the whole window.
-const WINDOW_ROWS: u64 = 3000;
-const EXPERIENCES_READ: usize = 120;
 
 /// Keep a time she was shown wrong about a public matter as her own.
 pub async fn remember_corrected(db: &DatabaseConnection, wrong: &Corrected) {
@@ -75,119 +71,88 @@ pub async fn remember_corrected(db: &DatabaseConnection, wrong: &Corrected) {
     .await;
 }
 
-/// What happened since `since`, oldest first, and the counts.
+/// What happened since `since`, oldest first, and the counts. Which rows,
+/// how they read as records and how they are counted are
+/// `myriad_merope::self_story::records`'s; reading the rows is here.
 pub(super) async fn records(
     db: &DatabaseConnection,
     since: DateTime<FixedOffset>,
 ) -> (Vec<Record>, Value) {
-    let mut found: Vec<(DateTime<FixedOffset>, String, String, bool)> = Vec::new();
-    let (mut songs, mut notes, mut inquiries) = (
-        HashMap::<String, u32>::new(),
-        HashMap::<String, u32>::new(),
-        HashMap::<String, u32>::new(),
-    );
+    let row = |row: agent_memories::Model| Row {
+        at: row.created_at,
+        id: row.id,
+        content: row.content,
+        evidence: row.evidence,
+    };
     // All of the window is counted; what she reads is spread over all of it,
     // not only its last days (she does dozens of things a day).
-    let rows = unified::own_rows_since(db, unified::OWN_EXPERIENCE, since, WINDOW_ROWS)
-        .await
-        .unwrap_or_default();
-    let mut read: Vec<(DateTime<FixedOffset>, String, String, bool)> = Vec::new();
-    for row in rows {
-        let Some((line, missed)) = super::doing::experience_record(&row) else {
-            continue;
-        };
-        let felt = ["moved you", "liked it", "fine, nothing more", "not for you"]
-            .into_iter()
-            .find(|felt| line.contains(felt))
-            .unwrap_or("unsaid");
-        let tally = if line.starts_with("listening") {
-            &mut songs
-        } else if line.starts_with("finding out") {
-            &mut inquiries
-        } else {
-            &mut notes
-        };
-        *tally.entry(felt.to_string()).or_default() += 1;
-        read.push((row.created_at, row.id.clone(), clip(&line), missed));
-    }
-    found.extend(myriad_merope::views::spread(read, EXPERIENCES_READ));
-    let mut wrong = 0;
-    for row in unified::own_rows(db, CORRECTED, 50)
+    let experiences =
+        unified::own_rows_since(db, unified::OWN_EXPERIENCE, since, WINDOW_ROWS as u64)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|row| Experience {
+                at: row.created_at,
+                row: row.id.clone(),
+                looked_back: super::doing::experience_record(row),
+            })
+            .collect();
+    let corrected = unified::own_rows(db, CORRECTED, CORRECTED_READ as u64)
         .await
         .unwrap_or_default()
-    {
-        if row.created_at < since {
-            continue;
-        }
-        wrong += 1;
-        let took = took_line(row.evidence.as_deref());
-        let line = format!("you were shown wrong: {} ({took})", row.content);
-        found.push((row.created_at, row.id.clone(), clip(&line), true));
-    }
-    for row in unified::own_views(db, 40).await.unwrap_or_default() {
-        if row.created_at >= since {
-            let line = format!("a view you came to: {}", row.content);
-            found.push((row.created_at, row.id.clone(), clip(&line), false));
-        }
-    }
-    // What she wanted that came true, or that she let go of.
-    for row in unified::own_rows(db, super::wants::ENDED, 20)
-        .await
-        .unwrap_or_default()
-    {
-        if row.created_at >= since {
-            let line = format!("a want of yours ended: {}", row.content);
-            found.push((row.created_at, row.id.clone(), clip(&line), false));
-        }
-    }
-    for day in unified::own_days(db, 14).await.unwrap_or_default() {
-        if day.created_at >= since {
-            let line = format!(
-                "your day ({}): {}",
-                day.created_at.format("%m-%d"),
-                day.content
-            );
-            found.push((day.created_at, day.id.clone(), clip(&line), false));
-        }
-    }
-    // What she made, and how it went with whoever played it.
-    for row in unified::own_rows(db, myriad_merope::making::SOURCE, 20)
-        .await
-        .unwrap_or_default()
-    {
-        if row.updated_at < since {
-            continue;
-        }
-        let Some(made) = row.evidence.as_deref().and_then(|evidence| {
-            serde_json::from_str::<myriad_merope::making::Made>(evidence).ok()
-        }) else {
-            continue;
-        };
-        let line = myriad_merope::making::record_line(&made);
-        found.push((row.updated_at, row.id.clone(), clip(&line), false));
-    }
-    // How others took her.
-    let (taken, by_others) = super::others::records(db, since).await;
-    found.extend(taken);
-    found.sort_by_key(|(at, ..)| *at);
-    let records = found
         .into_iter()
-        .enumerate()
-        .map(|(index, (_, row, line, missed))| Record {
-            id: format!("r{}", index + 1),
-            row,
-            line,
-            missed,
+        .map(row)
+        .collect();
+    let views = unified::own_views(db, VIEWS_READ as u64)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(row)
+        .collect();
+    // What she wanted that came true, or that she let go of.
+    let ended = unified::own_rows(db, super::wants::ENDED, ENDED_READ as u64)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(row)
+        .collect();
+    let days = unified::own_days(db, DAYS_READ as u64)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|day| Row {
+            at: day.created_at,
+            id: day.id,
+            content: day.content,
+            evidence: day.evidence,
         })
         .collect();
-    let tally = json!({
-        "songs": songs,
-        "notes": notes,
-        "findingOut": inquiries,
-        "shownWrong": wrong,
-        "howOthersTookYou": by_others,
-    });
-    (records, tally)
+    // What she made, and how it went with whoever played it: as of when it
+    // last changed.
+    let made = unified::own_rows(db, myriad_merope::making::SOURCE, MADE_READ as u64)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|made| Row {
+            at: made.updated_at,
+            ..row(made)
+        })
+        .collect();
+    // How others took her.
+    let (others, others_tally) = super::others::records(db, since).await;
+    myriad_merope::self_story::records(
+        since,
+        Gathered {
+            experiences,
+            corrected,
+            views,
+            ended,
+            days,
+            made,
+            others,
+            others_tally,
+        },
+    )
 }
 
 /// Her last story: its row, when, and its claims.
@@ -227,11 +192,11 @@ async fn write(
     // Her own voice, thinking a little; a second try if the first does not
     // honor the contract.
     let model = super::call::Ask::new(super::call::Voice::Hers, owner, "self_story")
-        .within(CALL_TIMEOUT)
+        .within(CALL_WITHIN)
         .model()
         .await
         .ok()?;
-    for _ in 0..2 {
+    for _ in 0..TRIES {
         let Ok(raw) = model
             .json(&system(soul), &input, SCHEMA_NAME, &schema())
             .await

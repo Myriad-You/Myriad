@@ -167,7 +167,7 @@ struct Turn {
     has_answer: bool,
 }
 
-const RECALLED: usize = 8;
+const RECALLED: usize = myriad_merope::remembering::REMEMBERED;
 const THOROUGH: usize = super::remembering::THOROUGH;
 const AT_ONCE: usize = 6;
 

@@ -28,6 +28,12 @@ export interface VendorSetupI18n {
   aiVendorSetupOllamaCreateDesc: string
   aiVendorSetupOllamaFillTitle: string
   aiVendorSetupOllamaFillDesc: string
+  aiVendorSetupMnemePortalTitle: string
+  aiVendorSetupMnemePortalDesc: string
+  aiVendorSetupMnemeCreateTitle: string
+  aiVendorSetupMnemeCreateDesc: string
+  aiVendorSetupMnemeFillTitle: string
+  aiVendorSetupMnemeFillDesc: string
   aiVendorSetupTencentPortalTitle: string
   aiVendorSetupTencentPortalDesc: string
   aiVendorSetupTencentCreateTitle: string
@@ -77,10 +83,11 @@ function fillName(template: string, name: string): string {
 
 function setupKind(
   presetId: string,
-): 'azure' | 'compatible' | 'ollama' | 'tencent' | 'agora' | 'key' {
+): 'azure' | 'compatible' | 'ollama' | 'mneme' | 'tencent' | 'agora' | 'key' {
   if (presetId === 'azureOpenAI') return 'azure'
   if (presetId === 'openaiCompatible') return 'compatible'
   if (presetId === 'ollama') return 'ollama'
+  if (presetId === 'mneme') return 'mneme'
   if (presetId === 'tencent') return 'tencent'
   if (presetId === 'agora') return 'agora'
   return 'key'
@@ -142,6 +149,16 @@ export function getVendorSetupGuide(
         step('portal', t.aiVendorSetupOllamaPortalTitle, t.aiVendorSetupOllamaPortalDesc, href),
         step('create', t.aiVendorSetupOllamaCreateTitle, t.aiVendorSetupOllamaCreateDesc),
         step('fill', t.aiVendorSetupOllamaFillTitle, t.aiVendorSetupOllamaFillDesc),
+      ],
+    }
+  }
+  if (kind === 'mneme') {
+    return {
+      title: t.aiVendorSetupTitle,
+      steps: [
+        step('portal', t.aiVendorSetupMnemePortalTitle, t.aiVendorSetupMnemePortalDesc, href),
+        step('create', t.aiVendorSetupMnemeCreateTitle, t.aiVendorSetupMnemeCreateDesc),
+        step('fill', t.aiVendorSetupMnemeFillTitle, t.aiVendorSetupMnemeFillDesc),
       ],
     }
   }

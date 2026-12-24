@@ -16,7 +16,7 @@
 
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    TransactionTrait,
+    TransactionTrait, sea_query::Expr,
 };
 
 use crate::models::entities::{agent_memories, agent_messages, agent_sessions};
@@ -92,6 +92,13 @@ pub async fn list_all<C: ConnectionTrait>(
         .await
 }
 
+/// When the words of a row changed, as it is given `$1` to say, `$2` being
+/// now: later than whatever was kept before, though the clock is slow, so
+/// the change never reads as older than the words it was made of. One saved
+/// as it was has changed nothing.
+const CHANGED_AT: &str = "CASE WHEN btrim(content, E' \\t\\r\\n') = $1 THEN words_at \
+    ELSE GREATEST($2::timestamptz, words_at + interval '1 millisecond') END";
+
 /// Edit any active memory. Returns whether a row changed.
 pub async fn update_any<C: ConnectionTrait>(
     db: &C,
@@ -102,12 +109,17 @@ pub async fn update_any<C: ConnectionTrait>(
     if content.is_empty() {
         return Ok(false);
     }
+    let now = crate::clock::now().fixed_offset();
     let result = agent_memories::Entity::update_many()
         .set(agent_memories::ActiveModel {
-            content: Set(content),
-            updated_at: Set(crate::clock::now().fixed_offset()),
+            content: Set(content.clone()),
+            updated_at: Set(now),
             ..Default::default()
         })
+        .col_expr(
+            agent_memories::Column::WordsAt,
+            Expr::cust_with_values(CHANGED_AT, [sea_orm::Value::from(content), now.into()]),
+        )
         .filter(agent_memories::Column::InvalidAt.is_null())
         .filter(agent_memories::Column::Id.eq(id))
         // Until when they are to be left alone is in what it rests on, not
@@ -300,6 +312,16 @@ pub(crate) async fn finish(
     forget_locks::lock_for(txn, site_owner, &named, &cascade.lines)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
+    let said: Vec<String> = (cascade.lines.iter())
+        .flat_map(|line| line.records.iter().cloned())
+        .collect();
+    // Her log's, every audience it is written a forget in here, before a row
+    // it may wait for goes (what was last said of them, the memories) and
+    // before the server's clock: comparing holds those as it writes to it,
+    // and a writer of a group's holds its own as it waits for the clock.
+    crate::services::her_log::memories::before_forgetting(txn, site_owner, &said)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
     let forgotten = crate::services::her_log::memories::forget_on(txn, site_owner, &cascade.doomed)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
@@ -314,9 +336,6 @@ pub(crate) async fn finish(
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
     }
-    let said: Vec<String> = (cascade.lines.iter())
-        .flat_map(|line| line.records.iter().cloned())
-        .collect();
     crate::services::her_log::talk::forget_said_on(txn, site_owner, &said).await;
     crate::services::her_log::talk::forget_lines_on(txn, site_owner, &cascade.lines).await;
     nodes::forget(txn, &named, &ids)
@@ -727,6 +746,10 @@ mod tests {
             updated_at: now,
             superseded_by: None,
             origin: crate::services::agent::memory::unified::ORIGIN_SITE.into(),
+            happened: None,
+            refs: None,
+            written_by: None,
+            words_at: None,
         }
     }
 

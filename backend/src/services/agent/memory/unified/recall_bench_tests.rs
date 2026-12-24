@@ -126,6 +126,10 @@ fn memory_row(id: &str, content: &str) -> agent_memories::Model {
         updated_at: at,
         superseded_by: None,
         origin: super::ORIGIN_SITE.into(),
+        happened: None,
+        refs: None,
+        written_by: None,
+        words_at: None,
     }
 }
 

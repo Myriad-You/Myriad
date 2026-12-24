@@ -37,7 +37,7 @@
 //! where the rows are recorded to have come from. While the site does not
 //! keep her log, the pages are not kept, and what landed says so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use base64::Engine as _;
@@ -48,9 +48,9 @@ use myriad_persona_sync::{
     canonical::sha256_hex,
     entity::{
         AffectAnchorBody, AffectEventBody, ConversationBody, DiaryBody, Embedding, EmbeddingModel,
-        FieldHistoryBody, IntentionBody, MemoryBody, MemoryVenue, OutfitBody, OwnerStateBody,
-        PaceBody, Picture, PresentBody, ProactiveLineBody, SpeechSaidBody, StickerBody, UndertoneBody,
-        WearingBody,
+        FieldHistoryBody, IntentionBody, MemoryBody, MemoryVenue, OnMindBody, OutfitBody,
+        OwnerStateBody, PaceBody, Picture, PresentBody, ProactiveLineBody, SpeechSaidBody,
+        StickerBody, UndertoneBody, WearingBody, on_mind_now,
     },
     hlc,
     persona::{FieldRev, PersonaBody, VISUAL_PREFIX},
@@ -62,7 +62,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{assets, lease};
+use super::{assets, lease, snapshot};
+use crate::services::agent::memory::unified::provenance;
 use crate::services::agent::merope::api::sync as her;
 use crate::services::media::{MediaActor, MediaContext, MediaExposure, MediaSource, NewMediaBytes};
 
@@ -1222,7 +1223,10 @@ pub async fn commit(
     let landed = if session.is_merge() {
         super::merge::commit(db, owner, &session, whole).await?
     } else {
-        land(db, owner, Some(id), whole, false).await?
+        let landed = land(db, owner, Some(id), whole, false).await?;
+        // As after a merge (`merge::commit`).
+        crate::services::her_log::again::ask();
+        landed
     };
     forget_files(id).await;
     Ok(landed)
@@ -1463,9 +1467,14 @@ pub async fn open_file(
     let logs = opened.logs;
     let partner = opened.header.partner;
     let mut landed = land(db, owner, Some(id), whole, replace).await?;
+    // Her memories it wrote are taken in again after the next comparison:
+    // asked as soon as they landed, should taking its pages stop half way,
+    // and again once they are in, with what her log has of them now.
+    crate::services::her_log::again::ask();
     if !logs.is_empty() {
         landed.log = Some(take_logs(db, owner, partner.as_deref(), logs).await);
     }
+    crate::services::her_log::again::ask();
     forget_files(id).await;
     Ok(landed)
 }
@@ -1577,7 +1586,7 @@ pub(super) async fn take_pages(
             &owner,
             FROM_FILE,
             batch,
-            &std::collections::BTreeSet::new(),
+            &BTreeSet::new(),
             her_log::now(),
         )
         .await
@@ -1659,6 +1668,37 @@ fn own_end(origin: &str) -> &'static str {
 pub(super) const KEEP_DAYS: i64 = 400;
 pub(super) const KEEP_PRESENT_DAYS: i64 = 2;
 
+/// What stays on her mind among `entities`, as the site keeps it for the
+/// site owner `owner` (`merope/on_mind.rs`, one record): of the live ones,
+/// the one it is when both are (`entity::on_mind_now`). None when nothing
+/// is on her mind.
+pub(super) fn on_mind_record<'a>(
+    entities: impl IntoIterator<Item = &'a EntityVersion>,
+    owner: i32,
+) -> Result<Option<myriad_merope::on_mind::OnMind>, ImportError> {
+    let minds = entities
+        .into_iter()
+        .filter(|entity| entity.kind == Kind::OnMind && entity.state == State::Live)
+        .map(|entity| {
+            let body: OnMindBody = entity
+                .body_as()
+                .map_err(|error| ImportError::Mismatch(error.to_string()))?;
+            Ok((entity.id.as_str(), body))
+        })
+        .collect::<Result<Vec<_>, ImportError>>()?;
+    let Some((_, mind)) = on_mind_now(minds.iter().map(|(id, body)| (*id, body))) else {
+        return Ok(None);
+    };
+    Ok(mind.to_on_mind(Some(owner)))
+}
+
+/// What stays on her mind as the site keeps it in the registry.
+pub(super) fn on_mind_value(
+    on_mind: &myriad_merope::on_mind::OnMind,
+) -> Result<Value, ImportError> {
+    serde_json::to_value(on_mind).map_err(ImportError::failed)
+}
+
 /// Writes her into the empty site in one transaction: everything of her,
 /// the lease naming the site, and the import committed.
 async fn land(
@@ -1703,6 +1743,9 @@ async fn land(
             return Err(ImportError::Phase(session.phase));
         }
     }
+    // Before queued memory work, as a merge does (`merge::commit`,
+    // [`lease::order`]): her memories land here.
+    crate::services::her_log::state::one_at_a_time(&txn, owner).await?;
     crate::services::agent::merope::api::store::lock_persona_on(&txn)
         .await
         .map_err(ImportError::failed)?;
@@ -1922,6 +1965,10 @@ async fn land(
 
     // Her memories, and their vectors when the site's model made them.
     let mut contents: BTreeMap<&str, String> = BTreeMap::new();
+    let landing: BTreeSet<String> = ids(Kind::Memory)
+        .into_iter()
+        .filter(|id| !forgotten_memories.contains(id))
+        .collect();
     for entity in of(Kind::Memory) {
         if forgotten_memories.contains(&entity.id) {
             continue;
@@ -1929,19 +1976,21 @@ async fn land(
         let memory: MemoryBody = entity
             .body_as()
             .map_err(|error| ImportError::Mismatch(error.to_string()))?;
-        let (venue, audience) = match memory.audience.venue {
-            MemoryVenue::Own => ("own", json!([])),
-            MemoryVenue::Private => ("private", json!([owner])),
+        // Her own are kept with no account, as `unified::own` writes them.
+        let (whose, venue, audience) = match memory.audience.venue {
+            MemoryVenue::Own => (None, "own", json!([])),
+            MemoryVenue::Private => (Some(owner), "private", json!([owner])),
         };
         let updated = at((entity.rev.wall_ms as i64).saturating_mul(1000));
         txn.execute_raw(statement(
             "INSERT INTO agent_memories (id, user_id, kind, content, evidence, speaker, source, \
              venue, audience, concepts, importance, valid_from, invalid_at, invalid_reason, \
-             created_at, updated_at, superseded_by, origin) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+             created_at, updated_at, superseded_by, origin, happened, refs, written_by, words_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+             $18, $19, $20, $21, $22)",
             vec![
                 entity.id.clone().into(),
-                owner.into(),
+                whose.into(),
                 memory.kind.into(),
                 memory.content.clone().into(),
                 memory.evidence.into(),
@@ -1960,14 +2009,22 @@ async fn land(
                 updated.into(),
                 memory.superseded_by.into(),
                 entity.origin.clone().into(),
+                provenance::happened_kept(memory.happened.as_ref()).into(),
+                provenance::refs_kept(&memory.refs).into(),
+                provenance::written_by::IMPORT.into(),
+                memory.words_at.map(at).into(),
             ],
         ))
         .await?;
+        // When it would come to mind, as the end that kept it gave it.
+        crate::services::agent::memory::unified::keep_cues(&txn, &entity.id, &memory.when).await?;
         if entity.state == State::Live {
-            contents.insert(entity.id.as_str(), memory.content);
+            contents.insert(entity.id.as_str(), snapshot::as_read(&entity.body));
         }
         count(Kind::Memory);
     }
+    let landed: Vec<String> = landing.into_iter().collect();
+    crate::services::her_log::state::look_again(&txn, owner, &landed).await?;
     let mut vectors = 0u64;
     if let Some(model) = vectors_fit(db, whole.model.as_ref()).await? {
         for embedding in &whole.embeddings {
@@ -2293,6 +2350,15 @@ async fn land(
             keep(KEEP_PRESENT_DAYS),
         ));
         count(Kind::Present);
+    }
+    if let Some(on_mind) = on_mind_record(&whole.entities, owner)? {
+        registry.push((
+            her::ON_MIND_NAMESPACE,
+            her::ON_MIND_RECORD.into(),
+            on_mind_value(&on_mind)?,
+            keep(her::ON_MIND_KEEP_DAYS),
+        ));
+        count(Kind::OnMind);
     }
     for (namespace, record, payload, expires) in registry {
         txn.execute_raw(statement(
@@ -2703,3 +2769,11 @@ pub(super) async fn vectors_fit<C: ConnectionTrait>(
 #[cfg(test)]
 #[path = "import_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "import_carried_tests.rs"]
+mod carried_tests;
+
+#[cfg(test)]
+#[path = "import_landing_tests.rs"]
+pub(super) mod landing_tests;

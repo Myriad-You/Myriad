@@ -7,7 +7,10 @@ use crate::services::analyzer::{
     AiAnalyzer, AiProvider,
     probe::{Observation, Policy, Reasoning},
 };
+use serde::Deserialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use std::{io::Write, time::Instant};
 
 mod chain;
@@ -205,7 +208,6 @@ async fn configured_lite_appraises_synthetic_scenarios_without_state_writes() {
         .await;
         return;
     }
-    let persona = persona_context(Some(&persona));
     let gateway = format!(
         "{:?}",
         trial_analyzer(model_override.as_deref()).await.gateway()
@@ -403,23 +405,31 @@ async fn configured_lite_appraises_synthetic_scenarios_without_state_writes() {
     for (index, (round, (id, text, mood, arousal, expected))) in trials.enumerate() {
         let history = match id {
             "playful" => vec![
-                json!({"role":"user","text":"我们来互相开点善意的小玩笑吧。"}),
-                json!({"role":"assistant","text":"好呀，今天可以逗逗你。"}),
+                Said {
+                    role: "user".into(),
+                    text: "我们来互相开点善意的小玩笑吧。".into(),
+                },
+                Said {
+                    role: "assistant".into(),
+                    text: "好呀，今天可以逗逗你。".into(),
+                },
             ],
             "new_praise_after_praise" => vec![
-                json!({"role":"user","text":"谢谢你，刚才帮了大忙。"}),
-                json!({"role":"assistant","text":"能帮上忙就好。"}),
+                Said {
+                    role: "user".into(),
+                    text: "谢谢你，刚才帮了大忙。".into(),
+                },
+                Said {
+                    role: "assistant".into(),
+                    text: "能帮上忙就好。".into(),
+                },
             ],
             _ => vec![],
         };
-        let input = AppraisalInput {
-            user_text: text.into(),
-            history,
-            mood_band: super::super::mood_band(mood, arousal).into(),
-            persona: persona.clone(),
-            remembered: vec![],
-            sent_images: 0,
-        };
+        let input = with_persona(
+            AppraisalInput::new(text, &history, mood, arousal, 0),
+            Some(&persona),
+        );
         let started = Instant::now();
         let input_hash = hex::encode(Sha256::digest(serde_json::to_vec(&input).unwrap()));
         let mut observation = Observation::default();

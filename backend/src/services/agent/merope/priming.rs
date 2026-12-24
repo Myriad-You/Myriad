@@ -9,14 +9,13 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+// How long it holds and which go when one is kept are the core's
+// (`myriad_merope::priming`), the same the app calls; holding it is here.
+use myriad_merope::priming::{keeping, warm};
 
 use crate::services::agent::memory::unified::Priming;
-
-/// A pause this long ends the conversation's train of thought.
-const IDLE: Duration = Duration::from_secs(30 * 60);
-/// Upper bound on conversations held at once; the stalest go first.
-const MAX_HELD: usize = 10_000;
 
 static HELD: LazyLock<Mutex<HashMap<i32, (Instant, Priming)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -34,7 +33,7 @@ pub fn current(user_id: i32) -> Priming {
         return Priming::default();
     };
     held.get(&user_id)
-        .filter(|(at, _)| at.elapsed() < IDLE)
+        .filter(|(at, _)| warm(at.elapsed()))
         .map(|(_, priming)| priming.clone())
         .unwrap_or_default()
 }
@@ -44,21 +43,18 @@ pub fn keep(user_id: i32, priming: Priming) {
     let Ok(mut held) = HELD.lock() else {
         return;
     };
-    if priming.is_empty() {
-        held.remove(&user_id);
-        return;
+    let now = Instant::now();
+    let ago: Vec<(i32, std::time::Duration)> = held
+        .iter()
+        .map(|(id, (at, _))| (*id, now.saturating_duration_since(*at)))
+        .collect();
+    let plan = keeping(&ago, &user_id, priming.is_empty());
+    for gone in &plan.drop {
+        held.remove(gone);
     }
-    held.retain(|_, (at, _)| at.elapsed() < IDLE);
-    if held.len() >= MAX_HELD && !held.contains_key(&user_id) {
-        if let Some(stalest) = held
-            .iter()
-            .min_by_key(|(_, (at, _))| *at)
-            .map(|(id, _)| *id)
-        {
-            held.remove(&stalest);
-        }
+    if plan.keep {
+        held.insert(user_id, (Instant::now(), priming));
     }
-    held.insert(user_id, (Instant::now(), priming));
 }
 
 #[cfg(test)]

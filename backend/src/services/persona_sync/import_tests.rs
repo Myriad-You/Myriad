@@ -4,7 +4,7 @@ use sea_orm::ConnectionTrait;
 /// A site with her, for the owner 41: a persona, one memory of the owner's,
 /// one private conversation with a line cut off, her affect, her pace and
 /// which set she wears.
-async fn seed(db: &DatabaseConnection) {
+pub(super) async fn seed(db: &DatabaseConnection) {
     for statement in [
         "INSERT INTO users (id, username, is_admin, is_owner) VALUES (41, 'owner41', true, true)",
         "INSERT INTO agent_persona (id, name, personality, zone, visual_profile, updated_at) \
@@ -38,7 +38,7 @@ async fn seed(db: &DatabaseConnection) {
 
 /// A site with its owner and no her: the owner was already seen there (a row
 /// of the owner's state exists before she comes).
-async fn owner_only(db: &DatabaseConnection) {
+pub(super) async fn owner_only(db: &DatabaseConnection) {
     db.execute_unprepared(
         "INSERT INTO users (id, username, is_admin, is_owner) VALUES (41, 'owner41', true, true); \
          INSERT INTO agent_addressee_state (user_id, updated_at) VALUES (41, NOW())",
@@ -47,7 +47,11 @@ async fn owner_only(db: &DatabaseConnection) {
     .unwrap();
 }
 
-async fn one<T: sea_orm::TryGetable>(db: &DatabaseConnection, sql: &str, column: &str) -> T {
+pub(super) async fn one<T: sea_orm::TryGetable>(
+    db: &DatabaseConnection,
+    sql: &str,
+    column: &str,
+) -> T {
     db.query_one_raw(Statement::from_string(
         DatabaseBackend::Postgres,
         sql.to_string(),
@@ -246,7 +250,7 @@ async fn she_comes_into_an_empty_site_from_a_file_or_a_device() {
 
 /// The Mac's her (`fixtures/merge/other.json`, her pictures left out: a
 /// picture that is not sent is not taken), as one page from `dev`.
-fn mac_her(lineage: &str, dev: &str) -> Envelope {
+pub(super) fn mac_her(lineage: &str, dev: &str) -> Envelope {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../core/crates/myriad-persona-sync/fixtures/merge/other.json");
     let mut entities: Vec<EntityVersion> =

@@ -7,6 +7,7 @@
     "ai_vendor_sources",
     "aux_ai_source",
     "aux_embedding_model",
+    "aux_embedding_source",
     "aux_judge_model",
     "discord_bot_enabled",
     "discord_bot_hear_other_bots",

@@ -160,6 +160,10 @@ pub(super) async fn her_memory_at_its_full_size() {
                         updated_at: Set(at),
                         superseded_by: Set(None),
                         origin: Set(crate::services::agent::memory::unified::ORIGIN_SITE.into()),
+                        happened: Set(None),
+                        refs: Set(None),
+                        written_by: Set(None),
+                        words_at: Set(None),
                     }
                 })
                 .collect();

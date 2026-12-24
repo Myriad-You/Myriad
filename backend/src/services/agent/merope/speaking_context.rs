@@ -432,7 +432,8 @@ enum Turn<'a> {
     Plain,
 }
 
-const REMEMBERED_PROMPT_LIMIT: usize = 8;
+/// How many of her memories a turn carries: hers, in the core.
+const REMEMBERED_PROMPT_LIMIT: usize = myriad_merope::remembering::REMEMBERED;
 const RECENT_LEDGER_LIMIT: u64 = 4;
 /// Chat diary only. Event diary reaches speaking via Remember, not this ledger.
 pub(super) const RECENT_SPEAKING_DIARY_SOURCES: &[&str] = &[store::DIARY_SOURCE_CHAT];

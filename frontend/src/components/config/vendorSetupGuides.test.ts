@@ -29,6 +29,12 @@ const t = {
   aiVendorSetupOllamaCreateDesc: 'ollama pull。',
   aiVendorSetupOllamaFillTitle: '回到本页填写',
   aiVendorSetupOllamaFillDesc: '可填占位。',
+  aiVendorSetupMnemePortalTitle: '启动本机记忆模型 Mneme Embedding',
+  aiVendorSetupMnemePortalDesc: '按部署说明启动。',
+  aiVendorSetupMnemeCreateTitle: '等模型下载完',
+  aiVendorSetupMnemeCreateDesc: '第一次启动会下载。',
+  aiVendorSetupMnemeFillTitle: '回到本页填写',
+  aiVendorSetupMnemeFillDesc: '不需要密钥。',
   aiVendorSetupTencentPortalTitle: '打开腾讯云密钥',
   aiVendorSetupTencentPortalDesc: '访问管理。',
   aiVendorSetupTencentCreateTitle: '创建密钥对',
@@ -55,6 +61,17 @@ describe('vendor setup guides', () => {
     assert.ok(guide)
     assert.equal(guide.steps[0].href, 'https://console.cloud.tencent.com/cam/capi')
     assert.equal(guide.steps[0].title, '打开腾讯云密钥')
+  })
+
+  it('points the Mneme Embedding model at its deployment guide, no key', () => {
+    const guide = getVendorSetupGuide({ preset: 'mneme', display_name: 'Mneme Embedding' }, t)
+    assert.ok(guide)
+    assert.equal(guide.steps[0].title, '启动本机记忆模型 Mneme Embedding')
+    assert.equal(
+      guide.steps[0].href,
+      'https://github.com/Myriad-You/Myriad/blob/preview/docs/deployment/MNEME.md',
+    )
+    assert.equal(guide.steps[2].description, '不需要密钥。')
   })
 
   it('asks Azure for key and endpoint', () => {

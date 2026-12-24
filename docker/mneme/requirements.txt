@@ -1,0 +1,12 @@
+# The versions the model was trained, rebuilt and checked with (2026-12-12). torch comes from the CPU wheel index
+# (see Dockerfile); change none of these without re-running the self-check and the parity check.
+torch==2.14.1
+transformers==5.24.1
+sentence-transformers==6.3.0
+tokenizers==0.23.3
+safetensors==0.8.0
+huggingface_hub==2.7.0
+numpy==2.5.5
+# Not used for text, but loading the saved processor needs its image and video backends.
+torchvision==0.29.2
+pillow==13.0.0

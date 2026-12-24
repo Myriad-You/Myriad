@@ -13,8 +13,10 @@
 //!   by anyone, about someone only by them.
 //!
 //! One record of hers in the runtime registry, so a restart does not end
-//! it. It stays on the site for now: what goes with her log waits until
-//! every end reads it.
+//! it. It goes with her (`myriad.her` format 4, her log's `state.write`,
+//! `persona_sync::snapshot`) when it is about her own things or about the
+//! site owner, under the id of its audience; one about anyone else stays
+//! here.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,9 +29,9 @@ use myriad_merope::on_mind::{
 };
 
 pub const NAMESPACE: &str = "merope_on_mind";
-const RECORD: &str = "now";
+pub(crate) const RECORD: &str = "now";
 /// Kept this long past the last time it changed.
-const KEEP_DAYS: i64 = 30;
+pub(crate) const KEEP_DAYS: i64 = 30;
 const CALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Her notes on what it came from, at most, for thinking it further.
 const NOTES_GIVEN: usize = 2;

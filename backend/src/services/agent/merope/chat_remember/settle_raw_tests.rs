@@ -42,8 +42,8 @@ fn a_long_stretch_is_gone_over_twelve_of_their_lines_at_a_time() {
         .map(|index| line(index + 1, index % 2 == 0, index as i64))
         .collect();
     // Their 13th line is the 25th line: the first pass ends before it.
-    assert_eq!(pass_end(&lines), 24);
-    assert_eq!(pass_end(&lines[..10]), 10);
+    assert_eq!(this_pass(&lines), 0..24);
+    assert_eq!(this_pass(&lines[..10]), 0..10);
 }
 
 #[test]
@@ -56,8 +56,8 @@ fn lines_gone_over_are_shown_as_context_only_and_a_pass_starts_two_before() {
     }
     // Two lines gone over before the first not gone over, then the rest.
     assert_eq!(this_pass(&lines), 2..6);
-    let at = vec![None; lines.len()];
-    let shown = shown(&lines, &at);
+    let (at, ids) = (vec![None; lines.len()], messages_of(&lines));
+    let (shown, _) = in_parts(&lines, &at, &ids);
     assert!(shown[0].before && !shown[4].before);
     // None gone over: from the first.
     for line in &mut lines {
@@ -81,8 +81,30 @@ fn a_stretch_looks_back_for_lines_written_late() {
     assert_eq!(Read::looks_from(Some(&read), at(5)), at(5));
     // Only lines within the slack of the last are kept.
     let later = read.with(&[(at(14), 14)]);
-    assert!(!later.has(10) && !later.has(11) && later.has(14));
-    assert_eq!(later.to(), Some(at(14)));
+    assert_eq!(later.lines, [(at(14), 14)]);
+}
+
+/// What was read is kept in the job itself: a job kept by an earlier build
+/// reads the same, and one kept by this is read by an earlier.
+#[test]
+fn what_was_read_is_kept_on_the_job_as_it_always_was() {
+    let read = Read {
+        partway: Some((12, 3)),
+        ..Read::default().with(&[(at(1), 9), (at(0), 10), (at(0), 7)])
+    };
+    let kept = "{\"lines\":[[\"2023-11-14T22:13:20Z\",7],\
+                [\"2023-11-14T22:13:20Z\",10],[\"2023-11-14T22:14:20Z\",9]],\
+                \"partway\":[12,3]}";
+    assert_eq!(serde_json::to_string(&read).unwrap(), kept);
+    assert_eq!(serde_json::from_str::<Read>(kept).unwrap(), read);
+    assert_eq!(
+        serde_json::to_string(&Read::default()).unwrap(),
+        "{\"lines\":[],\"partway\":null}"
+    );
+    // Kept before a pass could end within a message.
+    let old = "{\"lines\":[[\"2023-11-14T22:13:20+00:00\",7]]}";
+    let old: Read = serde_json::from_str(old).unwrap();
+    assert_eq!((old.lines, old.partway), (vec![(at(0), 7)], None));
 }
 
 /// What came after the stretch's last line not gone over is the next
@@ -287,7 +309,6 @@ fn what_they_forward_is_shown_as_passed_on_beside_their_own_words() {
     assert_eq!(kept_quoting(&lines, "下周三我坐高铁去上海看你小姨", &[0]), 0);
     assert_eq!(kept_quoting(&lines, "我妈刚发来的", &[0]), 1);
     assert_eq!(lines[0].own_words(), "我妈刚发来的");
-    assert!(!lines[0].all_passed());
     // A message with nothing passed on is shown as it always was.
     let plain = [line(3, true, 3)];
     let (at, ids) = ([None], messages_of(&plain));
@@ -310,9 +331,16 @@ fn a_message_all_passed_on_is_no_line_of_theirs() {
             ..line(1, true, 1)
         }
     };
-    assert!(all.all_passed());
-    let at = vec![None; 1];
-    assert_eq!(shown(std::slice::from_ref(&all), &at)[0].who, Who::Passed);
+    let one = std::slice::from_ref(&all);
+    let (at, ids) = ([None], messages_of(one));
+    assert_eq!(in_parts(one, &at, &ids).0[0].who, Who::Passed);
+    // Thirteen of theirs are one more than a pass; twelve and this are not.
+    let mut thirteen: Vec<Spoken> = (0..13)
+        .map(|index| line(index + 1, true, index as i64))
+        .collect();
+    assert_eq!(this_pass(&thirteen), 0..12);
+    thirteen[0] = all.clone();
+    assert_eq!(this_pass(&thirteen), 0..13);
     let mixed = forward(2, "我妈刚发来的", "下周三我坐高铁去上海看你小姨");
     let stretch = [all, mixed, line(3, false, 3)];
     let given: Vec<(i32, String)> = messages(&stretch, &stretch, None)
