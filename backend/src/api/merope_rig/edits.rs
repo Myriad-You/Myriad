@@ -1,7 +1,7 @@
-//! 编辑记录：删、换色、调前后、改动法、加件、把像素划给件、挪关节，照记录改形象包，另存为新包并换上。
+//! 编辑记录：删、换色、调前后、改动法、加件、把像素划给件、补画、改名、挪关节、标出袖子、挪手，照记录改形象包，另存为新包并换上。
 //!
-//! 改包程序是播放器仓库里的 `myriad-figure-edit`（docs/edit-record.md），各端共用这一份。加件的图和划像素的
-//! 遮罩按内容另存（`edit_images.rs`），记录里只写它们的 hash。记录总是整份作用在
+//! 改包程序是播放器仓库里的 `myriad-figure-edit`（docs/edit-record.md），各端共用这一份。加件的图、划像素和标袖子的
+//! 遮罩、补画的图按内容另存（`edit_images.rs`），记录里只写它们的 hash。记录总是整份作用在
 //! 底包（建好时的包）上；做出来的包带着记录和底包 id（`editRecord`、`editBase`），所以：保存＝整份记录作用在
 //! 底包上；重建形象＝把被替换的包带的记录作用到新包上（`bind_imported`）；记录以外的改动（姿势修形、找部件、
 //! 站姿）先改底包再照记录做（`pose::rewrite_playback`）。
@@ -241,8 +241,8 @@ fn base_missing() -> ApiError {
 
 /// Applies `record` with the images kept in `images`. The record and its basis are checked before
 /// any image is read, so an image is only asked for by a record that could otherwise be applied.
-/// Every image the record names must be here, a step skipped or not: `add` and `assign` read
-/// theirs first.
+/// Every image the record names must be here, a step skipped or not: `add`, `assign`,
+/// `replace` and `region` read theirs first.
 fn apply_record(
     source: &[u8],
     atlas: &[u8],
@@ -490,6 +490,30 @@ mod tests {
         assert_eq!(star_layer["name"], "headwear:clip-star@l");
         assert_eq!(star_layer["piece"], "headwear:clip-star@l");
         assert_eq!([&star_layer["w"], &star_layer["h"]], [&json!(4), &json!(4)]);
+    }
+
+    #[test]
+    fn a_layer_drawn_over_takes_the_picture_kept_here_while_it_is_as_it_was() {
+        let store = TempStore::new();
+        let (source, atlas) = package();
+        let was = myriad_figure_edit::layer_picture(&source, &atlas, "front-hair")
+            .unwrap()
+            .unwrap();
+        let drawn = store.keep(&png(16, 16, [10, 200, 30, 255]));
+        let replace =
+            json!({ "op": "replace", "target": "front-hair", "of": was.of, "image": drawn });
+        // The second finds the first's picture there, not the one it was made from.
+        let steps = record(json!([replace, replace]));
+        let edited = apply_record(&source, &atlas, &steps, BASE, &store.0)
+            .unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0));
+        assert_eq!(
+            serde_json::to_value(&edited.outcomes).unwrap(),
+            json!([{ "status": "done" }, { "status": "skipped", "reason": "picture-changed" }])
+        );
+        let atlas = image::load_from_memory(&edited.atlas.unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(atlas.get_pixel(4, 4).0, [10, 200, 30, 255]);
     }
 
     #[test]

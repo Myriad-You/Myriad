@@ -1022,10 +1022,13 @@
     "unmatched": "{n} earlier changes name no piece of this figure; they stay when you save.",
     "clearUnmatched": "Clear them",
     "skipped": "{name} wasn’t changed: {reason}",
+    "arm": "The arm",
+    "hand": "The hand position",
+    "sleeve": "The sleeve of {name}",
     "reasons": {
       "target-missing": "the piece isn’t there",
       "not-editable": "this piece can’t be changed",
-      "shared-cut": "it shares its picture with other parts, so a new colour would change them too",
+      "shared-cut": "it shares its picture with other parts, so changing it would change them too",
       "reference-missing": "the piece to go in front of or behind isn’t there",
       "would-empty": "nothing would be left",
       "out-of-range": "the place is out of range",
@@ -1035,7 +1038,12 @@
       "atlas-full": "the atlas has no room left for a new piece",
       "too-many-layers": "too many layers to add another",
       "mask-empty": "nothing of that layer is under what was painted",
-      "too-many-pieces": "too many pieces in the figure"
+      "too-many-pieces": "too many pieces in the figure",
+      "picture-changed": "the layer has changed since it was redrawn, so redraw it in Figure Studio",
+      "picture-size": "the redrawn picture is not the layer’s size",
+      "holds-pieces": "parts of other pieces are in this layer and would change with it",
+      "old-version": "this figure’s package is too old for this change",
+      "no-model": "this gesture has no modelled arm, so the hand can’t be moved"
     },
     "roles": {
       "headwear": "Headwear",

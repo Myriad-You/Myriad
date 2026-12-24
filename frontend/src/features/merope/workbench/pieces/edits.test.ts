@@ -1,7 +1,7 @@
 import type { Playback } from './edits.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { draftFrom, motionFor, pieceRows, previewFrom, recordFrom, rowOfLayer, sameDraft, stiffer, withChange } from './edits.ts'
+import { armLayers, draftFrom, motionFor, named, pieceRows, previewFrom, recordFrom, rowOfLayer, sameDraft, stiffer, withChange } from './edits.ts'
 
 /** A package split the old way, as the site's figures are today. */
 const coarse: Playback = {
@@ -59,9 +59,9 @@ test('a piece split gives a row per piece, with its label; the body is not one',
   assert.equal(rowOfLayer(rows, 'topwear:cardigan.lining')?.target, 'topwear:cardigan')
 })
 
-test('a draft is one whole record: colours, then places, then what is off, then what fit nothing', () => {
+test('a draft is one whole record: places, then what is off, then colours, then what fit nothing', () => {
   const rows = pieceRows(split)
-  let draft = draftFrom(undefined, rows)
+  let draft = draftFrom(undefined, rows, [])
   draft = withChange(draft, 'earwear:birdcage@l', { removed: true })
   draft = withChange(draft, 'topwear:bow', { recolor: { hue: 120, saturation: 0, lightness: -10 }, order: { above: 'front-hair' } })
   draft = withChange(draft, 'topwear:bow', { ...draft.changes['topwear:bow'], motion: null })
@@ -71,10 +71,10 @@ test('a draft is one whole record: colours, then places, then what is off, then 
     recordVersion: 1,
     basis: { sourceMasterAssetId: 'portrait' },
     steps: [
-      { op: 'recolor', target: 'topwear:bow', hue: 120, saturation: 0, lightness: -10 },
       { op: 'order', target: 'topwear:bow', above: 'front-hair' },
       { op: 'motion', target: 'topwear:bow', motion: null },
       { op: 'remove', target: 'earwear:birdcage@l' },
+      { op: 'recolor', target: 'topwear:bow', hue: 120, saturation: 0, lightness: -10 },
       { op: 'remove', target: 'headwear:gone' },
     ],
   })
@@ -83,14 +83,14 @@ test('a draft is one whole record: colours, then places, then what is off, then 
   const stored = JSON.parse(JSON.stringify(record, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
     : value))
-  assert.deepEqual(draftFrom(stored, rows), draft)
-  assert.ok(sameDraft(draftFrom(stored, rows), draft, rows))
-  assert.ok(!sameDraft(draftFrom(undefined, rows), draft, rows))
+  assert.deepEqual(draftFrom(stored, rows, []), draft)
+  assert.ok(sameDraft(draftFrom(stored, rows, []), draft, rows))
+  assert.ok(!sameDraft(draftFrom(undefined, rows, []), draft, rows))
 })
 
 test('a change undone leaves nothing behind; a colour of no shift is no step', () => {
   const rows = pieceRows(coarse)
-  let draft = withChange(draftFrom(undefined, rows), 'neckwear', { recolor: { hue: 0, saturation: 0, lightness: 0 } })
+  let draft = withChange(draftFrom(undefined, rows, []), 'neckwear', { recolor: { hue: 0, saturation: 0, lightness: 0 } })
   assert.deepEqual(draft.changes, {})
   draft = withChange(draft, 'neckwear', { removed: true })
   draft = withChange(draft, 'neckwear', { removed: false })
@@ -108,23 +108,55 @@ test('a tint made in the desktop studio is kept when anything else changes, and 
       { op: 'recolor' as const, target: 'topwear:cardigan', hue: 5, saturation: 0, lightness: 0, tint: { ...tint, strength: 0 } },
     ],
   }
-  let draft = draftFrom(stored, rows)
+  let draft = draftFrom(stored, rows, [])
   const bow = draft.changes['topwear:bow']
   draft = withChange(draft, 'topwear:bow', { ...bow, recolor: { ...bow.recolor!, lightness: 20 } })
   draft = withChange(draft, 'earwear:birdcage@l', { removed: true })
   assert.deepEqual(recordFrom(draft, rows, 'p').steps, [
+    { op: 'remove', target: 'earwear:birdcage@l' },
     { op: 'recolor', target: 'topwear:cardigan', hue: 5, saturation: 0, lightness: 0 },
     { op: 'recolor', target: 'topwear:bow', hue: 0, saturation: 0, lightness: 20, tint },
-    { op: 'remove', target: 'earwear:birdcage@l' },
   ])
-  assert.deepEqual(previewFrom(draftFrom(stored, rows), rows, null).recolor.find(entry => entry.layers.includes('topwear:bow'))?.tint, tint)
+  assert.deepEqual(previewFrom(draftFrom(stored, rows, []), rows, null).recolor.find(entry => entry.layers.includes('topwear:bow'))?.tint, tint)
   // The tint alone is a change: it stays a step.
-  assert.deepEqual(recordFrom(draftFrom(stored, rows), rows, 'p').steps.at(-1), stored.steps[0])
+  assert.deepEqual(recordFrom(draftFrom(stored, rows, []), rows, 'p').steps.at(-1), stored.steps[0])
+})
+
+test('names given and layers drawn over in the desktop studio are kept, a layer drawn over before its colour', () => {
+  const rows = pieceRows(split)
+  const redraw = (target: string, of: string) => ({ op: 'replace' as const, target, of: of.repeat(64), image: 'f'.repeat(64) })
+  const stored = { recordVersion: 1 as const, basis: { sourceMasterAssetId: 'p' }, steps: [
+    { op: 'rename' as const, target: 'topwear:cardigan', label: '米色开衫' },
+    { op: 'remove' as const, target: 'topwear:bow' },
+    redraw('topwear:cardigan', '1'),
+    redraw('topwear:cardigan.lining', '2'),
+  ] }
+  const draft = draftFrom(stored, rows, [])
+  assert.deepEqual(draft.unmatched, [])
+  assert.deepEqual(recordFrom(draft, rows, 'p'), stored, 'saved again as loaded')
+  assert.deepEqual(named(rows, draft.changes).map(row => row.label), ['米色开衫', '领结', '鸟笼耳饰'])
+
+  // A colour given here goes after the picture it colours, and taking it back leaves the rest.
+  const change = draft.changes['topwear:cardigan']
+  const recoloured = withChange(draft, 'topwear:cardigan', { ...change, recolor: { hue: 10, saturation: 0, lightness: 0 } })
+  assert.deepEqual(recordFrom(recoloured, rows, 'p').steps, [...stored.steps, { op: 'recolor', target: 'topwear:cardigan', hue: 10, saturation: 0, lightness: 0 }])
+  assert.ok(sameDraft(withChange(recoloured, 'topwear:cardigan', { ...change, recolor: undefined }), draft, rows))
+
+  // Either is a change on its own: a colour given and taken back leaves it.
+  for (const step of [stored.steps[0], stored.steps[2]]) {
+    const only = draftFrom({ ...stored, steps: [step] }, rows, [])
+    const back = withChange(only, 'topwear:cardigan', { ...only.changes['topwear:cardigan'], recolor: undefined })
+    assert.deepEqual(recordFrom(back, rows, 'p').steps, [step])
+  }
+
+  // A layer or piece this figure has not is kept as it was, and said to name nothing here.
+  const gone = [redraw('topwear:gone', '3'), { op: 'rename' as const, target: 'topwear:gone', label: 'x' }]
+  assert.deepEqual(draftFrom({ ...stored, steps: gone }, rows, []).unmatched, gone)
 })
 
 test('the preview hides what is off, shifts what is recoloured and marks the chosen piece', () => {
   const rows = pieceRows(split)
-  let draft = withChange(draftFrom(undefined, rows), 'topwear:cardigan', { recolor: { hue: 30, saturation: 10, lightness: 0 } })
+  let draft = withChange(draftFrom(undefined, rows, []), 'topwear:cardigan', { recolor: { hue: 30, saturation: 10, lightness: 0 } })
   draft = withChange(draft, 'earwear:birdcage@l', { removed: true, recolor: { hue: 90, saturation: 0, lightness: 0 } })
   assert.deepEqual(previewFrom(draft, rows, 'topwear:bow'), {
     hidden: ['earwear:birdcage@l'],
@@ -153,12 +185,12 @@ test('how a piece moves reads back as the change it was; one that names nothing 
     { op: 'motion' as const, target: 'topwear:bow', motion: sway },
     { op: 'remove' as const, target: 'earwear:birdcage@l' },
   ] }
-  const draft = draftFrom(stored, rows)
+  const draft = draftFrom(stored, rows, [])
   assert.deepEqual(draft.changes['topwear:bow'], { motion: sway })
   assert.deepEqual(draft.unmatched, [])
   assert.deepEqual(recordFrom(draft, rows, 'p'), stored)
   const gone = { op: 'motion' as const, target: 'headwear:gone', motion: null }
-  assert.deepEqual(draftFrom({ ...stored, steps: [gone] }, rows).unmatched, [gone])
+  assert.deepEqual(draftFrom({ ...stored, steps: [gone] }, rows, []).unmatched, [gone])
 })
 
 test('picking a motion keeps the part\'s own anchor and bone; a new one hangs from the top middle', () => {
@@ -205,7 +237,7 @@ test('a piece with parts on different bones marks mixedParts, and the studio\'s 
   const removeA = { op: 'remove', target: 'topwear:a' } as Stored
   // As the studio saves them: pixels moved out of the top before it is taken off, a joint last.
   const stored = { recordVersion: 1, basis: { sourceMasterAssetId: 'p' }, steps: [add, assign, removeA, joint] }
-  const draft = draftFrom(stored, rows)
+  const draft = draftFrom(stored, rows, [])
   assert.deepEqual(draft.changes, { 'topwear:a': { removed: true } })
   assert.deepEqual(draft.unmatched, [])
   assert.deepEqual(recordFrom(draft, rows, 'p'), stored, 'saved again as loaded')
@@ -216,7 +248,7 @@ test('a piece with parts on different bones marks mixedParts, and the studio\'s 
   // against no piece names nothing here.
   const unplaced = { op: 'add', target: 'headwear:bow', label: 'bow', image: '2'.repeat(64), x: 0, y: 0, mount: 'front-hair' } as unknown as Stored
   const moved = { ...joint, x: 5 } as Stored
-  const twice = draftFrom({ ...stored, steps: [joint, unplaced, moved] }, rows)
+  const twice = draftFrom({ ...stored, steps: [joint, unplaced, moved] }, rows, [])
   assert.deepEqual(twice.joints, [moved])
   assert.deepEqual(twice.unmatched, [unplaced])
 })
@@ -227,4 +259,57 @@ test('pieces of one kind without labels are numbered', () => {
     { name: 'earwear:b', role: 'earwear', piece: 'earwear:b' },
   ], pieces: { pieces: [{ id: 'earwear:a', kind: 'accessory' }, { id: 'earwear:b', kind: 'accessory' }] } })
   assert.deepEqual(rows.map(row => row.ordinal), [1, 2])
+  // One given a name goes by it, with no number after it.
+  assert.deepEqual(named(rows, { 'earwear:a': { name: '铃铛' } }).map(row => [row.label, row.ordinal]), [['铃铛', undefined], [undefined, 2]])
+})
+
+test('what the studio does to her arms is kept where it puts it: a sleeve marked before the colour it turns with', () => {
+  const playback: Playback = { version: 9, layers: [
+    { name: 'topwear:a', role: 'topwear', piece: 'topwear:a' },
+    { name: 'headwear:c', role: 'headwear', piece: 'headwear:c' },
+    { name: 'handwear-l', role: 'handwear', side: 'L' },
+    { name: 'arm-variant-wave-left', role: 'arm-variant', side: 'L' },
+    { name: 'arm-variant-hand-wave-left', role: 'arm-variant-hand', side: 'L' },
+  ] }
+  const rows = pieceRows(playback)
+  const arms = armLayers(playback)
+  assert.deepEqual(arms, ['handwear-l', 'arm-variant-wave-left', 'arm-variant-hand-wave-left'])
+  assert.deepEqual(rows.map(row => row.target), ['topwear:a', 'headwear:c'], 'no arm is a row')
+  const redraw = (target: string) => ({ op: 'replace' as const, target, of: '1'.repeat(64), image: '2'.repeat(64) })
+  const region = (target: string, layer: string) => ({ op: 'region' as const, target, layer, mask: '3'.repeat(64), x: 1, y: 2 })
+  const hold = (side: string, up: number, target = 'wave') => ({ op: 'hold' as const, target, side, out: 0.1, up })
+  const colour = { op: 'recolor' as const, target: 'topwear:a', hue: 10, saturation: 0, lightness: 0 }
+  const stored = { recordVersion: 1 as const, basis: { sourceMasterAssetId: 'p' }, steps: [
+    { op: 'remove' as const, target: 'headwear:c' },
+    redraw('topwear:a'),
+    redraw('arm-variant-wave-left'),
+    region('topwear:a', 'handwear-l'),
+    region('topwear:a', 'arm-variant-wave-left'),
+    colour,
+    { op: 'joint' as const, target: 'elbowL', x: 3, y: 4 },
+    hold('L', 0.2),
+    hold('R', 0),
+  ] }
+  const draft = draftFrom(stored, rows, arms)
+  assert.deepEqual(draft.unmatched, [])
+  assert.deepEqual(recordFrom(draft, rows, 'p'), stored, 'saved again as loaded')
+
+  // Another colour given here still comes after the sleeves; the colour taken back leaves them marked.
+  const change = draft.changes['topwear:a']
+  const other = withChange(draft, 'topwear:a', { ...change, recolor: { hue: 90, saturation: 0, lightness: 0 } })
+  assert.deepEqual(recordFrom(other, rows, 'p').steps, stored.steps.map(step => (step === colour ? { ...colour, hue: 90 } : step)))
+  const plain = withChange(draft, 'topwear:a', { ...change, recolor: undefined })
+  assert.deepEqual(recordFrom(plain, rows, 'p').steps, stored.steps.filter(step => step !== colour))
+
+  // The garment taken off has no sleeve marked, or its arm would be cut; put back, it has.
+  const off = withChange(draft, 'topwear:a', { ...change, removed: true })
+  assert.deepEqual(recordFrom(off, rows, 'p').steps.map(step => step.op), ['remove', 'remove', 'replace', 'joint', 'hold', 'hold'])
+  assert.deepEqual(recordFrom(withChange(off, 'topwear:a', change), rows, 'p'), stored)
+
+  // A hand held twice is held once, at its last place, and an arm drawn over twice is drawn once; what names no arm or garment here is said so.
+  const gone = [region('topwear:gone', 'handwear-l'), region('topwear:a', 'handwear-r'), redraw('handwear-r')]
+  const twice = draftFrom({ ...stored, steps: [hold('L', 0.2), hold('R', 0), hold('L', 0, 'chin'), hold('L', 0.1), redraw('handwear-l'), { ...redraw('handwear-l'), image: '4'.repeat(64) }, ...gone] }, rows, arms)
+  assert.deepEqual(twice.holds, [hold('L', 0.1), hold('R', 0), hold('L', 0, 'chin')])
+  assert.deepEqual(twice.arms, [{ ...redraw('handwear-l'), image: '4'.repeat(64) }])
+  assert.deepEqual(twice.unmatched, gone)
 })
