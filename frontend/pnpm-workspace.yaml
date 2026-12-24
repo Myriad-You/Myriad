@@ -61,8 +61,10 @@ overrides:
   nanoid: 3.3.18
   postcss: '>=8.5.28'
   # GHSA-rj75-hqrm-r3gf: keep selector tokenization linear for flat selectors.
-  postcss-selector-parser: ^7.1.6
-  semver: '>=7.8.5'
+  # GHSA-67xj-gfww-g738 is fixed in 7.1.8; 7.2.0 is deprecated upstream for escaping class names twice.
+  postcss-selector-parser: ^7.2.1
+  # GHSA-rfgr-cjwv-66j6: keep range parsing linear for very long inputs.
+  semver: '>=7.8.6'
   # GHSA-68fv-2mgg-jv7q: reject malformed indexed source-map offsets.
   source-map-js: ^1.2.2
   svgo: '>=4.1.0'
