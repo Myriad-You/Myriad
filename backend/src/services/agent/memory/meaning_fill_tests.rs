@@ -122,6 +122,12 @@ async fn every_memory_in_use_is_given_a_vector_in_pieces_once() {
     .await
     .unwrap();
     assert!(keep_cues(db, &ids[1], &["咖啡".to_string()]).await.unwrap());
+    // What they asked her not to keep, and to be left alone: not sent.
+    for source in unified::HOLDS_BACK {
+        let mut asked = fact(format!("别记这件事（{source}）"));
+        asked.source = source;
+        unified::remember(db, asked).await.unwrap().unwrap();
+    }
     // A vector kept under another model, as the site's model left it.
     db.execute_unprepared(&format!(
         "INSERT INTO agent_memory_embeddings (memory_id, model, digest, vector, created_at) \

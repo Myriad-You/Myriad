@@ -3,6 +3,7 @@
 //! a batch behind each reply.
 
 use super::*;
+use crate::services::agent::memory::unified::HOLDS_BACK;
 
 // Most pieces one run goes through, and failures one at a time after which
 // the model is taken as not answering: the same on every end
@@ -13,6 +14,8 @@ use myriad_agent_rules::memory::meaning::{FAILED_ALONE_IN_A_ROW, FILL_EVERY_PIEC
 /// a piece at a time: what a change of model leaves to be done all at once
 /// rather than a batch behind each reply. The text is what recall embeds,
 /// the memory with its cues, so the vector is found again by its digest.
+/// What they asked her not to keep, and to be left alone, is never recalled
+/// by meaning, and is not sent to the model.
 /// A piece the model will not take is tried a memory at a time and those it
 /// will not take are passed this run; when it takes none, or stops part way,
 /// the run stops and the next upkeep tries again. One run at a time, paid by
@@ -66,12 +69,13 @@ async fn fill_all(
              WHERE m.invalid_at IS NULL AND btrim(m.content) <> '' \
              AND NOT EXISTS (SELECT 1 FROM agent_memory_embeddings e \
                              WHERE e.memory_id = m.id AND e.model = $1) \
-             AND NOT (m.id = ANY($3)) \
+             AND NOT (m.id = ANY($3)) AND NOT (m.source = ANY($4)) \
              ORDER BY m.created_at DESC, m.id LIMIT $2",
             [
                 meaning.model.clone().into(),
                 (piece as i64).into(),
                 passed.clone().into(),
+                HOLDS_BACK.map(str::to_string).to_vec().into(),
             ],
         ))
         .all(db)
