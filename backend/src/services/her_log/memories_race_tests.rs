@@ -729,7 +729,7 @@ async fn one_forgotten_here_while_it_waits_to_be_taken_in_does_not_come() {
 
 /// More memories new to her log than one transaction compares: all go in by
 /// one comparison, in several transactions, so her log is not held through
-/// it, and comparing again writes nothing.
+/// it, and comparing again writes nothing. So when all are gone from here.
 #[tokio::test]
 async fn many_at_once_go_into_her_log_in_several_transactions() {
     const USER: i32 = 4747;
@@ -753,14 +753,18 @@ async fn many_at_once_go_into_her_log_in_several_transactions() {
     super::super::test_partner::give(db, USER, PARTNER).await;
     let synced = state::sync(db, &ROOT, USER).await.unwrap();
     assert_eq!(synced.memories.written, many);
-    let transactions = number(
-        db,
-        "SELECT COUNT(DISTINCT xmin::text)::BIGINT AS n FROM agent_her_state_rows \
-         WHERE object LIKE 'memory:%'",
-        vec![],
-    )
-    .await;
-    assert!(transactions >= 3, "{transactions}");
+    let transactions = "SELECT COUNT(DISTINCT xmin::text)::BIGINT AS n \
+         FROM agent_her_state_rows WHERE object LIKE 'memory:%'";
+    assert!(number(db, transactions, vec![]).await >= 3);
+    let again = state::sync(db, &ROOT, USER).await.unwrap();
+    assert_eq!((again.written, again.memories), (0, Default::default()));
+
+    db.execute_unprepared("DELETE FROM agent_memories")
+        .await
+        .unwrap();
+    let synced = state::sync(db, &ROOT, USER).await.unwrap();
+    assert_eq!(synced.memories.retired, many);
+    assert!(number(db, transactions, vec![]).await >= 3);
     let again = state::sync(db, &ROOT, USER).await.unwrap();
     assert_eq!((again.written, again.memories), (0, Default::default()));
     schema.drop().await;
@@ -768,9 +772,16 @@ async fn many_at_once_go_into_her_log_in_several_transactions() {
 
 /// A diary entry another end wrote goes from here while a comparison that
 /// read it already waits for her records' lock: it is not written into her
-/// log again as something of the site's.
+/// log again as something of the site's, whether her log was told of the one
+/// here before (`told`) or it was new.
 #[tokio::test]
 async fn a_record_gone_while_comparing_waits_is_not_written_again() {
+    for told in [true, false] {
+        gone_while_comparing_waits(told).await;
+    }
+}
+
+async fn gone_while_comparing_waits(told: bool) {
     const USER: i32 = 4848;
     const PARTNER: &str = "partner_019b76daa800001122334455667788b8";
     let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
@@ -792,6 +803,9 @@ async fn a_record_gone_while_comparing_waits_is_not_written_again() {
     txn.commit().await.unwrap();
     db.execute_unprepared(DIARY_FROM_ANOTHER).await.unwrap();
     assert_eq!(state::take_in(db, &ROOT, USER).await.unwrap(), 1);
+    if !told {
+        state::drop_known(db, USER, "state:diary:d9").await.unwrap();
+    }
 
     let holding = db.begin().await.unwrap();
     state::one_at_a_time(&holding, USER).await.unwrap();
@@ -814,7 +828,7 @@ async fn a_record_gone_while_comparing_waits_is_not_written_again() {
         .expect("comparing ends")
         .unwrap()
         .unwrap();
-    assert_eq!((synced.written, synced.gone), (0, 0));
+    assert_eq!((synced.written, synced.gone), (0, 0), "told: {told}");
     assert_eq!(
         number(
             db,

@@ -179,23 +179,18 @@ pub async fn sync(
     site_owner: i32,
 ) -> Result<Synced, Error> {
     let started = Instant::now();
-    if !store::account(db, site_owner)
-        .await?
-        .is_some_and(|account| account.on())
-    {
+    if !on(db, site_owner).await? {
         return Ok(Synced::default());
     }
     let owner = super::owner(db, site_owner).await?;
     let mut synced = Synced::default();
     // Each looked at once, however many transactions it takes.
     let mut done = BTreeSet::new();
-    while compare_some(db, root, &owner, &mut done, &mut synced).await? {}
+    let pictures = assets::Pictures::new(db, owner.user);
+    while compare_some(db, root, &owner, &pictures, &mut done, &mut synced).await? {}
     // Her memories taken in again now when anything asked it (`again`):
     // the relay takes in only when a batch comes. Outside the comparison's
     // transaction and its locks.
-    if synced.memories.to_look_at > 0 {
-        super::again::ask();
-    }
     if let Some(taking) = super::again::take() {
         match super::memories::take_in(db, root, &owner).await {
             Ok(_) => taking.went(),
@@ -215,15 +210,26 @@ pub async fn sync(
     Ok(synced)
 }
 
+/// Whether the log of `user`'s is on and synced.
+async fn on(db: &DatabaseConnection, user: i32) -> Result<bool, Error> {
+    let account = store::account(db, user).await?;
+    Ok(account.is_some_and(|account| account.on()))
+}
+
 /// Compares what is not `done` yet, [`AT_ONCE`] at most, in a transaction of
 /// its own, and adds what it wrote to `synced`. Whether more is left.
 async fn compare_some(
     db: &DatabaseConnection,
     root: &dyn keys::Root,
     owner: &Owner,
+    pictures: &assets::Pictures,
     done: &mut BTreeSet<String>,
     synced: &mut Synced,
 ) -> Result<bool, Error> {
+    // Turned off since the last one.
+    if !on(db, owner.user).await? {
+        return Ok(false);
+    }
     let grant = super::lease::current(db).await?;
     let author = if grant.held_by(NODE) {
         (Author::Her, Some(grant.epoch))
@@ -235,8 +241,7 @@ async fn compare_some(
         .filter(|kind| author.0 == Author::Her || THE_OWNERS.contains(kind))
         .collect();
     let now = crate::clock::now().timestamp_millis();
-    let before = known(db, owner.user).await?;
-    let mut records = records(db, owner, &kinds, now).await?;
+    let mut records = records_on(db, pictures, owner, &kinds, now).await?;
 
     let txn = db.begin().await?;
     one_at_a_time(&txn, owner.user).await?;
@@ -246,11 +251,25 @@ async fn compare_some(
     // those as it waits for the log.
     store::lock_hers(&txn, owner).await?;
     let known = known(&txn, owner.user).await?;
-    if known != before {
-        // Taken in or forgotten while this waited: what was read may be from
-        // before that, and is not written over it.
-        let pictures = assets::Pictures::new(db, owner.user);
-        records = records_on(&txn, &pictures, owner, &kinds, now).await?;
+    // Gone from here, and her log not told: one gone here already as her
+    // log has it says nothing (`take_in`).
+    let went = |records: &BTreeMap<String, Record>, object: &str, digest: &str| {
+        !records.contains_key(object)
+            && !digest.is_empty()
+            && kind_of(object).is_some_and(|kind| kinds.contains(&kind))
+    };
+    if records
+        .values()
+        .any(|record| known.get(&record.object) != Some(&record.digest))
+        || known
+            .iter()
+            .any(|(object, digest)| went(&records, object, digest))
+    {
+        // Something to write, read before the locks: taken in, merged or
+        // forgotten while this waited, it would be written as it was. Read
+        // again, and nothing changes it now but a change made here, which
+        // the next comparison writes.
+        records = records_on(&txn, pictures, owner, &kinds, now).await?;
     }
     let mut room = AT_ONCE;
     for record in records.values() {
@@ -278,26 +297,23 @@ async fn compare_some(
         done.insert(record.object.clone());
         synced.written += 1;
     }
-    let compared: BTreeSet<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
     for (object, digest) in &known {
-        // Gone here already as her log has it (`take_in`).
-        if records.contains_key(object) || digest.is_empty() {
-            continue;
-        }
-        let Some(kind) = kind_of(object) else {
+        let Some(kind) = kind_of(object).filter(|_| went(&records, object, digest)) else {
             continue;
         };
-        if !compared.contains(kind.as_str()) {
-            continue;
+        if room == 0 {
+            txn.commit().await?;
+            return Ok(true);
         }
         if !gone(&txn, root, owner, object, kind, now, author).await? {
             continue;
         }
+        room -= 1;
         drop_known(&txn, owner.user, object).await?;
         synced.gone += 1;
     }
     // Her memories, while she thinks here.
-    let mut left = false;
+    let (mut left, mut look_again) = (false, false);
     if let (Author::Her, Some(epoch)) = author {
         let mut share = super::memories::Share {
             done,
@@ -307,30 +323,20 @@ async fn compare_some(
         let wrote =
             super::memories::compare(&txn, root, owner, epoch, &known, now, &mut share).await?;
         left = share.left;
+        look_again = wrote.to_look_at > 0;
         synced.memories.add(wrote);
     }
     txn.commit().await?;
+    // Asked as soon as it is kept: her log is not to say so again, though a
+    // later transaction of this comparison fails.
+    if look_again {
+        super::again::ask();
+    }
     Ok(left)
 }
 
-/// Every record of `kinds` as the site has it now, as rows, by object.
-async fn records(
-    db: &DatabaseConnection,
-    owner: &Owner,
-    kinds: &[Kind],
-    now: i64,
-) -> Result<BTreeMap<String, Record>, Error> {
-    records_on(
-        db,
-        &assets::Pictures::new(db, owner.user),
-        owner,
-        kinds,
-        now,
-    )
-    .await
-}
-
-/// [`records`] read on `db` (a transaction too).
+/// Every record of `kinds` as the site has it now, as rows, by object, read
+/// on `db` (a transaction too).
 async fn records_on<C: ConnectionTrait>(
     db: &C,
     pictures: &assets::Pictures,

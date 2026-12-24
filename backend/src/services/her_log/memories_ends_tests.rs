@@ -713,6 +713,55 @@ async fn beside_put_back_to_an_older_write_is_taken_again_at_once() {
     schema.drop().await;
 }
 
+/// [`beside_put_back_to_an_older_write_is_taken_again_at_once`], with more
+/// to compare than one transaction holds, the last of it refused: what the
+/// first one kept is asked for again all the same, at the next comparison.
+#[tokio::test]
+async fn what_is_to_be_taken_again_is_not_lost_when_a_later_transaction_fails() {
+    let Some(schema) = site("her_log_ends_later_fails").await else {
+        return;
+    };
+    let db = &schema.db;
+    let owner = owner(db).await;
+    let (older, newer) = ("他说养了猫", "他说家里有只橘猫");
+    let put = |evidence: &str| {
+        format!("UPDATE agent_memories SET evidence = '{evidence}' WHERE id = 'm'")
+    };
+    kept_now(db, "m", "养了一只猫").await;
+    run(db, &put(older)).await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    let mut body = says("养了一只猫");
+    body["evidence"] = json!(newer);
+    by_another(db, &ROOT, ("memory:m", "dev_mac"), "memory.write", body).await;
+    assert_eq!(take_in(db, &ROOT, &owner).await.unwrap(), 1);
+
+    run(db, &put(older)).await;
+    for n in 0..state::AT_ONCE {
+        kept_now(db, &format!("n{n}"), &format!("第{n}件事")).await;
+    }
+    // Once one transaction is kept, the next is refused.
+    run(
+        db,
+        &format!(
+            "CREATE FUNCTION refuse_later() RETURNS trigger LANGUAGE plpgsql AS \
+               $$ BEGIN IF (SELECT COUNT(*) FROM agent_her_state_rows \
+                            WHERE object LIKE 'memory:n%') >= {} \
+                  THEN RAISE EXCEPTION 'not now'; END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER refuse_later BEFORE INSERT ON agent_her_state_rows FOR EACH ROW \
+               WHEN (NEW.object LIKE 'memory:n%') EXECUTE FUNCTION refuse_later();",
+            state::AT_ONCE - 1
+        ),
+    )
+    .await;
+    state::sync(db, &ROOT, OWNER).await.unwrap_err();
+    assert_eq!(state_of(db, "m").await.1, None, "looked at in the first");
+    assert_eq!(cell(db, "m", "evidence").await.as_deref(), Some(older));
+    run(db, "DROP TRIGGER refuse_later ON agent_her_state_rows").await;
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(cell(db, "m", "evidence").await.as_deref(), Some(newer));
+    schema.drop().await;
+}
+
 /// The owner has her forget `id` here, with every version of it, as
 /// `memory::manage::forget_any` does (her log on, for the site owner).
 async fn forget_here(db: &DatabaseConnection, id: &str) {

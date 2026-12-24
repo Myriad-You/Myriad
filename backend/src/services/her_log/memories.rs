@@ -337,8 +337,8 @@ async fn opened<C: ConnectionTrait>(
 
 /// Compares her memories with her log in `txn` and writes what the core says
 /// to, as her rows (`epoch`, the server's). `known` is what the log last has
-/// of each object, by digest. No more than `share` has room for; those gone
-/// from here only once none is left.
+/// of each object, by digest. No more than `share` has room for, those gone
+/// from here last.
 pub(super) async fn compare(
     txn: &DatabaseTransaction,
     root: &dyn keys::Root,
@@ -421,7 +421,7 @@ pub(super) async fn compare(
     }
     // Gone from the site's table.
     for object in known.keys() {
-        if !object.starts_with("memory:") || here.contains(object) {
+        if !object.starts_with("memory:") || here.contains(object) || share.done.contains(object) {
             continue;
         }
         let answer = ends::compare(ends::Compare {
@@ -437,6 +437,12 @@ pub(super) async fn compare(
         if answer == ends::Compared::Nothing {
             continue;
         }
+        if share.room == 0 {
+            share.left = true;
+            return Ok(compared);
+        }
+        share.room -= 1;
+        share.done.insert(object.clone());
         let audience = audience_in_log(txn, owner.user, object)
             .await?
             .unwrap_or_else(|| owner.personal());
