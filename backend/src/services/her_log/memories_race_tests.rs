@@ -726,3 +726,105 @@ async fn one_forgotten_here_while_it_waits_to_be_taken_in_does_not_come() {
     watch.close().await.unwrap();
     schema.drop().await;
 }
+
+/// More memories new to her log than one transaction compares: all go in by
+/// one comparison, in several transactions, so her log is not held through
+/// it, and comparing again writes nothing.
+#[tokio::test]
+async fn many_at_once_go_into_her_log_in_several_transactions() {
+    const USER: i32 = 4747;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788b7";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_race_many").await;
+    let db = &schema.db;
+    let many = state::AT_ONCE * 2 + 5;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({USER}, 'owner', true); \
+         INSERT INTO agent_memories (id, user_id, kind, content, source, venue, audience, \
+           concepts, valid_from, created_at, updated_at) \
+         SELECT 'm' || n, {USER}, 'fact', '第' || n || '件事', 'chat', 'private', '[{USER}]', \
+           '[]', now(), now(), now() FROM generate_series(1, {many}) n"
+    ))
+    .await
+    .unwrap();
+    store::start(db, USER).await.unwrap();
+    super::super::test_partner::give(db, USER, PARTNER).await;
+    let synced = state::sync(db, &ROOT, USER).await.unwrap();
+    assert_eq!(synced.memories.written, many);
+    let transactions = number(
+        db,
+        "SELECT COUNT(DISTINCT xmin::text)::BIGINT AS n FROM agent_her_state_rows \
+         WHERE object LIKE 'memory:%'",
+        vec![],
+    )
+    .await;
+    assert!(transactions >= 3, "{transactions}");
+    let again = state::sync(db, &ROOT, USER).await.unwrap();
+    assert_eq!((again.written, again.memories), (0, Default::default()));
+    schema.drop().await;
+}
+
+/// A diary entry another end wrote goes from here while a comparison that
+/// read it already waits for her records' lock: it is not written into her
+/// log again as something of the site's.
+#[tokio::test]
+async fn a_record_gone_while_comparing_waits_is_not_written_again() {
+    const USER: i32 = 4848;
+    const PARTNER: &str = "partner_019b76daa800001122334455667788b8";
+    let Some(url) = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]) else {
+        return;
+    };
+    let schema = crate::db::IsolatedSchema::migrated(&url, "her_log_race_gone").await;
+    let db = &schema.db;
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, is_owner) VALUES ({USER}, 'owner', true)"
+    ))
+    .await
+    .unwrap();
+    store::start(db, USER).await.unwrap();
+    super::super::test_partner::give(db, USER, PARTNER).await;
+    let owner = super::super::owner(db, USER).await.unwrap();
+    state::sync(db, &ROOT, USER).await.unwrap();
+    let txn = db.begin().await.unwrap();
+    diary_row(&txn, &owner, "下雨的那天").await;
+    txn.commit().await.unwrap();
+    db.execute_unprepared(DIARY_FROM_ANOTHER).await.unwrap();
+    assert_eq!(state::take_in(db, &ROOT, USER).await.unwrap(), 1);
+
+    let holding = db.begin().await.unwrap();
+    state::one_at_a_time(&holding, USER).await.unwrap();
+    let comparing = {
+        let db = db.clone();
+        tokio::spawn(async move { state::sync(&db, &ROOT, USER).await })
+    };
+    let watch = sea_orm::Database::connect(&url).await.unwrap();
+    until_held_up_by(&watch, "comparing", &holding).await;
+    holding
+        .execute_unprepared("DELETE FROM agent_diary WHERE id = 'd9'")
+        .await
+        .unwrap();
+    state::drop_known(&holding, USER, "state:diary:d9")
+        .await
+        .unwrap();
+    holding.commit().await.unwrap();
+    let synced = tokio::time::timeout(Duration::from_secs(60), comparing)
+        .await
+        .expect("comparing ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!((synced.written, synced.gone), (0, 0));
+    assert_eq!(
+        number(
+            db,
+            "SELECT COUNT(*)::BIGINT AS n FROM agent_log_rows \
+             WHERE object = 'state:diary:d9' AND origin <> 'dev_mac'",
+            vec![]
+        )
+        .await,
+        0
+    );
+    watch.close().await.unwrap();
+    schema.drop().await;
+}

@@ -92,6 +92,13 @@ const EVERY: usize = i64::MAX as usize;
 /// More records than this going in one taking in is logged (counts only).
 const MANY_GONE: usize = 20;
 
+/// How many records and memories one transaction of a comparison writes at
+/// most, or looks up in her log: it holds both of her log's audiences, and
+/// what is said to her meanwhile waits for them a second at most
+/// (`lock_timeout`) before it stays on the site only. An upgrade that has
+/// every one written again would hold them far longer.
+pub(super) const AT_ONCE: usize = 50;
+
 /// A comparison above this is logged: it runs at the end of each turn.
 const SLOW: Duration = Duration::from_millis(100);
 
@@ -178,71 +185,11 @@ pub async fn sync(
     {
         return Ok(Synced::default());
     }
-    let grant = super::lease::current(db).await?;
-    let author = if grant.held_by(NODE) {
-        (Author::Her, Some(grant.epoch))
-    } else {
-        (Author::Owner, None)
-    };
-    let kinds: Vec<Kind> = KINDS
-        .into_iter()
-        .filter(|kind| author.0 == Author::Her || THE_OWNERS.contains(kind))
-        .collect();
     let owner = super::owner(db, site_owner).await?;
-    let now = crate::clock::now().timestamp_millis();
-    let records = records(db, &owner, &kinds, now).await?;
-
-    let txn = db.begin().await?;
-    one_at_a_time(&txn, site_owner).await?;
-    // Both of her log's audiences, before anything here is written: a
-    // forgetting takes them before it deletes the rows written here (her
-    // memories, what was last said of them), so this never holds one of
-    // those as it waits for the log.
-    store::lock_hers(&txn, &owner).await?;
-    let known = known(&txn, site_owner).await?;
     let mut synced = Synced::default();
-    for record in records.values() {
-        if known.get(&record.object) == Some(&record.digest) {
-            continue;
-        }
-        store::write_row_on(
-            &txn,
-            root,
-            &owner,
-            &record.audience,
-            None,
-            &record.object,
-            record.kind,
-            &record.payload,
-            author,
-        )
-        .await?;
-        keep(&txn, site_owner, &record.object, &record.digest).await?;
-        synced.written += 1;
-    }
-    let compared: BTreeSet<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
-    for (object, digest) in &known {
-        // Gone here already as her log has it (`take_in`).
-        if records.contains_key(object) || digest.is_empty() {
-            continue;
-        }
-        let Some(kind) = kind_of(object) else {
-            continue;
-        };
-        if !compared.contains(kind.as_str()) {
-            continue;
-        }
-        if !gone(&txn, root, &owner, object, kind, now, author).await? {
-            continue;
-        }
-        drop_known(&txn, site_owner, object).await?;
-        synced.gone += 1;
-    }
-    // Her memories, while she thinks here.
-    if let (Author::Her, Some(epoch)) = author {
-        synced.memories = super::memories::compare(&txn, root, &owner, epoch, &known, now).await?;
-    }
-    txn.commit().await?;
+    // Each looked at once, however many transactions it takes.
+    let mut done = BTreeSet::new();
+    while compare_some(db, root, &owner, &mut done, &mut synced).await? {}
     // Her memories taken in again now when anything asked it (`again`):
     // the relay takes in only when a batch comes. Outside the comparison's
     // transaction and its locks.
@@ -266,6 +213,104 @@ pub async fn sync(
     }
     synced.took = started.elapsed();
     Ok(synced)
+}
+
+/// Compares what is not `done` yet, [`AT_ONCE`] at most, in a transaction of
+/// its own, and adds what it wrote to `synced`. Whether more is left.
+async fn compare_some(
+    db: &DatabaseConnection,
+    root: &dyn keys::Root,
+    owner: &Owner,
+    done: &mut BTreeSet<String>,
+    synced: &mut Synced,
+) -> Result<bool, Error> {
+    let grant = super::lease::current(db).await?;
+    let author = if grant.held_by(NODE) {
+        (Author::Her, Some(grant.epoch))
+    } else {
+        (Author::Owner, None)
+    };
+    let kinds: Vec<Kind> = KINDS
+        .into_iter()
+        .filter(|kind| author.0 == Author::Her || THE_OWNERS.contains(kind))
+        .collect();
+    let now = crate::clock::now().timestamp_millis();
+    let before = known(db, owner.user).await?;
+    let mut records = records(db, owner, &kinds, now).await?;
+
+    let txn = db.begin().await?;
+    one_at_a_time(&txn, owner.user).await?;
+    // Both of her log's audiences, before anything here is written: a
+    // forgetting takes them before it deletes the rows written here (her
+    // memories, what was last said of them), so this never holds one of
+    // those as it waits for the log.
+    store::lock_hers(&txn, owner).await?;
+    let known = known(&txn, owner.user).await?;
+    if known != before {
+        // Taken in or forgotten while this waited: what was read may be from
+        // before that, and is not written over it.
+        let pictures = assets::Pictures::new(db, owner.user);
+        records = records_on(&txn, &pictures, owner, &kinds, now).await?;
+    }
+    let mut room = AT_ONCE;
+    for record in records.values() {
+        if known.get(&record.object) == Some(&record.digest) || done.contains(&record.object) {
+            continue;
+        }
+        if room == 0 {
+            txn.commit().await?;
+            return Ok(true);
+        }
+        room -= 1;
+        store::write_row_on(
+            &txn,
+            root,
+            owner,
+            &record.audience,
+            None,
+            &record.object,
+            record.kind,
+            &record.payload,
+            author,
+        )
+        .await?;
+        keep(&txn, owner.user, &record.object, &record.digest).await?;
+        done.insert(record.object.clone());
+        synced.written += 1;
+    }
+    let compared: BTreeSet<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
+    for (object, digest) in &known {
+        // Gone here already as her log has it (`take_in`).
+        if records.contains_key(object) || digest.is_empty() {
+            continue;
+        }
+        let Some(kind) = kind_of(object) else {
+            continue;
+        };
+        if !compared.contains(kind.as_str()) {
+            continue;
+        }
+        if !gone(&txn, root, owner, object, kind, now, author).await? {
+            continue;
+        }
+        drop_known(&txn, owner.user, object).await?;
+        synced.gone += 1;
+    }
+    // Her memories, while she thinks here.
+    let mut left = false;
+    if let (Author::Her, Some(epoch)) = author {
+        let mut share = super::memories::Share {
+            done,
+            room,
+            left: false,
+        };
+        let wrote =
+            super::memories::compare(&txn, root, owner, epoch, &known, now, &mut share).await?;
+        left = share.left;
+        synced.memories.add(wrote);
+    }
+    txn.commit().await?;
+    Ok(left)
 }
 
 /// Every record of `kinds` as the site has it now, as rows, by object.

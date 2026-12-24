@@ -71,6 +71,26 @@ pub struct Compared {
     pub to_look_at: usize,
 }
 
+impl Compared {
+    pub(super) fn add(&mut self, more: Compared) {
+        self.written += more.written;
+        self.retired += more.retired;
+        self.restored += more.restored;
+        self.skipped += more.skipped;
+        self.to_look_at += more.to_look_at;
+    }
+}
+
+/// How much of her memories one transaction compares.
+pub(super) struct Share<'a> {
+    /// Looked at already, by object: not again in this comparison.
+    pub done: &'a mut BTreeSet<String>,
+    /// How many more may be looked up in her log or written.
+    pub room: usize,
+    /// Whether some are left for the next transaction.
+    pub left: bool,
+}
+
 /// One memory as the site has it.
 struct Memory {
     id: String,
@@ -317,7 +337,8 @@ async fn opened<C: ConnectionTrait>(
 
 /// Compares her memories with her log in `txn` and writes what the core says
 /// to, as her rows (`epoch`, the server's). `known` is what the log last has
-/// of each object, by digest.
+/// of each object, by digest. No more than `share` has room for; those gone
+/// from here only once none is left.
 pub(super) async fn compare(
     txn: &DatabaseTransaction,
     root: &dyn keys::Root,
@@ -325,6 +346,7 @@ pub(super) async fn compare(
     epoch: u64,
     known: &BTreeMap<String, String>,
     now: i64,
+    share: &mut Share<'_>,
 ) -> Result<Compared, Error> {
     let memories = memories(txn, owner).await?;
     // Not before what was just read was changed.
@@ -362,6 +384,16 @@ pub(super) async fn compare(
             legacy_digest: None,
         };
         let mut answer = ends::compare(asked.clone())?;
+        if answer == ends::Compared::Nothing || share.done.contains(&object) {
+            here.insert(object);
+            continue;
+        }
+        if share.room == 0 {
+            share.left = true;
+            return Ok(compared);
+        }
+        share.room -= 1;
+        share.done.insert(object.clone());
         if answer == ends::Compared::NeedRows {
             let rows = rows_of(txn, owner, &memory.audience, &object).await?;
             let each: Vec<&Row> = rows.iter().collect();
