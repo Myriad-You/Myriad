@@ -344,6 +344,8 @@ export interface SpeechArticulation {
   energy: number | null
   viseme: SpeechViseme
   amount: number
+  /** How far the text's own vowel opens the jaw against its shape's usual opening. Default 1. */
+  openness?: number
 }
 
 export type SpeechViseme = 'rest' | 'closed' | 'open' | 'wide' | 'round' | 'narrow'
@@ -473,14 +475,22 @@ export interface TextVisemeCue {
   emphasis: boolean
   /**
    * How far this vowel opens against its shape's usual opening: a u is a
-   * smaller round than an o, an i a flatter spread than an e. Default 1.
+   * smaller round than an o, an i a flatter spread than an e. Default 1. The
+   * driver leaves the jaw of a round or a spread mouth as it is.
    */
   openness?: number
+  /** A consonant beside a vowel, or a っ: however long a note is held, this is not what holds it. */
+  consonant?: true
+  /** A っ: a silence in the voice, unlike the lips of a p. */
+  stop?: true
 }
 
 export declare const VISEME_SILENCE_ENERGY: 0.06
 
 export declare function visemeAmount(energy: number, emphasis: boolean): number
+
+/** The mouth `seconds` into audio laid out as `spans`: the text gives its shape and how far that vowel opens, loudness opens it. */
+export declare function articulationOnAudio(spans: readonly VisemeSpan[], seconds: number, loudness: number): SpeechArticulation
 
 export declare function visemeAt(spans: readonly VisemeSpan[], seconds: number): VisemeSpan | null
 
@@ -489,6 +499,8 @@ export interface VisemeSpan {
   viseme: SpeechViseme
   endsAt: number
   emphasis: boolean
+  /** How far this vowel opens the jaw against its shape's usual opening. Default 1. */
+  openness?: number
 }
 
 export declare const ANGRY_EXPRESSION_PRESET: Readonly<Partial<Anime25DDriver>>
@@ -1112,6 +1124,8 @@ export interface SingingCue {
   end: number
   viseme: SpeechViseme
   emphasis: boolean
+  /** How far this vowel opens against its shape's usual opening (TextVisemeCue). Default 1. */
+  openness?: number
 }
 
 /**

@@ -86,6 +86,18 @@ test('only the selected AgentRun and agent publisher can drive the mouth', async
   })
 })
 
+test('a vowel keeps its own opening from the text to the mouth', async () => {
+  const alignment = new RtcSpeechAlignment('8888', 'room', async () => [
+    { viseme: 'round', duration: 1, emphasis: false, openness: 0.7 },
+  ])
+  alignment.select(7, 'zh-CN')
+  await alignment.update(
+    transcript('8888', 7, [{ word: '五', start_ms: 1_000, duration_ms: 400 }]),
+  )
+  alignment.noteAudioPts(1_000, 100)
+  assert.equal(alignment.sample(0.5, 100)?.openness, 0.7)
+})
+
 test('a late compilation cannot overwrite the next turn', async () => {
   let finish: ((value: TextVisemeCue[]) => void) | undefined
   const slowCompiler = () => {

@@ -171,6 +171,18 @@ export function figureContract(figure: FigureEntries): void {
     assert.ok(speech.estimateAutoSpeechDurationMs('Hello there, how are you today?') > speech.estimateAutoSpeechDurationMs('Hi.'))
   })
 
+  test('figure contract: a vowel keeps its own opening from the audio to the figure, and loudness alone is no shape', () => {
+    const spans = [{ viseme: 'round' as const, endsAt: 1, emphasis: false, openness: 0.65 }]
+    const articulation = speech.articulationOnAudio(spans, 0.5, 0.6)
+    assert.equal(articulation.viseme, 'round')
+    assert.equal(articulation.openness, 0.65)
+    const event = speech.meropeSpeechEventDetail({ messageId: 'm1', source: 'reply', utteranceId: 'u1', phase: 'articulation', articulation })
+    assert.ok(event?.phase === 'articulation')
+    assert.equal(event.articulation.openness, 0.65)
+    for (const loudness of [0.1, 0.2, 0.4, 0.9]) assert.equal(speech.articulationOnAudio([], 0, loudness).viseme, 'open')
+    assert.equal(speech.articulationOnAudio(spans, 0.5, 0).viseme, 'rest')
+  })
+
   test('figure contract: the page plays the 2.5D figure only with a package, an atlas and no failure for it', () => {
     const key = anime25drig.anime25DRuntimeKey('asset', 2, '/atlas.png')
     assert.equal(key, anime25drig.anime25DRuntimeKey('asset', 2, '/atlas.png'))

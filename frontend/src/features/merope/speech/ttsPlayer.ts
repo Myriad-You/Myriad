@@ -1,7 +1,7 @@
-import type { SpeechArticulation, SpeechViseme } from '@myriad/figure/rig'
+import type { SpeechArticulation } from '@myriad/figure/rig'
 import type { SpeechProsodyTimeline, VisemeSpan } from '@myriad/figure/speech'
 import type { SpeechSegment } from './speechSegmenter'
-import { alignTextProsody, alignVisemeTimelineToAudio, audioVoicing, compileTextVisemes, speechProsodyTimeline, textTimeOnAudio, VISEME_SILENCE_ENERGY, visemeAmount, visemeAt } from '@myriad/figure/speech'
+import { alignTextProsody, alignVisemeTimelineToAudio, articulationOnAudio, audioVoicing, compileTextVisemes, speechProsodyTimeline, textTimeOnAudio } from '@myriad/figure/speech'
 
 export interface TtsPlayHooks {
   onEnergy: (energy: number, articulation: SpeechArticulation) => void
@@ -303,7 +303,7 @@ export function playPcmStream(
     const sample = held
       ? HELD_MOUTH
       : (piece && sampleDecodedMouth(piece.buffer, [], heard - piece.at)) ??
-        articulationFromEnergy(0, [], 0)
+        mouthOnAudio([], 0, 0)
     hooks.onEnergy(sample.energy ?? 0, sample)
     raf = requestAnimationFrame(tick)
   }
@@ -360,6 +360,25 @@ export function playPcmStream(
   }
 }
 
+/**
+ * Loudness alone opens the mouth no further than its widest shape used to (0.54
+ * of the jaw against an open mouth's 0.78). Past 0.58 the figure takes the jaw
+ * for a stressed word and nods: with no text to say which word is stressed, an
+ * ordinary voice would have it nodding once or twice a second.
+ */
+const TEXTLESS_OPENNESS = 0.54 / 0.78
+
+function mouthOnAudio(
+  spans: readonly VisemeSpan[],
+  seconds: number,
+  energy: number,
+): SpeechArticulation {
+  const mouth = articulationOnAudio(spans, seconds, energy)
+  return spans.length === 0 && mouth.viseme === 'open'
+    ? { ...mouth, openness: TEXTLESS_OPENNESS }
+    : mouth
+}
+
 export function sampleDecodedMouth(
   buffer: Pick<
     AudioBuffer,
@@ -380,9 +399,9 @@ export function sampleDecodedMouth(
   }
   const predicted = seconds + Math.max(0, predictionSeconds)
   // Not reaching the ear yet: the mouth waits shut.
-  if (predicted < 0) return articulationFromEnergy(0, spans, 0)
+  if (predicted < 0) return mouthOnAudio(spans, 0, 0)
   if (predicted >= buffer.duration) {
-    return articulationFromEnergy(0, spans, predicted)
+    return mouthOnAudio(spans, predicted, 0)
   }
   const start = Math.max(0, Math.floor(predicted * buffer.sampleRate))
   const windowSamples = Math.max(
@@ -401,7 +420,7 @@ export function sampleDecodedMouth(
     }
   }
   const energy = count > 0 ? Math.min(1, Math.sqrt(sum / count) * 2.4) : 0
-  return articulationFromEnergy(energy, spans, predicted)
+  return mouthOnAudio(spans, predicted, energy)
 }
 
 let sharedContext: AudioContext | null = null
@@ -476,7 +495,7 @@ export function sampleMouth(
     sum += centered * centered
   }
   const energy = Math.min(1, Math.sqrt(sum / Math.max(1, bins.length)) * 2.4)
-  return articulationFromEnergy(energy, spans, seconds)
+  return mouthOnAudio(spans, seconds, energy)
 }
 
 function analyserMouth(
@@ -489,33 +508,6 @@ function analyserMouth(
   return sampleMouth(bins, spans, seconds)
 }
 
-function articulationFromEnergy(
-  energy: number,
-  spans: readonly VisemeSpan[],
-  seconds: number,
-): SpeechArticulation {
-  const span = visemeAt(spans, seconds)
-  if (!span) {
-    return { energy, viseme: visemeFromEnergy(energy), amount: energy }
-  }
-  if (energy < VISEME_SILENCE_ENERGY) {
-    return { energy, viseme: 'rest', amount: 0 }
-  }
-  return {
-    energy,
-    viseme: span.viseme,
-    amount: visemeAmount(energy, span.emphasis),
-  }
-}
-
 function monotonicNow(): number {
   return typeof performance === 'undefined' ? Date.now() : performance.now()
-}
-
-function visemeFromEnergy(energy: number): SpeechViseme {
-  if (energy < 0.06) return 'rest'
-  if (energy < 0.14) return 'narrow'
-  if (energy < 0.28) return 'open'
-  if (energy < 0.44) return 'round'
-  return 'wide'
 }
