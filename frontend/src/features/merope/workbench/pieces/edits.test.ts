@@ -1,4 +1,4 @@
-import type { Playback } from './edits.ts'
+import type { Playback, Step } from './edits.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { armLayers, draftFrom, motionFor, named, pieceRows, previewFrom, recordFrom, rowOfLayer, sameDraft, stiffer, withChange } from './edits.ts'
@@ -367,4 +367,27 @@ test('a piece drawn only inside another is taken off before it', () => {
   }
   assert.deepEqual(off(playback), ['topwear:pin', 'topwear:shirt', 'topwear:coat'])
   assert.deepEqual(off({ ...playback, version: 9 }), ['topwear:coat', 'topwear:shirt', 'topwear:pin'], 'an older package has no such field')
+})
+
+test('the step that takes the chains away from a piece made still goes when it is as it was again', () => {
+  const rows = pieceRows(split)
+  const rigid = { ...sway, motion: 'rigid' as const }
+  const none = { op: 'chain' as const, target: 'topwear:cardigan.lining', chains: null }
+  const still = { op: 'motion' as const, target: 'topwear:cardigan', motion: rigid }
+  const recorded = (steps: Step[]) => draftFrom({ recordVersion: 1, basis: { sourceMasterAssetId: 'p' }, steps }, rows, [])
+  const draft = recorded([still, none])
+  const saved = (change: Parameters<typeof withChange>[2], of = draft) => recordFrom(withChange(of, 'topwear:cardigan', change), rows, 'p').steps
+  const cardigan = draft.changes['topwear:cardigan']
+  assert.deepEqual(recordFrom(draft, rows, 'p').steps, [still, none], 'saved again as loaded')
+  assert.deepEqual(saved({ ...cardigan, recolor: { hue: 5, saturation: 0, lightness: 0 } }).map(step => step.op), ['motion', 'recolor', 'chain'])
+  assert.deepEqual(saved({ ...cardigan, motion: undefined }), [])
+  assert.deepEqual(saved({ ...cardigan, motion: sway }).map(step => step.op), ['motion'])
+  assert.deepEqual(saved({ ...cardigan, removed: true }).map(step => step.op), ['remove'])
+  // Given chains besides, or not made still, it keeps what the record says.
+  const given = { ...none, chains: [[[1, 2], [3, 4]]] }
+  for (const steps of [[none], [{ ...still, motion: sway }, none], [still, none, given]]) {
+    const other = recorded(steps)
+    assert.deepEqual(recordFrom(other, rows, 'p').steps, steps)
+    assert.deepEqual(saved({ ...other.changes['topwear:cardigan'], motion: undefined }, other), steps.filter(step => step.op === 'chain'))
+  }
 })

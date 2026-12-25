@@ -106,7 +106,7 @@ export function PieceEditor({ row, name, change, references, disabled, onChange 
               }}
             />
             {row.mixedParts ? <p className="merope-motion-rig__hint">{words.mixedParts}</p> : null}
-            {moving && !row.mixedParts ? (
+            {moving && moving.motion !== 'rigid' && !row.mixedParts ? (
               <div className="merope-pieces__stiffness">
                 <span>{words.stiffness.replace('{n}', String(Math.round(moving.stiffness * 100)))}</span>
                 <SettingsButton type="button" size="sm" disabled={disabled || moving.stiffness >= 1} onClick={() => onChange({ ...change, motion: stiffer(moving, 1) })}>
