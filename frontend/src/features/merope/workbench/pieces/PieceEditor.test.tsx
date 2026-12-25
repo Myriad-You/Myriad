@@ -11,8 +11,10 @@ const { build } = createRequire(import.meta.resolve('tsx/package.json'))('esbuil
 const { createElement } = require('react') as typeof import('react')
 const { renderToStaticMarkup } = require('react-dom/server') as typeof import('react-dom/server')
 
-/** The editor itself, with the settings controls it is made of stood in for: which of its two spring buttons are there. */
-async function springButtons() {
+interface Select { itemKey: string, value: string, options: { value: string }[] }
+
+/** The editor itself, with the settings controls it is made of stood in for: how many of its two spring buttons are there, and its choice of motion. */
+async function editor() {
   const bundle = await build({
     entryPoints: [new URL('./PieceEditor.tsx', import.meta.url).pathname],
     bundle: true,
@@ -23,11 +25,15 @@ async function springButtons() {
     packages: 'external',
     external: ['../*', './edits'],
   })
+  const selects: Select[] = []
   const parts: Record<string, unknown> = {
     '../../../../contexts/I18nContext': { useI18n: () => ({ t: { merope } }) },
     '../../../../components/settings': {
       SettingsButton: ({ children }: { children: string }) => createElement('button', null, children),
-      SelectItem: () => null,
+      SelectItem: (props: Select) => {
+        selects.push(props)
+        return null
+      },
       SliderItem: () => null,
     },
     './edits': edits,
@@ -35,17 +41,35 @@ async function springButtons() {
   const module = { exports: {} as { PieceEditor: (props: object) => null } }
   compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])((path: string) => parts[path] ?? require(path), module, module.exports)
   return (row: PieceRow, change?: Change) => {
+    selects.length = 0
     const html = renderToStaticMarkup(createElement(module.exports.PieceEditor, { row, name: 'bow', change, references: [], disabled: false, onChange: () => {} }))
-    return [merope.pieces.tooSoft, merope.pieces.tooStiff].filter(word => html.includes(`>${word}</button>`)).length
+    const { value, options } = selects.find(select => select.itemKey === 'piece-motion')!
+    return {
+      springs: [merope.pieces.tooSoft, merope.pieces.tooStiff].filter(word => html.includes(`>${word}</button>`)).length,
+      chosen: value,
+      offered: options.map(option => option.value),
+    }
   }
 }
 
+const motion = (kind: Motion['motion']): Motion => ({ motion: kind, anchor: [0, 0], bone: 'head', material: 'cloth', stiffness: 0.5, weight: 0.5 })
+const row = (kind: Motion['motion']): PieceRow => ({ target: 'headwear:bow', role: 'headwear', layers: ['headwear:bow'], holdsSkin: false, mixedParts: false, hangsFrom: [0, 0], motion: motion(kind) })
+
 test('a piece that is still has no buttons for how springy it is: pressed, they would make it still by hand', async () => {
-  const buttons = await springButtons()
-  const motion = (kind: Motion['motion']): Motion => ({ motion: kind, anchor: [0, 0], bone: 'head', material: 'cloth', stiffness: 0.5, weight: 0.5 })
-  const row = (kind: Motion['motion']): PieceRow => ({ target: 'headwear:bow', role: 'headwear', layers: ['headwear:bow'], holdsSkin: false, mixedParts: false, hangsFrom: [0, 0], motion: motion(kind) })
-  assert.equal(buttons(row('sway')), 2)
-  assert.equal(buttons(row('rigid')), 0)
-  assert.equal(buttons(row('rigid'), { motion: motion('sway') }), 2)
-  assert.equal(buttons(row('sway'), { motion: motion('rigid') }), 0)
+  const drawn = await editor()
+  assert.equal(drawn(row('sway')).springs, 2)
+  assert.equal(drawn(row('rigid')).springs, 0)
+  assert.equal(drawn(row('rigid'), { motion: motion('sway') }).springs, 2)
+  assert.equal(drawn(row('sway'), { motion: motion('rigid') }).springs, 0)
+})
+
+test('a piece a record makes still is shown as that: a choice not among those offered shows as the first, as it is', async () => {
+  const drawn = await editor()
+  const kinds = ['', 'none', 'sway', 'dangle', 'flutter']
+  const { chosen, offered } = drawn(row('sway'), { motion: motion('rigid') })
+  assert.equal(chosen, 'rigid')
+  assert.deepEqual(offered, [...kinds, 'rigid'])
+  assert.deepEqual(drawn(row('rigid')).offered, [...kinds, 'rigid'])
+  assert.deepEqual(drawn(row('sway')).offered, kinds, 'not offered to one that swings')
+  assert.deepEqual(drawn(row('sway'), { motion: motion('dangle') }).offered, kinds)
 })

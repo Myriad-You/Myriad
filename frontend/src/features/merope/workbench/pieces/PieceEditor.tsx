@@ -13,7 +13,7 @@ interface Props {
   onChange: (next: Change | undefined) => void
 }
 
-/** Kinds of motion offered; `rigid` is only shown when a piece already moves so. */
+/** Kinds of motion offered; `rigid` is only shown when a piece already moves so, in the package or as the draft has it. */
 const OFFERED: readonly MotionKind[] = ['sway', 'dangle', 'flutter']
 
 /** The chosen piece's controls: off or on, colour, place and motion. */
@@ -98,7 +98,7 @@ export function PieceEditor({ row, name, change, references, disabled, onChange 
                     { value: '', label: words.motionKeep },
                     { value: 'none', label: words.motionNone },
                     ...OFFERED.map(kind => ({ value: kind, label: kindWords[kind] })),
-                    ...(row.motion?.motion === 'rigid' ? [{ value: 'rigid', label: kindWords.rigid }] : []),
+                    ...(row.motion?.motion === 'rigid' || change?.motion?.motion === 'rigid' ? [{ value: 'rigid', label: kindWords.rigid }] : []),
                   ]}
               onChange={(value) => {
                 const motion = value === '' ? undefined : value === 'none' ? null : change?.motion?.motion === value ? change.motion : motionFor(row, value as MotionKind, change?.motion ?? row.motion)
