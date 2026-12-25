@@ -669,6 +669,10 @@ pub struct DynamicConfig {
 
     /// 人设形象是否开口朗读聊天回复。默认关；人设未生效时一律关。
     pub merope_speech_enabled: bool,
+    /// 导入半身时，让生图模型照她的脸画出她自己的眼睛和嘴，切进形象包（播放文档版本 10）。
+    /// 每次导入多画一到四张图，要花钱。默认关；关着时不画，导入也不收版本 10
+    /// （`api/merope_rig/own_face.rs`）。
+    pub merope_own_face_enabled: bool,
     /// 她的声音是哪一整套（见 `merope_voice_mode_resolved`）：
     /// `tts` 浏览器听写（ASR）→ Lite → 朗读（TTS）；`agora` 实时对话走声网（声网的 ASR 与
     /// TTS，中间是 Lite），打字聊天仍是 Lite + TTS；`omni` 全由 Lite 档的 Omni 听、想、说，
@@ -1017,6 +1021,7 @@ impl Default for DynamicConfig {
             ai_image_model: "openai/gpt-image-2.5-sunburst".to_string(),
             merope_enabled: false,
             merope_speech_enabled: false,
+            merope_own_face_enabled: false,
             merope_voice_mode: String::new(),
             merope_voice_voice: String::new(),
             agent_rig_asset_id: None,
@@ -1163,6 +1168,11 @@ impl DynamicConfig {
     /// 人设开口朗读。人设未生效时一律关。
     pub fn merope_speech_enabled_resolved(&self) -> bool {
         self.merope_enabled_resolved() && self.merope_speech_enabled
+    }
+
+    /// 导入时画她自己的眼睛和嘴。人设未生效时一律关。
+    pub fn merope_own_face_enabled_resolved(&self) -> bool {
+        self.merope_enabled_resolved() && self.merope_own_face_enabled
     }
 
     /// 给配置页看的事实：实际生效的是哪一套，与选的不同时为什么——

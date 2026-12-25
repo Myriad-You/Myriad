@@ -318,6 +318,42 @@ impl MediaService {
         Ok((self.create_from_bytes(db, ctx, input).await?, true))
     }
 
+    /// Persist bytes as the ready asset of `ctx`'s producer key, in the place
+    /// of the one it made before. The new one is stored first: until it is
+    /// ready, and for good if it cannot be stored, the key finds the old one.
+    pub async fn replace_ready_bytes(
+        &self,
+        db: &DatabaseConnection,
+        mut ctx: MediaContext,
+        input: NewMediaBytes,
+    ) -> Result<MediaAsset, MediaError> {
+        let Some(old) = self.ready_by_producer(db, &ctx).await? else {
+            return Ok(self.persist_ready_bytes(db, ctx, input).await?.0);
+        };
+        let key = ctx.producer_key.take().ok_or(MediaError::StoreFailed)?;
+        let new = self.create_from_bytes(db, ctx, input).await?;
+        let (from, to) = (old.id, new.id);
+        let handed_over = db
+            .transaction(|txn| {
+                Box::pin(async move {
+                    if assets::hand_over_producer_key(txn, &key, from, to).await? {
+                        Ok(())
+                    } else {
+                        Err(MediaError::NotReady)
+                    }
+                })
+            })
+            .await
+            .map_err(txn_error);
+        // Whichever the key does not find is of no use to anyone: a copy that
+        // cannot be removed now changes nothing of what is found.
+        let unused = if handed_over.is_ok() { from } else { to };
+        if let Err(error) = self.delete(db, unused).await {
+            tracing::warn!(?error, id = unused, "replaced media could not be removed");
+        }
+        handed_over.map(|()| new)
+    }
+
     pub async fn renew_write_lease(
         &self,
         db: &DatabaseConnection,

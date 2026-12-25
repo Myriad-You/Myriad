@@ -138,6 +138,13 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
     [uiConfigFields],
   )
 
+  const ownFaceEnabled = useMemo(
+    () =>
+      uiConfigFields.find((field) => field.key === 'merope_own_face_enabled')
+        ?.value === 'true',
+    [uiConfigFields],
+  )
+
   const uiFieldValue = useCallback(
     (key: string, fallback: string) =>
       uiConfigFields.find((field) => field.key === key)?.value || fallback,
@@ -583,6 +590,21 @@ export const AgentConfigSection: React.FC<AgentConfigSectionProps> = ({
             </>
           ) : null}
         </AgentNestedSection>
+        <AgentNestedSection
+          title={t.config.agentPersonaOwnFace}
+          description={t.config.agentPersonaOwnFaceHint}
+          toggle={{
+            checked: ownFaceEnabled,
+            onChange: (value) =>
+              updateUiFieldValue(
+                'merope_own_face_enabled',
+                value ? 'true' : 'false',
+              ),
+            disabled: !meropeOn,
+            ariaLabel: t.config.agentPersonaOwnFace,
+            title: t.config.agentPersonaOwnFaceHint,
+          }}
+        />
       </SettingGroup>
       {meropeOn && hasSavedPersona ? (
         // 来一局总是跟她聊天，不是让 Agent 办事。

@@ -357,6 +357,7 @@
   "dndScheduleIncomplete": "開始和結束時間要一起填，或者一起留空。",
   "e2eKeyFailed": "端到端金鑰沒能處理。",
   "configSaveFailed": "站點配置沒能儲存。",
+  "configNotInEffect": "設定存好了，但還沒生效，請再儲存一次。",
   "configInvalid": "站點配置內容無效。",
   "dashboardLayoutSaveFailed": "首頁佈局沒能儲存。",
   "dashboardTitleSaveFailed": "首頁標題沒能儲存。",

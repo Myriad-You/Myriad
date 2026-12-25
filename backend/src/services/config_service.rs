@@ -607,6 +607,12 @@ impl ConfigService {
                 .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
                 .unwrap_or(config.merope_speech_enabled);
         }
+        if let Some(v) = map.get("merope_own_face_enabled") {
+            config.merope_own_face_enabled = v
+                .as_bool()
+                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+                .unwrap_or(config.merope_own_face_enabled);
+        }
         if let Some(v) = map.get("agent_rig_asset_id") {
             config.agent_rig_asset_id = v
                 .as_str()
@@ -1759,6 +1765,17 @@ mod tests {
 
         let missing = ConfigService::parse_config(HashMap::new());
         assert!(!missing.merope_speech_enabled);
+    }
+
+    #[test]
+    fn parses_merope_own_face_flag_from_database_config() {
+        let read = |value: Option<serde_json::Value>| {
+            let rows = value.map(|value| ("merope_own_face_enabled".to_string(), value));
+            ConfigService::parse_config(rows.into_iter().collect()).merope_own_face_enabled
+        };
+        assert!(read(Some(json!(true))) && read(Some(json!("true"))));
+        // Off unless it was turned on.
+        assert!(!read(None) && !read(Some(json!(false))) && !read(Some(json!("yes"))));
     }
 
     #[test]

@@ -73,6 +73,7 @@ pub async fn update_config(
     };
 
     // 3. 更新全局动态配置缓存
+    let mut unloaded = false;
     match config_service.reload_into(&dynamic_config).await {
         Ok(()) => {
             crate::services::ai_config::invalidate_ai_config_cache().await;
@@ -88,6 +89,7 @@ pub async fn update_config(
         }
         Err(e) => {
             tracing::warn!("⚠️ Failed to reload dynamic config into cache: {}", e);
+            unloaded = own_face_was_behind(&payload, &dynamic_config).await;
         }
     }
 
@@ -107,7 +109,40 @@ pub async fn update_config(
         )));
     }
 
+    if unloaded {
+        return Err(HttpError::from((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "success": false,
+                "error": "Settings saved but not in effect",
+                "code": "config_not_in_effect",
+                "message": "Configuration was saved, but could not be loaded. Save it again."
+            })),
+        )));
+    }
+
     Ok(Json(body))
+}
+
+/// The settings were stored and could not be loaded back. Whether the switch
+/// that lets drawings be paid for (`merope_own_face_enabled`) was among what
+/// did not take effect: the owner is told then, and the switch itself follows
+/// what they set, so that it is never shown off while it spends.
+async fn own_face_was_behind(
+    saved: &ConfigResponse,
+    live: &tokio::sync::RwLock<crate::config::DynamicConfig>,
+) -> bool {
+    let fields = &saved.ui_config.config_fields;
+    let Some(field) = fields.iter().find(|f| f.key == "merope_own_face_enabled") else {
+        return false;
+    };
+    let on = field.value == "true";
+    // In its turn among the reloads: one that read the settings before they were
+    // stored does not put the switch back as it was.
+    crate::services::config_service::update_installed(live, |config| {
+        std::mem::replace(&mut config.merope_own_face_enabled, on) != on
+    })
+    .await
 }
 
 enum ConfigPersistError {
@@ -872,6 +907,10 @@ pub(crate) fn collect_database_updates_with_vendor(
                 let enabled = field.value == "true";
                 ("merope_speech_enabled", JsonValue::Bool(enabled))
             }
+            "merope_own_face_enabled" => {
+                let enabled = field.value == "true";
+                ("merope_own_face_enabled", JsonValue::Bool(enabled))
+            }
             _ => continue,
         };
         // 忽略屏蔽值（前端返回的掩码）与空敏感字段，避免覆盖已保存的密钥
@@ -1092,6 +1131,58 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn own_face_switch_is_saved_as_it_was_set() {
+        for (said, stored) in [("true", true), ("false", false)] {
+            let mut config = ConfigResponse::default();
+            config.ui_config.config_fields.push(ConfigField {
+                key: "merope_own_face_enabled".to_string(),
+                value: said.to_string(),
+                ..Default::default()
+            });
+            let updates = collect_database_updates(&config).unwrap();
+            assert_eq!(updates.get("merope_own_face_enabled"), Some(&json!(stored)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switch_that_spends_is_not_shown_off_while_it_is_on() {
+        let live = tokio::sync::RwLock::new(crate::config::DynamicConfig {
+            merope_own_face_enabled: true,
+            ..Default::default()
+        });
+        let mut saved = ConfigResponse::default();
+        // Not among what was saved: nothing to say of it.
+        assert!(!own_face_was_behind(&saved, &live).await);
+        assert!(live.read().await.merope_own_face_enabled);
+        saved.ui_config.config_fields.push(ConfigField {
+            key: "merope_own_face_enabled".to_string(),
+            value: "false".to_string(),
+            ..Default::default()
+        });
+        // Turned off and not loaded: said, and off all the same.
+        assert!(own_face_was_behind(&saved, &live).await);
+        assert!(!live.read().await.merope_own_face_enabled);
+        assert!(!own_face_was_behind(&saved, &live).await);
+        // A reload has its turn: the switch waits for it, as it may have read
+        // the settings before these were stored.
+        let reloading = crate::services::config_service::hold_install_turn().await;
+        live.write().await.merope_own_face_enabled = true;
+        let switched = own_face_was_behind(&saved, &live);
+        tokio::pin!(switched);
+        let early = std::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(early, &mut switched).await.is_err());
+        assert!(live.read().await.merope_own_face_enabled);
+        drop(reloading);
+        assert!(switched.await);
+        assert!(!live.read().await.merope_own_face_enabled);
+        // A failed reload is what it is asked at, and what it answers is the save's answer.
+        let src = include_str!("save.rs");
+        let update = src.split("async fn own_face_was_behind").next().unwrap();
+        assert!(update.contains("unloaded = own_face_was_behind(&payload, &dynamic_config).await"));
+        assert!(update.contains("if unloaded {\n        return Err("));
     }
 
     #[test]

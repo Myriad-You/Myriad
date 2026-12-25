@@ -101,6 +101,17 @@ describe('Agent page channel add wiring', () => {
     assert.doesNotMatch(page, /telegramBotTitle/)
   })
 
+  it('turns her own eyes and mouth on and off, as saved', () => {
+    const page = readFileSync(
+      new URL('./AgentConfigSection.tsx', import.meta.url),
+      'utf8',
+    )
+    // On only for a saved "true", and each way writes its own value.
+    assert.match(page, /'merope_own_face_enabled'\)\s*\?\.value === 'true'/)
+    assert.match(page, /'merope_own_face_enabled',\s*value \? 'true' : 'false'/)
+    assert.match(page, /checked: ownFaceEnabled/)
+  })
+
   it('renders bots as vendor-style cards, not LLM tier rows', () => {
     const source = readFileSync(
       new URL('./AgentChannelSources.tsx', import.meta.url),

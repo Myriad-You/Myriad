@@ -24,6 +24,7 @@ use super::{
     full_body::bind_full_body_rig,
     internal_error,
     master::{MasterProvenance, MasterSlot, require_master_match, valid_generation_fingerprint},
+    own_face,
     package::{bind_and_activate_outfit_rig, load_stored_manifest, rewrite_texture_urls},
     pose::rewrite_playback,
     require_merope_enabled, require_owner, staged_parts,
@@ -416,6 +417,7 @@ pub(super) async fn preview_rig(
         source.source_generation_fingerprint.as_deref(),
     )
     .await?;
+    own_face::require_importable(source.anime25d_playback.as_ref()).await?;
     prepare_import_chest_profile(
         user_id,
         &mut source,
@@ -621,6 +623,7 @@ pub(super) async fn import_rig(
         source_generation_fingerprint.as_deref(),
     )
     .await?;
+    own_face::require_importable(source.anime25d_playback.as_ref()).await?;
     prepare_import_chest_profile(user_id, &mut source, &master.gender, false, None).await;
     prepare_import_part_profile(&mut source);
     let staged_parts = take_staged_parts(&mut source, &master, analysis_reference_bytes.as_deref());

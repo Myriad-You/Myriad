@@ -1179,6 +1179,13 @@ describe('userFacingError', () => {
     assert.notEqual(save, currentCopy().errors.operationFailed)
   })
 
+  it('says that settings saved but not loaded are not in effect', () => {
+    assert.equal(
+      userFacingError(new ApiError('Settings saved but not in effect', 500, 'config_not_in_effect')),
+      currentCopy().errors.configNotInEffect,
+    )
+  })
+
   it('maps platform auto-refresh reconcile failures', () => {
     const restore = userFacingError(
       'Settings restored, but platform auto-refresh could not be updated',

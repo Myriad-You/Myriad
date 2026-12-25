@@ -262,6 +262,45 @@ WHERE id = $1
     Ok(result.rows_affected() == 1)
 }
 
+/// Hands `key` over from one row to another: `from` makes room, then `to`, a
+/// ready row, is what the key finds. In a transaction, as the unique index lets
+/// no two rows have it; false leaves nothing to commit.
+pub async fn hand_over_producer_key(
+    txn: &impl ConnectionTrait,
+    key: &str,
+    from: i32,
+    to: i32,
+) -> Result<bool, MediaError> {
+    let now = crate::clock::now();
+    let freed = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+UPDATE media_assets
+SET producer_key = NULL,
+    updated_at = $3::timestamptz
+WHERE id = $1
+  AND producer_key = $2
+"#,
+            [from.into(), key.into(), now.into()],
+        ))
+        .await?;
+    let taken = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+UPDATE media_assets
+SET producer_key = $2,
+    updated_at = $3::timestamptz
+WHERE id = $1
+  AND state = 'ready'
+"#,
+            [to.into(), key.into(), now.into()],
+        ))
+        .await?;
+    Ok(freed.rows_affected() == 1 && taken.rows_affected() == 1)
+}
+
 pub async fn mark_deleting(txn: &impl ConnectionTrait, id: i32) -> Result<bool, MediaError> {
     let result = txn
         .execute_raw(Statement::from_sql_and_values(

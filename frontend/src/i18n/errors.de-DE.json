@@ -357,6 +357,7 @@
   "dndScheduleIncomplete": "Setzen Sie Beginn und Ende, oder leeren Sie beides.",
   "e2eKeyFailed": "Der Ende-zu-Ende-Schlüssel konnte nicht verarbeitet werden.",
   "configSaveFailed": "Die Site-Einstellungen konnten nicht gespeichert werden.",
+  "configNotInEffect": "Die Einstellungen sind gespeichert, aber noch nicht wirksam. Bitte noch einmal speichern.",
   "configInvalid": "Diese Site-Einstellung ist ungültig.",
   "dashboardLayoutSaveFailed": "Das Startseitenlayout konnte nicht gespeichert werden.",
   "dashboardTitleSaveFailed": "Der Startseitentitel konnte nicht gespeichert werden.",

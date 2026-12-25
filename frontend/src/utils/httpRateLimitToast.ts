@@ -50,11 +50,15 @@ export function formatRateLimitMessage(
   return formatCurrent(currentCopy().errors.rateLimitedRetry, { sec })
 }
 
+/** Refusals that waiting a minute does not lift, or whose page says itself what came of it. */
+const SAID_BY_THE_PAGE = new Set<unknown>(['own_face_daily_limit', 'own_face_busy'])
+
 export function notifyHttpRateLimit(
   response: Response,
   body?: unknown,
 ): boolean {
   if (response.status !== 429) return false
+  if (SAID_BY_THE_PAGE.has((body as { code?: unknown } | null | undefined)?.code)) return false
   const seconds =
     parseRetryAfterSeconds(response) ??
     retryAfterSecondsFromBody(body) ??
