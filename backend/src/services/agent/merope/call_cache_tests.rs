@@ -171,3 +171,49 @@ fn a_session_name_says_only_what_kind_of_call_it_is() {
         );
     }
 }
+
+/// How a call was asked beside its words is noted for a scene to compare
+/// (the settle golden's `how`), each part of it changing what is noted; and
+/// not in the scene's log, which the recordings are.
+#[tokio::test]
+async fn how_a_call_is_asked_is_noted_beside_the_scenes_log() {
+    use super::{Ask, Voice};
+    use crate::services::channel_group::g0;
+    let schema = serde_json::json!({"type": "object"});
+    let plain = Ask::new(Voice::Judge, 7, "asked");
+    g0::enter(g0::World::new(0.5));
+    let ways = [
+        plain,
+        plain.cached(SETTLE_CACHE),
+        plain.output_at_most(1024),
+        plain.read_by_asker(),
+        plain.strict(),
+        plain.shape_in_prompt(),
+        plain.billed_as("other"),
+        Ask::new(Voice::Keeping, 7, "asked"),
+        Ask::new(Voice::Judge, 8, "asked"),
+    ];
+    for ask in ways {
+        let _ = ask.json_raw("system", "input", "s", &schema).await;
+    }
+    let _ = plain.json_raw("system", "input", "t", &schema).await;
+    let other = serde_json::json!({"type": "array"});
+    let _ = plain.json_raw("system", "input", "s", &other).await;
+    // How long it may take is what is left of real time: not compared.
+    let short = plain.within(std::time::Duration::from_secs(1));
+    let _ = short.json_raw("system", "input", "s", &schema).await;
+    let world = g0::leave().unwrap();
+    let mut how = world.asked_how;
+    assert_eq!(how.pop().as_ref(), how.first());
+    assert_eq!(how[1]["cached"]["session"], SETTLE_CACHE.session);
+    assert_eq!(how[2]["output"], 1024);
+    for (at, one) in how.iter().enumerate() {
+        assert!(!how[..at].contains(one), "{at} is noted as one before it");
+    }
+    for entry in world.log.iter().filter(|entry| entry["kind"] == "model") {
+        assert_eq!(
+            entry["what"],
+            serde_json::json!({"operation": "asked", "system": "system", "input": "input"})
+        );
+    }
+}

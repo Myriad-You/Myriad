@@ -2,9 +2,10 @@
 //! are gone over with a stretch, and which were already.
 
 use myriad_merope::settle_raw::{self as raw, stretch};
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use crate::services::agent::memory::unified::Audience;
+pub(super) use crate::services::agent::merope::keeping::Lines;
+use crate::services::agent::merope::keeping::{InAGame, LinesSaid, TheirMessage, want};
 use crate::services::agent::merope::memory_jobs::Failure;
 
 /// One line of the talk, as it was said.
@@ -38,14 +39,7 @@ impl Spoken {
 
 /// Their words as a stretch holds them: however long, when there is enough
 /// in them to be gone over.
-pub(in crate::services::agent::merope) fn words_of(text: &str) -> Option<String> {
-    let words = crate::services::agent::merope::ingest::redact_event_text(text)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    (super::super::should_extract_chat_remember(&words) || words.chars().count() > 2_000)
-        .then_some(words)
-}
+pub(in crate::services::agent::merope) use myriad_merope::chat_remember::words_of;
 
 /// Their message in this private talk that `words` ([`words_of`]) are, noted
 /// as said at `input_at`, and when it was kept: the newest by then saying
@@ -58,38 +52,16 @@ pub(in crate::services::agent::merope::chat_remember) async fn their_message(
     words: &str,
     input_at: chrono::DateTime<chrono::FixedOffset>,
 ) -> Option<(i32, chrono::DateTime<chrono::FixedOffset>)> {
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT m.id, m.content, m.created_at FROM agent_messages m \
-             JOIN agent_sessions s ON s.id = m.session_id \
-             WHERE (s.context->>'past') IS NULL AND s.user_id = $1 AND s.context->>'mode' = 'chat' \
-               AND (s.context->>'venue') IS NOT DISTINCT FROM $2 \
-               AND m.role = 'user' AND (m.metadata->>'piece') IS NULL AND m.origin IS NULL \
-               AND m.created_at BETWEEN $3 AND $4 \
-             ORDER BY m.created_at DESC, m.id DESC LIMIT 8",
-            [
-                user_id.into(),
-                present.group_id().map(str::to_string).into(),
-                (input_at - chrono::Duration::days(1)).into(),
-                input_at.into(),
-            ],
-        ))
-        .await
-        .ok()?;
-    let mut newest = None;
-    for row in rows {
-        let said = (
-            row.try_get::<i32>("", "id").ok()?,
-            row.try_get("", "created_at").ok()?,
-        );
-        let content: String = row.try_get("", "content").ok()?;
-        if words_of(&content).as_deref() == Some(words) {
-            return Some(said);
-        }
-        newest = newest.or(Some(said));
-    }
-    newest
+    want(
+        db,
+        TheirMessage {
+            user_id,
+            present,
+            words,
+            input_at,
+        },
+    )
+    .await
 }
 
 /// Notes their message as a line of a game they were playing.
@@ -97,14 +69,7 @@ pub(in crate::services::agent::merope::chat_remember) async fn of_a_game(
     db: &sea_orm::DatabaseConnection,
     message: i32,
 ) {
-    let _ = db
-        .execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE agent_messages SET metadata = (COALESCE(metadata::jsonb, '{}'::jsonb) \
-               || '{\"inGame\":true}'::jsonb)::json WHERE id = $1",
-            [message.into()],
-        ))
-        .await;
+    want(db, InAGame { message }).await;
 }
 
 /// The lines of a talk gone over lately (each when it was said, and its
@@ -162,14 +127,6 @@ pub(super) fn read_of(lines: &[Spoken]) -> Vec<(chrono::DateTime<chrono::FixedOf
     read
 }
 
-/// Which lines of a talk: the last [`raw::BEFORE_SHOWN`] before a moment, or
-/// the first so many from it on.
-#[derive(Clone, Copy)]
-pub(super) enum Lines {
-    Before,
-    From(i64),
-}
-
 /// The lines here from `from` on or ([`Lines::Before`]) before it, oldest
 /// first. One kept on another of her ends (copied from there, or left for
 /// her there) is context only; a draft never sent was not said.
@@ -180,61 +137,16 @@ pub(super) async fn lines(
     from: chrono::DateTime<chrono::FixedOffset>,
     which: Lines,
 ) -> Result<Vec<Spoken>, Failure> {
-    let (side, order, limit) = match which {
-        Lines::Before => ("<", "DESC", raw::BEFORE_SHOWN as i64),
-        Lines::From(at_most) => (">=", "ASC", at_most),
-    };
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            format!(
-                "SELECT m.id, m.role, m.content, m.created_at, \
-                   COALESCE(m.metadata->>'inGame', '') = 'true' AS in_game, \
-                   (m.metadata->'passed')::jsonb AS passed, \
-                   {ELSEWHERE} AS elsewhere \
-                 FROM agent_messages m \
-                 JOIN agent_sessions s ON s.id = m.session_id \
-                 WHERE (s.context->>'past') IS NULL AND s.user_id = $1 AND s.context->>'mode' = 'chat' \
-                   AND (s.context->>'venue') IS NOT DISTINCT FROM $2 \
-                   AND {SAID} \
-                   AND m.created_at {side} $3 \
-                 ORDER BY m.created_at {order}, m.id {order} LIMIT $4"
-            ),
-            [
-                user_id.into(),
-                present.group_id().map(str::to_string).into(),
-                from.into(),
-                limit.into(),
-            ],
-        ))
-        .await
-        .map_err(|_| Failure::Storage)?;
-    let mut lines = Vec::new();
-    for row in &rows {
-        let read = || -> Result<Spoken, sea_orm::DbErr> {
-            let theirs = row.try_get::<String>("", "role")? == "user";
-            let text: String = row.try_get("", "content")?;
-            let passed = row.try_get::<Option<serde_json::Value>>("", "passed")?;
-            Ok(Spoken {
-                id: row.try_get("", "id")?,
-                theirs,
-                passed: if theirs {
-                    crate::services::agent::sessions::passed_in(&text, passed.as_ref())
-                } else {
-                    Vec::new()
-                },
-                text,
-                at: row.try_get("", "created_at")?,
-                gone: row.try_get("", "elsewhere")?,
-                in_game: row.try_get("", "in_game")?,
-            })
-        };
-        lines.push(read().map_err(|_| Failure::Storage)?);
-    }
-    if matches!(which, Lines::Before) {
-        lines.reverse();
-    }
-    Ok(lines)
+    want(
+        db,
+        LinesSaid {
+            user_id,
+            present,
+            from,
+            which,
+        },
+    )
+    .await
 }
 
 /// Whether a line of a talk, `agent_messages` `m`, is none of hers to keep

@@ -136,6 +136,7 @@ pub(crate) mod shown;
 pub(crate) mod sorting;
 pub(crate) mod standing;
 mod standing_batch;
+pub(in crate::services::agent::merope) mod stepped;
 pub(crate) mod take_back_check;
 pub(crate) mod unbuilt;
 pub(crate) mod upkeep;

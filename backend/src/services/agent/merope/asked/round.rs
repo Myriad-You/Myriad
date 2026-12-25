@@ -3,11 +3,12 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::atomic::Ordering;
 
 use myriad_merope::not_to_keep::parts;
 
-use super::{By, CallFailure, LEFT_OUT, Told, UNANSWERED, answered, judged, saying_something};
+use super::{
+    By, CallFailure, LEFT_OUT, Told, UNANSWERED, answered, count, judged, saying_something,
+};
 
 pub(super) struct Round<'a> {
     user_id: i32,
@@ -114,8 +115,8 @@ impl<'a> Round<'a> {
     /// What it came to, counted.
     pub(super) fn told(mut self) -> Told {
         self.told.failure = self.failed().map(Into::into);
-        LEFT_OUT.fetch_add(self.told.out.len() as u64, Ordering::Relaxed);
-        UNANSWERED.fetch_add(self.told.untold.len() as u64, Ordering::Relaxed);
+        count(&LEFT_OUT, self.told.out.len());
+        count(&UNANSWERED, self.told.untold.len());
         if !self.told.untold.is_empty() {
             tracing::warn!(
                 user_id = self.user_id,

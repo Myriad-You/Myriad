@@ -29,29 +29,25 @@ use myriad_nodes::{
     SaidBy,
     entries::{self, FactRowsInput, Placement, Start},
 };
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::DatabaseConnection;
 
 use super::{
     Author, Error, RowIn, audience,
-    known::{self, Known},
+    known::Known,
     placements::{self, How},
-    write::{Beside, write_with},
+    write::Beside,
 };
 use crate::services::agent::memory::unified::{self, Audience, MemoryKind};
+use crate::services::agent::merope::keeping;
+pub(super) use crate::services::agent::merope::keeping::person_name;
+use crate::services::agent::merope::keeping::{
+    ActiveMemories, FoldedNode, HoldMind, KnownNodes, Landing, Lane, NewTopicKey, PersonName,
+    PlacementOf, PlacementReplaced, WriteNodes, at_once, in_lane, want,
+};
 use crate::services::her_log::pen::Thought;
 
 /// Where a fact she keeps goes, as going over a stretch decided.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GoesUnder {
-    /// A topic: one of her nodes shown beside the stretch, found again by
-    /// its names, or one she starts.
-    New { name: String, aliases: Vec<String> },
-    /// None: of no kind. Kept, so it is not asked of again.
-    Nowhere,
-    /// Only about them as a person: on their own node (「关于你」).
-    AboutThem,
-}
+pub use myriad_merope::topics::GoesUnder;
 
 /// A topic shown beside a stretch of talk: one of her nodes
 /// ([`shown_topics`]).
@@ -85,38 +81,6 @@ enum Target {
     Start(Start),
 }
 
-fn random_topic_key() -> String {
-    #[cfg(test)]
-    if let Some(key) = crate::services::channel_group::g0_pins::topic_key() {
-        return key;
-    }
-    format!(
-        "minted:t{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..24]
-    )
-}
-
-/// The name a person's own node goes by: the name they chose to be shown
-/// by, else their account name.
-pub(super) async fn person_name<C: ConnectionTrait>(db: &C, user_id: i32) -> Result<String, Error> {
-    let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT display_name, username FROM users WHERE id = $1",
-            [user_id.into()],
-        ))
-        .await?;
-    let named = |column: &str| {
-        row.as_ref()
-            .and_then(|row| row.try_get::<Option<String>>("", column).ok().flatten())
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-    };
-    Ok(named("display_name")
-        .or_else(|| named("username"))
-        .unwrap_or_else(|| format!("user {user_id}")))
-}
-
 /// The key of the node `id` of the audience, if it is one shown.
 fn key_of(known: &[Known], id: &str) -> Option<String> {
     known
@@ -128,8 +92,8 @@ fn key_of(known: &[Known], id: &str) -> Option<String> {
 /// Where `placement` puts a fact in `user_id`'s `audience`, about `them`;
 /// none for nowhere, or a node gone with nothing in its place (left to be
 /// placed).
-async fn target<C: ConnectionTrait>(
-    db: &C,
+async fn target(
+    db: &DatabaseConnection,
     user_id: i32,
     audience: &str,
     them: i32,
@@ -139,7 +103,12 @@ async fn target<C: ConnectionTrait>(
     Ok(match placement {
         Placement::Nowhere => None,
         Placement::Node { node } => {
-            let Some(node) = known::landing(db, user_id, audience, node).await? else {
+            let landing = Landing {
+                user_id,
+                audience,
+                node,
+            };
+            let Some(node) = want(db, landing).await? else {
                 return Ok(None);
             };
             let Some(key) = key_of(known, &node) else {
@@ -157,19 +126,26 @@ async fn target<C: ConnectionTrait>(
             }
             let key = entries::topic_key(audience, name)?;
             let id = myriad_nodes::node_id(audience, &key)?;
+            let folded = FoldedNode {
+                user_id,
+                audience,
+                node: &id,
+            };
             // Kept under that key, and gone into another since: there.
-            if super::read::node(db, user_id, audience, &id)
-                .await?
-                .is_some()
-            {
-                return Ok(match known::landing(db, user_id, audience, &id).await? {
+            if want(db, folded).await?.is_some() {
+                let landing = Landing {
+                    user_id,
+                    audience,
+                    node: &id,
+                };
+                return Ok(match want(db, landing).await? {
                     Some(node) if node == id => Some((node, Target::Key(key), How::Node)),
                     Some(node) => {
                         key_of(known, &node).map(|key| (node, Target::Key(key), How::Node))
                     }
                     // Forgotten under that name: a topic of its own now.
                     None => {
-                        let key = random_topic_key();
+                        let key = at_once(NewTopicKey);
                         let id = myriad_nodes::node_id(audience, &key)?;
                         let start = Start {
                             key: Some(key),
@@ -190,15 +166,17 @@ async fn target<C: ConnectionTrait>(
         Placement::AboutThem => {
             let key = audience::person_key(audience, them);
             let id = myriad_nodes::node_id(audience, &key)?;
-            if super::read::node(db, user_id, audience, &id)
-                .await?
-                .is_some()
-            {
+            let folded = FoldedNode {
+                user_id,
+                audience,
+                node: &id,
+            };
+            if want(db, folded).await?.is_some() {
                 Some((id, Target::Key(key), How::About))
             } else {
                 let start = Start {
                     key: Some(key),
-                    name: person_name(db, them).await?,
+                    name: want(db, PersonName { user_id: them }).await?,
                     aliases: Vec::new(),
                 };
                 Some((id, Target::Start(start), How::About))
@@ -229,11 +207,14 @@ pub(crate) async fn put_about(
     facts: &[Fact],
     pen: &Thought,
 ) -> Result<usize, Error> {
-    let known = known::known(db, user_id, audience).await?;
+    let known = want(db, KnownNodes { user_id, audience }).await?;
     let mut nowhere = Beside::default();
     let mut groups: BTreeMap<String, (Target, How, Vec<&Fact>)> = BTreeMap::new();
     for fact in facts {
-        if placements::placement(db, &fact.memory).await?.is_some() {
+        let placement = PlacementOf {
+            memory: &fact.memory,
+        };
+        if want(db, placement).await?.is_some() {
             continue;
         }
         match target(db, user_id, audience, them, &known, &fact.placement).await? {
@@ -261,7 +242,17 @@ pub(crate) async fn put_about(
         }
     }
     let mut placed = nowhere.placements.len();
-    write_with(db, user_id, audience, &[], Some(pen), &nowhere).await?;
+    want(
+        db,
+        WriteNodes {
+            user_id,
+            audience,
+            rows: &[],
+            pen,
+            beside: &nowhere,
+        },
+    )
+    .await?;
     for (node, (target, how, facts)) in groups {
         let (start, key) = match target {
             Target::Key(key) => (None, Some(key)),
@@ -311,9 +302,19 @@ pub(crate) async fn put_about(
                 .collect(),
             ..Beside::default()
         };
-        match write_with(db, user_id, audience, &rows, Some(pen), &beside).await {
+        let write = WriteNodes {
+            user_id,
+            audience,
+            rows: &rows,
+            pen,
+            beside: &beside,
+        };
+        match want(db, write).await {
             Ok(_) => placed += facts.len(),
-            Err(error) => tracing::warn!(%error, node, "[memory-nodes] facts not put on a node"),
+            Err(error) => {
+                keeping::tell(keeping::Told::NotPut { node: node.clone() });
+                tracing::warn!(%error, node, "[memory-nodes] facts not put on a node")
+            }
         }
     }
     Ok(placed)
@@ -336,29 +337,6 @@ fn said_by_in(audience: &str, speaker: &str) -> SaidBy {
         audience::Speaker::Person
     };
     audience::said_by(audience, who).unwrap_or_else(|| said_by(speaker, "chat"))
-}
-
-/// Where the memory a memory replaced was put, if it was.
-async fn replaced<C: ConnectionTrait>(db: &C, memory: &str) -> Result<Option<Placement>, Error> {
-    let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT p.how, p.node_id FROM agent_memories m \
-             JOIN agent_node_placements p ON p.memory_id = m.id \
-             WHERE m.superseded_by = $1 ORDER BY p.decided_at DESC LIMIT 1",
-            [memory.into()],
-        ))
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let how: String = row.try_get("", "how")?;
-    let node: Option<String> = row.try_get("", "node_id")?;
-    Ok(match (how.as_str(), node) {
-        ("about", _) => Some(Placement::AboutThem),
-        ("node", Some(node)) => Some(Placement::Node { node }),
-        _ => Some(Placement::Nowhere),
-    })
 }
 
 /// Where going over a stretch put a fact, on the nodes' side.
@@ -388,21 +366,47 @@ pub(crate) async fn settled(
     present: &Audience,
     updates: &crate::services::agent::merope::chat_remember::ChatMemoryUpdates,
 ) {
+    let here = in_lane(
+        Lane::Nodes,
+        settled_on_nodes(db, user_id, site_owner, present, updates),
+    );
+    let here = super::stepped::settled(db, user_id, site_owner, present, updates, here);
+    here.await;
+}
+
+/// [`settled`], on its lane.
+async fn settled_on_nodes(
+    db: &DatabaseConnection,
+    user_id: i32,
+    site_owner: Option<i32>,
+    present: &Audience,
+    updates: &crate::services::agent::merope::chat_remember::ChatMemoryUpdates,
+) {
     if user_id <= 0 {
         return;
     }
     let Some(home) = audience::of_talk(present, user_id, site_owner) else {
         return;
     };
-    let Some(pen) = crate::services::her_log::pen::think() else {
+    let Some(pen) = at_once(HoldMind) else {
+        super::stepped::elsewhere();
         tracing::info!(
             "[memory-nodes] what a stretch kept not put on nodes: her mind is elsewhere"
         );
         return;
     };
+    let _told = keeping::tells_let_go();
     let audience = home.audience;
     let result = async {
-        let rows = unified::active_in(db, user_id, present, &MemoryKind::ABOUT_PERSON).await?;
+        let rows = want(
+            db,
+            ActiveMemories {
+                user_id,
+                present,
+                kinds: &MemoryKind::ABOUT_PERSON,
+            },
+        )
+        .await?;
         let mut facts: Vec<Fact> = Vec::new();
         // Those that took the place of something she knew.
         let mut replacing: Vec<String> = Vec::new();
@@ -420,7 +424,8 @@ pub(crate) async fn settled(
             if facts.iter().any(|kept| kept.memory == holder.id) {
                 continue;
             }
-            let placement = match replaced(db, &holder.id).await? {
+            let replaced = PlacementReplaced { memory: &holder.id };
+            let placement = match want(db, replaced).await? {
                 Some(placement) => {
                     replacing.push(holder.id.clone());
                     Some(placement)
@@ -443,7 +448,7 @@ pub(crate) async fn settled(
                 .await;
         } else {
             // What it does to how their life stands now.
-            match super::standing::after_settled(
+            let written = super::standing::after_settled(
                 db,
                 user_id,
                 home.user_id,
@@ -453,8 +458,9 @@ pub(crate) async fn settled(
                 &replacing,
                 &pen,
             )
-            .await
-            {
+            .await;
+            super::stepped::stands(&written);
+            match written {
                 Ok(0) => {}
                 Ok(written) => {
                     tracing::info!(written, "[memory-nodes] how their life stands is written")
@@ -467,6 +473,7 @@ pub(crate) async fn settled(
         Ok::<usize, Error>(placed)
     }
     .await;
+    super::stepped::ended(&result);
     match result {
         Ok(placed) if placed > 0 => {
             tracing::info!(placed, "[memory-nodes] what a stretch kept is on her nodes")
@@ -489,28 +496,47 @@ pub(crate) async fn kept_as_they_were(
     present: &Audience,
     kept: &[String],
 ) {
+    in_lane(
+        Lane::Nodes,
+        sorted_on_nodes(db, user_id, site_owner, present, kept),
+    )
+    .await;
+}
+
+/// [`kept_as_they_were`], on its lane.
+async fn sorted_on_nodes(
+    db: &DatabaseConnection,
+    user_id: i32,
+    site_owner: Option<i32>,
+    present: &Audience,
+    kept: &[String],
+) {
     if user_id <= 0 || kept.is_empty() || present.is_group() {
         return;
     }
     let Some(home) = audience::of_talk(present, user_id, site_owner) else {
         return;
     };
-    let Some(pen) = crate::services::her_log::pen::think() else {
+    let Some(pen) = at_once(HoldMind) else {
         return;
     };
     let audience = home.audience;
     let result = async {
-        let rows: Vec<unified::MemoryRecord> =
-            unified::active_in(db, user_id, present, &MemoryKind::ABOUT_PERSON)
-                .await?
-                .into_iter()
-                .filter(|row| {
-                    row.source == "chat"
-                        && kept.contains(&crate::services::agent::merope::ingest::compact_summary(
-                            &row.content,
-                        ))
-                })
-                .collect();
+        let active = ActiveMemories {
+            user_id,
+            present,
+            kinds: &MemoryKind::ABOUT_PERSON,
+        };
+        let rows: Vec<unified::MemoryRecord> = want(db, active)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                row.source == "chat"
+                    && kept.contains(&crate::services::agent::merope::ingest::compact_summary(
+                        &row.content,
+                    ))
+            })
+            .collect();
         let Some(answer) =
             super::sorting::answer(db, user_id, &audience, &rows, super::sorting::OPERATION)
                 .await?
@@ -565,7 +591,11 @@ pub(crate) async fn shown_topics(
         return Vec::new();
     }
     let audience = audience::private_talk(user_id, site_owner);
-    let known = match known::known(db, user_id, &audience).await {
+    let nodes = KnownNodes {
+        user_id,
+        audience: &audience,
+    };
+    let known = match want(db, nodes).await {
         Ok(known) => known,
         Err(error) => {
             tracing::warn!(%error, "[memory-nodes] her nodes could not be shown");

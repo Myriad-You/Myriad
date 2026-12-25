@@ -51,7 +51,7 @@ pub(super) fn seen(folded: &serde_json::Value) -> String {
 
 /// Keeps that `node` was built to nothing holding the entries `seen`. What fails
 /// is logged: the node is asked again the next time.
-pub(super) async fn built_empty(
+pub(in crate::services::agent::merope) async fn built_empty(
     db: &DatabaseConnection,
     user_id: i32,
     audience: &str,

@@ -11,10 +11,14 @@ use sea_orm::DatabaseConnection;
 use super::{
     Error,
     facts::Fact,
-    placements, read,
+    read,
     standing::{UNREADABLE, ask, counted, day_of, log_left, write_rows},
 };
-use crate::services::agent::memory::unified::{self, Audience, MemoryKind};
+use crate::services::agent::memory::unified::{Audience, MemoryKind};
+use crate::services::agent::merope::keeping;
+use crate::services::agent::merope::keeping::{
+    FoldedNodes, LearnedOn, MemoriesBroughtToMind, PlacementOf, StandingSeen, SyncNow, want,
+};
 use crate::services::her_log::pen::Thought;
 
 /// Output a batched stretch step may take, thinking included.
@@ -24,7 +28,7 @@ pub(super) async fn placement_on(
     db: &DatabaseConnection,
     memory: &str,
 ) -> Result<Vec<String>, Error> {
-    Ok(placements::placement(db, memory)
+    Ok(want(db, PlacementOf { memory })
         .await?
         .and_then(|placement| placement.node_id)
         .into_iter()
@@ -38,16 +42,16 @@ pub(super) async fn recall_candidates(
     facts: &[Fact],
     fact: &Fact,
 ) -> Result<Vec<(String, KnownIn)>, Error> {
-    let (recalled, _) = unified::quietly(unified::recall_primed(
+    let recalled = want(
         db,
-        user_id,
-        present,
-        Some(&fact.text),
-        &MemoryKind::ABOUT_PERSON,
-        stands::KNOWN * 2,
-        &Default::default(),
-        1.0,
-    ))
+        MemoriesBroughtToMind {
+            user_id,
+            present,
+            said: &fact.text,
+            kinds: &MemoryKind::ABOUT_PERSON,
+            at_most: stands::KNOWN * 2,
+        },
+    )
     .await?;
     let mut out = Vec::new();
     for record in recalled
@@ -149,7 +153,12 @@ pub(super) async fn collect_nodes<'a>(
     heads: &HashMap<String, read::Head>,
 ) -> Result<Vec<NodeIn>, Error> {
     let ordered = step_node_ids(audience, ids, heads);
-    let mut folded_map = read::nodes(db, owner, audience, &ordered).await?;
+    let folded = FoldedNodes {
+        user_id: owner,
+        audience,
+        nodes: &ordered,
+    };
+    let mut folded_map = want(db, folded).await?;
     let mut nodes: Vec<NodeIn> = Vec::with_capacity(ordered.len());
     for id in ordered {
         if let Some(folded) = folded_map.remove(&id) {
@@ -192,13 +201,14 @@ pub(super) async fn step_batch(
     .await
     else {
         if !prepared.skip {
+            keeping::tell(keeping::Told::NoAnswer { building: false });
             tracing::info!("[memory-nodes] how things stand not asked: no answer");
         }
         return Ok(0);
     };
     let read = stands::step_batch_read(BatchStepReadInput {
         output,
-        sync: super::share::sync_for(db, owner).await,
+        sync: want(db, SyncNow { owner }).await,
         facts: batch.facts,
         known: batch.known,
         nodes: batch.nodes,
@@ -206,6 +216,7 @@ pub(super) async fn step_batch(
     })?;
     if read.unreadable {
         let total = counted(&UNREADABLE);
+        keeping::tell(keeping::Told::Unreadable { building: false });
         tracing::info!(
             total,
             "[memory-nodes] how things stand not written: the answer read as nothing"
@@ -230,7 +241,16 @@ pub(super) async fn step_batch(
     }
     let written = write_rows(db, owner, audience, read.rows, false, pen).await;
     for (memory, still) in by_memory {
-        super::kept::seen(db, owner, audience, &memory, &still).await;
+        want(
+            db,
+            StandingSeen {
+                user_id: owner,
+                audience,
+                fact: &memory,
+                still: &still,
+            },
+        )
+        .await;
     }
     Ok(written)
 }
@@ -285,7 +305,7 @@ async fn batch_of(
         .chain(known.iter().flat_map(|k| k.on.iter()));
     let nodes = collect_nodes(db, owner, audience, ids, heads).await?;
     let mems: Vec<String> = facts.iter().map(|fact| fact.memory.clone()).collect();
-    let learned = super::known::learned(db, mems).await?;
+    let learned = want(db, LearnedOn { memories: mems }).await?;
     let fact_inputs = facts
         .iter()
         .zip(own_all)

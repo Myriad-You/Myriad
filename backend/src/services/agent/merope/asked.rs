@@ -11,6 +11,7 @@
 pub(super) mod lines;
 pub(super) mod old;
 mod round;
+pub(super) mod stepped;
 pub(super) mod unread;
 
 use std::collections::BTreeSet;
@@ -24,8 +25,9 @@ use myriad_merope::not_to_keep::{
     parse_not_to_keep,
 };
 
-use super::call::{Ask, Failure as CallFailure, Voice};
+use super::call::{self, Failure as CallFailure, Voice};
 use super::chat_remember::ChatMemoryUpdates;
+use super::keeping::{Ask, AskedNotToKeep, Judged, TimeLeft, Wait, ask, at_once, wait, want};
 use super::memory_jobs::Failure;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -83,6 +85,13 @@ static NOT_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static NOT_TAKEN_BACK: AtomicU64 = AtomicU64::new(0);
 
 static GROUP_LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// Of a going over: counted since the site started, and in tests by itself
+/// too, to be held to what the core counts.
+fn count(one: &'static AtomicU64, more: usize) {
+    one.fetch_add(more as u64, Ordering::Relaxed);
+    stepped::tally(one, more as u64);
+}
 
 /// A stretch of a group's talk let go of, none of it kept: what those in it
 /// asked not to keep was not told while its words were at hand.
@@ -232,6 +241,18 @@ async fn told_among(
     if items.is_empty() || asked.is_empty() {
         return Ok(Told::default());
     }
+    if let Some(by_steps) = stepped::among(user_id, asked, by, items) {
+        return by_steps.await;
+    }
+    told_here(user_id, asked, by, items).await
+}
+
+async fn told_here(
+    user_id: i32,
+    asked: &[String],
+    by: &By<'_>,
+    items: &[String],
+) -> Result<Told, Failure> {
     let mut round = round::Round::of(user_id, asked, by, items);
     round.gone_over().await;
     let mut failed = round.failed();
@@ -250,7 +271,7 @@ async fn told_among(
         });
     }
     told.failure = None;
-    NOT_WRITTEN.fetch_add(told.untold.len() as u64, Ordering::Relaxed);
+    count(&NOT_WRITTEN, told.untold.len());
     Ok(told)
 }
 
@@ -263,14 +284,13 @@ async fn what_they_asked(
     if user_id <= 0 {
         return Ok(Vec::new());
     }
-    let mut asked: Vec<String> =
-        crate::services::agent::memory::unified::asked_not_to_keep(db, user_id)
-            .await
-            .map_err(|_| Failure::Storage)?
-            .into_iter()
-            .map(|row| super::ingest::compact_summary(&row.content))
-            .filter(|held| !by.now.iter().any(|one| one.replaces.contains(held)))
-            .collect();
+    let mut asked: Vec<String> = want(db, AskedNotToKeep { user_id })
+        .await
+        .map_err(|_| Failure::Storage)?
+        .into_iter()
+        .map(|row| super::ingest::compact_summary(&row.content))
+        .filter(|held| !by.now.iter().any(|one| one.replaces.contains(held)))
+        .collect();
     for one in by.now {
         if !asked.contains(&one.fact) {
             asked.push(one.fact.clone());
@@ -388,7 +408,14 @@ async fn told_by(
             };
         }
     };
-    let mut round = round::Round::of(user_id, &asked, by, items);
+    if let Some(by_steps) = stepped::held(user_id, &asked, by, items) {
+        return by_steps.await;
+    }
+    held_here(user_id, &asked, by, items).await
+}
+
+async fn held_here(user_id: i32, asked: &[String], by: &By<'_>, items: &[String]) -> Told {
+    let mut round = round::Round::of(user_id, asked, by, items);
     round.gone_over().await;
     round.told()
 }
@@ -399,7 +426,7 @@ pub(in crate::services::agent) async fn anything(
     db: &sea_orm::DatabaseConnection,
     user_id: i32,
 ) -> bool {
-    crate::services::agent::memory::unified::asked_not_to_keep(db, user_id)
+    want(db, AskedNotToKeep { user_id })
         .await
         .map_or(true, |asked| !asked.is_empty())
 }
@@ -437,14 +464,14 @@ async fn judged(
     if drop.len() < items.len() {
         return Ok(drop);
     }
-    LOOKED_AGAIN.fetch_add(1, Ordering::Relaxed);
+    count(&LOOKED_AGAIN, 1);
     let again = answered(user_id, asked, by, items).await?;
     let both: Vec<usize> = drop
         .into_iter()
         .filter(|index| again.contains(index))
         .collect();
     if both.len() == items.len() {
-        ALL_LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        count(&ALL_LEFT_OUT, 1);
     }
     Ok(both)
 }
@@ -455,7 +482,7 @@ async fn answered(
     by: &By<'_>,
     items: &[String],
 ) -> Result<Vec<usize>, Unanswered> {
-    ASKS.fetch_add(1, Ordering::Relaxed);
+    count(&ASKS, 1);
     tried(
         user_id,
         &not_to_keep_system(),
@@ -513,24 +540,27 @@ async fn tried(
     let mut failure = CallFailure::Timeout;
     let mut shown = None;
     for tried in 1..=TRIES {
-        let within = until.map_or(TIMEOUT, |until| {
-            until.saturating_duration_since(Instant::now()).min(TIMEOUT)
-        });
+        let within = until.map_or(TIMEOUT, |until| at_once(TimeLeft { until }).min(TIMEOUT));
         if within < LEAST {
             failure = CallFailure::Timeout;
             break;
         }
-        let ask = Ask::new(Voice::Judge, user_id, "not_to_keep")
+        let how = call::Ask::new(Voice::Judge, user_id, "not_to_keep")
             .within(within)
             .output_at_most(2048)
             .read_by_asker();
-        let answer = ask
-            .json_raw(system, input, name, schema)
-            .await
-            .and_then(|raw| read(&raw).ok_or(CallFailure::InvalidOutput));
+        let answer = ask(Ask {
+            how,
+            system,
+            input,
+            schema_name: name,
+            schema,
+        })
+        .await
+        .and_then(|raw| read(&raw).ok_or(CallFailure::InvalidOutput));
         failure = match answer {
             Ok(indexes) => {
-                ask.judged();
+                at_once(Judged { how });
                 return Ok(indexes);
             }
             Err(failure) => failure,
@@ -541,8 +571,13 @@ async fn tried(
         if !failure.retryable() && failure != CallFailure::InvalidOutput {
             break;
         }
-        if tried < TRIES && !cfg!(test) {
-            tokio::time::sleep(Duration::from_secs(2 * u64::from(tried))).await;
+        if tried < TRIES {
+            let long = Duration::from_secs(2 * u64::from(tried));
+            #[cfg(test)]
+            if !super::keeping::waits(long) {
+                continue;
+            }
+            wait(Wait { long }).await;
         }
     }
     Err(Unanswered { failure, shown })

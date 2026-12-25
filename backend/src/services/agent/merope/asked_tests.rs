@@ -464,3 +464,53 @@ async fn only_what_they_asked_not_to_keep_goes_from_a_line() {
     assert!(left.is_err());
     schema.drop().await;
 }
+
+/// Gone over so often the way it was to go: at least once, with a database
+/// to do it on.
+fn went(times: usize) {
+    let done = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]).is_some();
+    assert!(!done || times > 0, "gone over another way");
+}
+
+/// Each of them that asks, again the other ways (`stepped::Way`).
+macro_rules! again {
+    ($($name:ident)*) => {
+        const AGAIN: &[&str] = &[$(stringify!($name)),*];
+        /// On a tape, the core's steps held to it.
+        mod taped {
+            $(#[test]
+            fn $name() {
+                let _on = super::super::stepped::Way::Taped.on();
+                super::$name();
+                super::went(super::super::stepped::seen().times);
+            })*
+        }
+        /// By the core's steps.
+        mod stepped {
+            $(#[test]
+            fn $name() {
+                let _on = super::super::stepped::Way::Stepped.on();
+                super::$name();
+                super::went(super::super::stepped::seen().stepped);
+            })*
+        }
+    };
+}
+again! {
+    what_they_asked_is_judged_only_of_them_and_only_when_they_asked
+    each_part_stands_whatever_comes_of_the_next
+    one_refused_holds_up_none_beside_it
+    an_answer_that_is_not_one_is_asked_again_and_never_lets_anything_through
+    only_what_they_asked_not_to_keep_goes_from_a_line
+}
+
+#[test]
+fn each_that_asks_is_run_every_way() {
+    let code = include_str!("asked_tests.rs");
+    let asks: Vec<&str> = code
+        .split("#[tokio::test]\nasync fn ")
+        .skip(1)
+        .map(|rest| rest.split('(').next().unwrap())
+        .collect();
+    assert_eq!(asks, AGAIN);
+}

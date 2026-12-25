@@ -36,36 +36,15 @@ pub(in crate::services::agent::merope) async fn finish(
         }
         _ => None,
     };
-    // Gone over from what was said: written as any stretch is, and what it
-    // read kept on the job with it.
-    let (result, read, let_go) = match result {
-        Ok(Effect::SettledFromLines {
-            updates,
-            settled,
-            rest,
-            read,
-            partway,
-            let_go,
-        }) => (
-            Ok(Effect::Settle {
-                updates,
-                settled,
-                rest,
-            }),
-            Some((read, partway)),
-            let_go,
-        ),
-        result => (result, None, Vec::new()),
-    };
     let tx = db.begin().await?;
     lock(&tx).await?;
     // Forgotten while it was gone over (forgetting takes this lock too):
     // what it gives may say what went, and is asked again without it.
-    let result = match &read {
-        Some((read, partway)) if !settling::all_there(&tx, read, *partway).await? => {
-            Err(Failure::Storage)
+    let all_there = match &result {
+        Ok(Effect::SettledFromLines { read, partway, .. }) => {
+            settling::all_there(&tx, read, *partway).await?
         }
-        _ => result,
+        _ => true,
     };
     let now = now(&tx).await?;
     let space = claim.job.namespace();
@@ -75,36 +54,36 @@ pub(in crate::services::agent::merope) async fn finish(
     if job.token != claim.job.token || job.token.is_none() || job.lease <= now {
         return Ok(());
     }
-    let result = if current(&tx, &job, true).await? {
+    let holds = current(&tx, &job, true).await?;
+    // How a stretch ends is the core's to say, with what holds.
+    let is_stretch = matches!(job.data, Some(Payload::Settle { .. }));
+    let result = if holds || is_stretch {
         result
     } else {
         Ok(Effect::Stale)
     };
     let outcome;
-    // Whether a stretch's lines were let go with what it keeps.
-    let mut applied = false;
-    // Whether a stretch is done with, all of it, whatever came of it.
-    let mut over = false;
-    // What a stretch kept, put on her nodes once it is written.
-    let mut on_nodes = None;
-    // What a stretch never read kept as it was, put on them the same way.
+    let mut ended = None;
+    // What was kept for good one by one, put on her nodes once it is written.
     let mut kept_as_they_were = None;
-    // A stretch is tried again when its answer could not be read too: what
-    // it would keep for good is not let go on one unreadable answer.
-    let stretch = matches!(job.data, Some(Payload::Settle { .. }));
-    if stretch && matches!(&result, Err(failure) if failure.unreadable()) {
-        settling::unreadable();
-    }
     match result {
+        result if is_stretch => {
+            let stands = stretch::Stands {
+                now,
+                holds,
+                all_there,
+                gives_up: claim.gives_up,
+            };
+            // Boxed, as its nodes are below.
+            let end = Box::pin(stretch::finish(&tx, &mut job, result, stands)).await?;
+            outcome = end.outcome.clone();
+            ended = Some(end);
+        }
         Err(failure)
-            if (failure.retryable() || (stretch && failure.unreadable()))
-                && job.attempts < MAX_ATTEMPTS
+            if failure.retryable() && job.attempts < MAX_ATTEMPTS
                 || (failure.not_told() && !(failure.untold() && claim.gives_up))
                 || job.until_done() =>
         {
-            if stretch {
-                settling::asked_again();
-            }
             if let Some(counted) = failure.counted() {
                 job.untold(counted, now);
             }
@@ -137,10 +116,8 @@ pub(in crate::services::agent::merope) async fn finish(
         }
         Ok(Effect::Paused) => {
             // Put back as it was, to wait with the rest while she is off:
-            // what it brought along unread again, what came meanwhile with
-            // it, and this try not counted.
+            // what came meanwhile with it, and this try not counted.
             outcome = "paused".to_string();
-            settling::put_back(&mut job);
             if let (Some(data), Some(next)) = (&mut job.data, job.next.take()) {
                 data.fold(next);
             }
@@ -150,20 +127,6 @@ pub(in crate::services::agent::merope) async fn finish(
             job.outcome = Some(outcome.clone());
         }
         result => {
-            if let (Some((read, partway)), Ok(Effect::Settle { .. })) = (&read, &result) {
-                let mut read = job.read.take().unwrap_or_default().with(read);
-                read.partway = *partway;
-                job.read = Some(read);
-            }
-            // More notes than are gone over at once: the rest goes on.
-            let goes_on = match &result {
-                Ok(Effect::Settle { rest, .. }) => *rest,
-                _ => None,
-            };
-            if goes_on.is_none() {
-                over = true;
-                settling::over(&job);
-            }
             outcome = match result {
                 Ok(Effect::Chat(mut update)) => {
                     let Some(Payload::Chat {
@@ -221,26 +184,6 @@ pub(in crate::services::agent::merope) async fn finish(
                         "stale_or_duplicate".into()
                     }
                 }
-                Ok(Effect::Settle {
-                    updates, settled, ..
-                }) => {
-                    let Some(Payload::Settle { present, last, .. }) = &job.data else {
-                        anyhow::bail!("wrong memory job kind");
-                    };
-                    // What was put together is kept for good now, each
-                    // note pointing at what it was kept as: forgetting that
-                    // takes the notes with it. The rest stays a short note
-                    // and fades.
-                    let kept = super::super::settle_chat_memory_on(
-                        &tx, job.owner, *last, &updates, &settled, present,
-                    )
-                    .await?;
-                    judge_old(&tx, job.owner, &updates).await?;
-                    settling::not_brought_up(&tx, &let_go).await?;
-                    applied = true;
-                    on_nodes = Some((present.clone(), updates.clone()));
-                    if kept { "applied" } else { "no_change" }.into()
-                }
                 Ok(Effect::Stranger { previous, note }) => {
                     let Some(Payload::Stranger {
                         venue, stranger, ..
@@ -264,38 +207,17 @@ pub(in crate::services::agent::merope) async fn finish(
                 }
                 Ok(Effect::NoChange) => "no_change".into(),
                 Ok(Effect::Paused) => unreachable!("put back above"),
-                Ok(Effect::SettledFromLines { .. }) => unreachable!("written as a stretch above"),
-                Err(failure) => {
-                    // Its notes stay notes and go with the next stretch.
-                    kept_as_they_were = settling::leave_unread(&tx, &mut job).await?;
-                    failure.to_string()
+                Ok(Effect::Settle { .. } | Effect::SettledFromLines { .. }) => {
+                    anyhow::bail!("wrong memory job kind")
                 }
+                Err(failure) => failure.to_string(),
             };
-            if let Some(rest) = goes_on {
-                // Gone over next from where the rest begins: at once, or a
-                // while later when they said more meanwhile (as lines put a
-                // stretch off, never past a while after where the rest
-                // begins); with tries of its own.
-                let came = job.next.is_some();
-                if let (Some(data), Some(next)) = (&mut job.data, job.next.take()) {
-                    data.fold(next);
-                }
-                settling::go_on(&mut job, rest);
-                job.attempts = 0;
-                job.told();
-                job.token = None;
-                job.lease = 0;
-                job.ready = if came { now + SETTLES_AFTER } else { now };
-                job.outcome = Some(outcome.clone());
-            } else {
-                let count = match &claim.job.data {
-                    Some(Payload::Stranger { exchanges, .. }) => exchanges.len(),
-                    _ => 0,
-                };
-                consume(&mut job, count, now, &outcome);
-                job.brought = None;
-                promote_next(&mut job, now);
-            }
+            let count = match &claim.job.data {
+                Some(Payload::Stranger { exchanges, .. }) => exchanges.len(),
+                _ => 0,
+            };
+            consume(&mut job, count, now, &outcome);
+            promote_next(&mut job, now);
         }
     }
     if space == ASKED_NAMESPACE && job.data.is_none() {
@@ -304,33 +226,42 @@ pub(in crate::services::agent::merope) async fn finish(
     } else {
         save(&tx, &claim.id, &job, now).await?;
     }
-    if over {
+    if ended.as_ref().is_some_and(|ended| ended.judge) {
         judge_lines(&tx, &claim.job).await?;
     }
     tx.commit().await?;
+    let after = match &ended {
+        Some(ended) => ended.after,
+        None => myriad_memory::keep::After {
+            look_again: outcome != "paused" && matches!(claim.job.data, Some(Payload::Chat { .. })),
+            ..Default::default()
+        },
+    };
     // A stretch gone over is looked at next for how names are read aloud,
     // apart from her memory and its queue.
-    if over && outcome != "stale" {
+    if after.names {
         super::super::super::readings::learn_later(&claim.job);
     }
     // What they took back here (or before, with no answer yet) is looked at
     // again, now that letting it go is committed.
-    if outcome != "paused"
-        && matches!(
-            claim.job.data,
-            Some(Payload::Chat { .. } | Payload::Settle { .. })
-        )
-    {
+    if after.look_again {
         look_again(db, job.owner).await;
     }
     tracing::info!(job = claim.id, attempt = claim.job.attempts, %outcome, "[Merope] memory job");
-    if matches!(claim.job.data, Some(Payload::Settle { .. })) && outcome != "paused" {
+    if is_stretch && outcome != "paused" {
         crate::services::agent::alive::settled(&outcome);
     }
-    if applied && !let_go.is_empty() {
-        super::super::super::memory_nodes::forget::hide_lines_let_go(db, job.owner, &let_go).await;
-    }
-    if let Some((present, updates)) = on_nodes {
+    let (wrote, gave_back) = ended.map_or((None, None), |ended| (ended.wrote, ended.gave_back));
+    if let Some(stretch::Wrote {
+        present,
+        updates,
+        let_go,
+    }) = wrote
+    {
+        if after.hide {
+            super::super::super::memory_nodes::forget::hide_lines_let_go(db, job.owner, &let_go)
+                .await;
+        }
         let owner = crate::services::principal::site_owner_id(db)
             .await
             .ok()
@@ -342,7 +273,7 @@ pub(in crate::services::agent::merope) async fn finish(
         ))
         .await;
     }
-    if let Some(kept) = kept_as_they_were {
+    if let Some(kept) = kept_as_they_were.or(gave_back) {
         kept.on_nodes(db).await;
     }
     Ok(())

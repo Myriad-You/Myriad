@@ -1,7 +1,7 @@
 //! A stretch that could not be gone over is not let go: its notes stay
 //! notes, and the next stretch in the same place is gone over from where
 //! the one left unread began, so they are brought along. Brought along
-//! [`BROUGHT_AT_MOST`] times and still unread, they are kept for good as
+//! `keep::BROUGHT_AT_MOST` times and still unread, they are kept for good as
 //! they are, as going over keeps a note it passes over: none is lost, the
 //! stretches after are gone over on their own, and what is shown does not
 //! keep growing. Kept so, they are not put together with what she already
@@ -45,17 +45,13 @@ use super::{Job, Payload};
 /// notes until then, however long they go unmentioned.
 pub(super) const WAITS: i64 = 90 * 86_400;
 
-/// How many stretches after it a stretch left unread is brought along by
-/// before its notes are kept as they are.
-const BROUGHT_AT_MOST: u8 = 2;
-
 /// Notes brought along into the stretch now being gone over: from `since`,
 /// up to where the stretch itself began (`own`), brought `times` so far.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(in crate::services::agent::merope) struct Brought {
-    since: chrono::DateTime<chrono::FixedOffset>,
-    own: chrono::DateTime<chrono::FixedOffset>,
-    times: u8,
+    pub(super) since: chrono::DateTime<chrono::FixedOffset>,
+    pub(super) own: chrono::DateTime<chrono::FixedOffset>,
+    pub(super) times: u8,
 }
 
 /// How going over stretches went wrong since the site started, for its
@@ -127,95 +123,72 @@ fn counted(counter: &std::sync::atomic::AtomicU64, by: u64) {
     counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub(super) fn unreadable() {
-    counted(&UNREADABLE, 1);
+/// What the core says to count of a stretch, but for one left unread
+/// ([`leave_unread`] counts it). Brought along, it is counted once it is
+/// over, not as it is taken up, so a stretch put back and taken up again is
+/// not counted twice.
+pub(super) fn count(counts: &myriad_memory::keep::Counts) {
+    counted(&UNREADABLE, u64::from(counts.unreadable));
+    counted(&ASKED_AGAIN, u64::from(counts.asked_again));
+    counted(&BROUGHT_ALONG, u64::from(counts.brought_along));
 }
 
-pub(super) fn asked_again() {
-    counted(&ASKED_AGAIN, 1);
-}
-
-/// The stretch `job` holds is let go unread after its last try. Where it
-/// began is kept for the next to begin there too; notes it brought along
-/// as often as they are brought are kept for good as they are, and only
-/// its own wait. What was kept so, and where: to be put on her nodes once
-/// this is written ([`super::super::super::memory_nodes::facts::kept_as_they_were`]).
+/// The stretch `job` holds is let go unread after its last try. What it
+/// brought along as often as that is done (`given`, from when until when) is
+/// kept for good as it is: what was kept so, and where, to be put on her
+/// nodes once this is written
+/// ([`super::super::super::memory_nodes::facts::kept_as_they_were`]). None
+/// when none was given, or when it could not be kept: all of it waits then.
 pub(super) async fn leave_unread(
     db: &sea_orm::DatabaseTransaction,
     job: &mut Job,
+    given: Option<(myriad_memory::keep::At, myriad_memory::keep::At)>,
 ) -> anyhow::Result<Option<Kept>> {
-    let Some(Payload::Settle {
-        from,
-        last,
-        present,
-        ..
-    }) = &job.data
-    else {
+    let Some(Payload::Settle { last, present, .. }) = &job.data else {
         return Ok(None);
     };
-    let (from, last, present) = (*from, *last, present.clone());
+    let (last, present) = (*last, present.clone());
     let mut kept = 0;
     let mut kept_as = None;
-    match job.brought.take() {
-        Some(brought) if brought.times >= BROUGHT_AT_MOST => {
-            // On its own: what cannot be kept so is left unread as before,
-            // never holding up the rest of the queue.
-            // A private talk is not noted line by line: what it brought
-            // along goes back to be written down one by one, the old way,
-            // and kept for good, on this same transaction (notes from
-            // before it was not are kept as they are, as before).
-            let inner = sea_orm::TransactionTrait::begin(db).await?;
-            let read = job.read.clone();
-            let kept_now = async {
-                let facts = keep_as_they_are(
-                    &inner,
-                    job.owner,
-                    &present,
-                    last,
-                    brought.since,
-                    brought.own,
-                )
-                .await?;
-                let lines = if present.is_group() {
-                    0
-                } else {
-                    one_by_one(&inner, job, brought.since, brought.own).await?
-                };
-                anyhow::Ok((facts, lines))
-            }
-            .await;
-            match kept_now {
-                Ok((facts, lines)) => {
-                    inner.commit().await?;
-                    counted(&ONE_BY_ONE, lines as u64);
-                    kept = facts.len();
-                    kept_as = Some(Kept {
-                        owner: job.owner,
-                        present: present.clone(),
-                        facts,
-                    });
-                    counted(&KEPT_UNSETTLED, kept as u64);
-                    job.unread_from = Some(brought.own);
-                    job.unread_times = 0;
-                }
-                Err(_) => {
-                    inner.rollback().await?;
-                    job.read = read;
-                    tracing::warn!(
-                        owner = job.owner,
-                        "[Merope] notes or lines left unread could not be kept: they wait"
-                    );
-                    job.unread_from = Some(brought.since);
-                    job.unread_times = brought.times;
-                }
-            }
+    if let Some((since, until)) = given {
+        // On its own: what cannot be kept so is left unread as before,
+        // never holding up the rest of the queue.
+        // A private talk is not noted line by line: what it brought
+        // along goes back to be written down one by one, the old way,
+        // and kept for good, on this same transaction (notes from
+        // before it was not are kept as they are, as before).
+        let inner = sea_orm::TransactionTrait::begin(db).await?;
+        let read = job.read.clone();
+        let kept_now = async {
+            let facts = keep_as_they_are(&inner, job.owner, &present, last, since, until).await?;
+            let lines = if present.is_group() {
+                0
+            } else {
+                one_by_one(&inner, job, since, until).await?
+            };
+            anyhow::Ok((facts, lines))
         }
-        Some(brought) => {
-            job.unread_from = Some(brought.since);
-            job.unread_times = brought.times;
-        }
-        None => {
-            job.unread_from = Some(job.unread_from.map_or(from, |earlier| earlier.min(from)));
+        .await;
+        match kept_now {
+            Ok((facts, lines)) => {
+                inner.commit().await?;
+                counted(&ONE_BY_ONE, lines as u64);
+                kept = facts.len();
+                kept_as = Some(Kept {
+                    owner: job.owner,
+                    present,
+                    facts,
+                });
+                counted(&KEPT_UNSETTLED, kept as u64);
+            }
+            Err(_) => {
+                inner.rollback().await?;
+                job.read = read;
+                tracing::warn!(
+                    owner = job.owner,
+                    "[Merope] notes or lines left unread could not be kept: they wait"
+                );
+            }
         }
     }
     counted(&LEFT_UNREAD, 1);
@@ -258,68 +231,6 @@ impl Kept {
         ))
         .await;
     }
-}
-
-/// A stretch taken up to be gone over begins where one left unread began.
-/// Only as it is taken up: while lines still come, when it is due goes by
-/// where this stretch itself began.
-pub(super) fn bring_along(job: &mut Job) {
-    let Some(Payload::Settle { from, .. }) = &mut job.data else {
-        return;
-    };
-    if let Some(unread) = job.unread_from.take() {
-        job.brought = Some(Brought {
-            since: unread,
-            own: *from,
-            times: job.unread_times + 1,
-        });
-        job.unread_times = 0;
-        *from = (*from).min(unread);
-    }
-}
-
-/// The stretch `job` holds is over (gone over, let go, or out of tries):
-/// counted once when it brought notes along. Not as it is taken up, so a
-/// stretch put back and taken up again is not counted twice.
-pub(super) fn over(job: &Job) {
-    if job.brought.is_some() {
-        counted(&BROUGHT_ALONG, 1);
-    }
-}
-
-/// A stretch gone over in part: what is left of it is gone over next, from
-/// `rest`, shown its lines from where they began. What it brought along and
-/// has gone over now is over; what it brought along and has not stays
-/// brought along, as many times as it was (a stretch's passes are one
-/// bringing along): left unread, it waits for the next stretch, or is kept
-/// as it is once brought along [`BROUGHT_AT_MOST`] times.
-pub(super) fn go_on(job: &mut Job, rest: chrono::DateTime<chrono::FixedOffset>) {
-    let Some(Payload::Settle { from, .. }) = &mut job.data else {
-        return;
-    };
-    job.said_from = Some(job.said_from.unwrap_or(*from));
-    *from = rest;
-    match &mut job.brought {
-        Some(brought) if rest < brought.own => brought.since = rest,
-        Some(_) => {
-            over(job);
-            job.brought = None;
-        }
-        None => {}
-    }
-}
-
-/// A stretch put back untouched (she went off while it was gone over):
-/// what it brought along is left unread again, as before it was taken up.
-pub(super) fn put_back(job: &mut Job) {
-    let Some(brought) = job.brought.take() else {
-        return;
-    };
-    if let Some(Payload::Settle { from, .. }) = &mut job.data {
-        *from = brought.own;
-    }
-    job.unread_from = Some(brought.since);
-    job.unread_times = brought.times.saturating_sub(1);
 }
 
 /// Whether every message of `read`, and the one it ended within, is still

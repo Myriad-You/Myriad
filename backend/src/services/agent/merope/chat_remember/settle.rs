@@ -342,45 +342,37 @@ pub(in crate::services::agent::merope) fn first_pass(
     end
 }
 
-/// The topics `offered` as she sees them beside a stretch.
-pub(in crate::services::agent::merope) fn shown_topics(
+/// The topics `offered`, as the core is told them.
+pub(super) fn as_topics(
     offered: &[super::super::memory_nodes::facts::OfferedTopic],
-) -> serde_json::Value {
-    let topics: Vec<myriad_merope::topics::Topic> = offered
+) -> Vec<myriad_merope::topics::Topic<'_>> {
+    offered
         .iter()
         .map(|topic| myriad_merope::topics::Topic {
             name: &topic.name,
             aliases: &topic.aliases,
             holds: &topic.holds,
         })
-        .collect();
+        .collect()
+}
+
+/// The topics `offered` as she sees them beside a stretch.
+pub(in crate::services::agent::merope) fn shown_topics(
+    offered: &[super::super::memory_nodes::facts::OfferedTopic],
+) -> serde_json::Value {
+    let topics = as_topics(offered);
     myriad_merope::topics::shown(&topics, &(0..topics.len()).collect::<Vec<_>>())
 }
 
 /// Where going over or sorting put a fact, by the topics it was `offered`;
-/// `None` only for a label that is not among them.
+/// `None` only for a label that is not among them. One of her nodes shown
+/// beside the topics is a topic by its names here (`memory_nodes::facts`
+/// finds the node by them again).
 pub(in crate::services::agent::merope) fn goes_under(
     under: &myriad_merope::topics::Under,
     offered: &[super::super::memory_nodes::facts::OfferedTopic],
 ) -> Option<super::super::memory_nodes::facts::GoesUnder> {
-    use myriad_merope::topics::Under;
-    match under {
-        Under::Nowhere => Some(super::super::memory_nodes::facts::GoesUnder::Nowhere),
-        // About them as a person: under no topic, on their own node.
-        Under::AboutThem => Some(super::super::memory_nodes::facts::GoesUnder::AboutThem),
-        // One of her nodes shown beside the topics: a topic by its names
-        // here (`memory_nodes::facts` finds the node by them again).
-        Under::Offered(index) => offered.get(*index).map(|topic| {
-            super::super::memory_nodes::facts::GoesUnder::New {
-                name: topic.name.clone(),
-                aliases: topic.aliases.clone(),
-            }
-        }),
-        Under::New { name, aliases } => Some(super::super::memory_nodes::facts::GoesUnder::New {
-            name: name.clone(),
-            aliases: aliases.clone(),
-        }),
-    }
+    myriad_merope::topics::goes_under(under, &as_topics(offered))
 }
 
 /// What going over a stretch is given: the stretch as it was said (`true`

@@ -55,13 +55,13 @@ use crate::services::agent::merope::{
 
 use super::unified::{ASKED_SOURCE, SHORT_NOTE_SOURCE};
 
+pub(crate) use myriad_memory::quoted::{Quote, folded, quote, quotes};
+use myriad_memory::quoted::{self, SHORTEST_QUOTE, few};
+
 mod deleting;
-mod quoted;
 mod traces;
 pub(crate) use deleting::{ANSWER_DUE_KEPT, ANSWERED_WITHIN, delete_line, hold};
 use deleting::{delete_day, delete_diary, delete_lines};
-pub(crate) use quoted::{Quote, folded, quote, quotes};
-use quoted::{SHORTEST_QUOTE, few};
 
 /// How long before a memory was written the words it quotes were said:
 /// a line is gone over within a day (queued work is kept that long).

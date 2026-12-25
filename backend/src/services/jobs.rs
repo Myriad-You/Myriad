@@ -205,6 +205,11 @@ impl JobRunner {
         self.root.cancel();
     }
 
+    /// Admission is closed: see [`Self::stop_admission`].
+    pub fn is_stopping(&self) -> bool {
+        self.root.is_cancelled()
+    }
+
     fn register<J>(&self, name: &'static str, job: impl FnOnce(CancellationToken) -> J) -> JobHandle
     where
         J: Future<Output = ()> + Send + 'static,

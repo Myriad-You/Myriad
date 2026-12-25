@@ -28,6 +28,8 @@ use super::{activity_is_busy, current_activity, effective_do_not_disturb};
 use crate::models::entities::agent_addressee_state;
 use crate::services::agent::run_hub;
 
+#[cfg(test)]
+use myriad_merope::chat_remember::persona_remember_insert;
 pub use myriad_merope::diary::{compact_summary, redact_event_text};
 pub use produce::{ingest, spawn, spawn_presence};
 pub use told::{Told, spawn_told};
@@ -141,19 +143,6 @@ pub(crate) fn log_skip(user_id: i32, event_key: &str, reason: &'static str) {
 pub fn is_trivial_line(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.chars().count() < 2 || trimmed.starts_with('{')
-}
-
-/// Compact a candidate persona-memory fact and skip empty or duplicate text.
-///
-/// `existing` is already-stored remember content for this addressee. Comparison
-/// uses the same compact form ingest writes, so ledger rows are not involved.
-pub fn persona_remember_insert(candidate: &str, existing: &[String]) -> Option<String> {
-    let compact = compact_summary(candidate);
-    if compact.is_empty() {
-        return None;
-    }
-    let duplicate = existing.iter().any(|fact| compact_summary(fact) == compact);
-    if duplicate { None } else { Some(compact) }
 }
 
 /// `event` is what happened, kept as where she gathered it from; `origin`
