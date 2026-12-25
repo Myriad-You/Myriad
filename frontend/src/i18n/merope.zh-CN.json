@@ -1029,6 +1029,9 @@
     "clearUnmatched": "清掉",
     "skipped": "「{name}」没有改成：{reason}",
     "arm": "手臂",
+    "hair": "头发的摆动",
+    "point": "转动点和五官的位置",
+    "turn": "转头的样子",
     "hand": "手的位置",
     "sleeve": "{name}的袖子",
     "reasons": {
@@ -1037,7 +1040,9 @@
       "shared-cut": "它和别的部分共用一块图，改它会连带改到别处",
       "reference-missing": "找不到要比前后的那一件",
       "would-empty": "去掉后什么都不剩了",
+      "holds-others": "有别的层只画在它里面，要一起去掉才行",
       "out-of-range": "前后位置超出范围",
+      "too-far": "新的位置超出范围",
       "too-many-parts": "会动的部件太多了",
       "exists": "已经有一件叫这个名字的配件了",
       "mount-missing": "找不到它要戴在哪一处",
@@ -1049,7 +1054,8 @@
       "picture-size": "补画的图和这一层大小不一样",
       "holds-pieces": "这一层里还有别的配件的部分，换图会连带改到它们",
       "old-version": "这套形象的版本太旧，还不能这样改",
-      "no-model": "这个手势没有立体手臂，手挪不了"
+      "no-model": "这个手势没有立体手臂，手和关节都挪不了",
+      "other": "这套形象不支持这样改"
     },
     "roles": {
       "headwear": "头饰",

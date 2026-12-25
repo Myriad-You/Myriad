@@ -11,6 +11,9 @@ export type EditableRole = (typeof EDITABLE_ROLES)[number]
 /** The first playback version whose layers name pieces (`piece`) and that has a piece table. */
 const PIECES_VERSION = 9
 
+/** The first that says which layers are drawn only inside others (`drawing`). */
+const DRAWING_VERSION = 10
+
 /** Coarse body garments that, split the old way, hold skin too: not changed as a whole. */
 const HOLDS_SKIN: readonly string[] = ['topwear', 'bottomwear']
 
@@ -47,6 +50,8 @@ export interface Playback {
   layers: PlaybackLayer[]
   pieces?: { pieces?: { id: string, label?: string, kind?: string }[] }
   partProfile?: { parts?: Part[] }
+  /** Which layers are drawn only inside others (docs/format.md §5.15). */
+  drawing?: { clips?: { layers: string[], inside?: string[] }[] }
   editRecord?: EditRecord
   editBase?: string
 }
@@ -72,6 +77,8 @@ export interface PieceRow {
   hangsFrom: [number, number]
   /** Its side on the picture (`L`/`R`), when its first layer has one. */
   side?: string
+  /** The layers some of its own are drawn only inside of. */
+  inside?: string[]
 }
 
 export interface Recolor {
@@ -98,11 +105,13 @@ export interface Change {
   order?: { above: string } | { below: string }
   /** How it moves from now on; `null`: it does not move on its own. Absent: as it is. */
   motion?: Motion | null
+  /** It was made still here, and not only read as such: the chains a loaded record gives it go too. */
+  boneless?: true
 }
 
 /**
  * The changes made, by target, and the steps of a loaded record that name nothing here. The steps
- * only the desktop studio makes (`add`, `assign`, `joint`, `hold`, and an arm's picture drawn over)
+ * only the desktop studio makes (`add`, `assign`, `joint`, `hold`, an arm's picture drawn over, and `BOUND`)
  * are kept as they were, in the places the studio's record puts them: this page does not change them.
  */
 export interface Draft {
@@ -120,12 +129,21 @@ export interface Draft {
   joints?: Step[]
   /** Where gestures hold her hands (§4.12). */
   holds?: Hold[]
+  /** How she and what she wears move (`BOUND`). */
+  bound?: Bound[]
 }
 
 export interface Region { op: 'region', target: string, layer: string, mask: string, x: number, y: number }
 
 /** `target` is a gesture. */
 export interface Hold { op: 'hold', target: string, side: string, [field: string]: unknown }
+
+/**
+ * How she and what she wears move, as the studio sets it (docs/edit-record.md §4.13–§4.17): a layer's
+ * chains of joints, a lock's strands, a gesture's joints, her points, and a turn.
+ */
+const BOUND = ['chain', 'strands', 'arm', 'anchor', 'turn'] as const
+export interface Bound { op: (typeof BOUND)[number], target: string, [field: string]: unknown }
 
 export type Step =
   | { op: 'remove', target: string }
@@ -137,6 +155,7 @@ export type Step =
   | { op: 'rename', target: string, label: string }
   | Region
   | Hold
+  | Bound
   /** Made in the desktop studio (docs/edit-record.md §4.5–§4.7); kept here as they are. */
   | { op: 'add' | 'assign' | 'joint', target: string, [field: string]: unknown }
 
@@ -202,6 +221,12 @@ export function pieceRows(playback: Playback): PieceRow[] {
     if (own.length > 0) row.motion = motionOf(own[0])
     row.mixedParts = new Set(own.map(part => `${part.bone}|${part.anchor[0]}|${part.anchor[1]}`)).size > 1
   }
+  for (const { layers, inside } of (playback.version ?? 0) >= DRAWING_VERSION ? playback.drawing?.clips ?? [] : []) {
+    if (!inside) continue
+    for (const row of all) {
+      if (row.layers.some(layer => layers.includes(layer))) row.inside = [...row.inside ?? [], ...inside]
+    }
+  }
   for (const role of EDITABLE_ROLES) {
     const same = all.filter(row => row.role === role && row.label === undefined)
     if (same.length > 1) same.forEach((row, index) => { row.ordinal = index + 1 })
@@ -214,6 +239,11 @@ const ARM_ROLES: readonly string[] = ['handwear', 'arm-variant', 'arm-variant-ha
 /** The layers that are pictures of her arms: hanging, and as gestures hold them. No row has them. */
 export function armLayers(playback: Playback): string[] {
   return playback.layers.filter(layer => ARM_ROLES.includes(layer.role ?? '')).map(layer => layer.name)
+}
+
+/** The layers that are her hair, whose strands the studio sets. No row has them. */
+export function hairLayers(playback: Playback): string[] {
+  return playback.layers.filter(({ role }) => role === 'front-hair' || role === 'back-hair').map(layer => layer.name)
 }
 
 const NO_SHIFT: Recolor = { hue: 0, saturation: 0, lightness: 0 }
@@ -282,14 +312,29 @@ function shiftOf({ hue, saturation, lightness, tint }: Recolor): Recolor {
   return { hue, saturation, lightness, ...(isTint(tint) ? { tint: { color: tint.color, strength: tint.strength } } : {}) }
 }
 
+function isBound(step: Step): step is Bound {
+  return (BOUND as readonly string[]).includes(step.op)
+}
+
+/** Whether `step` is of a layer that is not here any more: only a chain's and a strand's can be. */
+function isGone({ op, target }: Bound, { added, assigned }: Draft, rows: readonly PieceRow[], hair: readonly string[]): boolean {
+  if (op === 'strands') return !hair.includes(target)
+  return op === 'chain' && !rows.some(row => row.target === target || row.role === target || row.layers.includes(target))
+    && ![...added ?? [], ...assigned ?? []].some(piece => piece.target === target)
+}
+
+function isStill(change: Change | undefined): boolean {
+  return change?.motion === null || change?.motion?.motion === 'rigid'
+}
+
 /** `steps` with `step` in place of the one that says the same of the same thing, or last. */
 function standing<T extends Step>(steps: readonly T[], step: T, same: (other: T) => boolean): T[] {
   const at = steps.findIndex(same)
   return at < 0 ? [...steps, step] : steps.map((other, index) => (index === at ? step : other))
 }
 
-/** The draft a stored record is, on these rows and `arms` (`armLayers`): a target's last step of each kind stands. */
-export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRow[], arms: readonly string[]): Draft {
+/** The draft a stored record is, on these rows, `arms` (`armLayers`) and `hair` (`hairLayers`): a target's last step of each kind stands. */
+export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRow[], arms: readonly string[], hair: readonly string[] = []): Draft {
   const targets = new Set(rows.map(row => row.target))
   const draft: Draft = { changes: {}, unmatched: [] }
   for (const step of record?.steps ?? []) {
@@ -309,6 +354,10 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
     }
     if (step.op === 'hold') {
       draft.holds = standing(draft.holds ?? [], step, hold => hold.target === step.target && hold.side === step.side)
+      continue
+    }
+    if (isBound(step) && !isGone(step, draft, rows, hair)) {
+      draft.bound = [...draft.bound ?? [], step]
       continue
     }
     if (step.op === 'region' && targets.has(step.target) && arms.includes(step.layer)) {
@@ -351,10 +400,11 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
  * taken off (so a place or motion given against a piece taken off still finds it), then the layers
  * drawn over (§4.9: what painted in a hole must not be there before the step that makes the hole,
  * nor after a colour), her arms' after the pieces', then the sleeves marked in them (§4.11: a colour
- * before its mark does not reach the sleeve), then colours, then joints moved and hands held
- * elsewhere (kept as loaded), then the steps kept from the loaded record that name nothing here. A
- * target has at most one step of each kind (§4.2). A garment taken off has no sleeve marked: it
- * would be cleared out of the arm's picture, which has no arm drawn under it.
+ * before its mark does not reach the sleeve), then colours, then joints moved, hands held elsewhere
+ * and how things move (kept as loaded), then the steps kept from the loaded record that name nothing
+ * here. A target has at most one step of each kind (§4.2). A garment taken off has no sleeve marked:
+ * it would be cleared out of the arm's picture, which has no arm drawn under it; and one taken off, or
+ * made still here, has no chains, which would find nothing or swing it all the same.
  */
 export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMasterAssetId: string): EditRecord {
   const redrawn: Step[] = []
@@ -362,13 +412,21 @@ export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMaster
   const renames: Step[] = []
   const orders: Step[] = []
   const motions: Step[] = []
-  const removes: Step[] = []
-  for (const { target, layers } of rows) {
+  const removed: PieceRow[] = []
+  /** What is taken off, and what was made still here, with their layers. */
+  const gone = new Set<string>()
+  const still = new Set<string>()
+  for (const row of rows) {
+    const { target, layers } = row
     const change = draft.changes[target]
     if (!change) continue
     if (change.removed) {
-      removes.push({ op: 'remove', target })
+      removed.push(row)
+      for (const name of [target, ...layers]) gone.add(name)
       continue
+    }
+    if (change.boneless && isStill(change)) {
+      for (const name of [target, ...layers]) still.add(name)
     }
     for (const layer of layers) {
       const picture = change.redrawn?.[layer]
@@ -386,16 +444,33 @@ export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMaster
     ...orders,
     ...motions,
     ...renames,
-    ...removes,
+    ...insideFirst(removed).map(({ target }): Step => ({ op: 'remove', target })),
     ...redrawn,
     ...draft.arms ?? [],
     ...regions,
     ...recolors,
     ...draft.joints ?? [],
     ...draft.holds ?? [],
+    ...(draft.bound ?? []).filter(step => step.op !== 'chain' || !(gone.has(step.target) || (step.chains && still.has(step.target)))),
     ...draft.unmatched,
   ]
   return { recordVersion: 1, basis: { sourceMasterAssetId }, steps }
+}
+
+/** `rows` in their order, but each after those drawn only inside of it: it cannot be taken off while they are there (`holds-others`). */
+function insideFirst(rows: readonly PieceRow[]): PieceRow[] {
+  const ordered = new Set<PieceRow>()
+  const met = new Set<PieceRow>()
+  const put = (row: PieceRow) => {
+    if (met.has(row)) return
+    met.add(row)
+    for (const other of rows) {
+      if (other.inside?.some(layer => row.layers.includes(layer))) put(other)
+    }
+    ordered.add(row)
+  }
+  rows.forEach(put)
+  return [...ordered]
 }
 
 /** What the player draws for a draft before it is saved (`Anime25DStage.previewEdits`). */
@@ -426,8 +501,12 @@ export function named(rows: readonly PieceRow[], changes: Draft['changes']): Pie
 
 export function withChange(draft: Draft, target: string, change: Change | undefined): Draft {
   const changes = { ...draft.changes }
-  if (change === undefined || (!change.removed && !isShift(change.recolor) && !change.order && change.motion === undefined && change.name === undefined && Object.keys(change.redrawn ?? {}).length === 0)) delete changes[target]
-  else changes[target] = change
+  if (change === undefined || (!change.removed && !isShift(change.recolor) && !change.order && change.motion === undefined && change.name === undefined && Object.keys(change.redrawn ?? {}).length === 0)) {
+    delete changes[target]
+  } else {
+    const { boneless, ...said } = change
+    changes[target] = isStill(change) && (boneless || change.motion !== draft.changes[target]?.motion) ? { ...said, boneless: true } : said
+  }
   return { ...draft, changes }
 }
 

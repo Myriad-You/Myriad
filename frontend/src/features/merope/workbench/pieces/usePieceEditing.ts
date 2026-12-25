@@ -7,7 +7,7 @@ import type { FigureSlot, FigureVersion, Outcome, SavedFigure } from './piecesAp
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../../contexts/I18nContext'
 import { userFacingError } from '../../../../utils/userFacingError'
-import { armLayers, draftFrom, named, pieceRows, recordFrom, rowOfLayer, sameDraft, withChange } from './edits'
+import { armLayers, draftFrom, hairLayers, named, pieceRows, recordFrom, rowOfLayer, sameDraft, withChange } from './edits'
 import { rowName } from './pieceNames'
 import { listFigureVersions, loadPackageManifest, saveFigureEdits, switchFigureVersion } from './piecesApi'
 
@@ -65,8 +65,9 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
   const basePlayback = base.state === 'ready' ? playbackOf(base.manifest) : null
   const rows = useMemo<PieceRow[]>(() => (basePlayback ? pieceRows(basePlayback) : []), [basePlayback])
   const arms = useMemo(() => (basePlayback ? armLayers(basePlayback) : []), [basePlayback])
+  const hair = useMemo(() => (basePlayback ? hairLayers(basePlayback) : []), [basePlayback])
   const savedRecord = shown?.editRecord
-  const saved = useMemo(() => draftFrom(savedRecord, rows, arms), [savedRecord, rows, arms])
+  const saved = useMemo(() => draftFrom(savedRecord, rows, arms, hair), [savedRecord, rows, arms, hair])
   const [draft, setDraft] = useState<Draft>(EMPTY)
   const shownRows = useMemo(() => named(rows, draft.changes), [rows, draft.changes])
   // Each package opened, and each base read, starts from the record it was saved with.
@@ -127,17 +128,24 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
     if (outcome.status !== 'skipped') return []
     const step = steps[index]
     const target = step?.target ?? ''
-    const row = step?.op === 'replace' ? rowOfLayer(shownRows, target) : shownRows.find(row => row.target === target)
+    const ofLayer = step?.op === 'replace' || step?.op === 'chain' ? rowOfLayer(shownRows, target) : undefined
+    const row = ofLayer ?? shownRows.find(row => row.target === target)
     let name = row ? rowName(row, words) : target
     let { reason } = outcome
     if (step?.op === 'hold') name = words.hand
+    if (step?.op === 'arm') name = words.arm
+    if (step?.op === 'strands') name = words.hair
+    if (step?.op === 'anchor') name = words.point
+    if (step?.op === 'turn') name = words.turn
+    // The words for this one are about places in front and behind.
+    if (reason === 'out-of-range' && !['order', 'add', 'assign'].includes(step?.op ?? '')) reason = 'too-far'
     if (step?.op === 'replace' && arms.includes(target)) name = words.arm
     if (step?.op === 'region') {
       name = words.sleeve.replace('{name}', name)
       // The arm's picture it is in, which the words for this reason would call a piece to go in front of.
       if (reason === 'reference-missing') reason = 'target-missing'
     }
-    return [words.skipped.replace('{name}', name).replace('{reason}', (words.reasons as Record<string, string>)[reason] ?? reason)]
+    return [words.skipped.replace('{name}', name).replace('{reason}', (words.reasons as Record<string, string>)[reason] ?? words.reasons.other)]
   }))]
 
   const save = () => run(async () => {

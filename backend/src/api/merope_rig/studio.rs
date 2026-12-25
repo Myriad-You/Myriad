@@ -150,7 +150,8 @@ fn takes(step: &Value) -> bool {
 
 /// The kinds of change the edit program linked here takes, by the step's `op` (`tint`: a `recolor`
 /// with one). A record with any other is refused whole, so a studio whose own program is newer
-/// says so before saving instead. Asked of the program, so an upgrade of it is all it takes.
+/// says so before saving instead. Asked of the program, so none is named before it is taken; a kind
+/// new to the program needs a sample here too.
 fn accepted_edits() -> &'static [&'static str] {
     static ACCEPTED: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
         let hash = "0".repeat(64);
@@ -198,6 +199,28 @@ fn accepted_edits() -> &'static [&'static str] {
             (
                 "hold",
                 json!({ "op": "hold", "target": "a", "side": "L", "out": 0, "up": 0 }),
+            ),
+            (
+                "chain",
+                json!({ "op": "chain", "target": "a", "chains": null }),
+            ),
+            (
+                "strands",
+                json!({ "op": "strands", "target": "a", "strands": [] }),
+            ),
+            (
+                "arm",
+                json!({ "op": "arm", "target": "a", "side": "L", "pose": "raised",
+                "joint": "elbow", "x": 0, "y": 0 }),
+            ),
+            (
+                "anchor",
+                json!({ "op": "anchor", "target": "neckPivot", "x": 0, "y": 0 }),
+            ),
+            (
+                "turn",
+                json!({ "op": "turn", "target": "a", "way": "plus", "x": 0, "y": 0, "wide": 1,
+                "high": 1 }),
             ),
         ]
         .into_iter()
@@ -405,7 +428,7 @@ mod tests {
         let accepted = accepted_edits();
         for name in [
             "remove", "recolor", "tint", "order", "motion", "add", "assign", "joint", "replace",
-            "rename", "region", "hold",
+            "rename", "region", "hold", "chain", "strands", "arm", "anchor", "turn",
         ] {
             assert!(accepted.contains(&name), "{name}: {accepted:?}");
         }
