@@ -316,7 +316,10 @@ function isBound(step: Step): step is Bound {
   return (BOUND as readonly string[]).includes(step.op)
 }
 
-/** Whether `step` is of a layer that is not here any more: only a chain's and a strand's can be. */
+/**
+ * Whether `step` is of a layer that is not here any more. Asked of a chain and a strand only: the other
+ * kinds are kept, and saving says when one finds no layer.
+ */
 function isGone({ op, target }: Bound, { added, assigned }: Draft, rows: readonly PieceRow[], hair: readonly string[]): boolean {
   if (op === 'strands') return !hair.includes(target)
   return op === 'chain' && !rows.some(row => row.target === target || row.role === target || row.layers.includes(target))

@@ -82,6 +82,7 @@
   "psdPreviewFailed": "Impossible de composer un aperçu PSD.",
   "rigToolsAbsent": "Cette version ne contient pas les outils de rig ; {tool} n’est pas disponible.",
   "psdSpecInvalid": "Le PSD doit être un document RVB 8 bits de 256–4096 px.",
+  "psdPostprocessTimeout": "La création de la figure a pris plus de {seconds} secondes et a été arrêtée. Le PSD n’est pas forcément en cause ; réessayez quand l’ordinateur sera moins occupé.",
   "psdLayerCountInvalid": "Le PSD doit avoir 1–64 calques pixels visibles.",
   "canvasUnsupported": "Ce navigateur ne prend pas en charge le canevas 2D.",
   "anime25dMissingFace": "Le PSD Anime2.5DRig n’a pas le calque visage requis.",

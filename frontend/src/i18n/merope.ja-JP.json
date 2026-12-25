@@ -82,6 +82,7 @@
   "psdPreviewFailed": "PSD プレビューを合成できませんでした。",
   "rigToolsAbsent": "このビルドには rig ツールがないため、{tool} は使えません。",
   "psdSpecInvalid": "PSD は 256–4096px の 8bit RGB である必要があります。",
+  "psdPostprocessTimeout": "フィギュアの作成が {seconds} 秒を超えたため、停止しました。PSD に問題があるとは限りません。パソコンの負荷が低いときにもう一度お試しください。",
   "psdLayerCountInvalid": "PSD の可視ピクセルレイヤーは 1–64 枚である必要があります。",
   "canvasUnsupported": "このブラウザは 2D Canvas に対応していません。",
   "anime25dMissingFace": "Anime2.5DRig PSD に必須の face レイヤーがありません。",

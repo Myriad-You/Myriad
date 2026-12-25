@@ -82,6 +82,7 @@
   "psdPreviewFailed": "无法合成 PSD 预览",
   "rigToolsAbsent": "这个版本没有 rig 工具，用不了 {tool}",
   "psdSpecInvalid": "PSD 必须是 256–4096 像素、8 位 RGB 文档",
+  "psdPostprocessTimeout": "做形象包超过 {seconds} 秒，已停下。PSD 不一定有问题，请等电脑不忙时再试",
   "psdLayerCountInvalid": "PSD 可见像素层数量必须为 1–64",
   "canvasUnsupported": "浏览器不支持 2D Canvas",
   "anime25dMissingFace": "Anime2.5DRig PSD 缺少必需的 face 图层",

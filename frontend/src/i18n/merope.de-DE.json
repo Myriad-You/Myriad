@@ -82,6 +82,7 @@
   "psdPreviewFailed": "Eine PSD-Vorschau konnte nicht erzeugt werden.",
   "rigToolsAbsent": "Diese Version enthält keine Rig-Werkzeuge; {tool} ist nicht verfügbar.",
   "psdSpecInvalid": "Die PSD muss ein 256–4096 px großes 8-Bit-RGB-Dokument sein.",
+  "psdPostprocessTimeout": "Das Erstellen der Figur dauerte länger als {seconds} Sekunden und wurde angehalten. Die PSD kann in Ordnung sein; bitte erneut versuchen, wenn der Computer weniger ausgelastet ist.",
   "psdLayerCountInvalid": "Die PSD muss 1–64 sichtbare Pixelebenen haben.",
   "canvasUnsupported": "Dieser Browser unterstützt kein 2D-Canvas.",
   "anime25dMissingFace": "Der Anime2.5DRig-PSD fehlt die erforderliche Gesichtsebene.",

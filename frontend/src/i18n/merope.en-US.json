@@ -82,6 +82,7 @@
   "psdPreviewFailed": "Could not compose a PSD preview.",
   "rigToolsAbsent": "This build has no rig tools; {tool} is not available.",
   "psdSpecInvalid": "The PSD must be a 256–4096px 8-bit RGB document.",
+  "psdPostprocessTimeout": "Building the figure took longer than {seconds} seconds and was stopped. The PSD may be fine; try again when this computer is less busy.",
   "psdLayerCountInvalid": "The PSD must have 1–64 visible pixel layers.",
   "canvasUnsupported": "This browser does not support 2D Canvas.",
   "anime25dMissingFace": "The Anime2.5DRig PSD is missing the required face layer.",
