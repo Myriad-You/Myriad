@@ -304,6 +304,14 @@ impl Ask {
         self.cached
     }
 
+    pub(super) fn operation(&self) -> &'static str {
+        self.operation
+    }
+
+    pub(super) fn at_most(&self) -> Duration {
+        self.timeout
+    }
+
     /// Its JSON answer held to the schema by the provider itself, where the
     /// provider can (a schema every object of which says
     /// `additionalProperties: false`).
@@ -485,6 +493,27 @@ impl Ask {
         failure
     }
 
+    /// How this is asked beside its words, for a scene to compare: all of it
+    /// but how long it may take, which is what is left of real time.
+    pub(super) fn how(&self, schema_name: &str, schema: &Value) -> Value {
+        serde_json::json!({
+            "operation": self.operation,
+            "voice": format!("{:?}", self.voice),
+            "owner": self.owner,
+            "source": self.source,
+            "shape": format!("{:?}", self.shape),
+            "output": self.output,
+            "cached": self.cached.map(|cached| serde_json::json!({
+                "until": cached.until,
+                "session": cached.session,
+                "kept": format!("{:?}", cached.kept),
+            })),
+            "readByAsker": self.read_by_asker,
+            "schemaName": schema_name,
+            "schema": schema,
+        })
+    }
+
     /// Raw JSON; failures retain their class for retry and observability.
     pub(super) async fn json_raw(
         self,
@@ -493,6 +522,11 @@ impl Ask {
         schema_name: &str,
         schema: &Value,
     ) -> Result<String, Failure> {
+        #[cfg(test)]
+        {
+            let how = self.how(schema_name, schema);
+            crate::services::channel_group::g0::with(|world| world.asked_how.push(how));
+        }
         #[cfg(test)]
         if let Some(answer) =
             crate::services::channel_group::g0::model(self.operation, system, input)

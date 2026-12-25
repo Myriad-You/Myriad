@@ -15,27 +15,17 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::ingest::{compact_summary, persona_remember_insert};
+use super::ingest::compact_summary;
 use myriad_merope::chat_remember::{
-    EXTRACT_SCHEMA_NAME, Examples, MIN_USER_CHARS, extract_schema, extract_schema_asked,
-    extract_system_prompt, extract_system_prompt_asked, read_not_to_keep, strip_json_fence,
+    EXTRACT_SCHEMA_NAME, Examples, extract_schema, extract_schema_asked, extract_system_prompt,
+    extract_system_prompt_asked, read_not_to_keep, strip_json_fence,
 };
 
-pub fn should_extract_chat_remember(user_text: &str) -> bool {
-    should_extract_chat_remember_against(user_text, &[])
-}
-
-pub fn should_extract_chat_remember_against(user_text: &str, existing: &[String]) -> bool {
-    let Some(compact) = memory_user_text(user_text) else {
-        return false;
-    };
-    if compact.chars().filter(|ch| ch.is_alphanumeric()).count() < MIN_USER_CHARS {
-        return false;
-    }
-    // Do not deduplicate a long utterance by its first 240 characters: a
-    // correction can occur at the end, after repeating the previous fact.
-    compact.chars().count() > 240 || persona_remember_insert(&compact, existing).is_some()
-}
+/// What of a line is theirs to keep from, and whether there is enough in it.
+pub(crate) use myriad_merope::chat_remember::memory_user_text;
+pub use myriad_merope::chat_remember::{
+    should_extract_chat_remember, should_extract_chat_remember_against,
+};
 
 // Nobody waits on this: generous enough to ride out a stalled provider.
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -56,16 +46,6 @@ pub(super) enum Tried {
 
 /// What she already said of herself the extraction sees, at most.
 const YOURS_SHOWN: usize = 5;
-
-pub(crate) fn memory_user_text(text: &str) -> Option<String> {
-    let text = super::ingest::redact_event_text(text)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    // Refuse an oversized assertion rather than turning a truncated prefix into
-    // a fact. A missing final negation must never authorize a memory rewrite.
-    (!text.is_empty() && text.chars().count() <= 2_000).then_some(text)
-}
 
 /// One bounded interpretation of the user's own assertion. Targets are exact
 /// recalled facts, never free-form selectors or model-generated database ids.
@@ -92,18 +72,21 @@ pub struct ChatMemoryUpdate {
     pub standing: myriad_merope::happened::Standing,
 }
 
-/// Something she told them that she would remember having said; or, when
-/// `hers`, something she said about herself (what she watched and how far,
-/// what she likes, what she did, what she thinks): kept as her own, with
-/// what it is about, so she says the same to anyone, anywhere
-/// (`myriad_merope::own_said`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Said {
-    pub said: String,
-    pub evidence: String,
-    pub hers: bool,
-    pub concepts: Vec<crate::services::agent::memory::unified::Concept>,
+impl From<myriad_memory::keep::Update> for ChatMemoryUpdate {
+    fn from(update: myriad_memory::keep::Update) -> Self {
+        Self {
+            fact: update.fact,
+            supersedes: update.supersedes,
+            evidence: update.evidence,
+            concepts: update.concepts,
+            cues: update.cues,
+            topic: update.topic,
+            standing: update.standing,
+        }
+    }
 }
+
+pub use myriad_memory::keep::Said;
 
 /// What one message leaves her: single updates applied in order (a
 /// withdrawal first, then each new fact), and what she said worth keeping.
@@ -196,16 +179,13 @@ impl ChatMemoryUpdates {
     /// What they asked her not to keep from now on, in place of what it
     /// replaces of what they asked before.
     pub(super) fn ask_not_to_keep(&mut self, asked: myriad_merope::chat_remember::Asked) {
+        self.push_asked(myriad_memory::keep::asking(asked).into());
+    }
+
+    /// `update`, one of what they asked her not to keep.
+    fn push_asked(&mut self, update: ChatMemoryUpdate) {
         self.asked.insert(self.updates.len());
-        self.updates.push(ChatMemoryUpdate {
-            fact: Some(compact_summary(&asked.fact)),
-            supersedes: asked.replaces,
-            evidence: Some(asked.evidence),
-            concepts: Vec::new(),
-            cues: Vec::new(),
-            topic: None,
-            standing: Default::default(),
-        });
+        self.updates.push(update);
     }
 }
 

@@ -25,6 +25,7 @@ pub(in crate::services::agent) mod ingest;
 pub(in crate::services::agent) mod inner;
 pub(in crate::services::agent) mod joining;
 pub(in crate::services::agent) mod jargon;
+mod keeping;
 pub(in crate::services::agent) mod kept;
 pub(in crate::services::agent) mod left_alone;
 mod library;
@@ -96,6 +97,7 @@ pub use ingest::{
 pub(crate) use asked::counts as not_to_keep_counts;
 pub(in crate::services::agent) use asked::{anything as asked_anything, to_keep};
 pub(crate) use call::cut_off as answers_cut_off;
+pub(crate) use keeping::beside_counts as settling_beside_counts;
 pub(crate) use remembering::counts as remembering_counts;
 pub(crate) use ingest::{InPerson, Told, in_person, spawn_told};
 #[cfg(test)]

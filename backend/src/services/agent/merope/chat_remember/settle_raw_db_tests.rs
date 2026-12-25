@@ -9,6 +9,7 @@ use super::*;
 use crate::services::agent::memory::unified::{self, Audience};
 use crate::services::agent::merope::chat_lines::tests::{OTHER, line, schema, session};
 use crate::services::agent::merope::chat_remember::hold_chat_words;
+use crate::services::agent::merope::keeping::{self, Lane};
 use crate::services::agent::merope::memory_jobs::{Payload, key};
 use crate::services::agent::merope::store::memory_jobs::{Job, NAMESPACE};
 use crate::services::channel_group::g0;
@@ -439,7 +440,8 @@ async fn what_is_taken_back_when_asked_again_is_not_kept() {
 
 /// A fact of a line let go all the same is looked at again: taken back, it
 /// is not kept and its line is let go; something else, it replaces what it
-/// says it does; unanswered, it is kept beside it.
+/// says it does; unanswered, it is kept beside it. Each is asked on its lane:
+/// what the first answer doubts beside asking again, the rest after both.
 #[tokio::test]
 async fn a_fact_of_a_line_let_go_is_looked_at_again() {
     let Some(schema) = schema("raw_doubted").await else {
@@ -462,55 +464,83 @@ async fn a_fact_of_a_line_let_go_is_looked_at_again() {
     // first with its line let go by the other too.
     let (once, again) = (vec![of(&[0, 1])], vec![nothing, of(&[0, 1])]);
     let both = || vec![of(&[0]), answer(&[], &[], &[0, 1])];
-    for (answers, looks, kept, let_go) in [
+    let (beside, after) = (|| vec![Lane::Doubts], || vec![Lane::Pass]);
+    for (answers, looks, kept, let_go, looked_on) in [
         (
             once.clone(),
             vec![says("takes_back")],
             None,
             vec![said, back],
+            beside(),
         ),
         (
             once.clone(),
             vec![says("neither")],
             Some(osaka()),
             vec![back],
+            beside(),
         ),
-        (once, vec![None], Some(Vec::new()), vec![back]),
+        (once, vec![None], Some(Vec::new()), vec![back], beside()),
         (
             again.clone(),
             vec![says("takes_back")],
             None,
             vec![said, back],
+            after(),
         ),
         (
             again.clone(),
             vec![says("neither")],
             Some(osaka()),
             vec![back],
+            after(),
         ),
-        (again, vec![None], Some(Vec::new()), vec![back]),
+        (again, vec![None], Some(Vec::new()), vec![back], after()),
         // Told once to be something else, it is.
         (
             both(),
             vec![says("neither"), says("takes_back")],
             Some(osaka()),
             vec![back],
+            beside(),
         ),
         (
             both(),
             vec![None, says("takes_back")],
             None,
             vec![said, back],
+            [beside(), after()].concat(),
         ),
-        (both(), vec![None, None], Some(Vec::new()), vec![back]),
+        (
+            both(),
+            vec![None, None],
+            Some(Vec::new()),
+            vec![back],
+            [beside(), after()].concat(),
+        ),
     ] {
         let mut world = g0::World::new(0.5);
+        let gone_over_on = [Lane::Pass, Lane::Again][..answers.len()].to_vec();
         let answers: std::collections::VecDeque<_> = answers.into_iter().map(Some).collect();
         world.models.insert("chat_settle".into(), answers);
         world.models.insert("take_back_check".into(), looks.into());
         g0::enter(world);
+        keeping::asked_on();
         let effect = settle_raw(db, OTHER, &Audience::private(OTHER), from, last, None).await;
         g0::leave();
+        let asked_on = keeping::asked_on();
+        for (operation, lanes) in [
+            ("chat_settle", gone_over_on),
+            ("take_back_check", looked_on),
+            ("memory_node_place", vec![Lane::Pass]),
+        ] {
+            let on: Vec<Option<Lane>> = (asked_on.iter())
+                .filter(|(asked, _)| *asked == operation)
+                .map(|(_, lane)| *lane)
+                .collect();
+            let lanes: Vec<Option<Lane>> = lanes.into_iter().map(Some).collect();
+            assert_eq!(on, lanes, "{operation}");
+        }
         let Ok(Effect::SettledFromLines {
             updates,
             let_go: mut lines,
@@ -956,4 +986,60 @@ async fn what_they_forward_is_kept_of_no_one_beside_their_own_words() {
         ]
     );
     schema.drop().await;
+}
+
+/// Gone over another way at least once, where there was a database to.
+fn went(passes: usize) {
+    let done = crate::db::test_url(&["MYRIAD_MEDIA_TEST_DATABASE_URL"]).is_some();
+    assert!(!done || passes > 0, "gone over another way");
+}
+
+/// Each of them a pass is gone over in, again the other ways (`stepped`).
+macro_rules! again {
+    ($($name:ident)*) => {
+        const AGAIN: &[&str] = &[$(stringify!($name)),*];
+        /// On a tape, the core's steps held to it.
+        mod taped {
+            use super::super::stepped::{on, seen};
+            use crate::services::agent::merope::asked::stepped::Way;
+            $(#[test]
+            fn $name() {
+                let _on = on(Way::Taped);
+                super::$name();
+                super::went(seen().times);
+            })*
+        }
+        /// By the core's steps.
+        mod by_steps {
+            use super::super::stepped::{on, seen};
+            use crate::services::agent::merope::asked::stepped::Way;
+            $(#[test]
+            fn $name() {
+                let _on = on(Way::Stepped);
+                super::$name();
+                super::went(seen().stepped);
+            })*
+        }
+    };
+}
+again! {
+    a_stretch_begins_with_its_first_message
+    a_stretch_longer_than_is_read_at_once_goes_on
+    a_line_taken_back_in_its_own_stretch_is_let_go
+    what_is_taken_back_when_asked_again_is_not_kept
+    a_fact_of_a_line_let_go_is_looked_at_again
+    what_is_kept_is_told_of_the_lines_that_say_it
+    what_they_forward_is_kept_of_no_one_beside_their_own_words
+}
+
+#[test]
+fn each_that_goes_over_a_pass_is_run_every_way() {
+    let code = include_str!("settle_raw_db_tests.rs");
+    let goes_over: Vec<&str> = code
+        .split("#[tokio::test]\nasync fn ")
+        .skip(1)
+        .filter(|rest| rest.contains(" over(") || rest.contains(" settle_raw("))
+        .map(|rest| rest.split('(').next().unwrap())
+        .collect();
+    assert_eq!(goes_over, AGAIN);
 }

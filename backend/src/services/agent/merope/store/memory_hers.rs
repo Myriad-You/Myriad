@@ -21,7 +21,7 @@ pub(super) async fn keep_what_she_said<C: ConnectionTrait + sea_orm::Transaction
             .map(|row| row.content)
             .collect();
         for thing in &updates.put_onto {
-            if held.iter().any(|held| held == thing) {
+            if keep::apply_hers(&held, keep::Hers::PutOnto(thing)).is_none() {
                 continue;
             }
             let evidence = serde_json::json!({ "heard": "suggested to her in a chat" }).to_string();
@@ -51,7 +51,7 @@ pub(super) async fn keep_what_she_said<C: ConnectionTrait + sea_orm::Transaction
     }
     for said in &updates.said {
         if said.hers {
-            if held_own.contains(&said.said) {
+            if keep::apply_hers(&held_own, keep::Hers::OfHerself(&said.said)).is_none() {
                 continue;
             }
             let evidence = serde_json::json!({ "said": said.evidence }).to_string();
@@ -71,17 +71,21 @@ pub(super) async fn keep_what_she_said<C: ConnectionTrait + sea_orm::Transaction
             held_own.push(said.said.clone());
             continue;
         }
+        // The same words held already are seen to as it is written.
+        let Some(insert) = keep::apply_hers(&[], keep::Hers::Said(&said.said)) else {
+            continue;
+        };
         let remembered = unified::remember(
             db,
             unified::NewMemory {
                 user_id,
-                kind: unified::MemoryKind::Fact,
+                kind: insert.kind,
                 content: said.said.clone(),
                 evidence: Some(said.evidence.clone()),
-                speaker: unified::Speaker::Agent,
+                speaker: insert.speaker,
                 source: SAID_SOURCE,
-                audience: present.clone(),
-                importance: 0.4,
+                audience: heard_by(insert.heard_by, present)?,
+                importance: insert.importance,
                 concepts: Vec::new(),
             },
         )

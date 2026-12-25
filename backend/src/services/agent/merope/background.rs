@@ -14,6 +14,12 @@ pub(in crate::services::agent) fn spawn(
     TASKS.try_once(name, MAX_TASKS, work)
 }
 
+/// The site is stopping: nothing more is admitted, and what goes on is waited
+/// for a while.
+pub(super) fn stopping() -> bool {
+    TASKS.is_stopping()
+}
+
 pub(crate) fn stop_admission() {
     TASKS.stop_admission();
 }

@@ -20,6 +20,10 @@ pub(crate) const SOUL: &str = "你是测试里的她，说话简短。";
 pub(crate) struct World {
     pub base: chrono::DateTime<chrono::Utc>,
     pub start: tokio::time::Instant,
+    /// Its clock stands at `base`, however long the scene takes: for one that
+    /// waits on a real database, where the runtime's own cannot be paused.
+    /// What waits still waits.
+    pub stands_still: bool,
     pub roll: f64,
     pub away: bool,
     pub asleep_for: Option<f64>,
@@ -75,6 +79,10 @@ pub(crate) struct World {
     /// Times and ids pinned, for a scene compared byte for byte.
     pub pins: Option<super::g0_pins::Pins>,
     pub log: Vec<Value>,
+    /// How each of her model calls was asked beside its words (the cache,
+    /// the output limit, the schema, the voice), in order, by
+    /// `merope::call::Ask`. Not in `log`, which the recordings are.
+    pub asked_how: Vec<Value>,
 }
 
 impl World {
@@ -85,6 +93,7 @@ impl World {
                 .unwrap()
                 .with_timezone(&chrono::Utc),
             start: tokio::time::Instant::now(),
+            stands_still: false,
             roll,
             away: false,
             asleep_for: None,
@@ -114,6 +123,7 @@ impl World {
             soul: None,
             pins: None,
             log: Vec::new(),
+            asked_how: Vec::new(),
         }
     }
 }
@@ -149,6 +159,9 @@ pub(crate) fn on() -> bool {
 }
 
 fn elapsed_ms(world: &World) -> i64 {
+    if world.stands_still {
+        return 0;
+    }
     (tokio::time::Instant::now() - world.start).as_millis() as i64
 }
 

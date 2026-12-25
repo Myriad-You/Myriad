@@ -11,19 +11,22 @@
 //! only with what going over keeps, in the transaction that writes it
 //! (`store::memory_jobs::finish`).
 
-use std::collections::BTreeSet;
-
+use myriad_memory::keep;
 use myriad_merope::settle_raw::{self as raw, Who};
 
-use super::super::ingest::compact_summary;
+use super::super::keeping::{
+    self, Clock, Lane, Place, SaidOfHerself, SiteOwner, StartDeadline, TimeLeft, Zone, at_once,
+    in_lane, want,
+};
 use super::super::memory_jobs::{Effect, Failure};
-use super::{ChatMemoryUpdate, ChatMemoryUpdates, Said};
-use crate::services::agent::memory::origins;
+#[cfg(test)]
+use super::ChatMemoryUpdate;
+use super::{ChatMemoryUpdates, Rests};
 
 mod again;
 mod known;
 mod lines;
-#[cfg_attr(not(test), allow(unused_imports))]
+pub(in crate::services::agent::merope) mod stepped;
 pub(in crate::services::agent::merope) use again::DropCounts;
 pub(in crate::services::agent::merope) use lines::{ELSEWHERE, Read, SAID, Spoken, words_of};
 pub(in crate::services::agent::merope) use known::{Known, what_she_knows};
@@ -85,16 +88,12 @@ pub(in crate::services::agent::merope) struct Gone {
     pub updates: ChatMemoryUpdates,
     /// For each of `updates.updates`, the indexes in the pass's lines it
     /// comes from (a taking back: the line taking it back).
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the memory bench"))]
     pub from: Vec<Vec<usize>>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the memory bench"))]
     pub asked_again: usize,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the memory bench"))]
     pub left: usize,
     /// Their messages (`agent_messages.id`) they took back in the stretch
     /// itself, never kept of it, and those asking her not to keep something.
     pub let_go: Vec<i32>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the memory bench"))]
     pub dropped: DropCounts,
 }
 
@@ -156,7 +155,7 @@ pub(in crate::services::agent::merope) fn this_pass(stretch: &[Spoken]) -> std::
 
 /// When a line was said, as she is shown it.
 fn said_at(at: chrono::DateTime<chrono::FixedOffset>) -> String {
-    at.with_timezone(&super::super::clock::zone())
+    at.with_timezone(&at_once(Zone))
         .format("%Y-%m-%d %H:%M")
         .to_string()
 }
@@ -236,41 +235,50 @@ pub(in crate::services::agent::merope) fn by_part(
         .collect()
 }
 
-/// Of `lines`, those that say what `evidence` quotes, each part of it on its
-/// own: few words are all a line says, not a part of another, unless none
-/// says only them.
+/// `keep::saying`, by their messages.
+#[cfg(test)]
 fn saying(evidence: &str, lines: &[&Spoken]) -> Vec<i32> {
-    let said: Vec<String> = (lines.iter())
-        .map(|line| origins::folded(&line.text))
-        .collect();
-    let mut saying = BTreeSet::new();
-    for quote in origins::quotes(Some(evidence)) {
-        let surely = quote.strictly();
-        let mut of: Vec<usize> = (0..said.len())
-            .filter(|at| surely.is_in(&said[*at]))
-            .collect();
-        if of.is_empty() {
-            of.extend((0..said.len()).filter(|at| said[*at].contains(&quote.text)));
-        }
-        saying.extend(of);
-    }
-    saying.into_iter().map(|at| lines[at].id).collect()
+    let lines: Vec<Spoken> = lines.iter().map(|line| (*line).clone()).collect();
+    let (ids, all) = (messages_of(&lines), (0..lines.len()).collect::<Vec<_>>());
+    let saying = keep::saying(evidence, &spoken(&lines, &ids), &all);
+    saying.into_iter().map(|index| lines[index].id).collect()
 }
 
-/// Of the messages `lines` are of, those said whole in `let_go` (indexes):
-/// one only a part of which they took back is not let go.
+/// `keep::whole`, by their messages.
+#[cfg(test)]
 fn whole(lines: &[Spoken], parts: &[raw::Line], of: &[usize], let_go: &[usize]) -> Vec<i32> {
-    let mut ids: Vec<i32> = Vec::new();
-    for index in let_go.iter().filter_map(|part| of.get(*part)) {
-        let id = lines[*index].id;
-        let all = (0..parts.len())
-            .filter(|part| lines[of[*part]].id == id)
-            .all(|part| let_go.contains(&part) || (!parts[part].before && !parts[part].to_place()));
-        if all && !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids
+    let whole = keep::whole(&spoken(lines, &messages_of(lines)), parts, of, let_go);
+    whole.into_iter().map(|index| lines[index].id).collect()
+}
+
+/// What a pass of `lines` gives (`keep::given`), its lines told by their
+/// messages: what to keep, of each update the lines it comes from, and
+/// their messages let go of.
+fn by_message(
+    given: keep::Given,
+    lines: &[Spoken],
+) -> (ChatMemoryUpdates, Vec<Vec<usize>>, Vec<i32>) {
+    let id = |index: &usize| lines[*index].id;
+    let from = given.updates.iter().map(|one| one.from.clone()).collect();
+    let taken_back_in = (given.updates.iter().enumerate())
+        .filter_map(|(place, one)| Some((place, id(&one.taken_back_in?))))
+        .collect();
+    let said_from = (given.rests.into_iter())
+        .map(|(evidence, rests)| {
+            let lines = rests.lines.iter().map(id).collect();
+            let first = rests.first;
+            (evidence, Rests { first, lines })
+        })
+        .collect();
+    let updates = ChatMemoryUpdates {
+        updates: given.updates.into_iter().map(Into::into).collect(),
+        said: given.said,
+        put_onto: given.put_onto,
+        taken_back_in,
+        said_from,
+        ..ChatMemoryUpdates::default()
+    };
+    (updates, from, given.let_go.iter().map(id).collect())
 }
 
 /// A private talk's stretch, gone over (`memory_jobs::Payload::Settle`):
@@ -285,7 +293,29 @@ pub(in crate::services::agent::merope) async fn settle_raw(
     last: chrono::DateTime<chrono::FixedOffset>,
     read: Option<&Read>,
 ) -> Result<Effect, Failure> {
-    let started = std::time::Instant::now();
+    if let Some(another_way) = stepped::gone_over(db, user_id, present, from, last, read) {
+        return another_way.await;
+    }
+    in_lane(
+        Lane::Pass,
+        next_pass(db, user_id, present, from, last, read),
+    )
+    .await
+}
+
+/// [`settle_raw`], on its lane.
+async fn next_pass(
+    db: &sea_orm::DatabaseConnection,
+    user_id: i32,
+    present: &crate::services::agent::memory::unified::Audience,
+    from: chrono::DateTime<chrono::FixedOffset>,
+    last: chrono::DateTime<chrono::FixedOffset>,
+    read: Option<&Read>,
+) -> Result<Effect, Failure> {
+    // What is asked after the first answer has what is left of the time.
+    let until = at_once(StartDeadline {
+        after: super::super::memory_jobs::SETTLE_LIMIT - KEPT_FOR_AFTER,
+    });
     let looks_from = Read::looks_from(read, from);
     let mut stretch = lines(db, user_id, present, looks_from, Lines::Before).await?;
     for line in &mut stretch {
@@ -329,31 +359,29 @@ pub(in crate::services::agent::merope) async fn settle_raw(
         .partway
         .map(|(_, parts)| (stretch[pass.end - 1].id, parts));
     let this = &stretch[pass];
-    let site_owner = crate::services::principal::site_owner_id(db)
-        .await
-        .ok()
-        .flatten();
-    use super::super::memory_nodes::placing::{self, Line};
-    let placed = placing::place(
+    let site_owner = want(db, SiteOwner).await.ok().flatten();
+    use super::super::memory_nodes::placing::Line;
+    let placed = want(
         db,
-        user_id,
-        site_owner,
-        &messages(this, &stretch, was_partway.map(|(id, _)| id))
-            .into_iter()
-            .map(|(line, text)| Line {
-                id: line.id,
-                theirs: line.theirs,
-                text,
-                at: line.at,
-            })
-            .collect::<Vec<_>>(),
+        Place {
+            user_id,
+            site_owner,
+            lines: &messages(this, &stretch, was_partway.map(|(id, _)| id))
+                .into_iter()
+                .map(|(line, text)| Line {
+                    id: line.id,
+                    theirs: line.theirs,
+                    text,
+                    at: line.at,
+                })
+                .collect::<Vec<_>>(),
+        },
     )
     .await;
-    let today = super::super::clock::local_now()
+    let today = at_once(Clock)
+        .with_timezone(&at_once(Zone))
         .format("%Y-%m-%d (%A)")
         .to_string();
-    // What is asked after the first answer has what is left of the time.
-    let until = started + super::super::memory_jobs::SETTLE_LIMIT - KEPT_FOR_AFTER;
     let gone = go_over(
         db,
         user_id,
@@ -365,6 +393,7 @@ pub(in crate::services::agent::merope) async fn settle_raw(
         Some(until),
     )
     .await?;
+    stepped::told(&gone);
     let mut read = read_of(this);
     read.retain(|(_, id)| partway.is_none_or(|(partway, _)| *id != partway));
     let updates = gone.updates;
@@ -434,7 +463,6 @@ pub(in crate::services::agent::merope) async fn go_over(
     placed: &[String],
     until: Option<std::time::Instant>,
 ) -> Result<Gone, Failure> {
-    use crate::services::agent::memory::unified;
     let Known {
         known,
         asked,
@@ -463,11 +491,18 @@ pub(in crate::services::agent::merope) async fn go_over(
         .map(|line| line.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let yours: Vec<String> = super::super::store::said_of_herself(db, present, &talk, YOURS)
-        .await
-        .into_iter()
-        .map(|said| said.said)
-        .collect();
+    let yours: Vec<String> = want(
+        db,
+        SaidOfHerself {
+            present,
+            talk: &talk,
+            at_most: YOURS,
+        },
+    )
+    .await
+    .into_iter()
+    .map(|said| said.said)
+    .collect();
     let topics = super::settle::shown_topics(&offered);
     let examples = myriad_merope::chat_remember::Examples::for_words(&theirs);
     let system = raw::raw_settle_system_prompt(&known, &asked, examples);
@@ -480,17 +515,17 @@ pub(in crate::services::agent::merope) async fn go_over(
         let (shown_lines, known, pending) = (&shown_lines, &known, &pending);
         let offered = offered.len();
         async move {
-            let answer = super::super::call::Ask::new(voice(), user_id, "chat_settle")
-                .cached(super::super::call::SETTLE_CACHE)
-                .within(within)
-                .output_at_most(OUTPUT)
-                .json_raw(
-                    &system,
-                    &input,
-                    raw::RAW_SETTLE_SCHEMA_NAME,
-                    &raw::raw_settle_schema(),
-                )
-                .await?;
+            let answer = keeping::ask(keeping::Ask {
+                how: super::super::call::Ask::new(voice(), user_id, "chat_settle")
+                    .cached(super::super::call::SETTLE_CACHE)
+                    .within(within)
+                    .output_at_most(OUTPUT),
+                system: &system,
+                input: &input,
+                schema_name: raw::RAW_SETTLE_SCHEMA_NAME,
+                schema: &raw::raw_settle_schema(),
+            })
+            .await?;
             let read = |asked: &[String]| {
                 let only = only.as_deref();
                 parse(&answer, shown_lines, known, asked, offered, only)
@@ -510,9 +545,10 @@ pub(in crate::services::agent::merope) async fn go_over(
     };
     let time_left = |longest: std::time::Duration, after: std::time::Duration| {
         until.map_or(longest, |until| {
-            (until + after)
-                .saturating_duration_since(std::time::Instant::now())
-                .min(longest)
+            at_once(TimeLeft {
+                until: until + after,
+            })
+            .min(longest)
         })
     };
     let settle_within = || time_left(super::settle::SETTLE_TIMEOUT, std::time::Duration::ZERO);
@@ -540,8 +576,11 @@ pub(in crate::services::agent::merope) async fn go_over(
             .ok()
     };
     let (told, again) = tokio::join!(
-        again::doubts(user_id, &got, &shown_lines, check_within()),
-        ask_again
+        in_lane(
+            Lane::Doubts,
+            again::doubts(user_id, &got, &shown_lines, check_within())
+        ),
+        in_lane(Lane::Again, ask_again)
     );
     let check_until = until.map(|until| until + CHECKED_AFTER);
     let (got, mut dropped) =
@@ -554,98 +593,22 @@ pub(in crate::services::agent::merope) async fn go_over(
             "[chat-remember] lines of theirs gone over and accounted for nowhere: they stay as said"
         );
     }
-    let mut updates = ChatMemoryUpdates::default();
-    let mut from: Vec<Vec<usize>> = Vec::new();
-    let local = |part: usize| of.get(part).copied();
-    let index_of = |part: usize| local(part).and_then(|index| lines.get(index));
-    // What they took back first, with nothing in its place, each on its own.
-    for one in got.settled.took_back {
-        if let Some(line) = one.said.and_then(index_of) {
-            updates.taken_back_in.insert(updates.updates.len(), line.id);
-        }
-        from.push(one.said.and_then(local).into_iter().collect());
-        updates.updates.push(ChatMemoryUpdate {
-            standing: Default::default(),
-            fact: None,
-            supersedes: vec![one.entry],
-            evidence: None,
-            concepts: Vec::new(),
-            topic: None,
-            cues: Vec::new(),
-        });
-    }
-    // A line that only asks her not to keep something goes with what they
-    // took back, unless something is kept of it; any other is judged by what
-    // is asked, as every line is (`memory_jobs::Payload::NotKept`).
-    let kept_from: BTreeSet<usize> = (got.settled.lasting.iter())
-        .flat_map(|fact| fact.from.iter().copied())
-        .collect();
-    let mut going = got.let_go.clone();
-    going.extend((got.asked.iter()).filter_map(|one| {
-        let part = one.said.filter(|part| !kept_from.contains(part))?;
-        let said = origins::folded(shown_lines.get(part)?.text);
-        let mut quotes = origins::quotes(Some(&one.evidence)).into_iter();
-        quotes
-            .any(|quote| {
-                origins::Quote {
-                    whole: true,
-                    ..quote
-                }
-                .is_in(&said)
-            })
-            .then_some(part)
-    }));
-    let let_go = whole(lines, &shown_lines, &of, &going);
-    for item in got.settled.lasting {
-        let mut rests_on: Vec<usize> = item.from.iter().filter_map(|part| local(*part)).collect();
-        rests_on.dedup();
-        let of: Vec<&Spoken> = rests_on.iter().map(|index| &lines[*index]).collect();
-        let quoting = saying(&item.evidence, &of);
-        for line in &of {
-            let told = quoting.is_empty() || quoting.contains(&line.id);
-            updates.rests_on(&item.evidence, told.then_some(line.id), line.at);
-        }
-        from.push(rests_on);
-        updates.updates.push(ChatMemoryUpdate {
-            standing: item.standing.clone(),
-            fact: Some(compact_summary(&item.fact)),
-            supersedes: item.replaces.clone(),
-            evidence: Some(item.evidence),
-            concepts: unified::clean_concepts(
-                serde_json::from_value(item.concepts).unwrap_or_default(),
-            ),
-            cues: item.when_for,
-            topic: super::settle::goes_under(&item.topic, &offered),
-        });
-    }
-    for said in got.said {
-        let of: Vec<&Spoken> = new()
-            .filter(|line| !line.theirs && origins::folded(&line.text).contains(&said.evidence))
-            .collect();
-        let mut quoting = saying(&said.evidence, &of);
-        if quoting.is_empty() {
-            quoting.extend(of.first().map(|line| line.id));
-        }
-        for line in of {
-            let told = quoting.contains(&line.id).then_some(line.id);
-            updates.rests_on(&said.evidence, told, line.at);
-        }
-        updates.said.push(Said {
-            said: compact_summary(&said.said),
-            evidence: said.evidence,
-            hers: said.hers,
-            concepts: serde_json::from_value(said.concepts)
-                .map(unified::clean_concepts)
-                .unwrap_or_default(),
-        });
-    }
-    updates.put_onto = got.put_onto;
+    let left = got.left.len();
+    let mut given = keep::given(
+        got,
+        &spoken(lines, &ids),
+        &shown_lines,
+        &of,
+        &super::settle::as_topics(&offered),
+    );
+    let not_to_keep = std::mem::take(&mut given.asked);
+    let (mut updates, mut from, let_go) = by_message(given, lines);
     // What she has but was not shown: the same thing said another way is
     // not kept twice.
     let before = again::kept_facts(&updates);
     let within = time_left(super::already::TIMEOUT, CHECKED_AFTER);
     super::already::check_for_good(db, user_id, present, &known, &mut updates, within).await;
-    dropped.finish(user_id, before, &updates, asked_again, got.left.len());
+    dropped.finish(user_id, before, &updates, asked_again, left);
     // Checking may drop or merge facts: where each came from is kept only
     // while they still line up.
     if from.len() != updates.updates.len() {
@@ -653,18 +616,15 @@ pub(in crate::services::agent::merope) async fn go_over(
     }
     // What they asked her not to keep, each in the line asking it; after
     // what is checked, for each is known by its place.
-    for one in got.asked {
-        from.push(one.said.and_then(local).into_iter().collect());
-        if let Some(line) = one.said.and_then(index_of) {
-            updates.rests_on(&one.evidence, Some(line.id), line.at);
-        }
-        updates.ask_not_to_keep(one);
+    for one in not_to_keep {
+        from.push(one.from.clone());
+        updates.push_asked(one.into());
     }
     Ok(Gone {
         updates,
         from,
         asked_again,
-        left: got.left.len(),
+        left,
         let_go,
         dropped,
     })

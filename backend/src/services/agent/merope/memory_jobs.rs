@@ -232,6 +232,7 @@ impl Payload {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Effect {
     Chat(chat_remember::ChatMemoryUpdates),
     /// What a stretch gives to keep for good, and for each of `updates`,
@@ -347,6 +348,7 @@ impl Failure {
     }
 
     /// The model answered, but not in a way that could be read.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the memory bench"))]
     pub(super) fn unreadable(&self) -> bool {
         matches!(self, Self::Model(call::Failure::InvalidOutput))
     }
@@ -402,41 +404,48 @@ pub(crate) async fn tick(db: DatabaseConnection) {
         }
     }
     let db = &db;
-    futures::future::join_all(claims.into_iter().map(|claim| async move {
-        // A stretch placed on her nodes first takes that long more.
-        let limit = match claim.job.data {
-            // A line asking her not to keep something is judged too.
-            Some(
-                Payload::Settle { .. }
-                | Payload::Chat { .. }
-                | Payload::NotKept { .. }
-                | Payload::AskedOver { .. }
-                | Payload::Adopt { .. }
-                | Payload::LeftUnread { .. }
-                | Payload::GroupHeard { .. },
-            ) => SETTLE_LIMIT,
-            _ => Duration::from_secs(45),
-        };
-        let result = match tokio::time::timeout(limit, prepare(db, &claim)).await {
-            Ok(result) => result,
-            Err(_) => Err(Failure::Model(call::Failure::Timeout)),
-        };
-        let result = if super::is_enabled().await {
-            result
-        } else {
-            Ok(Effect::Paused)
-        };
-        if queue::finish(db, &claim, result).await.is_err() {
-            // Do not acknowledge an uncertain write. Transaction rollback or
-            // a lost response is resolved by the receipt on the next claim.
-            tracing::warn!(
-                job = claim.id,
-                outcome = "commit_failed",
-                "[Merope] memory queue"
-            );
-        }
+    futures::future::join_all(claims.into_iter().map(|claim| {
+        // The way it goes is read once, and is the same for what follows its
+        // commit.
+        super::keeping::around(gone_over(db, claim))
     }))
     .await;
+}
+
+/// `claim` gone over within its time, and finished whatever came of it.
+async fn gone_over(db: &DatabaseConnection, claim: queue::Claim) {
+    // A stretch placed on her nodes first takes that long more.
+    let limit = match claim.job.data {
+        // A line asking her not to keep something is judged too.
+        Some(
+            Payload::Settle { .. }
+            | Payload::Chat { .. }
+            | Payload::NotKept { .. }
+            | Payload::AskedOver { .. }
+            | Payload::Adopt { .. }
+            | Payload::LeftUnread { .. }
+            | Payload::GroupHeard { .. },
+        ) => SETTLE_LIMIT,
+        _ => Duration::from_secs(45),
+    };
+    let result = match tokio::time::timeout(limit, prepare(db, &claim)).await {
+        Ok(result) => result,
+        Err(_) => Err(Failure::Model(call::Failure::Timeout)),
+    };
+    let result = if super::is_enabled().await {
+        result
+    } else {
+        Ok(Effect::Paused)
+    };
+    if queue::finish(db, &claim, result).await.is_err() {
+        // Do not acknowledge an uncertain write. Transaction rollback or
+        // a lost response is resolved by the receipt on the next claim.
+        tracing::warn!(
+            job = claim.id,
+            outcome = "commit_failed",
+            "[Merope] memory queue"
+        );
+    }
 }
 /// How another part of her that needed a private talk gone over fared
 /// ([`hurry`]).

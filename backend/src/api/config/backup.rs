@@ -9,6 +9,7 @@ use super::build::{build_config, reconcile_platform_auto_refresh};
 use super::extras::{HITOKOTO_CONFIG_KEY, HitokotoConfig, REPORT_SETTINGS_KEY, ReportSettings};
 use super::save::collect_database_updates;
 use super::types::ConfigResponse;
+use crate::services::config_service::{MEMORY_SETTLING_BESIDE, MEMORY_SETTLING_BY_CORE};
 use crate::services::retired_configuration::is_retired_configuration_key;
 use myriad_module_visibility::{MODULE_VISIBILITY_PREFERENCES_KEY, ModuleVisibilityPreferences};
 
@@ -25,8 +26,12 @@ pub(crate) struct SettingDescriptor {
     introduced_in_backup_version: u32,
 }
 
+/// The owner's alone to set (`PUT /api/agent/alive/settling`), where a backup
+/// is any admin's to restore: not in one, and passed over in one that has it.
+const NOT_BACKED_UP: [&str; 2] = [MEMORY_SETTLING_BESIDE, MEMORY_SETTLING_BY_CORE];
+
 fn live_setting_descriptor(key: &str) -> Option<SettingDescriptor> {
-    if is_retired_configuration_key(key) {
+    if is_retired_configuration_key(key) || NOT_BACKED_UP.contains(&key) {
         return None;
     }
     Some(SettingDescriptor {
@@ -1189,6 +1194,28 @@ mod settings_backup_tests {
             ],
         );
         assert_eq!(plan.preview.preserve_count, 1);
+    }
+
+    /// Any admin restores a backup; how her settling goes is the owner's.
+    #[test]
+    fn restore_plan_passes_over_what_is_the_owners_alone() {
+        let keys = ["memory_settling_beside", "memory_settling_by_core"];
+        let backup = backup_with_entries(vec![
+            entry(keys[0]),
+            entry("github_enabled"),
+            entry(keys[1]),
+        ]);
+        let mut plan = build_settings_restore_plan(&backup);
+        let restored: Vec<_> = plan.entries.iter().map(|entry| &entry.key).collect();
+        assert_eq!(restored, ["github_enabled"]);
+        assert_eq!(plan.preview.ignored_keys, keys);
+        // As they are set now, they stay.
+        apply_preserve_from_current(&mut plan, &keys.map(String::from));
+        assert_eq!(plan.preview.preserve_count, 2);
+        assert!(
+            keys.iter()
+                .all(|key| live_setting_descriptor(key).is_none())
+        );
     }
 
     #[test]

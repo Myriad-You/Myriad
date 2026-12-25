@@ -863,6 +863,12 @@ pub struct DynamicConfig {
     /// 天气是否向浏览器申请精确位置（高级设置）。默认 false：只走 IP，不弹定位许可。
     pub precise_location_enabled: bool,
 
+    /// 她整理一段聊天时，用同样的材料让共用核心的新流程在旁边再算一遍，只比一不一样
+    /// （不写记忆、不再问模型）。默认 false。不在设置页里，见 `PUT /api/agent/alive/settling`。
+    pub memory_settling_beside: bool,
+    /// 她整理一段聊天时改按共用核心的新流程走。默认 false：走原来的流程。
+    pub memory_settling_by_core: bool,
+
     // 网络代理配置（用于中国大陆服务器访问外部API）
     /// 是否启用网络代理
     pub proxy_enabled: bool,
@@ -1119,6 +1125,8 @@ impl Default for DynamicConfig {
 
             memory_saver_enabled: false,
             precise_location_enabled: false,
+            memory_settling_beside: false,
+            memory_settling_by_core: false,
             // 网络代理配置默认值
             proxy_enabled: false, // 默认关闭代理
             proxy_url: None,

@@ -35,30 +35,18 @@ fn pass_over(id: &str) {
 const EVENTS: &str = "merope_memory_events";
 const RETENTION: i64 = 86_400;
 const CAPACITY: i64 = 2048;
-pub(in crate::services::agent::merope) const MAX_ATTEMPTS: u8 = 3;
-/// How long a job that failed on its `attempts`th try waits for the next, in
-/// seconds: a moment after the first, longer after that, so a connection
-/// that dropped for half a minute is waited out, not tried into.
-pub(in crate::services::agent::merope) fn again_in(attempts: u8) -> i64 {
-    if attempts == 1 { 5 } else { 30 }
-}
+/// The tries a job has, and how long it waits between them: the shared
+/// core's, as all of how a stretch goes on in the queue is ([`stretch`]).
+pub(in crate::services::agent::merope) use myriad_memory::keep::{MAX_ATTEMPTS, again_in};
+use myriad_memory::keep::{READ_AGAIN_EVERY, UNTIL_DONE_EVERY, Untold};
 /// How long a claim is held: longer than any job is let run
 /// (`memory_jobs::tick`), so an answer that comes in time is never let go
 /// for coming late. A process that dies holding one, its job waits this long.
 const LEASE: i64 = 120;
 const _: () = assert!(LEASE as u64 > super::super::memory_jobs::SETTLE_LIMIT.as_secs() + 5);
-/// A job tried until it is done ([`Job::until_done`]), past the tries the
-/// others have: this often.
-const UNTIL_DONE_EVERY: i64 = 600;
-/// One read again each time it is tried, not told again: this often.
-const READ_AGAIN_EVERY: i64 = 3_600;
 /// How long words held as they land wait for her answer before they are gone
 /// over without it.
 const HELD_FOR: i64 = 120;
-/// Quiet this long, and a stretch of talk is over and gone over.
-const SETTLES_AFTER: i64 = myriad_merope::settle_raw::QUIET_SECS as i64;
-/// Talk that never goes quiet is still gone over this long after it began.
-const SETTLES_AT_MOST: i64 = myriad_merope::settle_raw::AT_MOST_SECS as i64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(in crate::services::agent::merope) struct Job {
@@ -129,29 +117,36 @@ impl Job {
         })
     }
 
+    /// How often it was asked to no answer that will do, as the core counts.
+    fn untold_so_far(&self) -> Untold {
+        Untold {
+            times: self.untold,
+            since: self.untold_since,
+            last: self.untold_at,
+        }
+    }
+
+    fn put_untold(&mut self, untold: Untold) {
+        self.untold = untold.times;
+        self.untold_since = untold.since;
+        self.untold_at = untold.last;
+    }
+
     /// Since when it has been asked to no answer that will do; not over a
     /// day with no such try in it (away, or the account refused).
     fn untold_since(&self, now: i64) -> Option<i64> {
-        self.untold_since
-            .filter(|_| self.untold_at.is_some_and(|last| now - last <= RETENTION))
+        self.untold_so_far().going_on_since(now)
     }
 
     /// Asked again, to no answer that will do.
     fn untold(&mut self, failure: super::super::call::Failure, now: i64) {
-        if self.untold_since(now).is_none() {
-            self.untold = 0;
-            self.untold_since = Some(now);
-        }
-        self.untold_at = Some(now);
-        // Refused, it is only a while till it is given up on.
-        let refused = failure == super::super::call::Failure::Refused;
-        self.untold = self.untold.saturating_add(u8::from(!refused));
+        let mut untold = self.untold_so_far();
+        untold.again(stretch::model(failure), now);
+        self.put_untold(untold);
     }
 
     fn told(&mut self) {
-        self.untold = 0;
-        self.untold_since = None;
-        self.untold_at = None;
+        self.put_untold(Untold::default());
     }
 
     /// Not told by what they asked, when last tried: what comes meanwhile
@@ -530,30 +525,29 @@ pub(in crate::services::agent::merope) async fn claim(
             unread.push(id);
             continue;
         };
-        if job.attempts >= MAX_ATTEMPTS && !job.until_done() {
+        if matches!(job.data, Some(Payload::Settle { .. })) {
+            // Boxed: only a stretch out of tries has anything to write.
+            if !Box::pin(stretch::take_up(&tx, &mut job, now, &mut kept)).await? {
+                save(&tx, &id, &job, now).await?;
+                continue;
+            }
+        } else if job.attempts >= MAX_ATTEMPTS && !job.until_done() {
             // A process may die on its final attempt. Retire just its first
             // batch; exchanges appended meanwhile still deserve a turn.
             let count = job.claimed_count;
-            settling::over(&job);
-            // Only while what it was taken up under still holds.
-            if matches!(job.data, Some(Payload::Settle { .. })) && current(&tx, &job, true).await? {
-                kept.extend(settling::leave_unread(&tx, &mut job).await?);
-            }
-            judge_lines(&tx, &job).await?;
             consume(&mut job, count, now, "attempts_exhausted");
-            job.brought = None;
             promote_next(&mut job, now);
             save(&tx, &id, &job, now).await?;
             continue;
+        } else {
+            job.attempts = job.attempts.saturating_add(1);
         }
         job.claimed_count = match &job.data {
             Some(Payload::Stranger { exchanges, .. }) => exchanges.len().min(8),
             _ => 0,
         };
-        job.attempts = job.attempts.saturating_add(1);
         job.lease = now + LEASE;
         job.token = Some(uuid::Uuid::new_v4().to_string());
-        settling::bring_along(&mut job);
         save(&tx, &id, &job, now).await?;
         if let Some(Payload::Stranger { exchanges, .. }) = &mut job.data {
             exchanges.truncate(8);
@@ -628,16 +622,10 @@ pub(in crate::services::agent::merope) async fn current(
     }
     Ok(true)
 }
-/// When a stretch that `began` then is gone over: once they go quiet, but
-/// never past a while after it began; in a private talk at once when its
-/// box is full (`myriad_merope::settle_raw::box_is_full`).
+/// When a stretch that `began` then is gone over (`keep::due`).
 fn settle_due(data: Option<&Payload>, now: i64, began: i64) -> i64 {
-    let full = matches!(data, Some(Payload::Settle { present, .. }) if !present.is_group())
-        && data.is_some_and(|data| myriad_merope::settle_raw::box_is_full(data.waiting()));
-    if full {
-        return now;
-    }
-    (now + SETTLES_AFTER).min(began + SETTLES_AT_MOST).max(now)
+    let group = matches!(data, Some(Payload::Settle { present, .. }) if present.is_group());
+    myriad_memory::keep::due(began, data.map_or(0, Payload::waiting), group, now)
 }
 
 /// Once what was gone over is done, what arrived meanwhile is next.
@@ -703,6 +691,13 @@ pub(in crate::services::agent::merope) use hurrying::{WaitingFor, hurry, waiting
 #[path = "memory_jobs_settling.rs"]
 pub(in crate::services::agent) mod settling;
 
+#[path = "memory_jobs_stretch.rs"]
+mod stretch;
+
 #[cfg(test)]
 #[path = "memory_jobs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "memory_jobs_ends_tests.rs"]
+mod ends_tests;

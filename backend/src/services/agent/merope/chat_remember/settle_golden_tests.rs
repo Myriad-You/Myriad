@@ -6,7 +6,9 @@
 //! `enqueue_chat_remember`, `memory_jobs::tick`), on a database of its own,
 //! in one g0 world on paused time. What it leaves behind is exported as one
 //! manifest that compares byte for byte: what she keeps, her nodes, the
-//! jobs left waiting, and a hash of every prompt she was asked, in order.
+//! jobs left waiting, and a hash of every prompt she was asked, in order,
+//! each with how it was asked (the cache, the output limit, the schema, the
+//! voice).
 //! Step 4 moves this into the core; the new way is held to the same script
 //! and the same manifest.
 //!
@@ -16,7 +18,7 @@
 //! only has to say something. No model is ever called: an answer the script
 //! does not give is a failure of the script.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde::Deserialize;
@@ -25,6 +27,7 @@ use serde_json::{Value, json};
 use crate::services::agent::memory::unified::{self, Audience};
 use crate::services::agent::merope::TurnContext;
 use crate::services::agent::merope::chat_remember::{enqueue_chat_remember, hold_chat_words};
+use crate::services::agent::merope::keeping::{self, Lane};
 use crate::services::agent::merope::store::memory_jobs::{ASKED_NAMESPACE, NAMESPACE};
 use crate::services::channel_group::g0;
 
@@ -519,6 +522,7 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
         .find(|person| person.owner)
         .map(|person| person.id);
     g0::enter(world);
+    keeping::asked_on();
     let db = throwaway.db();
     for person in &script.people {
         run(
@@ -551,7 +555,9 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
     }
     let end = g0::now().unwrap().fixed_offset();
     let calls = asked();
-    let got = manifest::of(db, start, end, &calls).await;
+    let asked_how = g0::with(|world| world.asked_how.clone()).unwrap_or_default();
+    let asked_on = keeping::asked_on();
+    let got = manifest::of(db, start, end, &calls, &asked_how).await;
     g0::leave();
     drop(throwaway);
     let text = serde_json::to_string_pretty(&got).unwrap() + "\n";
@@ -572,6 +578,50 @@ async fn the_old_way_of_going_over_a_private_talk_as_recorded() {
         calls.len()
     );
     compare(&text);
+    on_their_lanes(&asked_on, &asked_how);
+}
+
+/// Each ask on the lane it is part of (`keeping::Lane`), beside the manifest
+/// and not in it: the way before had none.
+fn on_their_lanes(asked_on: &[(&'static str, Option<Lane>)], asked_how: &[Value]) {
+    let mut lanes: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (operation, lane) in asked_on {
+        let lane = lane.map_or("none".to_string(), |lane| format!("{lane:?}"));
+        lanes.entry(*operation).or_default().insert(lane);
+    }
+    let want: [(&str, &[&str]); 7] = [
+        ("chat_already", &["Pass"]),
+        // Over the stretch, and over the lines it left out.
+        ("chat_settle", &["Again", "Pass"]),
+        ("memory_node_place", &["Pass"]),
+        ("memory_standing_build", &["Nodes"]),
+        ("memory_standing_step", &["Nodes"]),
+        // On none in a job of its own (`Payload::NotKept`).
+        ("not_to_keep", &["Pass", "none"]),
+        // On none for what waited until it was committed.
+        ("take_back_check", &["Doubts", "Pass", "none"]),
+    ];
+    let want: BTreeMap<&str, BTreeSet<String>> = want
+        .into_iter()
+        .map(|(operation, lanes)| {
+            (
+                operation,
+                lanes.iter().map(|lane| lane.to_string()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(lanes, want, "asked on other lanes");
+    for operation in want.keys() {
+        let through = asked_on.iter().filter(|(asked, _)| asked == operation);
+        let all = asked_how
+            .iter()
+            .filter(|how| how["operation"] == *operation);
+        assert_eq!(
+            through.count(),
+            all.count(),
+            "{operation}: asked past the port"
+        );
+    }
 }
 
 /// The script's schema, dropped however the test ends: a failed assert
@@ -630,6 +680,9 @@ fn compare(text: &str) {
 
 #[path = "settle_golden_manifest_tests.rs"]
 mod manifest;
+
+#[path = "settle_golden_steps_tests.rs"]
+mod steps;
 
 /// What the manifest makes of times, on its own; ids stay as they are spelt.
 #[test]

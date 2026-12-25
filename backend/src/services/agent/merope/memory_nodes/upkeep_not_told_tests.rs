@@ -235,6 +235,46 @@ async fn never_told_of_a_node_waits_for_something_new() {
     schema.drop().await;
 }
 
+/// It is given up on once another judgment read as one since, whichever way
+/// what they asked is gone over (`asked::stepped`): with none told of, never.
+#[tokio::test]
+async fn given_up_on_once_another_is_judged_whichever_way() {
+    use crate::services::agent::merope::asked::{self, stepped};
+    for way in stepped::Way::ALL {
+        let _on = way.on();
+        let Some(schema) = schema("memory_nodes_upkeep_ways").await else {
+            return;
+        };
+        let db = &schema.db;
+        let node = topic(db, "住处", &[("m1", "和房东吵架"), ("m2", "周末去爬山")]).await;
+        asks(db, OTHER, "不要记和房东吵架的事").await;
+        let now = crate::clock::now().timestamp();
+        call::judged_last(0);
+        let night = async || {
+            answering(&[&[UPKEEP][..], &REFUSED].concat());
+            upkeep::tick(db).await;
+            assert_eq!(asked("memory_node_upkeep"), 1, "{way:?}");
+        };
+        night().await;
+        untold(db, &node, now - GIVES_UP_AFTER_SECS - 60, now).await;
+        // Another, and its answer does not read either.
+        let other = async |answer: &str| {
+            answering(&[("not_to_keep", answer); 3]);
+            let _ = asked::to_leave_out(db, OTHER, &["周末去爬山".into()]).await;
+        };
+        other("没有").await;
+        night().await;
+        assert_eq!(wrote(db).await, (0, 0), "{way:?}: given up on too soon");
+        other(r#"{"drop":[]}"#).await;
+        night().await;
+        assert_eq!(wrote(db).await, (0, 1), "{way:?}: never given up on");
+        let seen = stepped::seen();
+        assert_eq!(seen.times > 0, way == stepped::Way::Taped, "{seen:?}");
+        assert_eq!(seen.stepped > 0, way == stepped::Way::Stepped, "{seen:?}");
+        schema.drop().await;
+    }
+}
+
 /// Not told of two days and more ago, it is as if for the first time.
 #[tokio::test]
 async fn not_told_of_long_ago_is_counted_anew() {

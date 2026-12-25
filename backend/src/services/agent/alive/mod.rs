@@ -688,6 +688,10 @@ pub async fn report(db: &DatabaseConnection, owner: i32) -> Value {
             json!({ "holder": "site", "moving": false, "since": Value::Null, "temporary": false })
         }
     };
+    let settling = {
+        let config = crate::GLOBAL_DYNAMIC_CONFIG.read().await;
+        (config.memory_settling_beside, config.memory_settling_by_core)
+    };
     let devices = crate::services::persona_sync::devices::list(db, owner)
         .await
         .unwrap_or_default();
@@ -890,6 +894,11 @@ pub async fn report(db: &DatabaseConnection, owner: i32) -> Value {
             // and hurried too late (`settling::from_lines`). Counts only.
             "settlingFromLines":
                 crate::services::agent::merope::store::memory_jobs::settling::from_lines(),
+            // Which way it goes, as set (`PUT /alive/settling`), and how the
+            // shared core's steps fared: held to it beside it, and gone over
+            // by them (`merope::keeping::beside`). Counts and names only.
+            "settlingWay": { "beside": settling.0, "byCore": settling.1 },
+            "settlingBeside": crate::services::agent::merope::settling_beside_counts(),
             // Rows of the memory queue that could not be read, each passed
             // over (`memory_jobs::claim`).
             "jobsPassedOver": crate::services::agent::merope::store::memory_jobs::passed_over(),

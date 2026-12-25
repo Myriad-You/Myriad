@@ -717,6 +717,14 @@ pub fn create_agent_routes(app_state: crate::state::AppState) -> Router<crate::s
                 middleware::auth::auth_middleware,
             )),
         )
+        // 她整理聊天走哪条流程、要不要在旁边比对：只限站长，不在设置页里
+        .route(
+            "/alive/settling",
+            put(super::alive::put_settling).route_layer(from_fn_with_state(
+                app_state.clone(),
+                middleware::auth::auth_middleware,
+            )),
+        )
         // 同步她的设备：站长在站点上添加、列出、移除（会话凭据，只限站长）
         .route(
             "/devices",
