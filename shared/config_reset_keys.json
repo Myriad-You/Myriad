@@ -117,6 +117,7 @@
     "island_show_weather",
     "memory_saver_enabled",
     "merope_enabled",
+    "merope_own_face_enabled",
     "merope_speech_enabled",
     "merope_voice_mode",
     "merope_voice_voice",

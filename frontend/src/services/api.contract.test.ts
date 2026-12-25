@@ -4,6 +4,7 @@ import { getSiteFace, getWardrobeFace } from '../features/merope/api'
 import { ensureSessionStoragePolyfill } from '../test/sessionStoragePolyfill'
 import { clearCSRFToken } from '../utils/csrf'
 import { HOST_SESSION_RECHECK_EVENT } from '../utils/hostSessionFailure'
+import { subscribeToast } from '../utils/toastManager'
 import { ApiError, apiService } from './api'
 import { updateConfig } from './configApi'
 
@@ -101,6 +102,26 @@ describe('shared HTTP failures', () => {
     replies.push({ status: 429, body: { error: 'Slow down' }, headers: { 'Retry-After': '60' } })
     await assert.rejects(apiService.get('/limited'), { name: 'ApiError', status: 429, retryAfter: 60 })
     assert.equal(sent.length, 1)
+  })
+
+  it('leaves the refusals of a drawing to the page that asked for it, and says every other 429', async () => {
+    // Past the pause between two of these notices, whatever was said before.
+    const later = Date.now() + 60_000
+    mock.method(Date, 'now', () => later)
+    const said: string[] = []
+    const unsubscribe = subscribeToast(({ message }) => said.push(message))
+    try {
+      for (const code of ['own_face_daily_limit', 'own_face_busy']) {
+        replies.push({ status: 429, body: { error: 'No more', code } })
+        await assert.rejects(apiService.post('/own-face/drawings', {}), { name: 'ApiError', status: 429, code })
+      }
+      assert.deepEqual(said, [])
+      replies.push({ status: 429, body: { error: 'Slow down', code: 'rate_limited' } })
+      await assert.rejects(apiService.post('/write', {}), { name: 'ApiError', status: 429 })
+      assert.equal(said.length, 1)
+    } finally {
+      unsubscribe()
+    }
   })
 
   it('waits out one short 429 window on a read', async () => {

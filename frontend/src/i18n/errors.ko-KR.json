@@ -357,6 +357,7 @@
   "dndScheduleIncomplete": "시작과 끝을 둘 다 채우거나, 둘 다 비우세요.",
   "e2eKeyFailed": "종단간 키를 처리하지 못했어요.",
   "configSaveFailed": "사이트 설정을 저장하지 못했어요.",
+  "configNotInEffect": "설정은 저장됐지만 아직 적용되지 않았어요. 다시 저장해 주세요.",
   "configInvalid": "사이트 설정 값이 올바르지 않아요.",
   "dashboardLayoutSaveFailed": "홈 레이아웃을 저장하지 못했어요.",
   "dashboardTitleSaveFailed": "홈 제목을 저장하지 못했어요.",

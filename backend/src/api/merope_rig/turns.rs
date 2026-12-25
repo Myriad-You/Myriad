@@ -48,6 +48,15 @@ pub(super) struct Turn {
     key: String,
 }
 
+/// What came of asking for a turn among a limited number (`claim_among`).
+pub(super) enum Claimed {
+    Turn(Turn),
+    /// It is being drawn already.
+    Already,
+    /// As many are being drawn, or waiting for their place, as may be.
+    Full,
+}
+
 impl Turns {
     pub(super) const fn new() -> Self {
         Self(Mutex::new(State {
@@ -70,6 +79,23 @@ impl Turns {
         }
         state.failed.remove(key);
         Some(Turn {
+            turns: self,
+            key: key.to_string(),
+        })
+    }
+
+    /// `claim`, unless `most` of these are being drawn or waiting already.
+    pub(super) fn claim_among(&'static self, key: &str, most: usize) -> Claimed {
+        let mut state = self.state();
+        if state.drawing.contains(key) {
+            return Claimed::Already;
+        }
+        if state.drawing.len() >= most {
+            return Claimed::Full;
+        }
+        state.drawing.insert(key.to_string());
+        state.failed.remove(key);
+        Claimed::Turn(Turn {
             turns: self,
             key: key.to_string(),
         })

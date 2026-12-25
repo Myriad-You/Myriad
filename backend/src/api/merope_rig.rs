@@ -34,6 +34,10 @@ mod import;
 #[cfg(test)]
 mod lineage_tests;
 mod master;
+mod own_face;
+mod own_face_daily;
+#[cfg(test)]
+mod own_face_tests;
 mod package;
 mod parts;
 mod portrait;
@@ -152,6 +156,19 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
         .route(
             "/expressions/{kind}",
             post(expressions::generate_expression),
+        )
+        .route("/own-face", get(own_face::own_face_offered))
+        .route(
+            "/own-face/drawings",
+            post(own_face::start_drawing).layer(DefaultBodyLimit::max(own_face::MAX_BODY_BYTES)),
+        )
+        .route(
+            "/own-face/drawings/{id}",
+            get(own_face::drawing_standing).delete(own_face::call_drawing_off),
+        )
+        .route(
+            "/own-face/drawings/{id}/picture",
+            get(own_face::drawing_picture),
         )
         .route(
             "/outfits/{outfit_id}/portrait/upload",

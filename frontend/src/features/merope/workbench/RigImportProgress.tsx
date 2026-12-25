@@ -1,6 +1,8 @@
+import type { WithOwnFace } from '../assets/ownFace'
 import type { RigImport } from './useRigImport'
 import { SettingsButton } from '../../../components/settings'
 import { useI18n } from '../../../contexts/I18nContext'
+import { stuckOwnFace } from '../assets/ownFace'
 import { PsdReconciliationSummary } from './PsdReconciliationSummary'
 import {
   RIG_IMPORT_STEP_ORDER,
@@ -18,6 +20,12 @@ export function RigImportProgress({ rig }: { rig: RigImport }) {
   const { stage, steps, result, error, preflight } = rig
   // Drawings that failed are missing from this preflight: said beside what it is about to activate.
   const missing = [rig.aiExpressionsError, rig.armVariantsError].filter((message) => message !== null)
+  // Where hers did not go in, the figure keeps the eyes and mouth it always had: why, and what would change it.
+  const ownFace = (preflight?.prepared as WithOwnFace | undefined)?.ownFace
+  const stuck = ownFace?.limited ? [] : stuckOwnFace(ownFace)
+  if (ownFace?.limited) missing.push(labels.rigOwnFaceDailyLimit)
+  else if (stuck.length > 0) missing.push(labels.rigOwnFaceStuck)
+  else if (ownFace && ownFace.asked > 0 && !ownFace.eyes && !ownFace.mouth) missing.push(labels.rigOwnFaceMissed)
   if (!stage && !result && !error && !preflight) return null
   return (
     <section
@@ -54,6 +62,9 @@ export function RigImportProgress({ rig }: { rig: RigImport }) {
           )
         })}
       </ol>
+      {stage?.drawing === 'own-face' ? (
+        <p className="merope-motion-rig__hint">{labels.rigOwnFaceDrawing}</p>
+      ) : null}
       {result ? (
         <div className="merope-motion-rig__summary" role="status">
           <b>
@@ -119,6 +130,17 @@ export function RigImportProgress({ rig }: { rig: RigImport }) {
             <p key={message} className="merope-motion-rig__hint">{message}</p>
           ))
         : null}
+      {stuck.length > 0 ? (
+        <SettingsButton
+          type="button"
+          size="sm"
+          disabled={rig.importing}
+          confirm={labels.rigOwnFaceRedrawConfirm}
+          onClick={() => void rig.redrawOwnFace(stuck)}
+        >
+          {labels.rigOwnFaceRedraw}
+        </SettingsButton>
+      ) : null}
       {rig.previewRetryable ? (
         <SettingsButton
           type="button"

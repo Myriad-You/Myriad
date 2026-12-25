@@ -1322,6 +1322,8 @@
   "agentHostBackupDeleteConfirm": "Diese Sicherung löschen? Das lässt sich nicht rückgängig machen.",
   "agentPersonaSpeech": "Sprechen",
   "agentPersonaSpeechHint": "Chat-Antworten vorlesen. Aus: nur Mundbewegung.",
+  "agentPersonaOwnFace": "Eigene Augen und eigener Mund",
+  "agentPersonaOwnFaceHint": "Beim Import einer Büste werden nach dem Porträt ein bis vier weitere Bilder für lachende Augen und einen offenen Mund gezeichnet; das Bildmodell kostet dafür. Sind sie nicht brauchbar, bleiben die üblichen. Solange der Player sie nicht unterstützt, wird nichts gezeichnet.",
   "agentPersonaVoiceMode": "Ihre Stimme",
   "agentPersonaVoiceTts": "TTS",
   "agentPersonaVoiceAgora": "Agora",

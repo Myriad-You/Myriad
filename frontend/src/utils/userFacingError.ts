@@ -749,6 +749,9 @@ export function userFacingError(reason: unknown, fallback?: string): string {
   if (code === 'config_save_failed') {
     return classified(t.configSaveFailed, raw, hint)
   }
+  if (code === 'config_not_in_effect') {
+    return t.configNotInEffect
+  }
   if (is('public_config_invalid')) {
     return joinParts(
       t.configFileReadFailed,

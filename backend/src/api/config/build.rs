@@ -909,6 +909,14 @@ pub(super) fn config_response(
                     required: false,
                 },
                 ConfigField {
+                    key: "merope_own_face_enabled".to_string(),
+                    label: "Agent persona's own eyes and mouth".to_string(),
+                    field_type: "checkbox".to_string(),
+                    value: stored.merope_own_face_enabled.to_string(),
+                    placeholder: "false".to_string(),
+                    required: false,
+                },
+                ConfigField {
                     key: "merope_voice_mode".to_string(),
                     label: "Agent persona voice mode".to_string(),
                     field_type: "select".to_string(),

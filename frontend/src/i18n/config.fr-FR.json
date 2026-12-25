@@ -1322,6 +1322,8 @@
   "agentHostBackupDeleteConfirm": "Supprimer cette sauvegarde ? C'est définitif.",
   "agentPersonaSpeech": "Parler",
   "agentPersonaSpeechHint": "Lire les réponses à voix haute. Désactivé : mouvement de bouche seulement.",
+  "agentPersonaOwnFace": "Ses propres yeux et sa bouche",
+  "agentPersonaOwnFaceHint": "À l’import d’un buste, une à quatre images de plus sont dessinées d’après le portrait pour ses yeux rieurs et sa bouche ouverte ; le modèle d’image les facture. Si elles sont inutilisables, elle garde ceux d’avant. Rien n’est dessiné tant que le lecteur ne les prend pas en charge.",
   "agentPersonaVoiceMode": "Sa voix",
   "agentPersonaVoiceTts": "TTS",
   "agentPersonaVoiceAgora": "Agora",

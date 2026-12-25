@@ -1322,6 +1322,8 @@
   "agentHostBackupDeleteConfirm": "刪掉這份備份？刪了就沒有了。",
   "agentPersonaSpeech": "說話",
   "agentPersonaSpeechHint": "朗讀聊天回覆。關閉後僅保留口型。",
+  "agentPersonaOwnFace": "自己的眼睛和嘴",
+  "agentPersonaOwnFaceHint": "匯入半身形象時，照立繪多畫一到四張圖，為她做自己的笑眼和張嘴，會產生生圖費用。畫不成就用原來的。播放器尚未支援時不會畫。",
   "agentPersonaVoiceMode": "她的聲音",
   "agentPersonaVoiceTts": "TTS",
   "agentPersonaVoiceAgora": "聲網",

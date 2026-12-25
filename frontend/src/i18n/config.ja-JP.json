@@ -1322,6 +1322,8 @@
   "agentHostBackupDeleteConfirm": "このバックアップを削除しますか？元に戻せません。",
   "agentPersonaSpeech": "話す",
   "agentPersonaSpeechHint": "返信を音声で読む。オフ時は口の動きのみ。",
+  "agentPersonaOwnFace": "自分の目と口",
+  "agentPersonaOwnFaceHint": "上半身を取り込むとき、立ち絵をもとに笑った目と開いた口の絵を1〜4枚描き足します。画像生成の費用がかかります。使えないときは元のままです。プレイヤーが未対応の間は描きません。",
   "agentPersonaVoiceMode": "声",
   "agentPersonaVoiceTts": "TTS",
   "agentPersonaVoiceAgora": "Agora",

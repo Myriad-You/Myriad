@@ -4,6 +4,7 @@ import type {
   RigAssetCompileEvent,
   RigAssetPreflight,
 } from './compiler'
+import type { OwnFaceOptions } from './ownFace'
 import { prepareRigPsdImport } from '@myriad/figure/rig'
 import { API_URL } from '../../../config'
 import {
@@ -16,6 +17,7 @@ import {
 } from '../api'
 import { persistRigAsset, preflightRigAsset } from './compiler'
 import { localizeFigureError } from './figureErrors'
+import { siteOwnFace, withOrWithoutOwnFace } from './ownFace'
 
 export type {
   ImportedRigAsset,
@@ -30,7 +32,7 @@ export type {
  */
 async function prepareSitePsd(
   file: File,
-  options: Omit<RigPsdImportOptions, 'apiUrl'>,
+  options: Omit<RigPsdImportOptions, 'apiUrl'> & { ownFace?: OwnFaceOptions },
 ): Promise<PreparedRigPsdImport> {
   try {
     return await prepareRigPsdImport(file, { ...options, apiUrl: API_URL })
@@ -47,22 +49,35 @@ export async function preflightRigPsdAsset(
   signal?: AbortSignal,
   expressions?: RigPsdImportOptions['expressions'],
   armVariants?: RigPsdImportOptions['armVariants'],
+  /** Drawings of her own eyes and mouth the owner asked to have made anew. */
+  redrawOwnFace?: readonly string[],
 ): Promise<RigAssetPreflight> {
-  // Bound to the joints found on the worn bust, when that is this portrait.
-  const skeleton = await getSiteSkeleton()
-  return preflightRigAsset(
-    file,
-    sourceMasterAssetId,
-    {
-      prepare: (psd, options) =>
-        prepareSitePsd(psd, { ...options, profile: 'bust', skeleton: skeleton ?? undefined, armVariants }),
-      preview: previewMeropeRigImport,
-    },
-    onStage,
-    sourceGenerationFingerprint,
-    signal,
-    expressions,
-  )
+  const [skeleton, ownFace] = await Promise.all([
+    // Bound to the joints found on the worn bust, when that is this portrait.
+    getSiteSkeleton(),
+    siteOwnFace(signal, redrawOwnFace),
+  ])
+  return withOrWithoutOwnFace(ownFace, onStage, (ownFace, prepared) =>
+    preflightRigAsset(
+      file,
+      sourceMasterAssetId,
+      {
+        prepare: async (psd, options) => {
+          return prepared(await prepareSitePsd(psd, {
+            ...options,
+            profile: 'bust',
+            skeleton: skeleton ?? undefined,
+            armVariants,
+            ...(ownFace && { ownFace }),
+          }))
+        },
+        preview: previewMeropeRigImport,
+      },
+      onStage,
+      sourceGenerationFingerprint,
+      signal,
+      expressions,
+    ))
 }
 
 export async function commitRigPsdAsset(

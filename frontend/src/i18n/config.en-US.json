@@ -1322,6 +1322,8 @@
   "agentHostBackupDeleteConfirm": "Delete this backup? It cannot be recovered.",
   "agentPersonaSpeech": "Speak",
   "agentPersonaSpeechHint": "Speak chat replies aloud. Off: mouth movement only.",
+  "agentPersonaOwnFace": "Her own eyes and mouth",
+  "agentPersonaOwnFaceHint": "When a bust is imported, one to four extra pictures are drawn from the portrait for smiling eyes and an open mouth of her own; the image model charges for them. If they cannot be used, she keeps the usual ones. Nothing is drawn while the player does not support them.",
   "agentPersonaVoiceMode": "Her voice",
   "agentPersonaVoiceTts": "TTS",
   "agentPersonaVoiceAgora": "Agora",

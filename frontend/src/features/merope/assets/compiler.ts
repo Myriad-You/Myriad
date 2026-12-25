@@ -16,6 +16,8 @@ export interface RigAssetCompileEvent {
   stage: RigAssetCompileStage
   status: 'started' | 'completed' | 'failed'
   error?: string
+  /** What the stage waits for now: eyes and a mouth of her own being drawn. */
+  drawing?: 'own-face'
 }
 
 export interface ImportedRigAsset {
