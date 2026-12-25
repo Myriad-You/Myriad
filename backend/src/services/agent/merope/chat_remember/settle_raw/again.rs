@@ -7,6 +7,8 @@ use std::time::Duration;
 use myriad_merope::chat_remember::{Asked, Examples, Lasting};
 use myriad_merope::settle_raw::{self as raw, Line, RawDropped, RawSettled, Who};
 
+use crate::services::agent::merope::keeping::{StartDeadline, TimeLeft, at_once};
+
 /// Counts of items dropped across the passes of one stretch, by reason
 /// (counts only, never user text).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,22 +79,6 @@ pub(super) fn log_drops(user_id: i32, dropped: &DropCounts, asked_again: usize, 
     );
 }
 
-/// The `asked` list shown when asking again: `asked` with anything `newly`
-/// replaces removed and any newly recognized `notToKeep` added.
-pub(super) fn asked_for_again(asked: &[String], newly: &[Asked]) -> Vec<String> {
-    let mut next: Vec<String> = asked
-        .iter()
-        .filter(|old| !newly.iter().any(|one| one.replaces.contains(old)))
-        .cloned()
-        .collect();
-    for one in newly {
-        if !next.contains(&one.fact) {
-            next.push(one.fact.clone());
-        }
-    }
-    next
-}
-
 /// Rebuilds `(asked, system)` for the second pass only when pass-1
 /// `notToKeep` changed the active `asked` list, keeping the prompt prefix
 /// identical otherwise.
@@ -102,7 +88,7 @@ pub(super) fn prompt_for_again(
     newly: &[Asked],
     examples: Examples,
 ) -> Option<(Vec<String>, String)> {
-    let next = asked_for_again(asked, newly);
+    let next = raw::asked_for_again(asked, newly);
     (next != asked).then(|| {
         let system = raw::raw_settle_system_prompt(known, &next, examples);
         (next, system)
@@ -119,11 +105,6 @@ pub(super) fn prompt_parts<'a>(
         .map_or((asked, system), |(next, sys)| (next.as_slice(), sys.as_str()))
 }
 
-fn retain_not_dropped<T>(items: &mut Vec<T>, dropped: &BTreeSet<usize>) {
-    let mut index = 0..;
-    items.retain(|_| !dropped.contains(&index.next().unwrap_or(0)));
-}
-
 /// Filters items returned by the second pass (`again`) only against pass-1's
 /// newly recognized `notToKeep` requests (`newly`), without re-reading stored
 /// requests. If judging fails or runs out of time, drops the whole
@@ -137,25 +118,7 @@ pub(super) async fn without_newly_asked(
     if newly.is_empty() {
         return (Some(again), 0);
     }
-    enum At {
-        Lasting(usize),
-        Said(usize),
-        PutOnto(usize),
-    }
-    let mut at = Vec::new();
-    let mut items = Vec::new();
-    for (index, fact) in again.settled.lasting.iter().enumerate() {
-        at.push(At::Lasting(index));
-        items.push(fact.fact.clone());
-    }
-    for (index, said) in again.said.iter().enumerate() {
-        at.push(At::Said(index));
-        items.push(said.said.clone());
-    }
-    for (index, thing) in again.put_onto.iter().enumerate() {
-        at.push(At::PutOnto(index));
-        items.push(thing.clone());
-    }
+    let items = again.items();
     if items.is_empty() {
         return (Some(again), 0);
     }
@@ -166,6 +129,7 @@ pub(super) async fn without_newly_asked(
     {
         Ok(drop) => drop,
         Err(failure) => {
+            super::stepped::not_judged(items.len(), &failure);
             tracing::warn!(
                 user_id,
                 %failure,
@@ -175,53 +139,13 @@ pub(super) async fn without_newly_asked(
             return (None, 0);
         }
     };
-    let (mut lasting_drop, mut said_drop, mut put_onto_drop) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for index in drop {
-        match at[index] {
-            At::Lasting(i) => {
-                lasting_drop.insert(i);
-            }
-            At::Said(i) => {
-                said_drop.insert(i);
-            }
-            At::PutOnto(i) => {
-                put_onto_drop.insert(i);
-            }
-        }
-    }
-    // Remap `again.doubted` indexes if any lasting fact was dropped.
-    let mut remap = Vec::with_capacity(again.settled.lasting.len());
-    let (mut next, mut index) = (0usize, 0usize);
-    again.settled.lasting.retain(|_| {
-        let keep = !lasting_drop.contains(&index);
-        remap.push(keep.then(|| {
-            let slot = next;
-            next += 1;
-            slot
-        }));
-        index += 1;
-        keep
-    });
-    again.doubted.retain_mut(|doubt| {
-        let Some(slot) = remap.get(doubt.fact).copied().flatten() else {
-            return false;
-        };
-        doubt.fact = slot;
-        true
-    });
-    retain_not_dropped(&mut again.said, &said_drop);
-    retain_not_dropped(&mut again.put_onto, &put_onto_drop);
-    (Some(again), lasting_drop.len())
+    let facts = again.leave_out(&drop);
+    (Some(again), facts)
 }
 
 fn check_within(until: Option<std::time::Instant>) -> Duration {
     let timeout = super::super::super::memory_nodes::take_back_check::TIMEOUT;
-    until.map_or(timeout, |until| {
-        until
-            .saturating_duration_since(std::time::Instant::now())
-            .min(timeout)
-    })
+    until.map_or(timeout, |until| at_once(TimeLeft { until }).min(timeout))
 }
 
 /// Applies first-pass `doubts` feedback and, when a second-pass result exists,
@@ -274,13 +198,12 @@ pub(super) async fn with_second_pass(
 /// were removed by `again` taking back their lines.
 pub(super) async fn put_together(
     user_id: i32,
-    mut first: RawSettled,
+    first: RawSettled,
     again: RawSettled,
     else_said: &[String],
     lines: &[Line<'_>],
     within: Duration,
 ) -> (RawSettled, usize) {
-    first.dropped.merge(&again.dropped);
     let said = first
         .left
         .iter()
@@ -289,7 +212,7 @@ pub(super) async fn put_together(
         .collect::<Vec<_>>()
         .join("\n");
     let kept = &first.settled.lasting;
-    let gone = taken_back(
+    let gone: BTreeSet<usize> = taken_back(
         user_id,
         kept,
         else_said,
@@ -298,62 +221,11 @@ pub(super) async fn put_together(
         &said,
         within,
     )
-    .await;
+    .await
+    .into_iter()
+    .collect();
     let again_taken_back = gone.len();
-    let mut at = 0;
-    first.settled.lasting.retain(|_| {
-        at += 1;
-        !gone.contains(&(at - 1))
-    });
-    // A line something of it is kept from is not let go.
-    let kept = |index: &usize| (first.settled.lasting.iter()).any(|fact| fact.from.contains(index));
-    let let_go: Vec<usize> = again
-        .let_go
-        .into_iter()
-        .filter(|index| !first.let_go.contains(index) && !kept(index))
-        .collect();
-    first.let_go.extend(let_go);
-    // Replaced or taken back once, as the first answer has it.
-    let replaced: Vec<String> = first
-        .settled
-        .lasting
-        .iter()
-        .flat_map(|fact| fact.replaces.iter().cloned())
-        .collect();
-    let taken: Vec<String> = first
-        .settled
-        .took_back
-        .iter()
-        .map(|one| one.entry.clone())
-        .collect();
-    for mut fact in again.settled.lasting {
-        fact.replaces
-            .retain(|old| !replaced.contains(old) && !taken.contains(old));
-        first.settled.lasting.push(fact);
-    }
-    first.settled.took_back.extend(
-        again
-            .settled
-            .took_back
-            .into_iter()
-            .filter(|one| !replaced.contains(&one.entry) && !taken.contains(&one.entry)),
-    );
-    // What they ask of it, each once.
-    for mut one in again.asked {
-        let already = |held: &Asked| held.fact == one.fact;
-        if first.asked.iter().any(already) {
-            continue;
-        }
-        one.replaces
-            .retain(|old| !first.asked.iter().any(|held| held.replaces.contains(old)));
-        first
-            .settled
-            .took_back
-            .retain(|taken| !one.replaces.contains(&taken.entry));
-        first.asked.push(one);
-    }
-    first.left = again.left;
-    (first, again_taken_back)
+    (first.put_together(again, &gone), again_taken_back)
 }
 
 /// What `got` keeps that it doubted and was `told` to be something else they
@@ -453,7 +325,7 @@ async fn told(
     if within.is_zero() {
         return vec![None; places.len()];
     }
-    let until = std::time::Instant::now() + within;
+    let until = at_once(StartDeadline { after: within });
     let mut whole = Vec::new();
     for (place, after) in places.iter().zip(after) {
         let theirs: Vec<&str> = (kept[*place].from.iter())
@@ -488,7 +360,7 @@ async fn says(
     fact: &Lasting,
     until: std::time::Instant,
 ) -> Option<bool> {
-    let left = until.saturating_duration_since(std::time::Instant::now());
+    let left = at_once(TimeLeft { until });
     if left.is_zero() {
         return None;
     }

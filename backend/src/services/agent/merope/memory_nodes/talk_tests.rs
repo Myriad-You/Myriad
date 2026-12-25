@@ -14,6 +14,7 @@ use super::placing::{self, Line};
 use super::{Author, RowIn, audience, facts, forget, heads, inbox, read, sorting, upkeep, write};
 use crate::services::agent::memory::unified::Audience;
 use crate::services::agent::merope::chat_remember::{ChatMemoryUpdate, ChatMemoryUpdates};
+use crate::services::agent::merope::keeping;
 use crate::services::agent::merope::store::{self, Keep};
 use crate::services::channel_group::g0;
 use crate::services::her_log::pen;
@@ -589,8 +590,13 @@ async fn what_a_kept_fact_does_to_how_their_life_stands_is_written_where_it_stan
         "memory_standing_step",
         r#"{"whose":"them","set":[],"end":[],"add":[{"topic":"跑步","text":"每周三晚上夜跑"}]}"#,
     )]);
+    keeping::asked_on();
     settle(db, vec![update("每周三晚上夜跑", &[], running())]).await;
     assert_eq!(asked("memory_standing_step"), 1);
+    let asked_on = keeping::asked_on();
+    let on_nodes = Some(keeping::Lane::Nodes);
+    assert!(asked_on.contains(&("memory_standing_step", on_nodes)));
+    assert!(asked_on.iter().all(|(_, lane)| *lane == on_nodes));
     let rows = standing_rows(db).await;
     assert_eq!(rows.len(), 1);
     let (item, text, ended, sync, base) = rows[0].clone();

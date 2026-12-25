@@ -23,16 +23,20 @@ use myriad_nodes::{
     SaidBy,
     place::{self, Candidate, Item, Label, PrepareInput, ReadInput},
 };
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 
 use super::{
     Author, Error, RowIn,
     audience::{self, Speaker},
     inbox, known,
-    write::{Beside, write_with},
+    write::Beside,
 };
-use crate::services::agent::merope::call::{Ask, Voice};
+use crate::services::agent::merope::call::{self, Voice};
+use crate::services::agent::merope::keeping::{
+    Ask, Clock, HoldMind, KnownNodes, Landing, NotPlaced, OnNodes, PlaceLater, WriteNodes, Zone,
+    all_within, ask, at_once, could_not_place, not_placed, tells_let_go, want,
+};
 
 /// How long placing may take: it goes before going over the stretch, in
 /// the same job, which allows for it ([`crate::services::agent::merope::memory_jobs`]).
@@ -96,38 +100,21 @@ pub(crate) fn schema() -> Value {
 
 /// Of `refs` (`message:<id>`), those already in a span or the inbox of
 /// `user_id`'s `audience`, with the node of the span (none: the inbox).
-async fn already<C: ConnectionTrait>(
-    db: &C,
+async fn already(
+    db: &DatabaseConnection,
     user_id: i32,
     audience: &str,
     refs: &[String],
 ) -> Result<BTreeMap<String, Option<String>>, Error> {
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT r.node_id, cited.ref FROM agent_node_rows r \
-             CROSS JOIN LATERAL jsonb_array_elements_text( \
-               CASE WHEN r.body = '' THEN '[]'::jsonb \
-                    ELSE COALESCE((r.body::jsonb)->'refs', '[]'::jsonb) END) AS cited(ref) \
-             WHERE r.user_id = $1 AND r.audience = $2 AND r.kind = 'node.span' \
-               AND cited.ref = ANY($3) \
-             UNION ALL \
-             SELECT NULL, cited.ref FROM agent_node_inbox i \
-             CROSS JOIN LATERAL jsonb_array_elements_text(i.item->'refs') AS cited(ref) \
-             WHERE i.user_id = $1 AND i.audience = $2 AND cited.ref = ANY($3)",
-            [user_id.into(), audience.into(), refs.to_vec().into()],
-        ))
-        .await?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let node: Option<String> = row.try_get("", "node_id")?;
-        let reference: String = row.try_get("", "ref")?;
-        let held = out.entry(reference).or_insert(None);
-        if held.is_none() {
-            *held = node;
-        }
-    }
-    Ok(out)
+    want(
+        db,
+        OnNodes {
+            user_id,
+            audience,
+            refs,
+        },
+    )
+    .await
 }
 
 /// Places the stretch `lines` (in order) of `user_id`'s private talk; the
@@ -154,10 +141,11 @@ async fn place_within(
         return Vec::new();
     }
     let audience = audience::private_talk(user_id, site_owner);
-    let placed = match tokio::time::timeout(within, place_in(db, user_id, &audience, lines)).await {
+    let placed = match all_within(within, place_in(db, user_id, &audience, lines)).await {
         Ok(Ok(placed)) => placed,
         Err(_) => {
             tracing::info!("[memory-nodes] a stretch not placed in time: placed later");
+            not_placed(NotPlaced::OutOfTime);
             Placed {
                 missed: said_between(lines.iter()),
                 ..Placed::default()
@@ -165,6 +153,7 @@ async fn place_within(
         }
         Ok(Err(error)) => {
             tracing::warn!(%error, "[memory-nodes] a stretch could not be placed");
+            could_not_place(&error);
             Placed {
                 missed: said_between(lines.iter()),
                 ..Placed::default()
@@ -175,7 +164,15 @@ async fn place_within(
         |(from, until), (other_from, other_until)| (from.min(other_from), until.max(other_until)),
     );
     if let Some((from, until)) = still {
-        backlog::keep(db, user_id, from, until).await;
+        want(
+            db,
+            PlaceLater {
+                user_id,
+                from,
+                until,
+            },
+        )
+        .await;
     }
     placed.nodes
 }
@@ -212,7 +209,12 @@ async fn place_in(
     let placed = already(db, user_id, audience, &refs).await?;
     let mut used: Vec<String> = Vec::new();
     for node in placed.values().flatten() {
-        if let Some(node) = known::landing(db, user_id, audience, node).await?
+        let landing = Landing {
+            user_id,
+            audience,
+            node,
+        };
+        if let Some(node) = want(db, landing).await?
             && !used.contains(&node)
         {
             used.push(node);
@@ -228,13 +230,15 @@ async fn place_in(
             ..Placed::default()
         });
     }
-    let Some(pen) = crate::services::her_log::pen::think() else {
+    let Some(pen) = at_once(HoldMind) else {
         tracing::info!("[memory-nodes] a stretch not placed: her mind is on another device");
+        not_placed(NotPlaced::MindElsewhere);
         return Ok(Placed {
             nodes: used,
             ..Placed::default()
         });
     };
+    let _let_go = tells_let_go();
     // What they asked her not to keep is put nowhere, the whole of a line
     // with any of it; not told which, none is placed yet.
     let texts: Vec<String> = fresh.iter().map(|line| line.text.clone()).collect();
@@ -263,7 +267,7 @@ async fn place_in(
         .map(|line| line.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let known: Vec<known::Known> = known::known(db, user_id, audience)
+    let known: Vec<known::Known> = want(db, KnownNodes { user_id, audience })
         .await?
         .into_iter()
         .filter(|node| !node.is_person())
@@ -306,12 +310,17 @@ async fn place_in(
         }).collect::<Vec<_>>(),
     })
     .to_string();
-    let Ok(raw) = Ask::new(Voice::Judge, user_id, OPERATION)
-        .within(TIMEOUT)
-        // At most 675 measured, thinking included.
-        .output_at_most(1536)
-        .json_raw(&system_prompt(), &input, SCHEMA_NAME, &schema())
-        .await
+    let Ok(raw) = ask(Ask {
+        how: call::Ask::new(Voice::Judge, user_id, OPERATION)
+            .within(TIMEOUT)
+            // At most 675 measured, thinking included.
+            .output_at_most(1536),
+        system: &system_prompt(),
+        input: &input,
+        schema_name: SCHEMA_NAME,
+        schema: &schema(),
+    })
+    .await
     else {
         return Ok(Placed {
             nodes: used,
@@ -336,6 +345,7 @@ async fn place_in(
             ?why,
             "[memory-nodes] her placing did not read: nothing placed"
         );
+        not_placed(NotPlaced::Unread(why));
         return Ok(Placed {
             nodes: used,
             missed: said_between(fresh.iter().copied()),
@@ -344,7 +354,7 @@ async fn place_in(
     }
     let by_ref: BTreeMap<String, &Line> =
         fresh.iter().map(|line| (line.reference(), *line)).collect();
-    let today = crate::services::agent::merope::clock::today();
+    let today = at_once(Clock).with_timezone(&at_once(Zone)).date_naive();
     let mut rows = Vec::new();
     let mut beside = Beside::default();
     for span in &read.spans {
@@ -395,7 +405,17 @@ async fn place_in(
             }),
         }
     }
-    write_with(db, user_id, audience, &rows, Some(&pen), &beside).await?;
+    want(
+        db,
+        WriteNodes {
+            user_id,
+            audience,
+            rows: &rows,
+            pen: &pen,
+            beside: &beside,
+        },
+    )
+    .await?;
     Ok(Placed {
         nodes: used,
         missed: None,

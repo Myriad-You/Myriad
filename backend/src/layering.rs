@@ -374,6 +374,14 @@ fn merope_background_work_uses_the_managed_runner() {
 /// review; the list only shrinks.
 const MEROPE_RULES_STILL_HERE: &[(&str, &str)] = &[
     (
+        "services/agent/merope/keeping/kinds.rs",
+        "the site's: what the core's own steps are called in the site's counts and log",
+    ),
+    (
+        "services/agent/merope/keeping/weight.rs",
+        "the site's: how many bytes what it holds in memory for a while takes",
+    ),
+    (
         "services/agent/merope/memory_bench/aligned.rs",
         "the site's, and test only (memory_bench is cfg(test)): the memory bench's answering \
          prompt, its sections made by production's own section functions and chosen as the \

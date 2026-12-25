@@ -57,6 +57,11 @@ async fn reload_with(
     Ok(())
 }
 
+/// Her settling a talk held to the shared core's steps beside it, and gone
+/// over by them instead: set by `api::agent::alive`, not by the settings form.
+pub const MEMORY_SETTLING_BESIDE: &str = "memory_settling_beside";
+pub const MEMORY_SETTLING_BY_CORE: &str = "memory_settling_by_core";
+
 /// Store rows of settings and change the installed fields they hold, both in
 /// one turn: no reload reads or installs in between, so whichever of them, or
 /// of another writer that stores in its turn, comes last, the installed
@@ -949,6 +954,22 @@ impl ConfigService {
             }
         }
 
+        // 整理流程：旁边比对、改走共用核心；缺省都关。
+        if let Some(v) = map.get("memory_settling_beside") {
+            if let Some(b) = v.as_bool() {
+                config.memory_settling_beside = b;
+            } else if let Some(s) = v.as_str() {
+                config.memory_settling_beside = s == "true" || s == "1";
+            }
+        }
+        if let Some(v) = map.get("memory_settling_by_core") {
+            if let Some(b) = v.as_bool() {
+                config.memory_settling_by_core = b;
+            } else if let Some(s) = v.as_str() {
+                config.memory_settling_by_core = s == "true" || s == "1";
+            }
+        }
+
         // fake-IP DNS 例外（高级设置 · 网络）：缺省空；坏数据整体关闭。
         if let Some(value) = map.get("outbound_fake_ip_ranges") {
             match crate::services::outbound_security::parse_configured_fake_ip_ranges(value) {
@@ -1783,6 +1804,24 @@ mod tests {
 
         let missing = ConfigService::parse_config(HashMap::new());
         assert!(!missing.precise_location_enabled);
+    }
+
+    #[test]
+    fn parses_how_her_settling_goes_from_database_config() {
+        let read = |key: &str, value: serde_json::Value| {
+            let read = ConfigService::parse_config(HashMap::from([(key.into(), value)]));
+            (read.memory_settling_beside, read.memory_settling_by_core)
+        };
+        for on in [json!(true), json!("true"), json!("1")] {
+            assert_eq!(read("memory_settling_beside", on.clone()), (true, false));
+            assert_eq!(read("memory_settling_by_core", on), (false, true));
+        }
+        for off in [json!(false), json!("false"), json!(null), json!(1)] {
+            assert_eq!(read("memory_settling_beside", off.clone()), (false, false));
+            assert_eq!(read("memory_settling_by_core", off), (false, false));
+        }
+        let missing = ConfigService::parse_config(HashMap::new());
+        assert!(!missing.memory_settling_beside && !missing.memory_settling_by_core);
     }
 
     #[test]

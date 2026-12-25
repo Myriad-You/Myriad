@@ -25,81 +25,28 @@
 use std::collections::{BTreeMap, HashMap};
 
 use myriad_nodes::stands::{
-    self, BuildDueInput, BuildInput, BuildReadInput, DueNodeIn, FactIn, KnownIn, Left, NodeIn,
-    RowOut, StandingRowIn, StepInput, StepPrepared, StepReadInput,
+    self, BuildDueInput, BuildInput, BuildReadInput, FactIn, KnownIn, Left, NodeIn, RowOut,
+    StepInput, StepPrepared, StepReadInput,
 };
 use sea_orm::DatabaseConnection;
 
-use super::{Author, Error, RowIn, facts::Fact, placements, read, standing_batch, write};
+use super::{Author, Error, RowIn, facts::Fact, read, standing_batch, write};
 use crate::services::agent::memory::unified::Audience;
+pub(super) use crate::services::agent::merope::keeping::standing_on;
+use crate::services::agent::merope::keeping::{
+    self, Ask, BuiltEmpty, FoldedNode, Heads, LearnedOn, PlacementOf, StandingOn, StandingSeen,
+    StandingStarted, StillHeld, SyncNow, TakenBackHere, Told, Wait, WriteNodes, Zone, at_once, wait,
+    want,
+};
 use crate::services::her_log::pen::Thought;
 
 /// The day of `micros` in her zone, as the core takes a day.
 pub(super) fn day_of(micros: i64) -> Option<String> {
     chrono::DateTime::from_timestamp_micros(micros).map(|at| {
-        at.with_timezone(&crate::services::agent::merope::clock::zone())
+        at.with_timezone(&at_once(Zone))
             .format("%Y-%m-%d")
             .to_string()
     })
-}
-
-/// Each of `nodes` (of `owner`'s `audience`) with the authors and items of
-/// its 「现在」 rows, each once, ended ones too: her line on a repository
-/// is hers but no one's life, and only the core tells them apart. A
-/// forgotten row (a stub, its body gone) stands for nothing, nor does one
-/// hidden as resting on a memory they took back ([`super::hidden`]).
-pub(super) async fn standing_on<C: sea_orm::ConnectionTrait>(
-    db: &C,
-    owner: i32,
-    audience: &str,
-    nodes: &[String],
-) -> Result<Vec<DueNodeIn>, Error> {
-    use sea_orm::{DatabaseBackend, Statement};
-    let rows = db
-        .query_all_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT row_id, node_id, author, \
-             CASE WHEN body LIKE '{%' THEN body::jsonb->>'item' END AS item FROM agent_node_rows \
-             WHERE user_id = $1 AND audience = $2 AND kind = $3 AND body <> '' \
-             AND node_id = ANY($4)",
-            [
-                owner.into(),
-                audience.into(),
-                stands::KIND.into(),
-                nodes.to_vec().into(),
-            ],
-        ))
-        .await?;
-    let mut on: Vec<DueNodeIn> = nodes
-        .iter()
-        .map(|node| DueNodeIn {
-            node: node.clone(),
-            standing: Vec::new(),
-        })
-        .collect();
-    let hidden = if rows.is_empty() {
-        Default::default()
-    } else {
-        super::hidden::going_of(db, owner, audience).await?
-    };
-    let mut seen = std::collections::HashSet::new();
-    for row in &rows {
-        let id: String = row.try_get("", "row_id")?;
-        let node: String = row.try_get("", "node_id")?;
-        let author: String = row.try_get("", "author")?;
-        let item: Option<String> = row.try_get("", "item")?;
-        if hidden.contains(&id) || !seen.insert((node.clone(), author, item)) {
-            continue;
-        }
-        let standing = StandingRowIn {
-            author: row.try_get("", "author")?,
-            item: row.try_get("", "item")?,
-        };
-        if let Some(due) = on.iter_mut().find(|due| due.node == node) {
-            due.standing.push(standing);
-        }
-    }
-    Ok(on)
 }
 
 /// Times the fast model is asked before what it was asked goes unanswered:
@@ -116,20 +63,12 @@ pub(super) async fn standing_on<C: sea_orm::ConnectionTrait>(
 const ASKED: usize = super::super::store::memory_jobs::MAX_ATTEMPTS as usize;
 
 /// How long before asking again after the `failed`th ask failed: as long as
-/// a memory job waits (`store::memory_jobs::again_in`). Not at all in a test
-/// build, outside a memory bench question, whose network is real.
+/// a memory job waits (`store::memory_jobs::again_in`).
 fn wait_before(failed: usize) -> std::time::Duration {
     let failed = u8::try_from(failed).unwrap_or(u8::MAX);
-    let wait = std::time::Duration::from_secs(
+    std::time::Duration::from_secs(
         super::super::store::memory_jobs::again_in(failed).unsigned_abs(),
-    );
-    #[cfg(test)]
-    let wait = if crate::services::ai_cost_ledger::spent::counting() {
-        wait
-    } else {
-        std::time::Duration::ZERO
-    };
-    wait
+    )
 }
 
 /// How writing 「现在」 went wrong since the site started, for its status:
@@ -144,10 +83,10 @@ pub(crate) struct Failures {
     pub(crate) not_written: u64,
 }
 
-static ASKED_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static UNANSWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static ASKED_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static UNANSWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(super) static UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NOT_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static NOT_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`Failures`] so far.
 pub(crate) fn failures() -> Failures {
@@ -161,6 +100,7 @@ pub(crate) fn failures() -> Failures {
 }
 
 pub(super) fn counted(counter: &std::sync::atomic::AtomicU64) -> u64 {
+    super::stepped::tally(counter, 1);
     counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
@@ -191,18 +131,25 @@ pub(super) async fn ask(
     let mut before = Vec::new();
     for asked in 1..=ASKED {
         if asked > 1 {
-            tokio::time::sleep(wait_before(asked - 1)).await;
+            let long = wait_before(asked - 1);
+            #[cfg(not(test))]
+            wait(Wait { long }).await;
+            // Not at all in a test build, outside a memory bench question,
+            // whose network is real, or where a test says so.
+            #[cfg(test)]
+            if crate::services::ai_cost_ledger::spent::counting() || keeping::waits(long) {
+                wait(Wait { long }).await;
+            }
         }
-        let answer =
-            super::super::call::Ask::new(super::super::call::Voice::Judge, user_id, operation)
+        let answer = keeping::ask(Ask {
+            how: super::super::call::Ask::new(super::super::call::Voice::Judge, user_id, operation)
                 .cached(super::super::call::STANDING_CACHE)
-                .output_at_most(output)
-                .json_raw(
-                    &prepared.system,
-                    &prepared.input,
-                    schema_name,
-                    &prepared.schema,
-                );
+                .output_at_most(output),
+            system: &prepared.system,
+            input: &prepared.input,
+            schema_name,
+            schema: &prepared.schema,
+        });
         #[cfg(not(test))]
         let answer = answer.await;
         #[cfg(test)]
@@ -223,6 +170,7 @@ pub(super) async fn ask(
             // What failed, not what was asked: no words of theirs.
             Err(_) if asked < ASKED => {
                 let total = counted(&ASKED_AGAIN);
+                keeping::tell(Told::AskedAgain { operation, asked });
                 tracing::info!(
                     operation,
                     asked,
@@ -232,6 +180,7 @@ pub(super) async fn ask(
             }
             Err(_) => {
                 let total = counted(&UNANSWERED);
+                keeping::tell(Told::Unanswered { operation, asked });
                 tracing::warn!(
                     operation,
                     asked,
@@ -279,12 +228,20 @@ pub(super) async fn write_rows(
             unless_built: building,
             ..Default::default()
         };
-        match write::write_with(db, owner, audience, &rows, Some(pen), &beside).await {
+        let write = WriteNodes {
+            user_id: owner,
+            audience,
+            rows: &rows,
+            pen,
+            beside: &beside,
+        };
+        match want(db, write).await {
             // Left out whole: one of hers stood there by then.
             Ok(done) if building && done.rows.is_empty() => {}
             Ok(_) => written += rows.len(),
             Err(error) => {
                 let total = counted(&NOT_WRITTEN);
+                keeping::tell(Told::NotWritten { node: node.clone() });
                 tracing::warn!(%error, node, total, "[memory-nodes] how things stand not written")
             }
         }
@@ -380,7 +337,11 @@ async fn build_on(
         written: 0,
         asked: 0,
     };
-    for head in read::heads(db, owner, audience, None).await? {
+    let heads = Heads {
+        user_id: owner,
+        audience,
+    };
+    for head in want(db, heads).await? {
         if !matches!(head.kind.as_deref(), Some("topic") | Some("person"))
             || only.is_some_and(|only| !only.contains(&head.node_id))
         {
@@ -389,22 +350,36 @@ async fn build_on(
         if at_most.is_some_and(|at_most| built.asked >= at_most) {
             break;
         }
-        let Some(folded) = read::node(db, owner, audience, &head.node_id).await? else {
+        let node = FoldedNode {
+            user_id: owner,
+            audience,
+            node: &head.node_id,
+        };
+        let Some(folded) = want(db, node).await? else {
             continue;
         };
         // Which entries it holds as read: kept if it is built to nothing,
         // so it is not asked again until they change.
         let seen = super::unbuilt::seen(&folded);
+        let built_empty = || BuiltEmpty {
+            user_id: owner,
+            audience,
+            node: &head.node_id,
+            seen: &seen,
+        };
         let ids: Vec<String> = read::entries_of(&folded)
             .into_iter()
             .flat_map(|entry| entry.memories)
             .collect();
-        let held: Vec<String> = super::known::held(db, ids.clone())
+        let still = StillHeld {
+            memories: ids.clone(),
+        };
+        let held: Vec<String> = want(db, still)
             .await?
             .into_iter()
             .filter(|id| !leave_out.contains(id))
             .collect();
-        let learned: BTreeMap<String, String> = super::known::learned(db, ids)
+        let learned: BTreeMap<String, String> = want(db, LearnedOn { memories: ids })
             .await?
             .into_iter()
             .filter_map(|(id, at)| Some((id, day_of(at)?)))
@@ -425,7 +400,7 @@ async fn build_on(
             // `build_waiting` until something on it changes. Not when a stretch left
             // its facts out: the step after reads those.
             if leave_out.is_empty() {
-                super::unbuilt::built_empty(db, owner, audience, &head.node_id, &seen).await;
+                want(db, built_empty()).await;
             }
             continue;
         }
@@ -442,30 +417,37 @@ async fn build_on(
         )
         .await
         else {
+            keeping::tell(Told::NoAnswer { building: true });
             tracing::info!("[memory-nodes] how things stand on a node not built: no answer");
             continue;
         };
         let read = stands::build_read(BuildReadInput {
             output,
-            sync: super::share::sync_for(db, owner).await,
+            sync: want(db, SyncNow { owner }).await,
             node: input.node,
             held: input.held,
             learned: input.learned,
         })?;
         if read.unreadable {
             let total = counted(&UNREADABLE);
+            keeping::tell(Told::Unreadable { building: true });
             tracing::info!(
                 total,
                 "[memory-nodes] how things stand on a node not built: the answer read as nothing"
             );
             // As one built to nothing: the same again is not asked hour
             // after hour.
-            super::unbuilt::built_empty(db, owner, audience, &head.node_id, &seen).await;
+            want(db, built_empty()).await;
             continue;
         }
         // Items of the answer the core left out: how many, and why; never
         // the words.
         if !read.dropped.is_empty() {
+            keeping::tell(Told::ItemsLeftOut {
+                node: head.node_id.clone(),
+                kept: read.rows.len(),
+                dropped: read.dropped.clone(),
+            });
             tracing::info!(
                 node = %head.node_id,
                 kept = read.rows.len(),
@@ -474,17 +456,31 @@ async fn build_on(
             );
         }
         if read.rows.is_empty() {
-            super::unbuilt::built_empty(db, owner, audience, &head.node_id, &seen).await;
+            want(db, built_empty()).await;
             continue;
         }
         let started = read.rows.clone();
         built.written += write_rows(db, owner, audience, read.rows, true, pen).await;
-        super::kept::started(db, owner, audience, &started).await;
+        want(
+            db,
+            StandingStarted {
+                user_id: owner,
+                audience,
+                rows: &started,
+            },
+        )
+        .await;
     }
     Ok(built)
 }
 
 pub(super) fn log_left(memory: Option<&str>, left: &[Left]) {
+    if !left.is_empty() {
+        keeping::tell(Told::LeftAsItIs {
+            memory: memory.map(str::to_string),
+            left: left.to_vec(),
+        });
+    }
     for one in left {
         tracing::info!(
             memory = memory.unwrap_or("batch"),
@@ -511,11 +507,23 @@ pub(crate) async fn after_settled(
     replaced: &[String],
     pen: &Thought,
 ) -> Result<usize, Error> {
+    if let Some(another_way) =
+        super::stepped::after_settled(db, user_id, owner, present, audience, facts, replaced, pen)
+    {
+        return another_way.await;
+    }
     let mut written = 0;
     // What rests on a memory they took back goes before anything is read
     // here: forgetting never reached it if it was taken back on another of
     // her ends, or before forgetting reached 「现在」.
-    super::forget::taken_back_here(db, owner, audience).await?;
+    want(
+        db,
+        TakenBackHere {
+            user_id: owner,
+            audience,
+        },
+    )
+    .await?;
     if facts.is_empty() {
         return Ok(0);
     }
@@ -524,7 +532,10 @@ pub(crate) async fn after_settled(
     // before this stretch, so what it changes is changed, not only started.
     let mut touched: Vec<String> = Vec::new();
     for fact in facts {
-        if let Some(node) = placements::placement(db, &fact.memory)
+        let placement = PlacementOf {
+            memory: &fact.memory,
+        };
+        if let Some(node) = want(db, placement)
             .await?
             .and_then(|placement| placement.node_id)
             && !touched.contains(&node)
@@ -532,8 +543,13 @@ pub(crate) async fn after_settled(
             touched.push(node);
         }
     }
+    let standing = StandingOn {
+        user_id: owner,
+        audience,
+        nodes: &touched,
+    };
     let due = stands::build_due(&BuildDueInput {
-        nodes: standing_on(db, owner, audience, &touched).await?,
+        nodes: want(db, standing).await?,
     });
     if due.due {
         let kept: Vec<String> = facts.iter().map(|fact| fact.memory.clone()).collect();
@@ -553,7 +569,11 @@ pub(crate) async fn after_settled(
         .await?
         .written;
     }
-    let heads: HashMap<String, read::Head> = read::heads(db, owner, audience, None)
+    let heads = Heads {
+        user_id: owner,
+        audience,
+    };
+    let heads: HashMap<String, read::Head> = want(db, heads)
         .await?
         .into_iter()
         .map(|head| (head.node_id.clone(), head))
@@ -596,13 +616,14 @@ async fn step_single(
     .await
     else {
         if !prepared.skip {
+            keeping::tell(Told::NoAnswer { building: false });
             tracing::info!("[memory-nodes] how things stand not asked: no answer");
         }
         return Ok(0);
     };
     let read = stands::step_read(StepReadInput {
         output,
-        sync: super::share::sync_for(db, owner).await,
+        sync: want(db, SyncNow { owner }).await,
         fact: step.fact,
         known: step.known,
         nodes: step.nodes,
@@ -610,6 +631,7 @@ async fn step_single(
     })?;
     if read.unreadable {
         let total = counted(&UNREADABLE);
+        keeping::tell(Told::Unreadable { building: false });
         tracing::info!(
             total,
             "[memory-nodes] how things stand not written: the answer read as nothing"
@@ -619,7 +641,16 @@ async fn step_single(
     log_left(Some(&fact.memory), &read.left);
     let still = read.still_so;
     let written = write_rows(db, owner, audience, read.rows, false, pen).await;
-    super::kept::seen(db, owner, audience, &fact.memory, &still).await;
+    want(
+        db,
+        StandingSeen {
+            user_id: owner,
+            audience,
+            fact: &fact.memory,
+            still: &still,
+        },
+    )
+    .await;
     Ok(written)
 }
 
@@ -648,7 +679,10 @@ async fn step_of(
             .collect();
     let ids = own.iter().chain(known.iter().flat_map(|k| k.on.iter()));
     let nodes = standing_batch::collect_nodes(db, owner, audience, ids, heads).await?;
-    let learned = super::known::learned(db, vec![fact.memory.clone()])
+    let learned = LearnedOn {
+        memories: vec![fact.memory.clone()],
+    };
+    let learned = want(db, learned)
         .await?
         .get(&fact.memory)
         .and_then(|at| day_of(*at));
@@ -673,6 +707,7 @@ async fn step_of(
 
 #[cfg(test)]
 mod tests {
+    use super::super::stepped::tallied;
     use super::*;
 
     fn prepared() -> StepPrepared {
@@ -683,10 +718,6 @@ mod tests {
             input: "{}".into(),
         }
     }
-
-    /// The counts are the site's, shared by every test thread: one test
-    /// of them at a time.
-    static COUNTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// The model, as the scene answers it: `answers` in turn, `None` a
     /// call that failed.
@@ -706,49 +737,45 @@ mod tests {
     /// again and then none answered is one lost, for the status to show.
     #[tokio::test]
     async fn a_call_that_keeps_failing_is_asked_again_and_counted() {
-        let _one = COUNTING.lock().await;
-        let before = failures();
         answering(vec![None, None, None]);
-        let answer = ask(
+        let before = failures();
+        let (answer, counts) = tallied(ask(
             7,
             "memory_standing_step",
             "standing_step",
             STEP_OUTPUT,
             &prepared(),
-        )
+        ))
         .await;
         crate::services::channel_group::g0::leave();
         assert_eq!(answer, None);
-        let after = failures();
-        assert_eq!(after.asked_again - before.asked_again, 2);
-        assert_eq!(after.unanswered - before.unanswered, 1);
+        assert_eq!(counts, [2, 1, 0, 0]);
+        // The site's own, which other tests may add to meanwhile.
+        let now = failures();
+        assert!(now.asked_again >= before.asked_again + 2);
+        assert!(now.unanswered > before.unanswered);
     }
 
     #[tokio::test]
     async fn a_call_answered_the_second_time_is_not_lost() {
-        let _one = COUNTING.lock().await;
-        let before = failures();
         answering(vec![None, Some("{\"items\":[]}")]);
-        let answer = ask(
+        let (answer, counts) = tallied(ask(
             7,
             "memory_standing_step",
             "standing_step",
             STEP_OUTPUT,
             &prepared(),
-        )
+        ))
         .await;
         crate::services::channel_group::g0::leave();
         assert_eq!(answer.as_deref(), Some("{\"items\":[]}"));
-        let after = failures();
-        assert_eq!(after.asked_again - before.asked_again, 1);
-        assert_eq!(after.unanswered, before.unanswered);
+        assert_eq!(counts, [1, 0, 0, 0]);
     }
 
     /// In a memory bench question an ask again waits as a memory job does,
     /// 5 s and then 30 s, and an answer that comes leaves the run unfailed.
     #[tokio::test(start_paused = true)]
     async fn in_a_bench_question_an_ask_again_waits_as_a_memory_job_does() {
-        let _one = COUNTING.lock().await;
         answering(vec![None, None, Some("{\"items\":[]}")]);
         let started = tokio::time::Instant::now();
         let (answer, failed) = crate::services::ai_cost_ledger::spent::failures_in(ask(

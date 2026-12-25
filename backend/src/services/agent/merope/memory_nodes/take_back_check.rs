@@ -477,20 +477,20 @@ async fn says(
     kept: &str,
     within: Duration,
 ) -> Result<Option<myriad_merope::take_back_check::Says>, ()> {
-    use super::super::call::{Ask, Failure, Voice};
+    use super::super::call::{self, Failure, Voice};
+    use super::super::keeping::{Ask, ask};
     use myriad_merope::take_back_check as check;
     let mut input: serde_json::Value =
         serde_json::from_str(&check::input("", kept)).map_err(drop)?;
     input["line"] = crate::services::agent::memory::origins::folded(line).into();
-    let answer = Ask::new(Voice::Judge, user_id, "take_back_check")
-        .within(within)
-        .json_raw(
-            &check::system(),
-            &input.to_string(),
-            check::SCHEMA_NAME,
-            &check::schema(),
-        )
-        .await;
+    let answer = ask(Ask {
+        how: call::Ask::new(Voice::Judge, user_id, "take_back_check").within(within),
+        system: &check::system(),
+        input: &input.to_string(),
+        schema_name: check::SCHEMA_NAME,
+        schema: &check::schema(),
+    })
+    .await;
     match answer {
         Err(
             Failure::Unavailable
@@ -520,7 +520,7 @@ pub(crate) async fn takes_back(
         return None;
     }
     let says = says(user_id, said, kept, TIMEOUT.min(within));
-    match tokio::time::timeout(within, says).await {
+    match super::super::keeping::cut_after(within, says).await {
         Ok(Ok(Some(says))) => Some(says == Says::TakesBack),
         _ => None,
     }

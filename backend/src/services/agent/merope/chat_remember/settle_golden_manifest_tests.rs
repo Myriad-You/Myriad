@@ -166,18 +166,44 @@ pub(super) fn entries(manifest: &Value) -> usize {
     }
 }
 
+/// How a call was asked beside its words, its schema kept as a hash of the
+/// bytes sent.
+fn how(asked: &Value) -> Value {
+    let mut how = asked.clone();
+    how["schema"] = hex::encode(Sha256::digest(asked["schema"].to_string().as_bytes())).into();
+    how
+}
+
 /// The manifest of what the script left in `db`: `calls`, what the model
-/// was asked in order, kept as hashes.
-pub(super) async fn of(db: &DatabaseConnection, start: At, end: At, calls: &[Value]) -> Value {
+/// was asked in order, kept as hashes, each with how it was asked
+/// (`asked_how`: the cache, the output limit, the schema, the voice).
+pub(super) async fn of(
+    db: &DatabaseConnection,
+    start: At,
+    end: At,
+    calls: &[Value],
+    asked_how: &[Value],
+) -> Value {
     let times = Times::new(start, end);
+    assert_eq!(
+        calls.len(),
+        asked_how.len(),
+        "a call without how it was asked"
+    );
     let prompts: Vec<Value> = calls
         .iter()
-        .map(|call| {
+        .zip(asked_how)
+        .map(|(call, asked)| {
+            assert_eq!(call["operation"], asked["operation"]);
             let mut hash = Sha256::new();
             hash.update(call["system"].as_str().unwrap_or("").as_bytes());
             hash.update([0]);
             hash.update(call["input"].as_str().unwrap_or("").as_bytes());
-            json!({ "operation": call["operation"], "sha256": hex::encode(hash.finalize()) })
+            json!({
+                "operation": call["operation"],
+                "sha256": hex::encode(hash.finalize()),
+                "how": how(asked),
+            })
         })
         .collect();
     // What she keeps, in the order of when it was said.

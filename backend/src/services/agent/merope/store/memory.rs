@@ -2,6 +2,7 @@
 
 use super::*;
 use chrono::Datelike;
+use myriad_memory::keep;
 
 /// Commit a validated extraction atomically. The input anchor is captured when
 /// the utterance is persisted, before reply generation and model extraction.
@@ -69,7 +70,17 @@ impl Keep {
 
     /// Kept for good, whichever way.
     fn for_good(self) -> bool {
-        matches!(self, Self::Lasting | Self::Asked)
+        self.rules().for_good()
+    }
+
+    /// As the shared core has it.
+    fn rules(self) -> keep::Keep {
+        match self {
+            Self::Note => keep::Keep::Note,
+            Self::LetGo => keep::Keep::LetGo,
+            Self::Lasting => keep::Keep::Lasting,
+            Self::Asked => keep::Keep::Asked,
+        }
     }
 }
 
@@ -148,6 +159,10 @@ mod asked_tests;
 #[cfg(test)]
 #[path = "memory_own_tests.rs"]
 mod own_tests;
+
+#[cfg(test)]
+#[path = "memory_keep_tests.rs"]
+mod keep_tests;
 
 /// One update alone, as [`apply_chat_memory_updates_on`] applies each, with
 /// no line it was taken back in.
@@ -244,6 +259,36 @@ impl<'a> Said<'a> {
     }
 }
 
+/// Memories as the core reads them.
+fn held(rows: &[crate::services::agent::memory::unified::MemoryRecord]) -> Vec<keep::Held<'_>> {
+    rows.iter()
+        .map(|row| keep::Held {
+            id: &row.id,
+            content: &row.content,
+            source: &row.source,
+        })
+        .collect()
+}
+
+/// Who a row of a talk in front of `present` is kept for, as the core says.
+fn heard_by(
+    by: keep::HeardBy,
+    present: &crate::services::agent::memory::unified::Audience,
+) -> anyhow::Result<crate::services::agent::memory::unified::Audience> {
+    use crate::services::agent::memory::unified;
+    match by {
+        keep::HeardBy::Here => Ok(present.clone()),
+        // What they ask not to be kept holds everywhere, and is repeated
+        // nowhere.
+        keep::HeardBy::NoOne => Ok(unified::Audience::private(unified::NO_ONE)),
+        // Written on their own (`unified::remember_own`,
+        // `remember_said_of_herself`): never as one of theirs.
+        keep::HeardBy::Own | keep::HeardBy::AsOwnSaid => {
+            anyhow::bail!("a memory of hers given as one of a talk")
+        }
+    }
+}
+
 async fn apply_one<C: ConnectionTrait + sea_orm::TransactionTrait>(
     db: &C,
     user_id: i32,
@@ -267,116 +312,48 @@ async fn apply_one<C: ConnectionTrait + sea_orm::TransactionTrait>(
         return Ok(false);
     }
     use crate::services::agent::memory::unified;
-    use unified::SHORT_NOTE_SOURCE;
-    let mut rows =
-        unified::active_in(db, user_id, present, &unified::MemoryKind::ABOUT_PERSON).await?;
+    let rows = unified::active_in(db, user_id, present, &unified::MemoryKind::ABOUT_PERSON).await?;
     // What they asked her not to keep holds wherever it was asked, and is
     // taken back wherever they take it back.
     let asked = unified::asked_not_to_keep(db, user_id).await?;
-    for row in &asked {
-        if !rows.iter().any(|one| one.id == row.id) {
-            rows.push(row.clone());
-        }
-    }
-    let own = |row: &unified::MemoryRecord| (row.source == SHORT_NOTE_SOURCE) != keep.for_good();
-    // A short note takes back only short notes: what she knows for good
-    // changes once the stretch is gone over, with all of it in view. What
-    // is only taken back is let go wherever it is kept.
-    // Going over changes what she knows for good from what they said here
-    // and what they asked: not what another end kept, nor an event.
-    let said_here =
-        |row: &unified::MemoryRecord| row.source == "chat" || row.source == unified::ASKED_SOURCE;
-    let may_take = |row: &unified::MemoryRecord| match keep {
-        Keep::Note => own(row),
-        Keep::LetGo => own(row) || said_here(row),
-        Keep::Lasting | Keep::Asked => said_here(row),
+    // What it takes the place of, whether she has it already, and what waits
+    // for a second look: the shared core's to say. Read anew for each update,
+    // so one sees what the one before it wrote.
+    let one = keep::Told {
+        fact: update.fact.as_deref(),
+        supersedes: &update.supersedes,
+        settling,
+        keep: keep.rules(),
     };
-    // What it names that is hers to leave as it is (what another end kept,
-    // an event), or no longer there, is left out of it: the fact it tells is
-    // kept all the same.
-    let mut supersedes: Vec<String> = Vec::new();
-    for old in &update.supersedes {
-        let there = rows.iter().any(|row| {
-            may_take(row) && &super::super::ingest::compact_summary(&row.content) == old
-        });
-        if there && !supersedes.contains(old) {
-            supersedes.push(old.clone());
-        }
-    }
-    if update.fact.is_none() && supersedes.is_empty() {
-        return Ok(false);
-    }
-    let mut targets = Vec::new();
-    // Of those, what they asked her not to keep: theirs to let her keep
-    // again, only once a second look agrees that they do.
-    let mut asked_targets = Vec::new();
-    // The row that already says the new fact, when one does: a short note
-    // is not taken of what she already knows anywhere; what is kept for
-    // good is not kept twice there.
-    let mut duplicate = None;
-    // The short notes this keeps for good: those it was put together from,
-    // and any that say just what it says. A note is not what she already
-    // knows for good; the fact takes its place and the note points at it.
-    let lasting_fact = keep.for_good()
-        && update
-            .fact
-            .as_deref()
-            .is_some_and(|fact| !unified::normalize_content(fact).is_empty());
-    let mut settles: Vec<String> = Vec::new();
-    for note in rows {
-        let content = super::super::ingest::compact_summary(&note.content);
-        if may_take(&note) && supersedes.contains(&content) {
-            if note.source == unified::ASKED_SOURCE && update.fact.is_none() {
-                asked_targets.push(note.id);
-            } else {
-                targets.push(note.id);
-            }
-        } else if lasting_fact
-            && note.source == SHORT_NOTE_SOURCE
-            && (settling.contains(&note.id) || update.fact.as_ref() == Some(&content))
-        {
-            settles.push(note.id);
-        } else if update.fact.as_ref() == Some(&content)
-            && (!keep.for_good() || own(&note))
-            && (keep != Keep::Asked || note.source == unified::ASKED_SOURCE)
-        {
-            duplicate = Some(note.id);
-        }
-    }
-    if !asked_targets.is_empty() {
+    let keep::Applied { hold_asked, change } = keep::apply_one(&held(&rows), &held(&asked), &one);
+    if !hold_asked.is_empty() {
         super::super::memory_nodes::take_back_check::hold_asked(
             db,
             user_id,
-            &asked_targets,
+            &hold_asked,
             said.took_back,
         )
         .await?;
-        if targets.is_empty() {
-            return Ok(false);
-        }
     }
+    let Some(change) = change else {
+        return Ok(false);
+    };
+    let (targets, settles) = (change.superseded, change.settled);
     // The corrected rows point at what holds the fact now: the new row, or
     // the one that already said it; nothing when it was only taken back.
-    let insert = update.fact.as_ref().filter(|_| duplicate.is_none());
-    match insert {
-        Some(fact) => {
+    match change.then {
+        keep::Then::Insert(insert) => {
             let replaced = unified::remember_in_place_of_each(
                 db,
                 unified::NewMemory {
                     user_id,
-                    kind: unified::MemoryKind::Fact,
-                    content: fact.clone(),
+                    kind: insert.kind,
+                    content: update.fact.clone().unwrap_or_default(),
                     evidence: update.evidence.clone(),
-                    speaker: unified::Speaker::User,
+                    speaker: insert.speaker,
                     source: keep.source(),
-                    // What they ask not to be kept holds everywhere, and
-                    // is repeated nowhere.
-                    audience: if keep == Keep::Asked {
-                        unified::Audience::private(unified::NO_ONE)
-                    } else {
-                        present.clone()
-                    },
-                    importance: if keep == Keep::Asked { 1.0 } else { 0.6 },
+                    audience: heard_by(insert.heard_by, present)?,
+                    importance: insert.importance,
                     concepts: update.concepts.clone(),
                 },
                 &[
@@ -401,17 +378,17 @@ async fn apply_one<C: ConnectionTrait + sea_orm::TransactionTrait>(
                 said.tell(db, &id).await?;
             }
         }
-        None => {
-            unified::retire_in_favor_of(db, user_id, &targets, "superseded", duplicate.as_deref())
-                .await?;
-            if let Some(holder) = &duplicate {
-                unified::retire_in_favor_of(db, user_id, &settles, "settled", Some(holder)).await?;
-                said.tell(db, holder).await?;
-                if keep == Keep::Asked {
-                    super::super::memory_nodes::take_back_check::held_to(db, user_id, holder)
-                        .await?;
-                }
-            } else if keep != Keep::Note {
+        keep::Then::Held { by, held_to } => {
+            unified::retire_in_favor_of(db, user_id, &targets, "superseded", Some(&by)).await?;
+            unified::retire_in_favor_of(db, user_id, &settles, "settled", Some(&by)).await?;
+            said.tell(db, &by).await?;
+            if held_to {
+                super::super::memory_nodes::take_back_check::held_to(db, user_id, &by).await?;
+            }
+        }
+        keep::Then::LetGo { hold } => {
+            unified::retire_in_favor_of(db, user_id, &targets, "superseded", None).await?;
+            if hold {
                 // Taken back, plainly, with nothing in its place: what they
                 // took back going over a stretch (`tookBack`), or a line
                 // that keeps nothing and only lets go. The memory goes now,
@@ -431,11 +408,10 @@ async fn apply_one<C: ConnectionTrait + sea_orm::TransactionTrait>(
             }
         }
     }
-    let applied = !targets.is_empty() || insert.is_some();
-    if applied && !keep.for_good() {
+    if change.mark {
         mark_applied(db, user_id, input_at, present).await?;
     }
-    Ok(applied)
+    Ok(change.applied)
 }
 
 /// Where what they said was last gone over, per person and place.
