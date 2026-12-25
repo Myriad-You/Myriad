@@ -22,6 +22,8 @@
 //! them; in a group, there. What is on her mind about people is part of how
 //! an exchange left her.
 
+#[path = "inner_first.rs"]
+mod first;
 #[path = "inner_not_kept.rs"]
 mod not_kept;
 
@@ -164,6 +166,13 @@ pub fn spawn_after(db: DatabaseConnection, request: &UserRequest, reply: &str) {
     let present = super::audience_for(request);
     let turn = super::turn_context(request);
     let at = request.timestamp;
+    // She said something first in a group: there was no exchange with anyone.
+    if request.context.as_ref().is_some_and(|context| context.nobody_said) {
+        if let Some(venue) = present.group_id().map(str::to_string) {
+            first::spawn(db, user_id, venue, reply, history, at);
+        }
+        return;
+    }
     crate::services::agent::merope::background::spawn("inner state", async move {
         reflect(
             &db, user_id, &user_text, &reply, history, &present, &turn, at,
@@ -336,10 +345,7 @@ async fn compile(
         .filter_map(|index| threads.get(*index).map(|thread| thread.id.clone()))
         .collect();
     if let Some(venue) = &in_group {
-        for kept in reflected.keep.iter().take(MAX_KEPT) {
-            super::threads::keep_in_group(db, venue, kept, at).await;
-        }
-        super::threads::close_in_group(db, venue, &done, "taken_up").await;
+        come_back_in_group(db, venue, &reflected.keep, &done, at).await;
     }
     if private {
         // What they said this turn, which what she keeps grew from.
@@ -375,6 +381,20 @@ async fn compile(
         super::sore::keep(db, user_id, at, &hurt.what, hurt.weight).await;
     }
     Some(reflected.inner)
+}
+
+/// What she would come back to in the group `venue`, and what she just did.
+async fn come_back_in_group(
+    db: &DatabaseConnection,
+    venue: &str,
+    keep: &[super::threads::Kept],
+    done: &[String],
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    for kept in keep.iter().take(MAX_KEPT) {
+        super::threads::keep_in_group(db, venue, kept, at).await;
+    }
+    super::threads::close_in_group(db, venue, done, "taken_up").await;
 }
 
 /// Her reflection: how she is now, and in private the threads it keeps and

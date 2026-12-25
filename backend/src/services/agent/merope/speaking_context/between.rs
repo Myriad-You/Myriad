@@ -20,7 +20,7 @@ pub(super) async fn between_them(
     let group = present.is_group();
     let words = match turn {
         Turn::Chat(words) | Turn::Event(words) => Some(words),
-        Turn::Plain => None,
+        Turn::First | Turn::Plain => None,
     };
     // What only she and this person share, or she and this group: each
     // heard only where it grew. When her nodes are read, theirs are on

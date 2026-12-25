@@ -50,6 +50,21 @@ pub struct Begun {
     pub doing: Option<String>,
 }
 
+/// What she has in mind for the turn. No one is behind what she says first:
+/// the account is only whose budget it is on.
+async fn sections_for(start: &Start) -> Vec<String> {
+    if start.first {
+        return super::merope::speaking_prompt_first_in_group(start.user_id, &start.venue).await;
+    }
+    super::merope::speaking_prompt_in_group(
+        start.user_id,
+        &start.input,
+        &start.venue,
+        Some(&start.speaker),
+    )
+    .await
+}
+
 struct Open {
     db: DatabaseConnection,
     request: UserRequest,
@@ -153,14 +168,7 @@ pub async fn begin(db: &DatabaseConnection, start: Start) -> Option<Begun> {
             let memory_input_at = super::merope::note_user_turn(db, &request)
                 .await
                 .map(|(_, at)| at);
-            let sections = timer
-                .prompt(super::merope::speaking_prompt_in_group(
-                    user_id,
-                    &request.raw_input,
-                    &start.venue,
-                    Some(&start.speaker),
-                ))
-                .await;
+            let sections = timer.prompt(sections_for(&start)).await;
             (sections, memory_input_at)
         })
         .await;
@@ -330,6 +338,29 @@ fn hold(turn: &str, said: Said) {
     });
 }
 
+/// What someone said that she may wonder about. Having said something first,
+/// there are no words of anyone's.
+fn to_wonder_about(request: &UserRequest) -> Option<&str> {
+    let nobody_said = (request.context.as_ref()).is_some_and(|context| context.nobody_said);
+    (!nobody_said).then_some(request.raw_input.as_str())
+}
+
+/// Her thoughts once her words went out: how it left her, and what of theirs
+/// she would look up.
+fn thoughts_after(db: &DatabaseConnection, request: &UserRequest, reply: &str) {
+    super::merope::spawn_inner_after(db.clone(), request, reply);
+    let Some(said) = to_wonder_about(request) else {
+        return;
+    };
+    super::merope::spawn_curiosity(
+        request.user_id,
+        said.to_string(),
+        reply.to_string(),
+        super::merope::audience_for(request),
+        super::merope::turn_context(request),
+    );
+}
+
 /// What of a closed turn went out: only that is kept in their session and
 /// taken into her memory, and her thoughts after it run on it. Words that
 /// never reached the group were not said: nothing of them is kept.
@@ -373,14 +404,7 @@ pub async fn kept(turn: &str, went_out: &str, sticker_went: bool) {
                 super::merope::turn_context(&request),
             )
             .await;
-            super::merope::spawn_inner_after(db.clone(), &request, &reply);
-            super::merope::spawn_curiosity(
-                user_id,
-                request.raw_input.clone(),
-                reply.clone(),
-                super::merope::audience_for(&request),
-                super::merope::turn_context(&request),
-            );
+            thoughts_after(&db, &request, &reply);
         }
         super::merope::mark_activity(&db, user_id, "idle").await;
     };
@@ -406,5 +430,95 @@ pub async fn kept(turn: &str, went_out: &str, sticker_went: bool) {
     }
     if let Some(budget) = budget {
         budget.settle(&db).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::agent::merope::memory_nodes::read_tests::{GROUP, OWNER, SEVEN, owned};
+    use crate::services::channel_group::g0;
+
+    /// The turn goes by whether anyone said anything, not by the empty name
+    /// of the one who did not.
+    #[tokio::test]
+    async fn a_turn_she_starts_is_to_no_one_and_one_she_answers_is_to_them() {
+        let Some(schema) = owned("group_turn_first").await else {
+            return;
+        };
+        let mut world = g0::World::new(0.5);
+        world.db = Some(schema.db.clone());
+        g0::enter(world);
+        let start = |first: bool, speaker: &str| Start {
+            user_id: SEVEN,
+            venue: GROUP.into(),
+            session_id: "s".into(),
+            input: "（没人在跟你说话。）".into(),
+            transcript: Vec::new(),
+            speaker: speaker.into(),
+            chime: Some("想起一件事".into()),
+            first,
+        };
+        let starting = sections_for(&start(true, "")).await.join("\n\n");
+        let answering = sections_for(&start(false, "七")).await.join("\n\n");
+        g0::leave();
+        assert!(starting.contains("Nobody is talking to you"), "{starting}");
+        assert!(!starting.contains("The latest line is"), "{starting}");
+        assert!(answering.contains("The latest line is 七's"), "{answering}");
+        schema.drop().await;
+    }
+
+    const NO_ONES: &str = "（没人在跟你说话。）";
+
+    fn turn(nobody_said: bool) -> UserRequest {
+        let mut context = super::super::run::build_request_context(ProcessContext {
+            mode: Some(AgentInteractionMode::Chat),
+            ..Default::default()
+        });
+        context.venue = Some(GROUP.into());
+        context.nobody_said = nobody_said;
+        UserRequest {
+            raw_input: NO_ONES.into(),
+            timestamp: crate::clock::now(),
+            user_id: OWNER,
+            context: Some(context),
+        }
+    }
+
+    /// What her thoughts after `request` asked the model of how it left her.
+    async fn asked_after(db: &DatabaseConnection, request: &UserRequest) -> String {
+        let mut world = g0::World::new(0.5);
+        world.db = Some(db.clone());
+        g0::enter(world);
+        thoughts_after(db, request, "阿绿你考得怎么样");
+        let log = || g0::with(|world| serde_json::to_string(&world.log).unwrap()).unwrap();
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if log().contains("\"operation\":\"inner\"") {
+                break;
+            }
+        }
+        let log = log();
+        g0::leave();
+        assert!(log.contains("\"operation\":\"inner\""), "{log}");
+        log
+    }
+
+    /// Having said something first, what stands in for their words is taken
+    /// for no one's: not looked back on, not wondered about. The same words
+    /// said by someone are both.
+    #[tokio::test]
+    async fn after_a_turn_she_starts_no_words_are_taken_for_anyones() {
+        let Some(schema) = owned("group_turn_after").await else {
+            return;
+        };
+        let (starting, answering) = (turn(true), turn(false));
+        assert_eq!(to_wonder_about(&starting), None);
+        assert_eq!(to_wonder_about(&answering), Some(NO_ONES));
+        let first = asked_after(&schema.db, &starting).await;
+        assert!(!first.contains(NO_ONES), "{first}");
+        let answered = asked_after(&schema.db, &answering).await;
+        assert!(answered.contains(NO_ONES), "{answered}");
+        schema.drop().await;
     }
 }

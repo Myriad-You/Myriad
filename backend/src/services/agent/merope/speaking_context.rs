@@ -344,6 +344,20 @@ pub async fn speaking_prompt_in_group(
     texts(speaking_prompt_for_turn(user_id, Some(query), &present, known_as).await)
 }
 
+/// Saying something first in the group `venue`: no one is talking to her,
+/// so no one is given as whom she answers, and nothing about one person
+/// goes in. `account` is only whose budget the turn is on.
+pub async fn speaking_prompt_first_in_group(account: i32, venue: &str) -> Vec<String> {
+    if !is_enabled().await || !is_logged_in_addressee(account) {
+        return Vec::new();
+    }
+    let Ok(db) = crate::services::process_db::database() else {
+        return vec![group_speaking_first_section()];
+    };
+    let present = crate::services::agent::memory::unified::Audience::group(venue, account);
+    texts(speaking_prompt_from_db(&db, account, Turn::First, &present, None).await)
+}
+
 /// Who is present for this request: a group when the server placed the turn
 /// in one, otherwise the person alone.
 pub fn audience_for(
@@ -428,6 +442,9 @@ enum Turn<'a> {
     Chat(&'a str),
     /// Speaking up about something that happened (untrusted summary).
     Event(&'a str),
+    /// Saying something first in a group: no one's words are behind it, and
+    /// `user_id` is whose account the turn is on, not whom she talks to.
+    First,
     /// Anything else that wears the persona, such as Work.
     Plain,
 }
@@ -598,18 +615,20 @@ async fn speaking_prompt_from_db(
     // They are who the group knows them as, the name the conversation shows
     // and her @ reaches, not their name on the site.
     let group = present.is_group();
-    let addressee = match known_as.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) if group => name.to_string(),
-        _ => resolve_addressee_label(db, user_id).await,
-    };
-    let mut sections = vec![(
-        Part::Addressee,
+    let whom = if matches!(turn, Turn::First) {
+        group_speaking_first_section()
+    } else {
+        let addressee = match known_as.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) if group => name.to_string(),
+            _ => resolve_addressee_label(db, user_id).await,
+        };
         if group {
             group_speaking_section(&addressee)
         } else {
             addressee_speaking_section(&addressee)
-        },
-    )];
+        }
+    };
+    let mut sections = vec![(Part::Addressee, whom)];
     // What she keeps of a private talk on her nodes, read once for the
     // turn.
     let nodes = match turn {
@@ -638,6 +657,9 @@ async fn speaking_prompt_from_db(
         between::chat_extras(db, user_id, turn, present, &mut sections).await;
     }
     sections.extend(inner_block.map(|block| (Part::InnerMomentAgo, block)));
+    if matches!(turn, Turn::First) {
+        sections.retain(|(part, _)| !part.of_whom_she_answers());
+    }
     sections
 }
 

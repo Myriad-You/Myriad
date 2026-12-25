@@ -243,6 +243,69 @@ async fn a_node_they_name_comes_to_mind_as_she_answers() {
     schema.drop().await;
 }
 
+/// Saying something first in a group, no one is said to have just spoken:
+/// whose account the turn is on is nowhere in it, by name or by what she
+/// keeps of them, and the group's own and hers are there as ever. Someone
+/// she answers is still named as the group knows them.
+#[tokio::test]
+async fn saying_something_first_in_a_group_is_to_no_one_in_particular() {
+    use sea_orm::ConnectionTrait;
+    let Some(schema) = owned("speaking_first_in_group").await else {
+        return;
+    };
+    let db = &schema.db;
+    crate::services::channel_group::g0::enter(crate::services::channel_group::g0::World::new(0.5));
+    seed_group(db).await;
+    db.execute_unprepared("UPDATE users SET display_name = 'ACCOUNT-NAME' WHERE id = 7")
+        .await
+        .unwrap();
+    let present = Audience::group(GROUP, SEVEN);
+    super::super::inner::tests::hold(SEVEN, &present, "刚才聊得挺开心");
+    let first = speaking_prompt_from_db(db, SEVEN, Turn::First, &present, None).await;
+    let answering = speaking_prompt_from_db(
+        db,
+        SEVEN,
+        Turn::Chat("阿绿又在玩游戏"),
+        &present,
+        Some("七"),
+    )
+    .await;
+    crate::services::channel_group::g0::leave();
+    super::super::inner::tests::let_go(SEVEN, &present);
+    assert!(put_together_in_part_order(&first), "{first:#?}");
+    assert!(
+        answering.iter().any(|(part, _)| part.of_whom_she_answers()),
+        "{answering:#?}"
+    );
+    let first = texts(first).join("\n\n");
+    // Named one by one, not by the rule that leaves them out.
+    for never in [
+        "ACCOUNT-NAME",
+        "The latest line is",
+        "GROUP-TOPIC",
+        "GROUP-SORE",
+        "PRIVATE-SORE",
+        "## How you feel toward them",
+        "## What still stings",
+        "## Inside you a moment ago",
+    ] {
+        assert!(!first.contains(never), "{never}:\n{first}");
+    }
+    for kept in [
+        "Nobody is talking to you",
+        "GROUP-BIT",
+        "GROUP-DAY",
+        "GROUP-LANDS",
+        "## Now\n",
+    ] {
+        assert!(first.contains(kept), "{kept}:\n{first}");
+    }
+    let answering = texts(answering).join("\n\n");
+    assert!(answering.contains("The latest line is 七's"), "{answering}");
+    assert!(answering.contains("GROUP-SORE"), "{answering}");
+    schema.drop().await;
+}
+
 /// Her sections come out in the order of their parts (but how their words
 /// just landed, which a private chat moves last): laid out by part, a
 /// private chat's prompt is what putting them together in turn made it.

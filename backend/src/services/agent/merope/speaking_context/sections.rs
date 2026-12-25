@@ -118,6 +118,8 @@ pub(super) async fn recollection(
                 }
                 recalled
             }),
+        // No one is there to remember things of.
+        Turn::First => return (her_life, opening),
         Turn::Plain => store::recall_remembered(db, user_id, None, REMEMBERED_PROMPT_LIMIT)
             .await
             .map(|named| store::Recalled {
@@ -132,7 +134,7 @@ pub(super) async fn recollection(
     // or by another name a node goes by.
     let query = match turn {
         Turn::Chat(words) | Turn::Event(words) => Some(words),
-        Turn::Plain => None,
+        Turn::First | Turn::Plain => None,
     };
     if let (Ok(recalled), Some(nodes)) = (&remembered, nodes) {
         let recollection = recall::recollect_here(
@@ -567,7 +569,7 @@ pub(super) async fn her_own(
     // lately, of one about her.
     let words = match turn {
         Turn::Chat(words) | Turn::Event(words) => Some(words),
-        Turn::Plain => None,
+        Turn::First | Turn::Plain => None,
     };
     let lately = if her_life {
         doing::recalled(db, words, DOING_RECENT, DOING_RELATED).await

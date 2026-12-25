@@ -598,7 +598,11 @@ fn group_chat_prompt(case: &Case) -> String {
         )
     });
     let sections: Vec<String> = [
-        Some(super::merope::group_speaking_section("阿明")),
+        // Bringing up something of hers, no one is talking to her.
+        Some(match &case.shares {
+            Some(_) => super::merope::group_speaking_first_section(),
+            None => super::merope::group_speaking_section("阿明"),
+        }),
         Some(myriad_merope::speaking::chat_app_section().to_string()),
         case_room(case)
             .map(|room| myriad_merope::talk_shape::describe(&room, "How people type here")),
