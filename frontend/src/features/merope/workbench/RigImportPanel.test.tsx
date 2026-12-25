@@ -27,7 +27,7 @@ import { RigImportPanel } from './RigImportPanel'
 import { useRigImport } from './useRigImport'
 export { SettingsButton } from '../../../components/settings/items/SettingsButton'
 
-export function Harness({ onPreflight, drawings, portrait }) {
+export function Harness({ onPreflight, drawings, portrait, onCommit }) {
   const input = { sourceMasterAssetId: portrait ?? ${JSON.stringify(PORTRAIT)} }
   const rig = useRigImport({
     sourceMasterAssetId: input.sourceMasterAssetId,
@@ -42,7 +42,7 @@ export function Harness({ onPreflight, drawings, portrait }) {
     onGenerateAiExpressions: drawings?.expressions,
     onGenerateArmVariants: drawings?.arms,
     awaitArmVariants: drawings?.armsSettled,
-    onCommitRigPsd: async () => ({ partCount: 1, score: 1 }),
+    onCommitRigPsd: onCommit ?? (async () => ({ partCount: 1, score: 1 })),
   })
   return createElement(RigImportPanel, { rig, seeThroughTokenConfigured: true, aiExpressions: [], canGenerateAiExpressions: false })
 }
@@ -85,10 +85,12 @@ function format(template: string, values: Record<string, string | number>) {
   return template.replace(/\{(\w+)\}/g, (_, key: string) => String(values[key] ?? ''))
 }
 
-type Preflight = (file: File, onStage: unknown, signal: AbortSignal, options: { aiExpressions: boolean; armVariants: boolean }) => Promise<unknown>
+type Preflight = (file: File, onStage: unknown, signal: AbortSignal, options: { aiExpressions: boolean; armVariants: boolean; redrawOwnFace?: readonly string[] }) => Promise<unknown>
+type Commit = () => Promise<{ partCount: number; score: number }>
+interface HarnessProps { onPreflight: Preflight; drawings?: Drawings; portrait?: string; onCommit?: Commit }
 interface Drawings { expressions?: () => Promise<void>; arms?: () => Promise<void>; armsSettled?: () => Promise<void> }
 
-async function harness(): Promise<(props: { onPreflight: Preflight; drawings?: Drawings; portrait?: string }) => ReactNode> {
+async function harness(): Promise<(props: HarnessProps) => ReactNode> {
   const bundle = await build({
     stdin: { contents: HARNESS, resolveDir: new URL('.', import.meta.url).pathname, loader: 'tsx', sourcefile: 'harness.tsx' },
     bundle: true,
@@ -116,7 +118,7 @@ async function harness(): Promise<(props: { onPreflight: Preflight; drawings?: D
     if (path.endsWith('/utils/toastManager')) return { showStickyToast: ({ message }: { message: string }) => toasts.push(message) }
     return require(path)
   }
-  const module = { exports: {} as { Harness: (props: { onPreflight: Preflight; drawings?: Drawings; portrait?: string }) => ReactNode; SettingsButton: unknown } }
+  const module = { exports: {} as { Harness: (props: HarnessProps) => ReactNode; SettingsButton: unknown } }
   compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])(mockRequire, module, module.exports)
   settings.SettingsButton = module.exports.SettingsButton
   return module.exports.Harness
@@ -220,10 +222,10 @@ async function pass(rounds = 3) {
   }
 }
 
-async function open(onPreflight: Preflight = () => new Promise(() => {}), drawings?: Drawings) {
+async function open(onPreflight: Preflight = () => new Promise(() => {}), drawings?: Drawings, onCommit?: Commit) {
   mock.timers.enable({ apis: ['setTimeout'] })
   root = createRoot(dom.window.document.getElementById('root'))
-  await act(async () => root?.render(createElement(Harness, { onPreflight, drawings })))
+  await act(async () => root?.render(createElement(Harness, { onPreflight, drawings, onCommit })))
   await pass(1)
 }
 
@@ -961,4 +963,109 @@ it('the page\'s own job found after a lost answer is not followed, and its drawi
   assert.ok(!text().includes(merope.rigJobFollowingOther), `not told as followed: ${text()}`)
   assert.ok(armsBox().checked)
   assert.deepEqual(drawn.sort(), ['arms', 'expressions'], 'its own drawings begin')
+})
+
+const donePoll = (polls: number) => (polls < 2 ? running() : { jobId: 'job1', stage: 'done', done: 4, total: 4, seconds: 60 })
+/** A preflight's result with what is told of her own eyes and mouth. */
+function preflightWith(ownFace?: object) {
+  return { partCount: 1, report: { score: 1, issues: [] }, prepared: { reconciliation: null, source: {}, ownFace }, partSearch: null }
+}
+/** "ee" tried twice, and of use neither time. */
+const twice = [0, 1].map((attempt) => ({ part: 'ee', drawing: 'ee', attempt, faults: ['misplaced'] }))
+/** Tells the page that her own eyes and mouth are being drawn. */
+function nowDrawing(onStage: unknown) {
+  return (onStage as (event: object) => void)({ stage: 'pack-atlas', status: 'started', drawing: 'own-face' })
+}
+
+it('an enhanced import says that hers are being drawn, and can be cancelled while they are', async () => {
+  let drawing: AbortSignal | undefined
+  serve({ poll: donePoll })
+  await open((_file, onStage, signal) => {
+    drawing = signal
+    nowDrawing(onStage)
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+  })
+  await click(merope.rigModeBustEnhanced)
+  await click(merope.rigEnhanceGenerate)
+  assert.equal(button(merope.motionSeeThroughTokenCancel), undefined, 'the split has a cancel of its own')
+  await pass(5)
+  assert.ok(text().includes(merope.rigOwnFaceDrawing), text())
+  await click(merope.motionSeeThroughTokenCancel)
+  await pass(1)
+  assert.equal(drawing?.aborted, true)
+  assert.ok(!text().includes(merope.rigOwnFaceDrawing), text())
+  assert.equal(button(merope.motionSeeThroughTokenCancel), undefined)
+  assert.ok(!text().includes(merope.motionPsdCommit), 'nothing to put in')
+  assert.deepEqual(toasts, [], 'a cancel is not an error')
+  assert.equal(button(merope.rigEnhanceGenerate)?.disabled, false, 'another can be started')
+})
+
+it('what became of hers is said beside the figure that goes in without them', async () => {
+  const notes = [merope.rigOwnFaceMissed, merope.rigOwnFaceDailyLimit, merope.rigOwnFaceStuck]
+  for (const [ownFace, said] of [
+    // As many as may be were drawn today: a new one would be refused too.
+    [{ eyes: true, mouth: false, asked: 3, checks: twice, limited: true }, merope.rigOwnFaceDailyLimit],
+    [undefined, null],
+    [{ eyes: true, mouth: true, asked: 2 }, null],
+    [{ eyes: false, mouth: false, asked: 0 }, null],
+    [{ eyes: false, mouth: false, asked: 2 }, merope.rigOwnFaceMissed],
+    [{ eyes: true, mouth: false, asked: 2, limited: true }, merope.rigOwnFaceDailyLimit],
+    [{ eyes: true, mouth: false, asked: 3, checks: twice }, merope.rigOwnFaceStuck],
+  ] as const) {
+    serve({ poll: donePoll })
+    await open(async () => preflightWith(ownFace))
+    await startEnhancing()
+    await pass(5)
+    assert.ok(text().includes(merope.motionPsdCommit), text())
+    assert.deepEqual(notes.filter((note) => text().includes(note)), said ? [said] : [])
+    assert.equal(Boolean(button(merope.rigOwnFaceRedraw)), said === merope.rigOwnFaceStuck)
+    await act(async () => root?.unmount())
+    root = null
+    mock.timers.reset()
+    mock.restoreAll()
+  }
+})
+
+it('drawings neither of which could be used are made anew only when asked, told first that it is paid for', async () => {
+  const redrawn: unknown[] = []
+  serve({ poll: donePoll })
+  await open(async (_file, _onStage, _signal, options) => {
+    redrawn.push(options.redrawOwnFace)
+    return preflightWith(redrawn.length === 1 ? { eyes: true, mouth: false, asked: 3, checks: twice } : { eyes: true, mouth: true, asked: 2 })
+  })
+  await startEnhancing()
+  await pass(5)
+  assert.deepEqual(redrawn, [undefined])
+  await click(merope.rigOwnFaceRedraw)
+  await pass(1)
+  assert.deepEqual(confirms, [merope.rigOwnFaceRedrawConfirm])
+  assert.deepEqual(redrawn, [undefined, ['ee']])
+  assert.equal(button(merope.rigOwnFaceRedraw), undefined, 'they went in')
+})
+
+it('drawn anew, the figure keeps the expressions and gestures it was made with', async () => {
+  const preflighted: unknown[] = []
+  serve({ poll: donePoll })
+  await open(async (_file, _onStage, _signal, options) => {
+    preflighted.push(options)
+    return preflightWith({ eyes: true, mouth: false, asked: 3, checks: twice })
+  }, { expressions: async () => {}, arms: async () => {} })
+  await startEnhancing()
+  await pass(5)
+  await click(merope.rigOwnFaceRedraw)
+  await pass(1)
+  assert.deepEqual(preflighted, [
+    { aiExpressions: true, armVariants: true },
+    { aiExpressions: true, armVariants: true, redrawOwnFace: ['ee'] },
+  ])
+})
+
+it('nothing is drawn anew while the figure is being put in', async () => {
+  serve({ poll: donePoll })
+  await open(async () => preflightWith({ eyes: true, mouth: false, asked: 3, checks: twice }), undefined, () => new Promise(() => {}))
+  await startEnhancing()
+  await pass(5)
+  assert.equal(button(merope.rigOwnFaceRedraw)?.disabled, false)
+  await click(merope.motionPsdCommit)
+  assert.equal(button(merope.rigOwnFaceRedraw)?.disabled, true)
 })

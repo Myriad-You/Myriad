@@ -98,7 +98,7 @@ export interface RigImportSource {
     file: File,
     onStage: (event: RigAssetCompileEvent) => void,
     signal?: AbortSignal,
-    options?: { aiExpressions?: boolean; armVariants?: boolean },
+    options?: { aiExpressions?: boolean; armVariants?: boolean; redrawOwnFace?: readonly string[] },
   ) => Promise<RigAssetPreflight>
   onCommitRigPsd: (
     preflight: RigAssetPreflight,
@@ -349,7 +349,7 @@ export function useRigImport({
     }
   }
 
-  const preflightPsd = async (file: File, aiExpressions = false, armVariants = false) => {
+  const preflightPsd = async (file: File, aiExpressions = false, armVariants = false, redrawOwnFace?: readonly string[]) => {
     if (importing || !sourceMasterAssetId) return
     followedSplit.release()
     lastRigPsdRef.current = file
@@ -358,8 +358,12 @@ export function useRigImport({
     // That a drawing failed is said beside the preflight that asked for it, not beside one that did not.
     if (!aiExpressions) setAiExpressionsError(null)
     if (!armVariants) setArmVariantsError(null)
-    await runPreflight((onStage, signal) => onPreflightRigPsd(file, onStage, signal, { aiExpressions, armVariants }), true)
+    await runPreflight((onStage, signal) => onPreflightRigPsd(file, onStage, signal, { aiExpressions, armVariants, redrawOwnFace }), true)
   }
+
+  /** Preflights the last PSD once more with these drawings of her own eyes and mouth made anew: paid for again. */
+  const redrawOwnFace = async (drawings: readonly string[]) =>
+    lastRigPsdRef.current && preflightPsd(lastRigPsdRef.current, lastWithExpressionsRef.current, lastWithArmsRef.current, drawings)
 
   /** Sends a failed preview again with what the Worker already made: the PSD is not read and packed a second time. */
   const retryPreview = async () => {
@@ -619,7 +623,7 @@ export function useRigImport({
     return decomposePsd(own ? own.fromArchive : lastFromArchive, own)
   }
 
-  /** Stop an upload's preflight; the PSD stays unimported. */
+  /** Stop a preflight, an upload's or a split's; the PSD stays unimported. */
   const cancelPreflight = () => {
     // A followed job's result let go: the boxes are the user's own again.
     followedSplit.release()
@@ -640,8 +644,7 @@ export function useRigImport({
     try {
       await onGenerateAiExpressions(true)
       // Tried at once on the PSD last preflighted with expressions.
-      const file = lastRigPsdRef.current
-      if (file && lastWithExpressionsRef.current && !importing) void preflightPsd(file, true, lastWithArmsRef.current)
+      if (lastRigPsdRef.current && lastWithExpressionsRef.current && !importing) void preflightPsd(lastRigPsdRef.current, true, lastWithArmsRef.current)
     } catch (reason) {
       setAiExpressionsError(userFacingError(reason, labels.aiExpressionsFailed))
     } finally {
@@ -656,8 +659,7 @@ export function useRigImport({
     try {
       await onGenerateArmVariants(true)
       // Tried at once on the PSD last preflighted with gesture arms.
-      const file = lastRigPsdRef.current
-      if (file && lastWithArmsRef.current && !importing) void preflightPsd(file, lastWithExpressionsRef.current, true)
+      if (lastRigPsdRef.current && lastWithArmsRef.current && !importing) void preflightPsd(lastRigPsdRef.current, lastWithExpressionsRef.current, true)
     } catch (reason) {
       setArmVariantsError(userFacingError(reason, labels.armVariantsFailed))
     } finally {
@@ -734,6 +736,7 @@ export function useRigImport({
     preflightPsd,
     decomposePsd,
     cancelPreflight,
+    redrawOwnFace,
     previewRetryable,
     retryPreview,
     commitPsd,

@@ -173,7 +173,7 @@ export default function SiteMotionWorkbench({
       file: File,
       onStage: NonNullable<Parameters<typeof preflightRigPsdAsset>[2]>,
       signal?: AbortSignal,
-      options?: { aiExpressions?: boolean; armVariants?: boolean },
+      options?: { aiExpressions?: boolean; armVariants?: boolean; redrawOwnFace?: readonly string[] },
     ) => {
       if (!portraitUrl) throw new Error(t.merope.assetNeedsPortrait)
       return preflightRigPsdAsset(
@@ -185,6 +185,7 @@ export default function SiteMotionWorkbench({
         // The redrawn expressions and gesture arms belong to the enhanced rig only.
         options?.aiExpressions ? expressionReferences() : [],
         options?.armVariants ? armVariantReferences() : [],
+        options?.redrawOwnFace,
       )
     },
     [armVariantReferences, expressionReferences, generationFingerprint, portraitUrl, t.merope.assetNeedsPortrait],

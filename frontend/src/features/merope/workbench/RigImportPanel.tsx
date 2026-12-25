@@ -410,7 +410,8 @@ export function RigImportPanel({
           if (file) void rig.preflightPsd(file)
         }}
       />
-      {operation === 'manual' && (
+      {/* A split has a cancel of its own while it runs; once its result is being preflighted, this one. */}
+      {(operation === 'manual' || (operation === 'decompose' && rig.stage)) && (
         <SettingsButton
           type="button"
           size="sm"
