@@ -3,7 +3,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::super::drawing::{TRANSIENT_RETRIES, retried, retry_delay};
-use super::{enlarging_for, enlarging_turn, upscaled};
+use super::{
+    Enlarging, KeptEnlarged, enlarged_once, enlarging, enlarging_for, enlarging_turn, upscaled,
+};
 use crate::services::see_through::SeeThroughError;
 
 /// How long the tries before the last wait between them when all are used.
@@ -185,4 +187,63 @@ async fn an_owner_enlarges_one_picture_at_a_time_and_another_owner_alongside() {
     assert!(enlarging_for(&other).try_lock().is_ok());
     drop(enlarging);
     assert!(enlarging_for(&mine).try_lock().is_ok());
+}
+
+/// A place for one enlarged picture, which may refuse it.
+#[derive(Default)]
+struct Place {
+    kept: std::sync::Mutex<Option<Vec<u8>>>,
+    full: bool,
+}
+
+impl KeptEnlarged for Place {
+    type Kept = Vec<u8>;
+
+    async fn find(&self) -> Option<Vec<u8>> {
+        self.kept.lock().unwrap().clone()
+    }
+
+    async fn keep(&self, enlarged: Vec<u8>) -> Option<Vec<u8>> {
+        if self.full {
+            return None;
+        }
+        *self.kept.lock().unwrap() = Some(enlarged.clone());
+        Some(enlarged)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_is_enlarged_once_and_one_that_could_not_be_is_left_for_a_while() {
+    use crate::services::rig_jobs::Owner;
+    let storage = Owner::Isolated(format!("enlarge-{}", uuid::Uuid::new_v4().simple())).storage();
+    let calls = AtomicU32::new(0);
+    let calls = &calls;
+    let made = || async move {
+        calls.fetch_add(1, Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_secs(55)).await;
+        Ok(Some(b"enlarged".to_vec()))
+    };
+    // Two that ask together have it made once.
+    let place = Place::default();
+    assert_eq!(enlarging(&storage, b"a"), Enlarging::Idle);
+    let (first, second) = tokio::join!(enlarged_once(&storage, b"a", &place, made), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(enlarging(&storage, b"a"), Enlarging::UnderWay);
+        enlarged_once(&storage, b"a", &place, made).await
+    });
+    assert_eq!(first, Some(b"enlarged".to_vec()));
+    assert_eq!(second, first);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(enlarging(&storage, b"a"), Enlarging::Idle);
+
+    // One that could not be kept is of no use, and is not made again at once.
+    let full = Place {
+        full: true,
+        ..Place::default()
+    };
+    for _ in 0..2 {
+        assert_eq!(enlarged_once(&storage, b"b", &full, made).await, None);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(enlarging(&storage, b"b"), Enlarging::FailedJustNow);
 }

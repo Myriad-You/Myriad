@@ -699,13 +699,18 @@ impl SeeThroughClient {
         hair_fit_outline(&data).map(HairFit::Outline)
     }
 
-    /// The Space's `upscale`: a standing figure's picture enlarged to 4096 px
-    /// tall by super-resolution (as it is when near that already). None when
+    /// The Space's `upscale`: a portrait, a standing figure's or a bust's,
+    /// enlarged to 4096 px tall by super-resolution (as it is when near that already). None when
     /// the Space has no such endpoint.
     pub async fn upscale(
         &self,
         (picture, media_type): (Vec<u8>, String),
     ) -> Result<Option<Vec<u8>>, SeeThroughError> {
+        // A test's client (`offline`) asks nothing of the real Space.
+        #[cfg(test)]
+        if self.token.is_empty() {
+            return Ok(None);
+        }
         self.wait_until_running().await?;
         if !self.serves("upscale").await? {
             return Ok(None);

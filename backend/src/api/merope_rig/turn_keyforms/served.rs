@@ -448,6 +448,16 @@ pub async fn refit_turn_archive(
     };
     let task_id = job_id.clone();
     let runs = db.clone();
+    // Kept before a bust had a finer picture, it gets one while it is fitted.
+    let finer = if kept.outfit_id.is_none() {
+        let master = image_generation::ImageReference {
+            bytes: files.master.clone().into(),
+            media_type: kept.master_media_type.clone(),
+        };
+        finer::for_job(&job_id, &db, user_id, &client, &master)
+    } else {
+        None
+    };
     tokio::spawn(async move {
         let work = async {
             let pictures: [(Vec<u8>, String); 5] =
@@ -490,7 +500,7 @@ pub async fn refit_turn_archive(
                 made
             })
         };
-        live::run_job(runs, task_id.clone(), work, meta).await;
+        live::run_job(runs, task_id.clone(), finer::beside(finer, work), meta).await;
     });
     Ok(Json(json!({ "jobId": job_id })))
 }

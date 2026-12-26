@@ -268,40 +268,114 @@ pub(super) async fn enlarged(
     reference: &image_generation::ImageReference,
     storage: &rig_jobs::Storage,
 ) -> image_generation::ImageReference {
-    let png = |bytes: Vec<u8>| image_generation::ImageReference {
-        bytes: axum::body::Bytes::from(bytes),
-        media_type: "image/png".to_string(),
+    let kept = FigurePicture {
+        storage,
+        master: &reference.bytes,
     };
-    if let Some(kept) = figure_picture::read(storage, &reference.bytes).await {
-        return png(kept);
+    let upscale = || client.upscale((reference.bytes.to_vec(), reference.media_type.clone()));
+    enlarged_once(storage, &reference.bytes, &kept, upscale)
+        .await
+        .unwrap_or_else(|| reference.clone())
+}
+
+/// Where a picture is kept once enlarged, so that it is enlarged once.
+pub(super) trait KeptEnlarged: Sync {
+    type Kept: Send;
+    /// What was kept of it before.
+    fn find(&self) -> impl Future<Output = Option<Self::Kept>> + Send;
+    /// Keeps it `enlarged`; None when it could not be kept and is of no use so.
+    fn keep(&self, enlarged: Vec<u8>) -> impl Future<Output = Option<Self::Kept>> + Send;
+}
+
+/// A standing figure's enlarged picture, in its owner's storage: used even
+/// when it could not be written there.
+struct FigurePicture<'a> {
+    storage: &'a rig_jobs::Storage,
+    master: &'a [u8],
+}
+
+impl KeptEnlarged for FigurePicture<'_> {
+    type Kept = image_generation::ImageReference;
+
+    async fn find(&self) -> Option<Self::Kept> {
+        let kept = figure_picture::read(self.storage, self.master).await?;
+        Some(image_generation::ImageReference {
+            bytes: axum::body::Bytes::from(kept),
+            media_type: "image/png".to_string(),
+        })
+    }
+
+    async fn keep(&self, enlarged: Vec<u8>) -> Option<Self::Kept> {
+        figure_picture::write(self.storage, self.master, &enlarged).await;
+        Some(image_generation::ImageReference {
+            bytes: axum::body::Bytes::from(enlarged),
+            media_type: "image/png".to_string(),
+        })
+    }
+}
+
+/// `picture` as `kept` has it enlarged, or enlarged now by `upscale` (tried
+/// again after a passing failure: `upscaled`) and kept there. None when it
+/// could not be, now or just before (`RETRIED_AFTER`).
+pub(super) async fn enlarged_once<K, C>(
+    storage: &rig_jobs::Storage,
+    picture: &[u8],
+    kept: &K,
+    upscale: impl FnMut() -> C,
+) -> Option<K::Kept>
+where
+    K: KeptEnlarged,
+    C: Future<Output = Result<Option<Vec<u8>>, see_through::SeeThroughError>>,
+{
+    if let Some(found) = kept.find().await {
+        return Some(found);
     }
     // One at a time for one owner's picture: a set's gestures are asked for together with its decomposition,
     // and the first to come enlarges the picture for all of them. A picture that could not be enlarged just now
     // is not tried again by the ones that waited behind it: they go on with it as drawn. Another owner's, or
     // another picture, has a turn of its own at that.
-    let turn = enlarging_turn(storage, &reference.bytes);
+    let turn = enlarging_turn(storage, picture);
     let mut failed_at = turn.lock().await;
-    if let Some(kept) = figure_picture::read(storage, &reference.bytes).await {
-        return png(kept);
+    if let Some(found) = kept.find().await {
+        return Some(found);
     }
     if failed_at.is_some_and(|at| at.elapsed() < RETRIED_AFTER) {
-        return reference.clone();
+        return None;
     }
     // One enlargement at a time for each owner, whatever the picture: all of them go to the one See-through
     // Space, and whether it takes calls side by side is not known. Taken only behind a picture's turn, never the
     // other way round.
     let owner_turn = enlarging_for(storage);
     let _enlarging = owner_turn.lock().await;
-    let upscale = || client.upscale((reference.bytes.to_vec(), reference.media_type.clone()));
-    match upscaled(upscale).await {
-        Some(bytes) => {
-            figure_picture::write(storage, &reference.bytes, &bytes).await;
-            png(bytes)
+    let made = match upscaled(upscale).await {
+        Some(enlarged) => kept.keep(enlarged).await,
+        None => None,
+    };
+    if made.is_none() {
+        *failed_at = Some(std::time::Instant::now());
+    }
+    made
+}
+
+/// How the enlarging of a picture stands in this process (`enlarging`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Enlarging {
+    /// Being enlarged, or waiting for its turn.
+    UnderWay,
+    /// It could not be, within `RETRIED_AFTER`.
+    FailedJustNow,
+    Idle,
+}
+
+/// How the enlarging of the owner's `picture` stands (`enlarged_once`).
+pub(super) fn enlarging(storage: &rig_jobs::Storage, picture: &[u8]) -> Enlarging {
+    let turn = enlarging_turn(storage, picture);
+    match turn.try_lock() {
+        Err(_) => Enlarging::UnderWay,
+        Ok(failed_at) if failed_at.is_some_and(|at| at.elapsed() < RETRIED_AFTER) => {
+            Enlarging::FailedJustNow
         }
-        None => {
-            *failed_at = Some(std::time::Instant::now());
-            reference.clone()
-        }
+        Ok(_) => Enlarging::Idle,
     }
 }
 
@@ -312,7 +386,7 @@ const RETRIED_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 /// `storage`, and when it last could not be enlarged: one per owner and
 /// picture. Turns no one waits on and with no failure within
 /// `RETRIED_AFTER` are let go as another is asked for.
-fn enlarging_turn(
+pub(super) fn enlarging_turn(
     storage: &rig_jobs::Storage,
     picture: &[u8],
 ) -> std::sync::Arc<tokio::sync::Mutex<Option<std::time::Instant>>> {
@@ -353,10 +427,10 @@ fn enlarging_for(storage: &rig_jobs::Storage) -> std::sync::Arc<tokio::sync::Mut
         .clone()
 }
 
-/// What the Space's `upscale` made of a figure's picture, a passing failure
+/// What the Space's `upscale` made of a picture, a passing failure
 /// tried again (`retried_when`). A time-out is not one of them here: it is
 /// the longest a call waits, and the set's gestures wait behind this picture
-/// meanwhile. None when the figure is to be decomposed as drawn, with a line
+/// meanwhile. None when the picture is to be gone on with as drawn, with a line
 /// telling which it was: a Space without the endpoint, or an enlargement
 /// that failed, and after how many tries.
 pub(super) async fn upscaled<C>(upscale: impl FnMut() -> C) -> Option<Vec<u8>>
@@ -369,7 +443,7 @@ where
     match retried_when("upscale", passing, upscale).await {
         Ok(Some(bytes)) => Some(bytes),
         Ok(None) => {
-            tracing::info!("the Space has no upscale endpoint; figure decomposed as drawn");
+            tracing::info!("the Space has no upscale endpoint; the picture is used as drawn");
             None
         }
         Err(error) => {
@@ -378,7 +452,7 @@ where
             } else {
                 1
             };
-            tracing::warn!(%error, tries, "figure picture could not be enlarged; decomposed as drawn");
+            tracing::warn!(%error, tries, "a picture could not be enlarged; it is used as drawn");
             None
         }
     }

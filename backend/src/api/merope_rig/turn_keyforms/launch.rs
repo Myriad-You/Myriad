@@ -561,28 +561,39 @@ pub(super) async fn run_recorded(
         &space_name,
         see_through::DecomposeOptions::default(),
     );
+    // The site's own busts are imported by its page, which draws the head from
+    // a finer picture where there is one (`finer`).
+    let finer = match (&owner, make) {
+        (rig_jobs::Owner::Site { user_id }, Make::Bust | Make::Plain) => {
+            finer::for_job(&id, &db, *user_id, &client, &reference)
+        }
+        _ => None,
+    };
     // Each way of making it is a large future in a debug build: kept on the
     // heap, not on the stack of the thread that polls it.
-    let result = match make {
-        Make::Figure { head, body } => {
-            let keys = FigureKeys { head, body };
-            Box::pin(run_figure(
-                &id,
-                &storage,
-                &generation,
-                reference,
-                &client,
-                &space_name,
-                keys,
-            ))
-            .await
-        }
-        Make::Plain => Box::pin(run_plain(&id, reference, &client, &cache)).await,
-        Make::Bust => {
-            let alone = HeadSplit::unwatched();
-            Box::pin(run(&id, &generation, reference, &client, &cache, alone)).await
+    let work = async {
+        match make {
+            Make::Figure { head, body } => {
+                let keys = FigureKeys { head, body };
+                Box::pin(run_figure(
+                    &id,
+                    &storage,
+                    &generation,
+                    reference,
+                    &client,
+                    &space_name,
+                    keys,
+                ))
+                .await
+            }
+            Make::Plain => Box::pin(run_plain(&id, reference, &client, &cache)).await,
+            Make::Bust => {
+                let alone = HeadSplit::unwatched();
+                Box::pin(run(&id, &generation, reference, &client, &cache, alone)).await
+            }
         }
     };
+    let result = finer::beside(finer, work).await;
     prune_cache(cache_root(&storage), CACHE_KEEP).await;
     result
 }
