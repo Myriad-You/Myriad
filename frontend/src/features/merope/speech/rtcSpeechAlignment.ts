@@ -21,6 +21,8 @@ interface AbsoluteVisemeSpan {
   endsAtMs: number
   viseme: SpeechArticulation['viseme']
   emphasis: boolean
+  /** The text's opening for this vowel against its shape's usual one. Default 1. */
+  openness?: number
 }
 
 interface TranscriptFrame {
@@ -73,6 +75,7 @@ export async function compileRtcVisemeTimeline(
         endsAtMs,
         viseme: span.viseme,
         emphasis: span.emphasis,
+        ...(span.openness !== undefined ? { openness: span.openness } : {}),
       })
       startsAtMs = endsAtMs
     }
@@ -273,6 +276,7 @@ export class RtcSpeechAlignment {
       energy: normalizedEnergy,
       viseme: span.viseme,
       amount: visemeAmount(normalizedEnergy, span.emphasis),
+      ...(span.openness !== undefined ? { openness: span.openness } : {}),
     }
   }
 }

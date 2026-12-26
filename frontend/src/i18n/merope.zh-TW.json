@@ -82,6 +82,7 @@
   "psdPreviewFailed": "無法合成 PSD 預覽",
   "rigToolsAbsent": "這個版本沒有 rig 工具，無法使用 {tool}",
   "psdSpecInvalid": "PSD 必須是 256–4096 畫素、8 位 RGB 文件",
+  "psdPostprocessTimeout": "製作形象包超過 {seconds} 秒，已停下。PSD 不一定有問題，請等電腦不忙時再試",
   "psdLayerCountInvalid": "PSD 可見畫素層數量必須為 1–64",
   "canvasUnsupported": "瀏覽器不支援 2D Canvas",
   "anime25dMissingFace": "Anime2.5DRig PSD 缺少必需的 face 圖層",
@@ -1029,6 +1030,9 @@
     "clearUnmatched": "清掉",
     "skipped": "「{name}」沒有改成：{reason}",
     "arm": "手臂",
+    "hair": "頭髮的擺動",
+    "point": "轉動點和五官的位置",
+    "turn": "轉頭的樣子",
     "hand": "手的位置",
     "sleeve": "{name}的袖子",
     "reasons": {
@@ -1037,7 +1041,9 @@
       "shared-cut": "它和別的部分共用一塊圖，改它會連帶改到別處",
       "reference-missing": "找不到要比前後的那一件",
       "would-empty": "拿掉後什麼都不剩了",
+      "holds-others": "有別的圖層只畫在它裡面，要一起拿掉才行",
       "out-of-range": "前後位置超出範圍",
+      "too-far": "新的位置超出範圍",
       "too-many-parts": "會動的部件太多了",
       "exists": "已經有一件叫這個名字的配件了",
       "mount-missing": "找不到它要戴在哪一處",
@@ -1049,7 +1055,8 @@
       "picture-size": "補畫的圖和這一層大小不一樣",
       "holds-pieces": "這一層裡還有別的配件的部分，換圖會連帶改到它們",
       "old-version": "這套形象的版本太舊，還不能這樣改",
-      "no-model": "這個手勢沒有立體手臂，手挪不了"
+      "no-model": "這個手勢沒有立體手臂，手和關節都挪不了",
+      "other": "這套形象不支援這樣改"
     },
     "roles": {
       "headwear": "頭飾",

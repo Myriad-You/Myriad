@@ -83,7 +83,9 @@ test('a draft is one whole record: places, then what is off, then colours, then 
   const stored = JSON.parse(JSON.stringify(record, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
     : value))
-  assert.deepEqual(draftFrom(stored, rows, []), draft)
+  const { boneless, ...bow } = draft.changes['topwear:bow']
+  assert.equal(boneless, true, 'made still here')
+  assert.deepEqual(draftFrom(stored, rows, []), { ...draft, changes: { ...draft.changes, 'topwear:bow': bow } })
   assert.ok(sameDraft(draftFrom(stored, rows, []), draft, rows))
   assert.ok(!sameDraft(draftFrom(undefined, rows, []), draft, rows))
 })
@@ -312,4 +314,57 @@ test('what the studio does to her arms is kept where it puts it: a sleeve marked
   assert.deepEqual(twice.holds, [hold('L', 0.1), hold('R', 0), hold('L', 0, 'chin')])
   assert.deepEqual(twice.arms, [{ ...redraw('handwear-l'), image: '4'.repeat(64) }])
   assert.deepEqual(twice.unmatched, gone)
+})
+
+test('how things move, as the studio sets it, is kept and names nothing missing; what is off or still has no chains', () => {
+  const rows = pieceRows(split)
+  const chain = (target: string, chains: unknown) => ({ op: 'chain' as const, target, chains })
+  const stored = { recordVersion: 1 as const, basis: { sourceMasterAssetId: 'p' }, steps: [
+    { op: 'recolor' as const, target: 'topwear:bow', hue: 10, saturation: 0, lightness: 0 },
+    { op: 'hold' as const, target: 'wave', side: 'L', out: 0.1, up: 0.2 },
+    chain('topwear:cardigan.lining', null),
+    chain('topwear:bow', [[[154, 100], [154, 120]]]),
+    { op: 'strands' as const, target: 'front-hair', strands: [{ x: 104, rootY: 100.5, tipY: 118 }] },
+    { op: 'arm' as const, target: 'chest', side: 'R', pose: 'raised', joint: 'elbow', x: 113.5, y: 276 },
+    { op: 'anchor' as const, target: 'neckPivot', x: 204.5, y: 262 },
+    { op: 'turn' as const, target: 'face', way: 'plus', x: 6.5, y: -4, wide: 0.93, high: 1.07 },
+    { op: 'remove' as const, target: 'headwear:gone' },
+  ] }
+  const draft = draftFrom(stored, rows, [], ['front-hair'])
+  assert.deepEqual(draft.unmatched, [stored.steps.at(-1)], 'only what is gone may be cleared')
+  assert.deepEqual(recordFrom(draft, rows, 'p'), stored, 'saved again as loaded')
+
+  const bow = draft.changes['topwear:bow']
+  const chained = (change: Parameters<typeof withChange>[2]) => recordFrom(withChange(draft, 'topwear:bow', change), rows, 'p').steps
+    .filter(step => step.op === 'chain').map(step => step.target)
+  assert.deepEqual(chained({ removed: true }), ['topwear:cardigan.lining'])
+  assert.deepEqual(chained({ ...bow, motion: null }), ['topwear:cardigan.lining'])
+  assert.deepEqual(chained({ ...bow, motion: { ...sway, motion: 'rigid' } }), ['topwear:cardigan.lining'])
+  assert.deepEqual(chained({ ...bow, motion: sway }), ['topwear:cardigan.lining', 'topwear:bow'])
+  // Read as still and swinging by its chains, it stays so, whatever else changes.
+  const swung = { ...stored, steps: [{ op: 'motion' as const, target: 'topwear:bow', motion: null }, chain('topwear:bow', [[[154, 100], [154, 120]]])] }
+  const other = withChange(draftFrom(swung, rows, []), 'topwear:cardigan', { recolor: { hue: 5, saturation: 0, lightness: 0 } })
+  assert.deepEqual(recordFrom(other, rows, 'p').steps.map(step => step.op), ['motion', 'recolor', 'chain'])
+  // Of a layer no longer here, it can be cleared; of a piece the studio added, it is not gone.
+  const lost = [chain('topwear:gone', null), { op: 'strands' as const, target: 'front-hair-9', strands: [] }]
+  assert.deepEqual(draftFrom({ ...stored, steps: lost }, rows, [], ['front-hair']).unmatched, lost)
+  const star = { op: 'add' as const, target: 'headwear:star', above: 'topwear:bow' }
+  assert.deepEqual(draftFrom({ ...stored, steps: [star, chain('headwear:star', [])] }, rows, []).unmatched, [])
+  // Nor is there anything to take the chains of what is off away from.
+  assert.ok(!recordFrom(withChange(draft, 'topwear:cardigan', { removed: true }), rows, 'p').steps.some(step => step.target === 'topwear:cardigan.lining'))
+})
+
+test('a piece drawn only inside another is taken off before it', () => {
+  const playback: Playback = {
+    version: 10,
+    layers: ['topwear:coat', 'topwear:shirt', 'topwear:pin'].map(name => ({ name, role: 'topwear', piece: name })),
+    drawing: { clips: [{ layers: ['topwear:shirt'], inside: ['topwear:coat'] }, { layers: ['topwear:pin'], inside: ['topwear:shirt'] }] },
+  }
+  const off = (of: Playback) => {
+    const rows = pieceRows(of)
+    const draft = rows.reduce((all, row) => withChange(all, row.target, { removed: true }), draftFrom(undefined, rows, []))
+    return recordFrom(draft, rows, 'p').steps.map(step => step.target)
+  }
+  assert.deepEqual(off(playback), ['topwear:pin', 'topwear:shirt', 'topwear:coat'])
+  assert.deepEqual(off({ ...playback, version: 9 }), ['topwear:coat', 'topwear:shirt', 'topwear:pin'], 'an older package has no such field')
 })

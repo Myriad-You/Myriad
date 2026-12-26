@@ -1,6 +1,8 @@
 import type { SpeechProsodyTimeline, TextVisemeCue } from '@myriad/figure/speech'
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { speechArticulationDriverPatch } from '@myriad/figure/anime25drig'
+import { meropeSpeechEventDetail } from '@myriad/figure/speech'
 import { TtsPipeline } from './ttsPipeline'
 import {
   pcmSamples,
@@ -45,7 +47,37 @@ test('the phoneme timeline decides the shape and the audio decides the amount', 
   assert.equal(stressed.viseme, 'narrow')
   assert.ok(stressed.amount >= shut.amount)
 
-  assert.equal(sampleMouth(loud()).viseme, 'wide')
+  // Without a text to go by, loudness only opens and closes the mouth.
+  assert.equal(sampleMouth(loud()).viseme, 'open')
+})
+
+test('a voice with no text opens the mouth without making every loud syllable a nod', () => {
+  const bins = new Uint8Array(32)
+  for (const swing of [10, 20, 40, 80, 127]) {
+    for (let i = 0; i < bins.length; i++) bins[i] = i % 2 === 0 ? 128 - swing : 128 + swing
+    const { jaw } = speechArticulationDriverPatch(sampleMouth(bins))
+    // 0.58: where the figure takes the jaw for a stressed word (speechExpression).
+    assert.ok(jaw > 0 && jaw < 0.58, `${swing}: ${jaw}`)
+  }
+})
+
+test('a vowel keeps its own opening from the text to the mouth', () => {
+  const spans = [
+    { viseme: 'round' as const, endsAt: 0.3, emphasis: false, openness: 0.7 },
+    { viseme: 'round' as const, endsAt: 0.6, emphasis: false },
+  ]
+  assert.equal(sampleMouth(loud(), spans, 0.1).openness, 0.7)
+  assert.equal(sampleMouth(loud(), spans, 0.4).openness, undefined)
+
+  // And through the event that carries it to the figure (speechPipelineHost).
+  const event = meropeSpeechEventDetail({
+    messageId: 'm1',
+    utteranceId: 'u1',
+    source: 'reply',
+    phase: 'articulation',
+    articulation: sampleMouth(loud(), spans, 0.1),
+  })
+  assert.equal(event?.phase === 'articulation' && event.articulation.openness, 0.7)
 })
 
 test('a pause inside a segment closes the mouth whatever the text says next', () => {
@@ -617,12 +649,16 @@ test('gestures start when the voice is heard and move with a new output delay', 
 test('her own voice moves the mouth when it reaches the ear', () => {
   const frame = frames()
   const mouths: string[] = []
+  let jaw = 0
   const { context, clock } = fakeContext(Promise.resolve({}), {
     outputLatency: 0.2,
   })
   const stream = playPcmStream(
     {
-      onEnergy: (_energy, articulation) => mouths.push(articulation.viseme),
+      onEnergy: (_energy, articulation) => {
+        mouths.push(articulation.viseme)
+        jaw = Math.max(jaw, speechArticulationDriverPatch(articulation).jaw)
+      },
       onEnded: () => {},
     },
     context,
@@ -644,6 +680,7 @@ test('her own voice moves the mouth when it reaches the ear', () => {
     clock.currentTime = 0.6
     frame.next()
     assert.equal(mouths.at(-1), 'rest', 'all of it heard')
+    assert.ok(jaw > 0.4 && jaw < 0.58, `loud, and no nod: ${jaw}`)
   } finally {
     stream.stop()
     frame.restore()

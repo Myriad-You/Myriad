@@ -82,6 +82,7 @@
   "psdPreviewFailed": "Eine PSD-Vorschau konnte nicht erzeugt werden.",
   "rigToolsAbsent": "Diese Version enthält keine Rig-Werkzeuge; {tool} ist nicht verfügbar.",
   "psdSpecInvalid": "Die PSD muss ein 256–4096 px großes 8-Bit-RGB-Dokument sein.",
+  "psdPostprocessTimeout": "Das Erstellen der Figur dauerte länger als {seconds} Sekunden und wurde angehalten. Die PSD kann in Ordnung sein; bitte erneut versuchen, wenn der Computer weniger ausgelastet ist.",
   "psdLayerCountInvalid": "Die PSD muss 1–64 sichtbare Pixelebenen haben.",
   "canvasUnsupported": "Dieser Browser unterstützt kein 2D-Canvas.",
   "anime25dMissingFace": "Der Anime2.5DRig-PSD fehlt die erforderliche Gesichtsebene.",
@@ -1029,6 +1030,9 @@
     "clearUnmatched": "Entfernen",
     "skipped": "{name} wurde nicht geändert: {reason}",
     "arm": "Der Arm",
+    "hair": "Das Schwingen der Haare",
+    "point": "Ein Drehpunkt oder ein Punkt im Gesicht",
+    "turn": "Die Form beim Kopfdrehen",
     "hand": "Die Handposition",
     "sleeve": "Der Ärmel von {name}",
     "reasons": {
@@ -1037,7 +1041,9 @@
       "shared-cut": "es teilt sein Bild mit anderen Teilen, eine Änderung würde auch diese ändern",
       "reference-missing": "das Teil, vor oder hinter das es soll, ist nicht da",
       "would-empty": "es bliebe nichts übrig",
+      "holds-others": "eine andere Ebene wird nur darin gezeichnet; beide zusammen entfernen",
       "out-of-range": "die Position liegt außerhalb des Bereichs",
+      "too-far": "die neue Position liegt außerhalb des Bereichs",
       "too-many-parts": "es würden sich zu viele Teile bewegen",
       "exists": "ein Teil mit diesem Namen gibt es schon",
       "mount-missing": "woran es getragen wird, ist nicht in der Figur",
@@ -1049,7 +1055,8 @@
       "picture-size": "das neu gezeichnete Bild hat nicht die Größe der Ebene",
       "holds-pieces": "in dieser Ebene liegt etwas von anderen Teilen, das sich mitändern würde",
       "old-version": "das Paket dieser Figur ist zu alt für diese Änderung",
-      "no-model": "diese Geste hat keinen modellierten Arm, die Hand lässt sich nicht verschieben"
+      "no-model": "diese Geste hat keinen modellierten Arm, Hand und Gelenke lassen sich nicht verschieben",
+      "other": "diese Figur lässt diese Änderung nicht zu"
     },
     "roles": {
       "headwear": "Kopfschmuck",

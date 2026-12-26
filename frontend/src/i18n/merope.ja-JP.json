@@ -82,6 +82,7 @@
   "psdPreviewFailed": "PSD プレビューを合成できませんでした。",
   "rigToolsAbsent": "このビルドには rig ツールがないため、{tool} は使えません。",
   "psdSpecInvalid": "PSD は 256–4096px の 8bit RGB である必要があります。",
+  "psdPostprocessTimeout": "フィギュアの作成が {seconds} 秒を超えたため、停止しました。PSD に問題があるとは限りません。パソコンの負荷が低いときにもう一度お試しください。",
   "psdLayerCountInvalid": "PSD の可視ピクセルレイヤーは 1–64 枚である必要があります。",
   "canvasUnsupported": "このブラウザは 2D Canvas に対応していません。",
   "anime25dMissingFace": "Anime2.5DRig PSD に必須の face レイヤーがありません。",
@@ -1029,6 +1030,9 @@
     "clearUnmatched": "消す",
     "skipped": "「{name}」は変えられませんでした：{reason}",
     "arm": "腕",
+    "hair": "髪の揺れ",
+    "point": "回転軸と顔の位置",
+    "turn": "振り向いたときの形",
     "hand": "手の位置",
     "sleeve": "{name}の袖",
     "reasons": {
@@ -1037,7 +1041,9 @@
       "shared-cut": "ほかの部分と同じ絵を使っているので、変えるとそちらも変わってしまいます",
       "reference-missing": "前後を比べる相手のパーツが見つかりません",
       "would-empty": "外すと何も残りません",
+      "holds-others": "この中だけに描かれるレイヤーがほかにあるので、外すには両方とも外してください",
       "out-of-range": "前後の位置が範囲を超えています",
+      "too-far": "新しい位置が範囲を超えています",
       "too-many-parts": "動くパーツが多すぎます",
       "exists": "この名前のパーツはもうあります",
       "mount-missing": "付ける先の場所が見つかりません",
@@ -1049,7 +1055,8 @@
       "picture-size": "描き直した絵の大きさがレイヤーと違います",
       "holds-pieces": "このレイヤーにほかのパーツの一部があり、絵を替えるとそちらも変わってしまいます",
       "old-version": "このフィギュアのバージョンが古く、この変更はできません",
-      "no-model": "このしぐさには立体の腕がなく、手を動かせません"
+      "no-model": "このしぐさには立体の腕がなく、手も関節も動かせません",
+      "other": "このフィギュアではこの変更はできません"
     },
     "roles": {
       "headwear": "髪飾り・帽子",

@@ -161,8 +161,8 @@ importers:
   ../figure:
     dependencies:
       '@myriad-you/figure-player':
-        specifier: 0.5.1
-        version: 0.5.1
+        specifier: 0.5.2
+        version: 0.5.2
       ag-psd:
         specifier: ^31.0.3
         version: 31.0.3
@@ -992,8 +992,8 @@ packages:
   '@keyv/serialize@1.1.1':
     resolution: {integrity: sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA==}
 
-  '@myriad-you/figure-player@0.5.1':
-    resolution: {integrity: sha512-vD/vUvRKsubN+bPUUKd1vvoitDWC4QGZirlQk1hyebyM6ho1GpLJrRLDT9cChiukUaZXCpBZu2X2ult24iphLQ==}
+  '@myriad-you/figure-player@0.5.2':
+    resolution: {integrity: sha512-J1oz79cajIgL4GA5mHCejsMZeMx9nkWW15Y5DtjUJNYenqEWNuZe13eO45lwhlMRpzz2qd1QCYW5k85QGsuY6g==}
 
   '@napi-rs/wasm-runtime@1.2.6':
     resolution: {integrity: sha512-mRyDmEw9/fCDXCGfL1sbgIw/GUK0PVxRW4YwgPN61F3LQ+fSyoBFarJVzgGyhF6kRzEQZ0FejDqm4WLXSeqQmw==}
@@ -4447,7 +4447,7 @@ snapshots:
 
   '@keyv/serialize@1.1.1': {}
 
-  '@myriad-you/figure-player@0.5.1': {}
+  '@myriad-you/figure-player@0.5.2': {}
 
   '@napi-rs/wasm-runtime@1.2.6(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2)':
     dependencies:

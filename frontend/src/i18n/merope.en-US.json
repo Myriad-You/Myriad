@@ -82,6 +82,7 @@
   "psdPreviewFailed": "Could not compose a PSD preview.",
   "rigToolsAbsent": "This build has no rig tools; {tool} is not available.",
   "psdSpecInvalid": "The PSD must be a 256–4096px 8-bit RGB document.",
+  "psdPostprocessTimeout": "Building the figure took longer than {seconds} seconds and was stopped. The PSD may be fine; try again when this computer is less busy.",
   "psdLayerCountInvalid": "The PSD must have 1–64 visible pixel layers.",
   "canvasUnsupported": "This browser does not support 2D Canvas.",
   "anime25dMissingFace": "The Anime2.5DRig PSD is missing the required face layer.",
@@ -1029,6 +1030,9 @@
     "clearUnmatched": "Clear them",
     "skipped": "{name} wasn’t changed: {reason}",
     "arm": "The arm",
+    "hair": "The way the hair swings",
+    "point": "A turning point or a point of the face",
+    "turn": "The way the head turns",
     "hand": "The hand position",
     "sleeve": "The sleeve of {name}",
     "reasons": {
@@ -1037,7 +1041,9 @@
       "shared-cut": "it shares its picture with other parts, so changing it would change them too",
       "reference-missing": "the piece to go in front of or behind isn’t there",
       "would-empty": "nothing would be left",
+      "holds-others": "another layer is drawn only inside it, so take them off together",
       "out-of-range": "the place is out of range",
+      "too-far": "the new place is out of range",
       "too-many-parts": "too many parts would move",
       "exists": "a piece with that name is already there",
       "mount-missing": "what it is worn on is not in the figure",
@@ -1049,7 +1055,8 @@
       "picture-size": "the redrawn picture is not the layer’s size",
       "holds-pieces": "parts of other pieces are in this layer and would change with it",
       "old-version": "this figure’s package is too old for this change",
-      "no-model": "this gesture has no modelled arm, so the hand can’t be moved"
+      "no-model": "this gesture has no modelled arm, so its hand and joints can’t be moved",
+      "other": "this figure can’t take this change"
     },
     "roles": {
       "headwear": "Headwear",
