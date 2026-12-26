@@ -1,7 +1,9 @@
 # The versions the model was trained, rebuilt and checked with (2026-12-12). torch comes from the CPU wheel index
 # (see Dockerfile); change none of these without re-running the self-check and the parity check.
+# transformers has since moved from 5.24.1 for GHSA-p9cj-vqc4-6qf6: on a Mac CPU the same
+# texts give the same vectors, bit for bit.
 torch==2.14.1
-transformers==5.24.1
+transformers==5.25.1
 sentence-transformers==6.3.0
 tokenizers==0.23.3
 safetensors==0.8.0
