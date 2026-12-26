@@ -1594,11 +1594,13 @@ async fn rows(
     {
         tracing::warn!(%error, "[her-log] answers to her cards on another end were not taken here");
     }
+    let mut left = false;
     // Her records another end wrote go into the site's tables (b1).
     if (audience == owner.personal() || audience == Owner::OWN)
         && came
         && let Err(error) = super::state::take_in(db, root, owner.user).await
     {
+        left = true;
         tracing::warn!(%error, "[her-log] her records from another end were not taken in here");
     }
     // And her memories (b2).
@@ -1606,8 +1608,12 @@ async fn rows(
         && came
         && let Err(error) = super::memories::take_in(db, root, owner).await
     {
-        super::again::failed();
+        left = true;
         tracing::warn!(%error, "[her-log] her memories from another end were not taken in here");
+    }
+    // Once for both: each failure doubles the wait.
+    if left {
+        super::again::failed();
     }
     // And her nodes, after the memories their entries name.
     if (audience == owner.personal() || audience == Owner::OWN) && (ended || came) {

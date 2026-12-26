@@ -21,30 +21,41 @@ use myriad_agent_rules::memory::meaning::{FAILED_ALONE_IN_A_ROW, FILL_EVERY_PIEC
 /// the run stops and the next upkeep tries again. One run at a time, paid by
 /// the site. How many were given one.
 pub(crate) async fn fill_every(db: &sea_orm::DatabaseConnection) -> usize {
-    use std::sync::atomic::Ordering;
     // One run at a time: a run longer than the hour is not joined by the
     // next, both after the same memories.
-    if FILLING_EVERY.swap(true, Ordering::AcqRel) {
+    let Some(_filling) = Filling::begin() else {
         return 0;
-    }
-    let given = crate::services::ai_cost_ledger::with_site_ai_ledger(
-        0,
-        "memory",
-        "memory.vectors",
-        async {
-            match Meaning::keeping(FILL_BEHIND_WITHIN).await {
-                Some(meaning) => fill_all(db, &meaning, FILL_EVERY_PIECES).await.0,
-                None => 0,
-            }
-        },
-    )
-    .await;
-    FILLING_EVERY.store(false, Ordering::Release);
-    given
+    };
+    crate::services::ai_cost_ledger::with_site_ai_ledger(0, "memory", "memory.vectors", async {
+        match Meaning::keeping(FILL_BEHIND_WITHIN).await {
+            Some(meaning) => fill_all(db, &meaning, FILL_EVERY_PIECES).await.0,
+            None => 0,
+        }
+    })
+    .await
 }
 
 /// Whether [`fill_every`] is under way.
 static FILLING_EVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A run of [`fill_every`] under way, over when this is let go: also when
+/// the run panicked or was dropped part way, or no other would ever start.
+struct Filling;
+
+impl Filling {
+    /// None while another is under way.
+    fn begin() -> Option<Self> {
+        let under_way = FILLING_EVERY.swap(true, std::sync::atomic::Ordering::AcqRel);
+        // Not made unless begun: one let go says none is under way.
+        if under_way { None } else { Some(Self) }
+    }
+}
+
+impl Drop for Filling {
+    fn drop(&mut self) {
+        FILLING_EVERY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Every memory in use still without a vector under `meaning`'s model given
 /// one, newest first, at most `pieces` pieces; how many were, and how many

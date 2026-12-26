@@ -79,7 +79,9 @@ pub async fn partner_said(
     )
     .await
     {
-        tracing::debug!(%error, "[her-log] the partner's line stays on the site only");
+        // Nothing writes it later: one that did not reach her log never
+        // reaches the other ends.
+        tracing::warn!(%error, "[her-log] the partner's line stays on the site only");
     }
 }
 

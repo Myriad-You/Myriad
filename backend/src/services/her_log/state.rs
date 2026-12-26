@@ -188,16 +188,22 @@ pub async fn sync(
     let mut done = BTreeSet::new();
     let pictures = assets::Pictures::new(db, owner.user);
     while compare_some(db, root, &owner, &pictures, &mut done, &mut synced).await? {}
-    // Her memories taken in again now when anything asked it (`again`):
-    // the relay takes in only when a batch comes. Outside the comparison's
-    // transaction and its locks.
+    // Her records and memories taken in again now when anything asked it
+    // (`again`): the relay takes in only when a batch comes. Outside the
+    // comparison's transaction and its locks.
     if let Some(taking) = super::again::take() {
-        match super::memories::take_in(db, root, &owner).await {
-            Ok(_) => taking.went(),
-            Err(error) => {
-                taking.failed();
-                tracing::warn!(%error, "[her-log] her memories were not all taken in again");
-            }
+        let records = take_in(db, root, owner.user).await;
+        if let Err(error) = &records {
+            tracing::warn!(%error, "[her-log] her records were not taken in again");
+        }
+        let memories = super::memories::take_in(db, root, &owner).await;
+        if let Err(error) = &memories {
+            tracing::warn!(%error, "[her-log] her memories were not all taken in again");
+        }
+        if records.is_ok() && memories.is_ok() {
+            taking.went();
+        } else {
+            taking.failed();
         }
     }
     // Her nodes too: what was written while the log was off, or before.
@@ -208,6 +214,16 @@ pub async fn sync(
     }
     synced.took = started.elapsed();
     Ok(synced)
+}
+
+/// [`sync`] from within a taking in, which it may do itself: boxed, or its
+/// future would hold itself.
+fn sync_within<'a>(
+    db: &'a DatabaseConnection,
+    root: &'a dyn keys::Root,
+    site_owner: i32,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<Synced, Error>> + Send + 'a>> {
+    Box::pin(sync(db, root, site_owner))
 }
 
 /// Whether the log of `user`'s is on and synced.
@@ -718,7 +734,9 @@ pub async fn take_in(
             return Ok(taken);
         }
     }
-    // Compared each time meanwhile: left for the next time.
+    // Compared each time meanwhile: taken in after the next comparison,
+    // batch or none.
+    super::again::ask();
     Ok(0)
 }
 
@@ -1047,7 +1065,7 @@ async fn take_in_once(
         // Her log has them live again, before another end takes them as gone:
         // at once while she is here, else as she is back (or caught up).
         if super::pen::here()
-            && let Err(error) = sync(db, root, site_owner).await
+            && let Err(error) = sync_within(db, root, site_owner).await
         {
             tracing::warn!(%error, "[her-log] records kept were not written live again yet");
         }

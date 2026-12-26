@@ -1034,6 +1034,49 @@ async fn a_taking_in_that_failed_is_done_again_at_the_next_comparison() {
     schema.drop().await;
 }
 
+/// So with a record another end wrote: one not taken in the first time is
+/// at the next comparison, with no batch come since.
+#[tokio::test]
+async fn a_record_that_was_not_taken_in_is_at_the_next_comparison() {
+    let Some(schema) = site("her_log_records_again").await else {
+        return;
+    };
+    let db = &schema.db;
+    let at = crate::clock::now().timestamp_millis();
+    let entry = json!({
+        "at": at,
+        "format": myriad_persona_sync::FORMAT_VERSION,
+        "kind": "diary",
+        "id": "d9",
+        "state": "live",
+        "body": {"content": "下雨的那天", "source": "chat", "createdAt": at, "subject": "owner"},
+    });
+    by_another(
+        db,
+        &ROOT,
+        ("state:diary:d9", "dev_mac"),
+        "state.write",
+        entry,
+    )
+    .await;
+    run(
+        db,
+        "CREATE SEQUENCE refuse_once; \
+         CREATE FUNCTION refuse_once() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN IF nextval('refuse_once') = 1 THEN RAISE EXCEPTION 'not now'; END IF; \
+              RETURN NEW; END $$; \
+         CREATE TRIGGER refuse_once BEFORE INSERT ON agent_diary FOR EACH ROW \
+           EXECUTE FUNCTION refuse_once();",
+    )
+    .await;
+    super::super::again::start();
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_diary WHERE id = 'd9'").await, 0);
+    state::sync(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_diary WHERE id = 'd9'").await, 1);
+    schema.drop().await;
+}
+
 /// A memory the site keeps as replaced by one not here, and another end's
 /// retiring of it that names nothing in its place (one written before the
 /// name went out): taken in, the name stays, while it is the same retiring.

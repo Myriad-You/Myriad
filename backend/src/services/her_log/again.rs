@@ -1,11 +1,13 @@
-//! Whether her memories are to be taken in again ([`super::memories::take_in`])
-//! once a comparison is kept ([`super::state::sync`]), not only when a batch
-//! comes: comparing found something here that what her log has stands over
-//! (the core's `lookAgain`), a merge or an import let what was taken in of
-//! them go (`state::look_again`), the server has just started, or a taking
-//! in did not all go through. Asked any number of times, it is done once;
-//! one that did not go through is tried again later each time it fails
-//! again, so a memory that always fails is not read again and again.
+//! Whether her records and memories are to be taken in again
+//! ([`super::state::take_in`], [`super::memories::take_in`]) once a
+//! comparison is kept ([`super::state::sync`]), not only when a batch comes:
+//! comparing found something here that what her log has stands over (the
+//! core's `lookAgain`), a merge or an import let what was taken in of them
+//! go (`state::look_again`), the server has just started, or a taking in did
+//! not all go through, or gave way to comparisons each time it tried. Asked
+//! any number of times, it is done once; one that did not go through is
+//! tried again later each time it fails again, so what always fails is not
+//! read again and again.
 //!
 //! Kept in the process, for the one site owner. A test's own, on its thread,
 //! and not asked to begin with: in a test whose runtime has more than one
