@@ -1077,6 +1077,79 @@ async fn a_record_that_was_not_taken_in_is_at_the_next_comparison() {
     schema.drop().await;
 }
 
+/// While her mind is on another end nothing here is compared, and what was
+/// not taken in is still tried again every minute, with no batch come since;
+/// what is here meanwhile is not written.
+#[tokio::test]
+async fn what_was_not_taken_in_is_tried_again_while_her_mind_is_elsewhere() {
+    use super::super::{NODE, Settings, again, lease, pen};
+    let _minds = lease::minds_go_to_devices_in_test(true);
+    let Some(schema) = site("her_log_again_elsewhere").await else {
+        return;
+    };
+    let db = &schema.db;
+    pen::reset_for_test();
+    let held = lease::current(db).await.unwrap();
+    assert!(held.held_by(NODE));
+    let issued = store::next_rev(db).await.unwrap();
+    run(
+        db,
+        &format!(
+            "INSERT INTO agent_lease_grants (epoch, holder, issued, how, from_holder, created_at) \
+             VALUES ({}, 'dev_mac', '{issued}', 'handover', '{NODE}', now())",
+            held.epoch + 1
+        ),
+    )
+    .await;
+    let settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    pen::settle_for(db, &settings, Some(OWNER)).await.unwrap();
+    assert!(!pen::here());
+
+    written_there(db, "m", "养了一只猫", None).await;
+    // The owner's to write wherever her mind is.
+    run(
+        db,
+        r#"INSERT INTO agent_persona
+             (id, name, personality, zone, field_revs, persona_json, visual_profile, updated_at)
+           VALUES ('site', 'Merope', '安静', 'Asia/Tokyo', '{}', '{}'::jsonb,
+             '{"activeOutfitId":"default","wardrobe":[
+               {"id":"default","clothingStyle":"everyday","outfit":{"top":"白衬衫"}}]}'::jsonb,
+             now())"#,
+    )
+    .await;
+    let written_here = format!("agent_log_rows WHERE origin = '{NODE}'");
+    run(
+        db,
+        "CREATE SEQUENCE refuse_once; \
+         CREATE FUNCTION refuse_once() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN IF nextval('refuse_once') = 1 THEN RAISE EXCEPTION 'not now'; END IF; \
+              RETURN NEW; END $$; \
+         CREATE TRIGGER refuse_once BEFORE INSERT ON agent_memories FOR EACH ROW \
+           EXECUTE FUNCTION refuse_once();",
+    )
+    .await;
+    again::start();
+    state::each_minute(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_memories WHERE id = 'm'").await, 0);
+    state::each_minute(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_memories WHERE id = 'm'").await, 1);
+    // Done: nothing is taken in, nor was anything compared.
+    written_there(db, "o", "学了钢琴", None).await;
+    state::each_minute(db, &ROOT, OWNER).await.unwrap();
+    assert_eq!(count(db, "agent_memories WHERE id = 'o'").await, 0);
+    assert_eq!(count(db, &written_here).await, 0);
+    pen::reset_for_test();
+    state::each_minute(db, &ROOT, OWNER).await.unwrap();
+    assert!(
+        count(db, &written_here).await > 0,
+        "compared once she is here"
+    );
+    schema.drop().await;
+}
+
 /// A memory the site keeps as replaced by one not here, and another end's
 /// retiring of it that names nothing in its place (one written before the
 /// name went out): taken in, the name stays, while it is the same retiring.

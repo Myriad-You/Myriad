@@ -1225,7 +1225,7 @@ pub async fn commit(
     } else {
         let landed = land(db, owner, Some(id), whole, false).await?;
         // As after a merge (`merge::commit`).
-        crate::services::her_log::again::ask();
+        crate::services::her_log::again::ask_new();
         landed
     };
     forget_files(id).await;
@@ -1470,11 +1470,11 @@ pub async fn open_file(
     // Her memories it wrote are taken in again after the next comparison:
     // asked as soon as they landed, should taking its pages stop half way,
     // and again once they are in, with what her log has of them now.
-    crate::services::her_log::again::ask();
+    crate::services::her_log::again::ask_new();
     if !logs.is_empty() {
         landed.log = Some(take_logs(db, owner, partner.as_deref(), logs).await);
     }
-    crate::services::her_log::again::ask();
+    crate::services::her_log::again::ask_new();
     forget_files(id).await;
     Ok(landed)
 }

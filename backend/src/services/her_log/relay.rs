@@ -1611,9 +1611,8 @@ async fn rows(
         left = true;
         tracing::warn!(%error, "[her-log] her memories from another end were not taken in here");
     }
-    // Once for both: each failure doubles the wait.
     if left {
-        super::again::failed();
+        super::again::came_and_failed();
     }
     // And her nodes, after the memories their entries name.
     if (audience == owner.personal() || audience == Owner::OWN) && (ended || came) {
