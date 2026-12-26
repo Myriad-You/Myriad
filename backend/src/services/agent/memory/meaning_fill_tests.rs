@@ -311,6 +311,23 @@ async fn a_run_under_way_is_not_joined_by_another() {
     schema.drop().await;
 }
 
+/// A run that did not end by itself, dropped part way or in a panic, is
+/// over: the next one starts.
+#[tokio::test]
+async fn a_run_cut_off_does_not_keep_the_next_from_starting() {
+    let _turn = ONE_RUN.lock().await;
+    let cut = tokio::spawn(async {
+        let _filling = Filling::begin().expect("none is under way");
+        // Refused, and the run under way still is: the next is refused too.
+        assert!(Filling::begin().is_none());
+        assert!(Filling::begin().is_none());
+        panic!("a run that panics");
+    });
+    assert!(cut.await.is_err());
+    drop(Filling::begin().expect("the one that panicked is over"));
+    assert!(Filling::begin().is_some());
+}
+
 /// What the site's config has its embedding model asked as, through the
 /// requests that reach it: a model served by kind of text as `#q` for what
 /// is asked and `#d` for what is kept, any other under its own name for

@@ -707,6 +707,7 @@ pub async fn sync_put_asset(
         let db = db.clone();
         tokio::spawn(async move {
             if let Err(error) = her_log::state::take_in(&db, her_log::keys::root(), owner).await {
+                her_log::again::failed();
                 tracing::warn!(%error, "[her-log] records that waited for an asset were not taken in");
             }
         });
