@@ -143,7 +143,8 @@ pub async fn sweep(
 pub const EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Runs the sweep (every hour), the comparison of her records with her log
-/// (every minute, while her mind is here) and the takeover check and the
+/// (every minute, while her mind is here; elsewhere, only what is to be
+/// taken in again is: `state::each_minute`) and the takeover check and the
 /// check for a holder that never caught up (`stuck`, both every [`EVERY`])
 /// while her log on the server is on. Nothing starts when it is off.
 pub fn start(db: DatabaseConnection) {
@@ -178,9 +179,8 @@ async fn run(db: DatabaseConnection, settings: &Settings) {
         {
             tracing::warn!(%error, "[her-log] reading where her mind is again failed");
         }
-        // Her records into her log once a minute, while her mind is here.
-        if ticks % 4 == 0 && super::pen::here() {
-            super::state::sync_now(&db).await;
+        if ticks % 4 == 0 {
+            super::state::each_minute_now(&db).await;
         }
         if ticks % 240 == 0
             && let Err(error) = sweep(&db, settings, crate::clock::now()).await
