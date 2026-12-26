@@ -107,6 +107,8 @@ export interface Change {
   motion?: Motion | null
   /** It was made still here, and not only read as such: the chains a loaded record gives it go too. */
   boneless?: true
+  /** The steps of a loaded record that take its chains away with its being still: said only while it is. */
+  unchained?: Bound[]
 }
 
 /**
@@ -394,6 +396,14 @@ export function draftFrom(record: EditRecord | undefined, rows: readonly PieceRo
     else if (step.above !== undefined) change.order = { above: step.above }
     else if (step.below !== undefined) change.order = { below: step.below }
   }
+  for (const { target, layers } of rows) {
+    const change = draft.changes[target]
+    if (change?.motion?.motion !== 'rigid') continue
+    const own = (draft.bound ?? []).filter(step => step.op === 'chain' && (step.target === target || layers.includes(step.target)))
+    if (own.length === 0 || own.some(step => step.chains)) continue
+    change.unchained = own
+    draft.bound = draft.bound?.filter(step => !own.includes(step))
+  }
   return draft
 }
 
@@ -415,6 +425,7 @@ export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMaster
   const renames: Step[] = []
   const orders: Step[] = []
   const motions: Step[] = []
+  const unchained: Step[] = []
   const removed: PieceRow[] = []
   /** What is taken off, and what was made still here, with their layers. */
   const gone = new Set<string>()
@@ -439,6 +450,7 @@ export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMaster
     if (isShift(change.recolor)) recolors.push({ op: 'recolor', target, ...shiftOf(change.recolor) })
     if (change.order) orders.push({ op: 'order', target, ...change.order })
     if (change.motion !== undefined) motions.push({ op: 'motion', target, motion: change.motion })
+    if (change.motion?.motion === 'rigid') unchained.push(...change.unchained ?? [])
   }
   const regions = (draft.regions ?? []).filter(region => !draft.changes[region.target]?.removed)
   const steps = [
@@ -454,6 +466,7 @@ export function recordFrom(draft: Draft, rows: readonly PieceRow[], sourceMaster
     ...recolors,
     ...draft.joints ?? [],
     ...draft.holds ?? [],
+    ...unchained,
     ...(draft.bound ?? []).filter(step => step.op !== 'chain' || !(gone.has(step.target) || (step.chains && still.has(step.target)))),
     ...draft.unmatched,
   ]
