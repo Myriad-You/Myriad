@@ -95,6 +95,7 @@
   "rigAtlasFailed": "Rig 圖集 PNG 生成失敗",
   "rigImportFailed": "分層 PSD 匯入失敗",
   "rigOwnFaceDrawing": "正在畫她自己的眼睛和嘴，大約 40 秒；有要重畫的，再加 40 秒左右",
+  "rigFinerPictureMaking": "正在把立繪放大給頭部用，最多等一分半；等不到就按原來的清晰度做",
   "rigOwnFaceMissed": "這次沒換上她自己的眼睛和嘴，用的是原來的",
   "rigOwnFaceStuck": "她自己的眼睛或嘴畫了兩次都不能用。再匯入還是用這幾張，要新的得重畫。",
   "rigOwnFaceRedraw": "重畫",

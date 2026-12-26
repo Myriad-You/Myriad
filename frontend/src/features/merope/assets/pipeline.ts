@@ -17,6 +17,7 @@ import {
 } from '../api'
 import { persistRigAsset, preflightRigAsset } from './compiler'
 import { localizeFigureError } from './figureErrors'
+import { siteFinerMaster, WAITING_FOR_FINER, withOrWithoutFiner } from './finerPicture'
 import { siteOwnFace, withOrWithoutOwnFace } from './ownFace'
 
 export type {
@@ -32,7 +33,7 @@ export type {
  */
 async function prepareSitePsd(
   file: File,
-  options: Omit<RigPsdImportOptions, 'apiUrl'> & { ownFace?: OwnFaceOptions },
+  options: Omit<RigPsdImportOptions, 'apiUrl'> & { ownFace?: OwnFaceOptions, finerMasterUrl?: string },
 ): Promise<PreparedRigPsdImport> {
   try {
     return await prepareRigPsdImport(file, { ...options, apiUrl: API_URL })
@@ -51,33 +52,41 @@ export async function preflightRigPsdAsset(
   armVariants?: RigPsdImportOptions['armVariants'],
   /** Drawings of her own eyes and mouth the owner asked to have made anew. */
   redrawOwnFace?: readonly string[],
+  /** Has the portrait enlarged for the head when that was not done yet, and waits for it a while. */
+  makeFiner = false,
 ): Promise<RigAssetPreflight> {
-  const [skeleton, ownFace] = await Promise.all([
+  const [skeleton, ownFace, finer] = await Promise.all([
     // Bound to the joints found on the worn bust, when that is this portrait.
     getSiteSkeleton(),
     siteOwnFace(signal, redrawOwnFace),
+    siteFinerMaster(
+      { sourceMasterAssetId, sourceGenerationFingerprint },
+      { make: makeFiner, signal, onWait: () => onStage?.(WAITING_FOR_FINER) },
+    ),
   ])
-  return withOrWithoutOwnFace(ownFace, onStage, (ownFace, prepared) =>
-    preflightRigAsset(
-      file,
-      sourceMasterAssetId,
-      {
-        prepare: async (psd, options) => {
-          return prepared(await prepareSitePsd(psd, {
-            ...options,
-            profile: 'bust',
-            skeleton: skeleton ?? undefined,
-            armVariants,
-            ...(ownFace && { ownFace }),
-          }))
+  return withOrWithoutFiner(finer, signal, (finerMasterUrl, prepare) =>
+    withOrWithoutOwnFace(ownFace, onStage, (ownFace, prepared) =>
+      preflightRigAsset(
+        file,
+        sourceMasterAssetId,
+        {
+          prepare: async (psd, options) => {
+            return prepared(await prepare(() => prepareSitePsd(psd, {
+              ...options,
+              profile: 'bust',
+              skeleton: skeleton ?? undefined,
+              armVariants,
+              ...(ownFace && { ownFace }),
+              ...(finerMasterUrl && { finerMasterUrl }),
+            })))
+          },
+          preview: previewMeropeRigImport,
         },
-        preview: previewMeropeRigImport,
-      },
-      onStage,
-      sourceGenerationFingerprint,
-      signal,
-      expressions,
-    ))
+        onStage,
+        sourceGenerationFingerprint,
+        signal,
+        expressions,
+      )))
 }
 
 export async function commitRigPsdAsset(

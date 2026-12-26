@@ -98,7 +98,7 @@ export interface RigImportSource {
     file: File,
     onStage: (event: RigAssetCompileEvent) => void,
     signal?: AbortSignal,
-    options?: { aiExpressions?: boolean; armVariants?: boolean; redrawOwnFace?: readonly string[] },
+    options?: { aiExpressions?: boolean; armVariants?: boolean; redrawOwnFace?: readonly string[]; makeFiner?: boolean },
   ) => Promise<RigAssetPreflight>
   onCommitRigPsd: (
     preflight: RigAssetPreflight,
@@ -372,7 +372,11 @@ export function useRigImport({
     await runPreflight(retry, false)
   }
 
-  /** Preflights what a split made, with the redrawn expressions and gesture arms when they were chosen. */
+  /**
+   * Preflights what a split made, with the redrawn expressions and gesture arms when they were chosen. The portrait
+   * went to the Space for it: it may go there once more to be enlarged for the head (`makeFiner`), which an uploaded
+   * PSD never has it do.
+   */
   const preflightSplit = async (file: File, expressions: boolean, arms: boolean, controller: AbortController) => {
     setDecomposeStatus(null)
     controller.signal.throwIfAborted()
@@ -384,7 +388,7 @@ export function useRigImport({
         if (!controller.signal.aborted) recordStage(event)
       },
       controller.signal,
-      { aiExpressions: expressions, armVariants: arms },
+      { aiExpressions: expressions, armVariants: arms, makeFiner: true },
     )
     controller.signal.throwIfAborted()
     setPreflight(imported)

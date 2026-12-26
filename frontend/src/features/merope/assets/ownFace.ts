@@ -2,6 +2,7 @@ import type { PreparedRigPsdImport } from '@myriad/figure/rig'
 import type { RigAssetCompileEvent } from './compiler'
 import { ANIME25D_PLAYBACK_VERSIONS_READ } from '@myriad-you/figure-player'
 import { callOwnFaceDrawingOff, ownFaceDrawing, ownFaceOffered, ownFacePicture, startOwnFaceDrawing } from '../ownFaceApi'
+import { pause } from './pause'
 
 /**
  * Eyes and a mouth of the figure's own, drawn as a bust is imported. The asset
@@ -62,21 +63,6 @@ export function stuckOwnFace(ownFace: WithOwnFace['ownFace']): string[] {
 /** How often a drawing is asked after: it takes the model some forty seconds. */
 const ASK_EVERY_MS = 2000
 
-function pause(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    signal.throwIfAborted()
-    const stop = () => {
-      clearTimeout(timer)
-      reject(signal.reason)
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', stop)
-      resolve()
-    }, ms)
-    signal.addEventListener('abort', stop, { once: true })
-  })
-}
-
 /** The versions the player this page plays figures with can read: the server draws for no other. */
 const reads = ANIME25D_PLAYBACK_VERSIONS_READ.join(',')
 
@@ -119,7 +105,17 @@ export async function drawOwnFace({ drawing, picture, prompt, attempt, signal }:
 export async function siteOwnFace(signal?: AbortSignal, redraw: readonly string[] = []): Promise<OwnFaceOptions | undefined> {
   const offered = await ownFaceOffered(reads, signal).catch(() => false)
   signal?.throwIfAborted()
-  return offered ? { draw: (request) => drawOwnFace(request, redraw.includes(request.drawing)) } : undefined
+  if (!offered) return undefined
+  // Made anew once for each: a figure made a second time (`withOrWithoutFiner`) takes the one just paid for.
+  const renewed = new Set<string>()
+  return {
+    draw: (request) => {
+      const one = `${request.drawing}:${request.attempt}`
+      const again = redraw.includes(request.drawing) && !renewed.has(one)
+      if (again) renewed.add(one)
+      return drawOwnFace(request, again)
+    },
+  }
 }
 
 /**

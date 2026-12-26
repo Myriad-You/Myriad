@@ -173,7 +173,7 @@ export default function SiteMotionWorkbench({
       file: File,
       onStage: NonNullable<Parameters<typeof preflightRigPsdAsset>[2]>,
       signal?: AbortSignal,
-      options?: { aiExpressions?: boolean; armVariants?: boolean; redrawOwnFace?: readonly string[] },
+      options?: { aiExpressions?: boolean; armVariants?: boolean; redrawOwnFace?: readonly string[]; makeFiner?: boolean },
     ) => {
       if (!portraitUrl) throw new Error(t.merope.assetNeedsPortrait)
       return preflightRigPsdAsset(
@@ -186,6 +186,7 @@ export default function SiteMotionWorkbench({
         options?.aiExpressions ? expressionReferences() : [],
         options?.armVariants ? armVariantReferences() : [],
         options?.redrawOwnFace,
+        options?.makeFiner,
       )
     },
     [armVariantReferences, expressionReferences, generationFingerprint, portraitUrl, t.merope.assetNeedsPortrait],

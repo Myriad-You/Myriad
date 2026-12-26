@@ -65,6 +65,9 @@ export function RigImportProgress({ rig }: { rig: RigImport }) {
       {stage?.drawing === 'own-face' ? (
         <p className="merope-motion-rig__hint">{labels.rigOwnFaceDrawing}</p>
       ) : null}
+      {stage?.drawing === 'finer-picture' ? (
+        <p className="merope-motion-rig__hint">{labels.rigFinerPictureMaking}</p>
+      ) : null}
       {result ? (
         <div className="merope-motion-rig__summary" role="status">
           <b>

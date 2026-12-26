@@ -85,7 +85,7 @@ function format(template: string, values: Record<string, string | number>) {
   return template.replace(/\{(\w+)\}/g, (_, key: string) => String(values[key] ?? ''))
 }
 
-type Preflight = (file: File, onStage: unknown, signal: AbortSignal, options: { aiExpressions: boolean; armVariants: boolean; redrawOwnFace?: readonly string[] }) => Promise<unknown>
+type Preflight = (file: File, onStage: unknown, signal: AbortSignal, options: { aiExpressions: boolean; armVariants: boolean; redrawOwnFace?: readonly string[]; makeFiner?: boolean }) => Promise<unknown>
 type Commit = () => Promise<{ partCount: number; score: number }>
 interface HarnessProps { onPreflight: Preflight; drawings?: Drawings; portrait?: string; onCommit?: Commit }
 interface Drawings { expressions?: () => Promise<void>; arms?: () => Promise<void>; armsSettled?: () => Promise<void> }
@@ -668,7 +668,7 @@ it('a split that follows a job made with other choices imports it as made, draws
     },
   )
   await pass(4)
-  assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: false }], 'with what that job was asked to carry')
+  assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: false, makeFiner: true }], 'with what that job was asked to carry')
   assert.deepEqual(drawn, [], 'none of the page\'s own paid drawings began for a job that leaves them out')
   assert.ok(text().includes(merope.motionPsdCommit), `its result is shown: ${text()}`)
   // The boxes say what Start sends; the notice says what this result was made with.
@@ -740,7 +740,7 @@ it('a followed kept job is told as loaded as it was, with what it is imported wi
   await startEnhancing()
   await pass(4)
   // No expressions are made for this portrait yet: the preflight takes the arms only.
-  assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: true }])
+  assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: true, makeFiner: true }])
   const told = merope.rigJobFollowedResultWith.replace('{made}', merope.rigJobMadeKept).replace('{extras}', merope.rigJobImportedArms)
   assert.ok(text().includes(told), `${told} in: ${text()}`)
   assert.ok(!text().includes(merope.rigJobImportedExpressions), 'the expressions it asked for are not said to go in')
@@ -885,7 +885,7 @@ it('a kept package put in again draws nothing, and goes in with the drawings the
     await pass(5)
     assert.deepEqual(drawn, [], `${label}: said to generate nothing`)
     // No expressions are made for this portrait yet: none are said to go in.
-    assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: true }])
+    assert.deepEqual(preflighted, [{ aiExpressions: false, armVariants: true, makeFiner: true }])
     await act(async () => root?.unmount())
     root = null
     mock.timers.reset()
@@ -1000,6 +1000,22 @@ it('an enhanced import says that hers are being drawn, and can be cancelled whil
   assert.equal(button(merope.rigEnhanceGenerate)?.disabled, false, 'another can be started')
 })
 
+it('a split\'s import says that the portrait is being enlarged while it waits for that', async () => {
+  let next: () => void = () => {}
+  serve({ poll: donePoll })
+  await open((_file, onStage) => {
+    const tell = onStage as (event: object) => void
+    tell({ stage: 'validate-source', status: 'started', drawing: 'finer-picture' })
+    next = () => tell({ stage: 'validate-source', status: 'started' })
+    return new Promise(() => {})
+  })
+  await startEnhancing()
+  await pass(5)
+  assert.ok(text().includes(merope.rigFinerPictureMaking), text())
+  await act(async () => next())
+  assert.ok(!text().includes(merope.rigFinerPictureMaking), text())
+})
+
 it('what became of hers is said beside the figure that goes in without them', async () => {
   const notes = [merope.rigOwnFaceMissed, merope.rigOwnFaceDailyLimit, merope.rigOwnFaceStuck]
   for (const [ownFace, said] of [
@@ -1055,7 +1071,8 @@ it('drawn anew, the figure keeps the expressions and gestures it was made with',
   await click(merope.rigOwnFaceRedraw)
   await pass(1)
   assert.deepEqual(preflighted, [
-    { aiExpressions: true, armVariants: true },
+    { aiExpressions: true, armVariants: true, makeFiner: true },
+    // Made again, it takes the finer picture there is.
     { aiExpressions: true, armVariants: true, redrawOwnFace: ['ee'] },
   ])
 })

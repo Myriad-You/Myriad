@@ -1,4 +1,5 @@
 import type { RigAssetCompileEvent, RigAssetPreflight } from './compiler'
+import type { WithFinePixels } from './finerPicture'
 import type { OwnFaceDrawRequest, OwnFaceOptions, WithOwnFace } from './ownFace'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
@@ -29,8 +30,11 @@ const manifest = {
 }
 
 type Report = NonNullable<WithOwnFace['ownFace']>
+interface Given { ownFace?: OwnFaceOptions, finerMasterUrl?: string, signal?: AbortSignal }
 /** What the postprocess was given, and does with it. */
-let postprocess: (options: { ownFace?: OwnFaceOptions, signal?: AbortSignal }) => Promise<Report | undefined>
+let postprocess: (options: Given) => Promise<Report | undefined>
+/** What the postprocess says of the head and how heavy its atlas is, given a finer picture. */
+let fine: { finePixels?: WithFinePixels['finePixels'], atlas?: number } = {}
 const given: Array<Record<string, unknown>> = []
 
 const bundle = await build({
@@ -56,35 +60,48 @@ compileFunction(bundle.outputFiles[0].text, ['require', 'module', 'exports'])((p
       ...require(path),
       // The rig tools are the closed figure's; what they say is not looked at here.
       diagnoseRig: () => ({ score: 1, issues: [] }),
-      prepareRigPsdImport: async (_file: File, options: { ownFace?: OwnFaceOptions, signal?: AbortSignal }) => {
-        given.push(options as Record<string, unknown>)
+      prepareRigPsdImport: async (_file: File, options: Given) => {
+        given.push({ ...options })
         const ownFace = await postprocess(options)
-        return { source: {}, atlas: new Blob(), analysisReference: new Blob(), partCount: 1, ...(ownFace && { ownFace }) }
+        const { finePixels, atlas = 0 } = options.finerMasterUrl ? fine : {}
+        return {
+          source: {},
+          atlas: Object.defineProperty(new Blob(), 'size', { value: atlas }),
+          analysisReference: new Blob(),
+          partCount: 1,
+          ...(ownFace && { ownFace }),
+          ...(finePixels && { finePixels }),
+        }
       },
     }
   }
   return require(path)
 }, module, module.exports)
-const { preflightRigPsdAsset } = module.exports
+const { preflightRigPsdAsset, preflightFullBodyPsdAsset } = module.exports
 
 interface Call { method: string, path: string, params?: Record<string, unknown>, body?: unknown }
 
 /** The site's API; `offered` and what a start of a drawing is answered with. */
-function site({ offered, start = () => ({ id: 'a1', state: 'ready' }), preview = () => ({ manifest }) }: {
-  offered: unknown
+function site({ offered = false, finer = () => 'none', start = () => ({ id: 'a1', state: 'ready' }), preview = () => ({ manifest }) }: {
+  offered?: unknown
+  /** How the portrait's finer picture stands, by how often it was asked. */
+  finer?: (nth: number) => string
   start?: () => unknown
   preview?: (nth: number) => unknown
 }) {
   const calls: Call[] = []
   let previews = 0
+  let looks = 0
   mock.method(apiService, 'get', async (path: string, options?: { params?: Record<string, unknown> }) => {
     calls.push({ method: 'get', path, params: options?.params })
     if (path.endsWith('/own-face')) return { offered }
     if (path.endsWith('/picture')) return new Blob([new Uint8Array([2])])
+    if (path.endsWith('/finer-picture')) return new Blob([new Uint8Array([4, 5])])
     return {}
   })
   mock.method(apiService, 'post', async (path: string, body: unknown, options?: { params?: Record<string, unknown> }) => {
     calls.push({ method: 'post', path, params: options?.params, body })
+    if (path.endsWith('/finer-picture')) return { state: finer(++looks) }
     return path.endsWith('/own-face/drawings') ? start() : preview(++previews)
   })
   return { asked: (part: string) => calls.filter(({ path }) => path.includes(part)) }
@@ -92,6 +109,8 @@ function site({ offered, start = () => ({ id: 'a1', state: 'ready' }), preview =
 
 afterEach(() => {
   mock.restoreAll()
+  mock.timers.reset()
+  fine = {}
   given.length = 0
 })
 
@@ -171,4 +190,146 @@ test('a package with hers that the server refuses is made without them, and that
   assert.deepEqual(given.map((options) => 'ownFace' in options), [true, false])
   assert.equal(server.asked('/import/preview').length, 2)
   assert.deepEqual(told(preflight), { eyes: false, mouth: false, asked: 2, limited: false })
+})
+
+/** A bust's import as a split's (`make`) or an uploaded PSD's. */
+function bust(make = false, signal?: AbortSignal, onStage?: (event: RigAssetCompileEvent) => void, redraw?: readonly string[]) {
+  return preflightRigPsdAsset(psd, '/media/master.png', onStage, 'print', signal, undefined, undefined, redraw, make)
+}
+const finerGiven = () => given.map(({ finerMasterUrl }) => finerMasterUrl)
+const noFace = async () => undefined
+
+test('the enlarged portrait is handed to the postprocess as an address of the page, and let go after', async () => {
+  const server = site({ finer: () => 'ready' })
+  let read: Promise<ArrayBuffer> | undefined
+  postprocess = async ({ finerMasterUrl }) => {
+    read = fetch(finerMasterUrl!).then((response) => response.arrayBuffer())
+    await read
+    return undefined
+  }
+  fine = { finePixels: { density: 2 } }
+  const preflight = await bust()
+  assert.deepEqual(new Uint8Array(await read!), new Uint8Array([4, 5]))
+  assert.equal((preflight.prepared as WithFinePixels).finePixels?.density, 2)
+  const portrait = { sourceMasterAssetId: '/media/master.png', sourceGenerationFingerprint: 'print' }
+  assert.deepEqual(server.asked('/finer-picture').map(({ method, params, body }) => [method, params ?? body]), [
+    ['post', { ...portrait, make: false }],
+    ['get', portrait],
+  ])
+  await assert.rejects(fetch(String(finerGiven()[0])), 'the address is let go')
+})
+
+test('a portrait fine enough is its own finer picture; without one the postprocess is given none', async () => {
+  postprocess = noFace
+  site({ finer: () => 'original' })
+  await bust()
+  assert.deepEqual(finerGiven(), ['/media/master.png'])
+  for (const finer of [() => 'none', () => 'making', () => { throw new ApiError('No such route', 404) }]) {
+    given.length = 0
+    mock.restoreAll()
+    const server = site({ finer })
+    await bust()
+    assert.ok(!('finerMasterUrl' in given[0]), 'not even said to be left out')
+    assert.equal(server.asked('/finer-picture').length, 1, 'an uploaded PSD does not wait')
+  }
+})
+
+test('a split has the portrait enlarged and waits for it, up to a minute and a half', async () => {
+  postprocess = noFace
+  for (const [ready, looks] of [[4, 4], [Infinity, 31]] as const) {
+    given.length = 0
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let now = 0
+    mock.method(performance, 'now', () => now)
+    const events: RigAssetCompileEvent[] = []
+    const server = site({ finer: (nth) => nth < ready ? 'making' : 'ready' })
+    const making = bust(true, undefined, (event) => events.push(event))
+    for (let turn = 0; turn < 40; turn++) {
+      for (let tick = 0; tick < 20; tick++) await new Promise((resolve) => setImmediate(resolve))
+      now += 3000
+      mock.timers.tick(3000)
+    }
+    await making
+    const asked = server.asked('/finer-picture').filter(({ method }) => method === 'post')
+    assert.equal(asked.length, looks)
+    assert.deepEqual(asked.map(({ body }) => (body as { make: boolean }).make), [true, ...Array.from({ length: looks - 1 }, () => false)], 'begun once')
+    assert.equal('finerMasterUrl' in given[0], ready === 4)
+    assert.ok(events.some(({ drawing }) => drawing === 'finer-picture'), 'it is said')
+    mock.restoreAll()
+    mock.timers.reset()
+  }
+})
+
+test('cancelled while the portrait is enlarged, the import ends', async () => {
+  const cancel = new AbortController()
+  site({ finer: () => 'making' })
+  postprocess = noFace
+  const making = bust(true, cancel.signal, ({ drawing }) => { if (drawing) setImmediate(() => cancel.abort()) })
+  await assert.rejects(making, { name: 'AbortError' })
+  assert.equal(given.length, 0)
+})
+
+test('a figure that does not come of the finer picture is made as it always was', async () => {
+  // The postprocess fails with it: out of memory, say.
+  postprocess = async ({ finerMasterUrl }) => {
+    if (finerMasterUrl) throw new Error('out of memory')
+    return undefined
+  }
+  const failed = site({ finer: () => 'original' })
+  assert.equal((await bust()).partCount, 1)
+  assert.deepEqual(finerGiven(), ['/media/master.png', undefined])
+  assert.equal(failed.asked('/import/preview').length, 1)
+
+  // Too heavy to store: known before the preview is paid for.
+  mock.restoreAll()
+  given.length = 0
+  postprocess = noFace
+  fine = { finePixels: { density: 2 }, atlas: 21 * 1024 * 1024 }
+  const heavy = site({ finer: () => 'original' })
+  await bust()
+  assert.deepEqual(finerGiven(), ['/media/master.png', undefined])
+  assert.equal(heavy.asked('/import/preview').length, 1)
+
+  // Refused by the server.
+  mock.restoreAll()
+  given.length = 0
+  fine = { finePixels: { density: 2 } }
+  const refuse = (status: number) => (nth: number) => {
+    if (nth === 1) throw new ApiError('Rig compilation failed', status)
+    return { manifest }
+  }
+  site({ finer: () => 'original', preview: refuse(400) })
+  await bust()
+  assert.deepEqual(finerGiven(), ['/media/master.png', undefined])
+})
+
+test('a figure not made fine, or a request that failed, is not made twice', async () => {
+  postprocess = noFace
+  for (const [density, status] of [[1, 400], [2, 503]] as const) {
+    given.length = 0
+    mock.restoreAll()
+    fine = { finePixels: { density } }
+    site({ finer: () => 'original', preview: () => { throw new ApiError('no', status) } })
+    await assert.rejects(bust(), { status })
+    assert.equal(given.length, 1)
+  }
+})
+
+test('made a second time without the finer picture, a drawing asked for anew is not paid for twice', async () => {
+  const server = site({ offered: true, finer: () => 'original' })
+  fine = { finePixels: { density: 2 }, atlas: 21 * 1024 * 1024 }
+  postprocess = drawsBoth(both)
+  assert.deepEqual(told(await bust(false, undefined, undefined, ['ee'])), both)
+  const starts = server.asked('/own-face/drawings').filter(({ method }) => method === 'post')
+  assert.deepEqual(starts.map(({ body }) => [(body as FormData).get('drawing'), (body as FormData).get('again')]), [
+    ['smileAh', null], ['ee', '1'], ['smileAh', null], ['ee', null],
+  ])
+})
+
+test('a standing figure is given no finer picture, and none is asked for', async () => {
+  const server = site({ finer: () => 'ready' })
+  postprocess = noFace
+  await preflightFullBodyPsdAsset('outfit', psd, 'master')
+  assert.ok(!('finerMasterUrl' in given[0]))
+  assert.equal(server.asked('/finer-picture').length, 0)
 })
