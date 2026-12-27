@@ -1,5 +1,4 @@
 import type { PreparedRigPsdImport } from '@myriad/figure/rig'
-import type { RigAssetCompileEvent } from './compiler'
 import { ANIME25D_PLAYBACK_VERSIONS_READ } from '@myriad-you/figure-player'
 import { callOwnFaceDrawingOff, ownFaceDrawing, ownFaceOffered, ownFacePicture, startOwnFaceDrawing } from '../ownFaceApi'
 import { pause } from './pause'
@@ -106,7 +105,7 @@ export async function siteOwnFace(signal?: AbortSignal, redraw: readonly string[
   const offered = await ownFaceOffered(reads, signal).catch(() => false)
   signal?.throwIfAborted()
   if (!offered) return undefined
-  // Made anew once for each: a figure made a second time (`withOrWithoutFiner`) takes the one just paid for.
+  // Made anew once for each: a figure made a second time (`withOrWithoutExtras`) takes the one just paid for.
   const renewed = new Set<string>()
   return {
     draw: (request) => {
@@ -115,42 +114,5 @@ export async function siteOwnFace(signal?: AbortSignal, redraw: readonly string[
       if (again) renewed.add(one)
       return drawOwnFace(request, again)
     },
-  }
-}
-
-/**
- * Runs a preflight with eyes and a mouth of her own where they are offered. A
- * package that has them and is refused for what it is (not for a request that
- * failed) is made once more without: nothing they bring keeps a figure out.
- * `prepared` is told what was made and gives it back with what is to be said of
- * them beside it.
- */
-export async function withOrWithoutOwnFace<Preflight>(
-  ownFace: OwnFaceOptions | undefined,
-  onStage: ((event: RigAssetCompileEvent) => void) | undefined,
-  run: (ownFace: OwnFaceOptions | undefined, prepared: (made: WithOwnFace) => WithOwnFace) => Promise<Preflight>,
-): Promise<Preflight> {
-  if (!ownFace) return run(undefined, (made) => made)
-  let laid: WithOwnFace['ownFace']
-  let limited = false
-  const draw: OwnFaceOptions['draw'] = async (request) => {
-    onStage?.({ stage: 'pack-atlas', status: 'started', drawing: 'own-face' })
-    try {
-      return await ownFace.draw(request)
-    } catch (error) {
-      if ((error as { code?: unknown } | null)?.code === 'own_face_daily_limit') limited = true
-      throw error
-    }
-  }
-  try {
-    return await run({ draw }, (made) => {
-      if (made.ownFace?.eyes || made.ownFace?.mouth) laid = made.ownFace
-      return limited && made.ownFace ? { ...made, ownFace: { ...made.ownFace, limited } } : made
-    })
-  } catch (error) {
-    const status = (error as { status?: unknown } | null)?.status
-    if (!laid || (error as Error | null)?.name === 'AbortError' || (status !== undefined && status !== 400)) throw error
-    const { asked } = laid
-    return run(undefined, (made) => ({ ...made, ownFace: { eyes: false, mouth: false, asked, limited } }))
   }
 }

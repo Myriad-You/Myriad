@@ -1,9 +1,11 @@
 //! 半身立绘的细图：导入时头部（脸、五官、耳朵、前发、头饰）按 2 倍像素做，像素从这里来。
 //!
 //! 立绘本身够细（每个画布像素至少 1.8 个它的像素）就直接用立绘；不够的由 Space 的超分放大一次
-//! （CPU 上跑，免费，约一分钟），存成站点的私有媒体，按立绘的字节认，每张立绘只做一次。站点的
-//! 半身任务一开跑就在旁边做（`for_job`、`beside`）：任务不等它，它做不成也不影响任务。没赶上的，
-//! 页面导入前问一声（`ask_finer_picture`），没有就现做。哪一步不成，页面都照 1 倍做包。
+//! （CPU 上跑，免费，约一分钟），存成站点的私有媒体，按立绘的字节认，每张立绘只做一次；只留最近
+//! `figure_picture::KEEP` 张，文件丢了的当没有、重做。站点的半身任务一开跑就在旁边做（`for_job`、
+//! `beside`）：任务不等它，它做不成也不影响任务。没赶上的，页面导入前问一声（`ask_finer_picture`）；
+//! 任务记录里有这张立绘送去拆过的（`sent_before`），没有就现做，别的只用已有的：站长没要求用
+//! Space，立绘就不离开服务器。哪一步不成，页面都照 1 倍做包。
 //!
 //! 全身不做：全身的头够不够细由分块拆层管（`figure`）。
 
@@ -11,9 +13,10 @@ use std::pin::Pin;
 
 use futures::FutureExt;
 use myriad_figure_edit::{EditRecord, Step};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::{
-    figure::{Enlarging, KeptEnlarged, enlarged_once, enlarging},
+    figure::{Enlarging, KeptEnlarged, enlarged_once, enlarging, upscaled},
     *,
 };
 use crate::{
@@ -23,7 +26,7 @@ use crate::{
         data_paths,
         media::{
             MediaActor, MediaAsset, MediaContext, MediaExposure, MediaService, MediaSource,
-            NewMediaBytes, ServeOutcome, resolve_private_asset,
+            NewMediaBytes, ServeOutcome, resolve_asset_id, resolve_private_asset,
         },
     },
 };
@@ -31,11 +34,15 @@ use crate::{
 /// The least pixels of the picture to one of the decomposition's canvas for
 /// the head to be drawn from it (the import tool's own `FINER_LEAST`).
 const FINE_ENOUGH: f64 = 1.8;
-/// The longest an enlargement is waited for: it takes about a minute, and the
-/// owner's other pictures wait behind it.
+/// The longest an enlargement is waited for, all its tries together: it takes
+/// about a minute, and the owner's other pictures wait behind it.
 const LONGEST: Duration = Duration::from_secs(10 * 60);
 /// As much as the Space's client takes of a picture (`see_through`).
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// What the producer key of every finer picture begins with: only what has it
+/// is this module's to delete.
+const PRODUCED: &str = "merope-finer-picture:";
 
 /// Work beside a job, which nothing waits for.
 pub(super) type Making = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -90,15 +97,18 @@ struct Kept {
     db: DatabaseConnection,
     media: MediaService,
     user_id: i32,
+    /// The portrait's address, and its bytes' digest.
+    url: String,
     portrait: String,
 }
 
 impl Kept {
-    fn of(db: DatabaseConnection, user_id: i32, portrait: &[u8]) -> Self {
+    fn of(db: DatabaseConnection, user_id: i32, (url, portrait): (&str, &[u8])) -> Self {
         Self {
             db,
             media: MediaService::from_data_paths(data_paths::paths()),
             user_id,
+            url: url.to_owned(),
             portrait: input::sha256_hex(portrait),
         }
     }
@@ -109,22 +119,78 @@ impl Kept {
 
     fn context(&self) -> ApiResult<MediaContext> {
         Ok(MediaContext::site(self.actor()?, MediaSource::Generated)
-            .with_producer_key(format!("merope-finer-picture:{}", self.portrait)))
+            .with_producer_key(format!("{PRODUCED}{}", self.portrait)))
     }
 
+    /// The picture kept, its file there. One whose file is gone, or is not
+    /// whole, is as good as none: its record is let go, so that it is made again.
     async fn asset(&self) -> ApiResult<Option<MediaAsset>> {
-        self.media
+        let found = self
+            .media
             .ready_by_producer(&self.db, &self.context()?)
             .await
-            .map_err(internal_error)
+            .map_err(internal_error)?;
+        let Some(asset) = found else {
+            return Ok(None);
+        };
+        if let Some((path, _)) = self.file(&asset).await?
+            && let Ok(file) = tokio::fs::metadata(&path).await
+            && file.is_file()
+            && i64::try_from(file.len()) == Ok(asset.size)
+        {
+            return Ok(Some(asset));
+        }
+        self.let_go(&asset).await;
+        Ok(None)
+    }
+
+    async fn let_go(&self, asset: &MediaAsset) {
+        tracing::warn!(
+            asset = asset.id,
+            "a finer picture's file cannot be read; it is let go"
+        );
+        if let Err(error) = self.media.delete(&self.db, asset.id).await {
+            tracing::warn!(%error, asset = asset.id, "a finer picture could not be let go");
+        }
+    }
+
+    /// Only the newest `figure_picture::KEEP` finer pictures stay, `newest`
+    /// among them. Nothing but what this module made is looked at, and what
+    /// something refers to stays (`MediaService::delete`).
+    async fn drop_older(&self, newest: &MediaAsset) -> ApiResult<()> {
+        let older = self
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM media_assets \
+                 WHERE scope = 'site' AND source = 'generated' AND state = 'ready' \
+                 AND starts_with(producer_key, $1) AND id <> $2 \
+                 ORDER BY created_at DESC, id DESC OFFSET $3",
+                [
+                    PRODUCED.into(),
+                    newest.id.into(),
+                    (figure_picture::KEEP as i64 - 1).into(),
+                ],
+            ))
+            .await
+            .map_err(internal_error)?;
+        for row in older {
+            let id: i32 = row.try_get("", "id").map_err(internal_error)?;
+            if let Err(error) = self.media.delete(&self.db, id).await {
+                tracing::warn!(%error, asset = id, "an older finer picture could not be deleted");
+            }
+        }
+        Ok(())
     }
 
     async fn store(&self, picture: Vec<u8>) -> ApiResult<MediaAsset> {
+        // The portrait it is of; none known (an older address) is no reason not to keep it.
+        let portrait = resolve_asset_id(&self.db, &self.url).await.ok().flatten();
         let input = NewMediaBytes {
             max_bytes: MAX_BYTES,
             claimed_mime: "image/png".to_owned(),
             filename: "finer-picture".to_owned(),
-            derived_from_id: None,
+            derived_from_id: portrait,
             exposure: MediaExposure::Private,
             bytes: picture.into(),
         };
@@ -133,20 +199,34 @@ impl Kept {
             .persist_ready_bytes(&self.db, self.context()?, input)
             .await
             .map_err(internal_error)?;
+        if self.drop_older(&asset).await.is_err() {
+            tracing::warn!("older finer pictures could not be looked up");
+        }
         Ok(asset)
     }
 
-    async fn read(&self, asset: &MediaAsset) -> ApiResult<(Vec<u8>, String)> {
+    /// Where the asset's file is, and its type.
+    async fn file(&self, asset: &MediaAsset) -> ApiResult<Option<(std::path::PathBuf, String)>> {
         let file = asset.url.rsplit('/').next().unwrap_or_default();
         let store = self.media.store();
         let found = resolve_private_asset(&self.db, store, asset.public_id, file, &self.actor()?)
             .await
             .map_err(internal_error)?;
-        let ServeOutcome::File(file) = found else {
-            return Err(missing());
+        Ok(match found {
+            ServeOutcome::File(file) => Some((file.path, file.mime)),
+            _ => None,
+        })
+    }
+
+    async fn read(&self) -> ApiResult<Option<(Vec<u8>, String)>> {
+        let Some(asset) = self.asset().await? else {
+            return Ok(None);
         };
-        let bytes = tokio::fs::read(&file.path).await.map_err(internal_error)?;
-        Ok((bytes, file.mime))
+        let Some((path, mime)) = self.file(&asset).await? else {
+            return Ok(None);
+        };
+        // Gone since `asset` looked: there is none.
+        Ok(tokio::fs::read(&path).await.ok().map(|bytes| (bytes, mime)))
     }
 }
 
@@ -168,37 +248,39 @@ async fn made(
     client: &see_through::SeeThroughClient,
     portrait: &image_generation::ImageReference,
 ) -> Option<MediaAsset> {
-    let upscale = || async {
-        let picture = (portrait.bytes.to_vec(), portrait.media_type.clone());
-        // Not tried again (`upscaled`): it has had its time.
-        tokio::time::timeout(LONGEST, client.upscale(picture))
-            .await
-            .unwrap_or(Err(see_through::SeeThroughError::Timeout))
-    };
+    let upscale = || client.upscale((portrait.bytes.to_vec(), portrait.media_type.clone()));
     let site = rig_jobs::Storage::site();
-    enlarged_once(&site, &portrait.bytes, kept, upscale).await
+    enlarged_once(&site, &portrait.bytes, kept, in_time(upscaled(upscale))).await
 }
 
-/// The finer picture of the bust a site's job is made from, as work to go on
-/// beside the job (`beside`), and its address on the job's record once it is
-/// there. None when there is none to make.
+/// What `making` comes to within `LONGEST`, its tries and the waits between
+/// them included.
+async fn in_time(making: impl Future<Output = Option<Vec<u8>>>) -> Option<Vec<u8>> {
+    let made = tokio::time::timeout(LONGEST, making).await;
+    made.unwrap_or_else(|_| {
+        tracing::warn!("a portrait was not enlarged in time; there is no finer picture");
+        None
+    })
+}
+
+/// The finer picture of the bust a site's job is made from (its address and
+/// picture), as work to go on beside the job (`beside`). None when there is
+/// none to make.
 pub(super) fn for_job(
     id: &str,
     db: &DatabaseConnection,
     user_id: i32,
     client: &see_through::SeeThroughClient,
-    portrait: &image_generation::ImageReference,
+    (url, portrait): (&str, &image_generation::ImageReference),
 ) -> Option<Making> {
     if finer_for(&portrait.bytes) != Finer::Enlarged {
         return None;
     }
-    let kept = Kept::of(db.clone(), user_id, &portrait.bytes);
+    let kept = Kept::of(db.clone(), user_id, (url, &portrait.bytes));
     let (id, client, portrait) = (id.to_owned(), client.clone(), portrait.clone());
     Some(Box::pin(async move {
         let making = async { made(&kept, &client, &portrait).await.ok_or(()) };
-        if let Ok(asset) = timed(&id, "finer-picture", making).await {
-            update(&id, |job| job.finer_picture = Some(asset.url));
-        }
+        let _ = timed(&id, "finer-picture", making).await;
     }))
 }
 
@@ -237,13 +319,23 @@ const FINE_ROLES: [&str; 11] = [
     "front-hair",
 ];
 
-/// Whether the figure worn now has a layer of the head painted over by hand
-/// on a package made without the finer picture. Built again with it, that
+/// What the figure worn now has of a head painted over by hand, by the
+/// package it was painted on. Built again at the other density, a painted
 /// layer has other pixels and another size, and the edit record's `replace`
-/// would no longer apply: what the owner painted would be gone.
-fn painted_as_drawn(playback: &Value, atlas_width: u32, record: &EditRecord) -> bool {
+/// no longer applies: what the owner painted would be gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Painted {
+    /// Nothing of the head.
+    No,
+    /// On a package made without the finer picture.
+    AsDrawn,
+    /// On one made with it.
+    Fine,
+}
+
+fn painted_head(playback: &Value, atlas_width: u32, record: &EditRecord) -> Painted {
     let Some(layers) = playback["layers"].as_array() else {
-        return false;
+        return Painted::No;
     };
     let named = |name: &str| layers.iter().find(|layer| layer["name"] == name);
     let of_head = |name: &str| {
@@ -273,40 +365,63 @@ fn painted_as_drawn(playback: &Value, atlas_width: u32, record: &EditRecord) -> 
             _ => None,
         })
     };
-    record.steps.iter().any(|step| {
+    let mut painted = Painted::No;
+    for step in &record.steps {
         let Step::Replace { target, .. } = step else {
-            return false;
+            continue;
         };
         if !of_head(target) && !taken_from(target).is_some_and(of_head) {
-            return false;
+            continue;
         }
         match (named(target).and_then(density), plain) {
-            (Some(density), Some(plain)) => density < plain * 1.5,
-            _ => true,
+            (Some(density), Some(plain)) if density >= plain * 1.5 => painted = Painted::Fine,
+            _ => return Painted::AsDrawn,
         }
-    })
+    }
+    painted
 }
 
-/// `painted_as_drawn` of the package the worn bust has now, made from the
+/// `painted_head` of the package the worn bust has now, made from the
 /// portrait `master`.
-async fn keeps_painting(db: &DatabaseConnection, master: &str) -> ApiResult<bool> {
+async fn painted_on_worn(db: &DatabaseConnection, master: &str) -> ApiResult<Painted> {
     let persona = merope::get_persona(db).await.map_err(internal_error)?;
     let profile = persona.as_ref().and_then(|row| row.visual_profile.as_ref());
     let Some(worn) = myriad_merope::active_outfit_rig_asset_id(profile) else {
-        return Ok(false);
+        return Ok(Painted::No);
     };
     // One that cannot be read has no record put on the new package either (`edits::bind_imported`).
     let Ok(worn) = load_stored_manifest(&worn).await else {
-        return Ok(false);
+        return Ok(Painted::No);
     };
     let Some((_, record)) = edits::carried(&worn)? else {
-        return Ok(false);
+        return Ok(Painted::No);
     };
     let (Some(playback), Some(atlas)) = (&worn.anime25d_playback, worn.textures.first()) else {
-        return Ok(false);
+        return Ok(Painted::No);
     };
-    Ok(record.basis.source_master_asset_id == master
-        && painted_as_drawn(playback, atlas.width, &record))
+    Ok(if record.basis.source_master_asset_id == master {
+        painted_head(playback, atlas.width, &record)
+    } else {
+        Painted::No
+    })
+}
+
+/// Whether the worn bust's portrait at `master` went to the Space before to
+/// be decomposed or fitted, as the site's own job records tell. Only then may
+/// it go there again for a page that asked for no such job: a saved
+/// enhancement may have been uploaded. A record is kept for
+/// `rig_jobs::RETENTION`; past it, there is no telling.
+async fn sent_before(db: &DatabaseConnection, master: &str) -> ApiResult<bool> {
+    let sent = Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT 1 AS sent FROM rig_jobs job JOIN rig_job_steps step ON step.job_id = job.id \
+         WHERE job.owner_scope = 'site' AND job.input->>'outfitId' IS NULL \
+         AND job.input->>'sourceMasterAssetId' = $1 \
+         AND step.state = 'succeeded' AND starts_with(step.backend, 'hf_space') LIMIT 1",
+        [master.into()],
+    );
+    let sent = db.query_one_raw(sent).await.map_err(internal_error)?;
+    Ok(sent.is_some())
 }
 
 /// The portrait an import is made from, as the page has it.
@@ -322,9 +437,9 @@ pub struct Portrait {
 pub struct AskFiner {
     source_master_asset_id: String,
     source_generation_fingerprint: Option<String>,
-    /// Whether to have it enlarged when it is not kept: the owner has the
-    /// portrait decomposed on the Space (`see_through`), so it goes there
-    /// anyway. Without, only what is there already is told of.
+    /// Whether to have it enlarged when it is not kept, if the portrait went
+    /// to the Space before (`sent_before`). Without, only what is there
+    /// already is told of.
     make: bool,
 }
 
@@ -348,7 +463,9 @@ async fn portrait_of(
 
 /// What the worn bust's portrait has for a finer picture, for the page about
 /// to import a figure of it: `original` (the portrait itself), `ready` (to be
-/// fetched: `get_finer_picture`), `making` (ask again), or `none`.
+/// fetched: `get_finer_picture`), `making` (ask again), or `none`; with
+/// `paintedFine` when the figure worn now has its head painted over on a fine
+/// package, which one made without the finer picture would lose.
 pub async fn ask_finer_picture(
     State(db): State<DatabaseConnection>,
     Extension(claims): Extension<Claims>,
@@ -360,15 +477,23 @@ pub async fn ask_finer_picture(
         source_generation_fingerprint: asked.source_generation_fingerprint,
     };
     let (user_id, portrait) = portrait_of(&db, &claims, &asked).await?;
-    let state = |state: &str| Ok(Json(json!({ "state": state })));
+    let painted = painted_on_worn(&db, &asked.source_master_asset_id).await?;
+    let state = |state: &str| {
+        let mut stands = json!({ "state": state });
+        if painted == Painted::Fine {
+            stands["paintedFine"] = json!(true);
+        }
+        Ok(Json(stands))
+    };
     let finer = finer_for(&portrait.bytes);
-    if finer == Finer::None || keeps_painting(&db, &asked.source_master_asset_id).await? {
+    if finer == Finer::None || painted == Painted::AsDrawn {
         return state("none");
     }
     if finer == Finer::Portrait {
         return state("original");
     }
-    let kept = Kept::of(db, user_id, &portrait.bytes);
+    let master = &asked.source_master_asset_id;
+    let kept = Kept::of(db, user_id, (master.as_str(), &portrait.bytes));
     if kept.asset().await?.is_some() {
         return state("ready");
     }
@@ -377,7 +502,7 @@ pub async fn ask_finer_picture(
         Enlarging::FailedJustNow => return state("none"),
         Enlarging::Idle => {}
     }
-    if !make {
+    if !make || !sent_before(&kept.db, master).await? {
         return state("none");
     }
     let Ok((client, _)) = space_client().await else {
@@ -394,9 +519,9 @@ pub async fn get_finer_picture(
     Query(asked): Query<Portrait>,
 ) -> ApiResult<Response> {
     let (user_id, portrait) = portrait_of(&db, &claims, &asked).await?;
-    let kept = Kept::of(db, user_id, &portrait.bytes);
-    let asset = kept.asset().await?.ok_or_else(missing)?;
-    let (picture, mime) = kept.read(&asset).await?;
+    let url = asked.source_master_asset_id.as_str();
+    let kept = Kept::of(db, user_id, (url, &portrait.bytes));
+    let (picture, mime) = kept.read().await?.ok_or_else(missing)?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)

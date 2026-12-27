@@ -564,9 +564,13 @@ pub(super) async fn run_recorded(
     // The site's own busts are imported by its page, which draws the head from
     // a finer picture where there is one (`finer`).
     let finer = match (&owner, make) {
-        (rig_jobs::Owner::Site { user_id }, Make::Bust | Make::Plain) => {
-            finer::for_job(&id, &db, *user_id, &client, &reference)
-        }
+        (rig_jobs::Owner::Site { user_id }, Make::Bust | Make::Plain) => finer::for_job(
+            &id,
+            &db,
+            *user_id,
+            &client,
+            (picture.name().as_str(), &reference),
+        ),
         _ => None,
     };
     // Each way of making it is a large future in a debug build: kept on the

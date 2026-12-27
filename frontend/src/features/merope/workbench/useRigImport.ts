@@ -373,9 +373,9 @@ export function useRigImport({
   }
 
   /**
-   * Preflights what a split made, with the redrawn expressions and gesture arms when they were chosen. The portrait
-   * went to the Space for it: it may go there once more to be enlarged for the head (`makeFiner`), which an uploaded
-   * PSD never has it do.
+   * Preflights what a split or a kept job made, with the redrawn expressions and gesture arms when they were chosen.
+   * The portrait may be enlarged for the head on the Space (`makeFiner`), which an uploaded PSD never has it do. The
+   * server does that only for one its records say went there before: a kept job may have been uploaded.
    */
   const preflightSplit = async (file: File, expressions: boolean, arms: boolean, controller: AbortController) => {
     setDecomposeStatus(null)

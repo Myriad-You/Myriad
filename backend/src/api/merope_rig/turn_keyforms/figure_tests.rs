@@ -221,15 +221,15 @@ async fn a_picture_is_enlarged_once_and_one_that_could_not_be_is_left_for_a_whil
     let made = || async move {
         calls.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(std::time::Duration::from_secs(55)).await;
-        Ok(Some(b"enlarged".to_vec()))
+        Some(b"enlarged".to_vec())
     };
     // Two that ask together have it made once.
     let place = Place::default();
     assert_eq!(enlarging(&storage, b"a"), Enlarging::Idle);
-    let (first, second) = tokio::join!(enlarged_once(&storage, b"a", &place, made), async {
+    let (first, second) = tokio::join!(enlarged_once(&storage, b"a", &place, made()), async {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert_eq!(enlarging(&storage, b"a"), Enlarging::UnderWay);
-        enlarged_once(&storage, b"a", &place, made).await
+        enlarged_once(&storage, b"a", &place, made()).await
     });
     assert_eq!(first, Some(b"enlarged".to_vec()));
     assert_eq!(second, first);
@@ -242,7 +242,7 @@ async fn a_picture_is_enlarged_once_and_one_that_could_not_be_is_left_for_a_whil
         ..Place::default()
     };
     for _ in 0..2 {
-        assert_eq!(enlarged_once(&storage, b"b", &full, made).await, None);
+        assert_eq!(enlarged_once(&storage, b"b", &full, made()).await, None);
     }
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(enlarging(&storage, b"b"), Enlarging::FailedJustNow);

@@ -273,7 +273,7 @@ pub(super) async fn enlarged(
         master: &reference.bytes,
     };
     let upscale = || client.upscale((reference.bytes.to_vec(), reference.media_type.clone()));
-    enlarged_once(storage, &reference.bytes, &kept, upscale)
+    enlarged_once(storage, &reference.bytes, &kept, upscaled(upscale))
         .await
         .unwrap_or_else(|| reference.clone())
 }
@@ -314,19 +314,15 @@ impl KeptEnlarged for FigurePicture<'_> {
     }
 }
 
-/// `picture` as `kept` has it enlarged, or enlarged now by `upscale` (tried
-/// again after a passing failure: `upscaled`) and kept there. None when it
-/// could not be, now or just before (`RETRIED_AFTER`).
-pub(super) async fn enlarged_once<K, C>(
+/// `picture` as `kept` has it enlarged, or as `making` (`upscaled`) makes it
+/// now, and kept there. None when it could not be, now or just before
+/// (`RETRIED_AFTER`).
+pub(super) async fn enlarged_once<K: KeptEnlarged>(
     storage: &rig_jobs::Storage,
     picture: &[u8],
     kept: &K,
-    upscale: impl FnMut() -> C,
-) -> Option<K::Kept>
-where
-    K: KeptEnlarged,
-    C: Future<Output = Result<Option<Vec<u8>>, see_through::SeeThroughError>>,
-{
+    making: impl Future<Output = Option<Vec<u8>>>,
+) -> Option<K::Kept> {
     if let Some(found) = kept.find().await {
         return Some(found);
     }
@@ -347,7 +343,7 @@ where
     // other way round.
     let owner_turn = enlarging_for(storage);
     let _enlarging = owner_turn.lock().await;
-    let made = match upscaled(upscale).await {
+    let made = match making.await {
         Some(enlarged) => kept.keep(enlarged).await,
         None => None,
     };

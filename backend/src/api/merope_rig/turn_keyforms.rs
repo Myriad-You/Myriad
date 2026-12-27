@@ -229,9 +229,6 @@ struct Job {
     archive_id: Option<String>,
     /// A result to keep that could not be saved: handed out, not kept.
     not_kept: bool,
-    /// The bust's finer picture, by the address of the asset it is kept as,
-    /// once it is there (`finer`).
-    finer_picture: Option<String>,
     /// The size of the picture the job was made from, once read.
     picture_size: Option<(u32, u32)>,
     started: Instant,
@@ -286,7 +283,6 @@ impl Job {
             keyforms: None,
             archive_id: None,
             not_kept: false,
-            finer_picture: None,
             picture_size: None,
             started: Instant::now(),
             steps: Vec::new(),

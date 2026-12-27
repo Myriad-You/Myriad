@@ -277,8 +277,7 @@ impl Job {
     }
 
     /// Where the job stands, as its record keeps it; with `notKept` once a
-    /// result to keep could not be saved, and `finerPicture` once the bust's
-    /// finer picture is there.
+    /// result to keep could not be saved.
     pub(super) fn progress(&self) -> Value {
         let mut progress = json!({
             "stage": self.shown.as_str(),
@@ -294,9 +293,6 @@ impl Job {
         });
         if self.not_kept {
             progress["notKept"] = json!(true);
-        }
-        if let Some(picture) = &self.finer_picture {
-            progress["finerPicture"] = json!(picture);
         }
         progress
     }

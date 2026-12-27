@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Enlarged pictures kept, the newest; one per figure master in use.
-const KEEP: usize = 8;
+pub(super) const KEEP: usize = 8;
 
 /// Where an owner's enlarged pictures are kept.
 fn root(storage: &Storage) -> PathBuf {

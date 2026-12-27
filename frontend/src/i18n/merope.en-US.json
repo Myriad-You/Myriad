@@ -96,6 +96,7 @@
   "rigImportFailed": "Could not import this layered PSD.",
   "rigOwnFaceDrawing": "Drawing her own eyes and mouth: about 40 seconds, and as long again if one has to be redrawn",
   "rigFinerPictureMaking": "Enlarging the portrait for a sharper head: up to a minute and a half, after which the figure is made as sharp as before",
+  "rigFinePaintingLost": "The head was painted over by hand on a figure twice as sharp; this one is not, so that painting will be lost if you use it. You can leave it and import again later",
   "rigOwnFaceMissed": "Her own eyes and mouth did not go in this time; she has the usual ones",
   "rigOwnFaceStuck": "Her own eyes or mouth were drawn twice and could not be used. Importing again uses the same pictures; only redrawing makes new ones.",
   "rigOwnFaceRedraw": "Redraw",

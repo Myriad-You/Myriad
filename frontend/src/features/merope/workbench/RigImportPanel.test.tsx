@@ -1016,6 +1016,21 @@ it('a split\'s import says that the portrait is being enlarged while it waits fo
   assert.ok(!text().includes(merope.rigFinerPictureMaking), text())
 })
 
+it('painting that a figure not made fine would lose is said before it goes in', async () => {
+  for (const losesPainting of [true, undefined]) {
+    const preflight = preflightWith(undefined)
+    serve({ poll: donePoll })
+    await open(async () => ({ ...preflight, prepared: { ...preflight.prepared, losesPainting } }))
+    await startEnhancing()
+    await pass(5)
+    assert.ok(text().includes(merope.motionPsdCommit), text())
+    assert.equal(text().includes(merope.rigFinePaintingLost), losesPainting === true)
+    await act(async () => root?.unmount())
+    root = null
+    mock.timers.reset()
+  }
+})
+
 it('what became of hers is said beside the figure that goes in without them', async () => {
   const notes = [merope.rigOwnFaceMissed, merope.rigOwnFaceDailyLimit, merope.rigOwnFaceStuck]
   for (const [ownFace, said] of [

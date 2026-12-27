@@ -454,7 +454,8 @@ pub async fn refit_turn_archive(
             bytes: files.master.clone().into(),
             media_type: kept.master_media_type.clone(),
         };
-        finer::for_job(&job_id, &db, user_id, &client, &master)
+        let url = kept.source_master_asset_id.as_str();
+        finer::for_job(&job_id, &db, user_id, &client, (url, &master))
     } else {
         None
     };

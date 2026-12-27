@@ -96,6 +96,7 @@
   "rigImportFailed": "Diese PSD mit Ebenen konnte nicht importiert werden.",
   "rigOwnFaceDrawing": "Ihre eigenen Augen und ihr Mund werden gezeichnet: etwa 40 Sekunden, noch einmal so lange, wenn etwas neu gezeichnet werden muss",
   "rigFinerPictureMaking": "Das Porträt wird für einen schärferen Kopf vergrößert: höchstens anderthalb Minuten, sonst bleibt die Figur so scharf wie bisher",
+  "rigFinePaintingLost": "Der Kopf wurde an einer doppelt so scharfen Figur von Hand übermalt; diese ist es nicht, deshalb geht die Übermalung verloren, wenn du sie verwendest. Du kannst sie weglassen und später erneut importieren",
   "rigOwnFaceMissed": "Ihre eigenen Augen und ihr Mund kamen diesmal nicht hinein; sie hat die üblichen",
   "rigOwnFaceStuck": "Ihre eigenen Augen oder ihr Mund wurden zweimal gezeichnet und waren nicht brauchbar. Ein neuer Import nimmt wieder dieselben Bilder; andere gibt es nur, wenn neu gezeichnet wird.",
   "rigOwnFaceRedraw": "Neu zeichnen",
