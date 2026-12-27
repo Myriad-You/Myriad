@@ -460,7 +460,8 @@ pub async fn refit_turn_archive(
         None
     };
     tokio::spawn(async move {
-        let work = async {
+        // On the heap, as a job's work is (`launch`): it is a large future in a debug build.
+        let work = Box::pin(async {
             let pictures: [(Vec<u8>, String); 5] =
                 std::iter::once((files.master.clone(), kept.master_media_type.clone()))
                     .chain(
@@ -500,7 +501,7 @@ pub async fn refit_turn_archive(
                 made.files.keyforms = body_turn::with_body_keys(made.files.keyforms, body.as_ref());
                 made
             })
-        };
+        });
         live::run_job(runs, task_id.clone(), finer::beside(finer, work), meta).await;
     });
     Ok(Json(json!({ "jobId": job_id })))

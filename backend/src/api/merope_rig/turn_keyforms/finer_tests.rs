@@ -393,8 +393,31 @@ async fn standing_in(settings: &mut SettingsTurn, enlarged: &[u8]) -> String {
     token
 }
 
-#[tokio::test]
-async fn a_portrait_that_went_to_the_space_before_is_enlarged_when_asked_kept_and_given() {
+/// Runs `test` on a thread with the stack the site's own have, as the debug
+/// build of a whole job from its route needs: a test's thread has 2 MiB.
+fn on_a_site_thread<T: Future<Output = ()> + 'static>(test: fn() -> T) {
+    let run = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test());
+    };
+    let thread = std::thread::Builder::new()
+        .stack_size(crate::RUNTIME_THREAD_STACK)
+        .spawn(run)
+        .unwrap();
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn a_portrait_that_went_to_the_space_before_is_enlarged_when_asked_kept_and_given() {
+    on_a_site_thread(enlarged_when_asked);
+}
+
+async fn enlarged_when_asked() {
     let mut settings = SettingsTurn::take().await;
     let enlarged = png(192, 256);
     let token = standing_in(&mut settings, &enlarged).await;
@@ -451,8 +474,12 @@ async fn a_portrait_that_went_to_the_space_before_is_enlarged_when_asked_kept_an
     site.schema.drop().await;
 }
 
-#[tokio::test]
-async fn a_job_and_a_refit_of_the_worn_bust_have_its_portrait_enlarged() {
+#[test]
+fn a_job_and_a_refit_of_the_worn_bust_have_its_portrait_enlarged() {
+    on_a_site_thread(enlarged_beside_jobs);
+}
+
+async fn enlarged_beside_jobs() {
     let _slot = together::JOB_TESTS.lock().await;
     let mut settings = SettingsTurn::take().await;
     let enlarged = png(192, 256);
