@@ -1051,7 +1051,7 @@
       "too-many-layers": "too many layers to add another",
       "mask-empty": "nothing of that layer is under what was painted",
       "too-many-pieces": "too many pieces in the figure",
-      "picture-changed": "the layer has changed since it was redrawn, so redraw it in Figure Studio",
+      "picture-changed": "the layer has changed since it was redrawn, so redraw it in Charamove Studio",
       "picture-size": "the redrawn picture is not the layer’s size",
       "holds-pieces": "parts of other pieces are in this layer and would change with it",
       "old-version": "this figure’s package is too old for this change",
