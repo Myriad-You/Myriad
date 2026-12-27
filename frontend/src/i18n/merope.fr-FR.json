@@ -95,6 +95,8 @@
   "rigAtlasFailed": "Échec de génération du PNG d’atlas du rig.",
   "rigImportFailed": "Impossible d’importer ce PSD en calques.",
   "rigOwnFaceDrawing": "Dessin de ses propres yeux et de sa bouche : environ 40 secondes, et autant s’il faut en redessiner",
+  "rigFinerPictureMaking": "Agrandissement du portrait pour une tête plus nette : une minute et demie au plus, sinon la figure garde la netteté habituelle",
+  "rigFinePaintingLost": "La tête a été retouchée à la main sur une figure deux fois plus nette ; celle-ci ne l’est pas, et ces retouches seront perdues si vous l’utilisez. Vous pouvez attendre et réimporter plus tard",
   "rigOwnFaceMissed": "Ses propres yeux et sa bouche n’ont pas été ajoutés cette fois ; elle garde ceux d’avant",
   "rigOwnFaceStuck": "Ses propres yeux ou sa bouche ont été dessinés deux fois sans être utilisables. Un nouvel import reprend les mêmes images ; seul un nouveau dessin en donne d’autres.",
   "rigOwnFaceRedraw": "Redessiner",

@@ -699,13 +699,20 @@ impl SeeThroughClient {
         hair_fit_outline(&data).map(HairFit::Outline)
     }
 
-    /// The Space's `upscale`: a standing figure's picture enlarged to 4096 px
-    /// tall by super-resolution (as it is when near that already). None when
+    /// The Space's `upscale`: a portrait, a standing figure's or a bust's,
+    /// enlarged to 4096 px tall by super-resolution (as it is when near that already). None when
     /// the Space has no such endpoint.
     pub async fn upscale(
         &self,
         (picture, media_type): (Vec<u8>, String),
     ) -> Result<Option<Vec<u8>>, SeeThroughError> {
+        // A test's client asks nothing of the real Space.
+        #[cfg(test)]
+        if let Some(enlarged) = stand_in::upscaled(&self.token) {
+            return Ok(Some(enlarged));
+        } else if self.token.is_empty() {
+            return Ok(None);
+        }
         self.wait_until_running().await?;
         if !self.serves("upscale").await? {
             return Ok(None);
@@ -962,6 +969,10 @@ impl SeeThroughClient {
     /// stage the Hub will not tell (a private Space this token cannot read)
     /// is left to the calls that follow.
     async fn wait_until_running(&self) -> Result<(), SeeThroughError> {
+        #[cfg(test)]
+        if stand_in::answers(&self.token) {
+            return Err(SeeThroughError::SpaceUnavailable("a test's".to_string()));
+        }
         let deadline = tokio::time::Instant::now() + WAKE_TIMEOUT;
         let mut woken = false;
         loop {
@@ -1572,6 +1583,44 @@ fn transport_error(error: reqwest::Error) -> SeeThroughError {
         SeeThroughError::Timeout
     } else {
         SeeThroughError::Transport(error.to_string())
+    }
+}
+
+/// What stands in for the Space in a test that has it enlarge a picture: the
+/// clients of the test's own token are given the picture it set, and refused
+/// everything else, with nothing sent.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+
+    /// By token: the picture given, and how many times it was.
+    static ENLARGED: LazyLock<Mutex<HashMap<String, (Vec<u8>, usize)>>> =
+        LazyLock::new(Default::default);
+
+    /// A token of this test's own, whose clients have any picture enlarged to `picture`.
+    pub(crate) fn enlarging_to(picture: Vec<u8>) -> String {
+        let token = format!("hf_{}", uuid::Uuid::new_v4().simple());
+        ENLARGED.lock().unwrap().insert(token.clone(), (picture, 0));
+        token
+    }
+
+    /// How many pictures the clients of `token` had enlarged.
+    pub(crate) fn enlarged(token: &str) -> usize {
+        ENLARGED.lock().unwrap()[token].1
+    }
+
+    pub(super) fn answers(token: &str) -> bool {
+        ENLARGED.lock().unwrap().contains_key(token)
+    }
+
+    pub(super) fn upscaled(token: &str) -> Option<Vec<u8>> {
+        let mut enlarged = ENLARGED.lock().unwrap();
+        let (picture, times) = enlarged.get_mut(token)?;
+        *times += 1;
+        Some(picture.clone())
     }
 }
 

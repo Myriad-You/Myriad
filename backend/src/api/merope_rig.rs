@@ -201,6 +201,10 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             patch(decompose::update_see_through_space),
         )
         .route(
+            "/see-through/finer-picture",
+            post(turn_keyforms::ask_finer_picture).get(turn_keyforms::get_finer_picture),
+        )
+        .route(
             "/see-through/turn-keyforms",
             post(turn_keyforms::start_turn_keyforms).get(turn_keyforms::running_turn_keyforms),
         )

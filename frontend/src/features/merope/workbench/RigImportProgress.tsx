@@ -1,3 +1,4 @@
+import type { WithFinePixels } from '../assets/finerPicture'
 import type { WithOwnFace } from '../assets/ownFace'
 import type { RigImport } from './useRigImport'
 import { SettingsButton } from '../../../components/settings'
@@ -26,6 +27,7 @@ export function RigImportProgress({ rig }: { rig: RigImport }) {
   if (ownFace?.limited) missing.push(labels.rigOwnFaceDailyLimit)
   else if (stuck.length > 0) missing.push(labels.rigOwnFaceStuck)
   else if (ownFace && ownFace.asked > 0 && !ownFace.eyes && !ownFace.mouth) missing.push(labels.rigOwnFaceMissed)
+  if ((preflight?.prepared as WithFinePixels | undefined)?.losesPainting) missing.push(labels.rigFinePaintingLost)
   if (!stage && !result && !error && !preflight) return null
   return (
     <section
@@ -64,6 +66,9 @@ export function RigImportProgress({ rig }: { rig: RigImport }) {
       </ol>
       {stage?.drawing === 'own-face' ? (
         <p className="merope-motion-rig__hint">{labels.rigOwnFaceDrawing}</p>
+      ) : null}
+      {stage?.drawing === 'finer-picture' ? (
+        <p className="merope-motion-rig__hint">{labels.rigFinerPictureMaking}</p>
       ) : null}
       {result ? (
         <div className="merope-motion-rig__summary" role="status">
