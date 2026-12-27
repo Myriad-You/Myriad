@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="frontend/public/logo.webp" alt="Myriad" width="120" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/myriad-web-on-dark.webp">
+  <img src="docs/brand/myriad-web.webp" alt="Myriad Web" width="480">
+</picture>
 
 # Myriad
 
