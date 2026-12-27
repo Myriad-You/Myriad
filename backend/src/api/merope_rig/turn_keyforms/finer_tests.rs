@@ -550,6 +550,87 @@ async fn enlarged_beside_jobs() {
 }
 
 #[tokio::test]
+async fn a_finer_picture_that_cannot_be_looked_at_now_is_none_this_time_and_stays_kept() {
+    let mut settings = SettingsTurn::take().await;
+    let token = stand_in::enlarging_to(png(16, 16));
+    let Some(site) = Site::open(&mut settings).await else {
+        return;
+    };
+    let space = see_through::Space::parse("owner/space").unwrap();
+    let client = see_through::SeeThroughClient::new(token.clone(), space)
+        .await
+        .unwrap();
+    let portrait = image_generation::ImageReference::new(png(8, 8), "image/png").unwrap();
+    // Media of its own: its directories are moved about.
+    let root = std::env::temp_dir().join(format!("finer-{}", uuid::Uuid::new_v4().simple()));
+    let kept = Kept {
+        media: MediaService::new(root.clone()),
+        ..Kept::of(site.schema.db.clone(), OWNER, ("", &portrait.bytes))
+    };
+    let asset = made(&kept, &client, &portrait).await.expect("made");
+    assert_eq!(stand_in::enlarged(&token), 1);
+    let (path, _) = kept.file(&asset).await.unwrap().expect("its file");
+    let (directory, away) = (path.parent().unwrap(), root.join("away"));
+
+    // The directory is away for now, then something that is none is in its
+    // place (not a file that is missing: another error).
+    std::fs::rename(directory, &away).unwrap();
+    for in_its_place in [false, true] {
+        if in_its_place {
+            std::fs::write(directory, b"none").unwrap();
+        }
+        assert!(kept.asset().await.is_err());
+        assert!(made(&kept, &client, &portrait).await.is_none());
+        assert_eq!(site.kept().await, [asset.url.clone()]);
+    }
+    std::fs::remove_file(directory).unwrap();
+    std::fs::rename(&away, directory).unwrap();
+    let back = kept.asset().await.unwrap().expect("back again");
+    assert_eq!(back.id, asset.id);
+    assert_eq!(stand_in::enlarged(&token), 1, "it was not made again");
+
+    // Cut short, it is no picture: let go, and made again.
+    std::fs::write(&path, b"cut").unwrap();
+    assert!(kept.asset().await.unwrap().is_none());
+    assert!(site.kept().await.is_empty());
+    assert!(made(&kept, &client, &portrait).await.is_some());
+    assert_eq!(stand_in::enlarged(&token), 2);
+
+    std::fs::remove_dir_all(&root).unwrap();
+    settings.put_back().await;
+    site.schema.drop().await;
+}
+
+#[tokio::test]
+async fn the_worn_portraits_finer_picture_stays_however_old_it_is() {
+    let mut settings = SettingsTurn::take().await;
+    let Some(site) = Site::open(&mut settings).await else {
+        return;
+    };
+    let worn = png(8, 8);
+    let url = site.portrait(&worn).await;
+    let keep = async |portrait: &[u8]| {
+        let kept = Kept::of(site.schema.db.clone(), OWNER, ("", portrait));
+        kept.keep(png(16, 16)).await.expect("kept").url
+    };
+    let oldest = keep(&worn).await;
+    let mut others = Vec::new();
+    for nth in 0..figure_picture::KEEP + 1 {
+        others.push(keep(&[nth as u8]).await);
+    }
+    // The newest of the others, and the worn one's, the last of them all.
+    others.reverse();
+    others.truncate(figure_picture::KEEP - 1);
+    others.push(oldest);
+    assert_eq!(site.kept().await, others);
+
+    site.clear().await;
+    input::tests::out_of_site_media(&url);
+    settings.put_back().await;
+    site.schema.drop().await;
+}
+
+#[tokio::test]
 async fn only_the_newest_finer_pictures_stay_and_nothing_else_is_deleted() {
     let mut settings = SettingsTurn::take().await;
     let Some(site) = Site::open(&mut settings).await else {

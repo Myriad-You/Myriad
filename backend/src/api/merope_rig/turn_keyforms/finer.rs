@@ -2,14 +2,14 @@
 //!
 //! 立绘本身够细（每个画布像素至少 1.8 个它的像素）就直接用立绘；不够的由 Space 的超分放大一次
 //! （CPU 上跑，免费，约一分钟），存成站点的私有媒体，按立绘的字节认，每张立绘只做一次；只留最近
-//! `figure_picture::KEEP` 张，文件丢了的当没有、重做。站点的半身任务一开跑就在旁边做（`for_job`、
+//! `figure_picture::KEEP` 张（当前立绘的那张总留着），文件丢了的当没有、重做，一时读不到的只当这次没有。站点的半身任务一开跑就在旁边做（`for_job`、
 //! `beside`）：任务不等它，它做不成也不影响任务。没赶上的，页面导入前问一声（`ask_finer_picture`）；
 //! 任务记录里有这张立绘送去拆过的（`sent_before`），没有就现做，别的只用已有的：站长没要求用
 //! Space，立绘就不离开服务器。哪一步不成，页面都照 1 倍做包。
 //!
 //! 全身不做：全身的头够不够细由分块拆层管（`figure`）。
 
-use std::pin::Pin;
+use std::{io::ErrorKind, pin::Pin};
 
 use futures::FutureExt;
 use myriad_figure_edit::{EditRecord, Step};
@@ -20,7 +20,7 @@ use super::{
     *,
 };
 use crate::{
-    api::merope_rig::{edits, package::load_stored_manifest},
+    api::merope_rig::{edits, master::current_master, package::load_stored_manifest},
     services::{
         agent::merope,
         data_paths,
@@ -91,6 +91,22 @@ fn finer_for(portrait: &[u8]) -> Finer {
         .map_or(Finer::None, finer_of)
 }
 
+/// The producer key of the finer picture of the portrait of this digest.
+fn produced(portrait: &str) -> String {
+    format!("{PRODUCED}{portrait}")
+}
+
+/// Whether the directory a missing file would be in is there: where it is
+/// not, the media may be away, not the one file.
+async fn beside_others(path: &std::path::Path) -> bool {
+    let Some(directory) = path.parent() else {
+        return false;
+    };
+    tokio::fs::metadata(directory)
+        .await
+        .is_ok_and(|directory| directory.is_dir())
+}
+
 /// A portrait's finer picture among the site's private media, found again by
 /// the portrait's own bytes.
 struct Kept {
@@ -119,11 +135,13 @@ impl Kept {
 
     fn context(&self) -> ApiResult<MediaContext> {
         Ok(MediaContext::site(self.actor()?, MediaSource::Generated)
-            .with_producer_key(format!("{PRODUCED}{}", self.portrait)))
+            .with_producer_key(produced(&self.portrait)))
     }
 
     /// The picture kept, its file there. One whose file is gone, or is not
-    /// whole, is as good as none: its record is let go, so that it is made again.
+    /// whole, is as good as none: its record is let go, so that it is made
+    /// again. One whose file cannot be looked at now (no permission, a disk
+    /// that fails, the media's directory away) is an error: it may be back.
     async fn asset(&self) -> ApiResult<Option<MediaAsset>> {
         let found = self
             .media
@@ -133,11 +151,19 @@ impl Kept {
         let Some(asset) = found else {
             return Ok(None);
         };
-        if let Some((path, _)) = self.file(&asset).await?
-            && let Ok(file) = tokio::fs::metadata(&path).await
-            && file.is_file()
-            && i64::try_from(file.len()) == Ok(asset.size)
-        {
+        let Some((path, _)) = self.file(&asset).await? else {
+            return Err(internal_error("a finer picture's file is not served"));
+        };
+        let whole = match tokio::fs::metadata(&path).await {
+            Ok(file) => file.is_file() && i64::try_from(file.len()) == Ok(asset.size),
+            Err(error) => {
+                if error.kind() != ErrorKind::NotFound || !beside_others(&path).await {
+                    return Err(internal_error(error));
+                }
+                false
+            }
+        };
+        if whole {
             return Ok(Some(asset));
         }
         self.let_go(&asset).await;
@@ -147,29 +173,48 @@ impl Kept {
     async fn let_go(&self, asset: &MediaAsset) {
         tracing::warn!(
             asset = asset.id,
-            "a finer picture's file cannot be read; it is let go"
+            "a finer picture's file is gone or not whole; it is let go"
         );
         if let Err(error) = self.media.delete(&self.db, asset.id).await {
             tracing::warn!(%error, asset = asset.id, "a finer picture could not be let go");
         }
     }
 
-    /// Only the newest `figure_picture::KEEP` finer pictures stay, `newest`
-    /// among them. Nothing but what this module made is looked at, and what
-    /// something refers to stays (`MediaService::delete`).
+    /// The producer key of the finer picture of the portrait worn now; None
+    /// when there is no portrait.
+    async fn worn(&self) -> ApiResult<Option<String>> {
+        let worn = current_master(&self.db, MasterSlot::WornBust).await?;
+        let Some(worn) = worn else {
+            return Ok(None);
+        };
+        let owner = rig_jobs::Owner::Site {
+            user_id: self.user_id,
+        };
+        let picture = PictureRef::SiteMedia { url: worn.asset_id };
+        let portrait = load_picture(&owner, &picture).await?;
+        Ok(Some(produced(&input::sha256_hex(&portrait.bytes))))
+    }
+
+    /// Only `figure_picture::KEEP` finer pictures stay: `newest`, the one of
+    /// the portrait worn now however old it is, and the newest of the others.
+    /// Nothing but what this module made is looked at, and what something
+    /// refers to stays (`MediaService::delete`). Which portrait is worn not
+    /// being told, nothing is deleted.
     async fn drop_older(&self, newest: &MediaAsset) -> ApiResult<()> {
+        let worn = self.worn().await?.unwrap_or_default();
         let older = self
             .db
             .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "SELECT id FROM media_assets \
                  WHERE scope = 'site' AND source = 'generated' AND state = 'ready' \
-                 AND starts_with(producer_key, $1) AND id <> $2 \
-                 ORDER BY created_at DESC, id DESC OFFSET $3",
+                 AND starts_with(producer_key, $1) \
+                 ORDER BY (id = $2 OR producer_key = $3) DESC, created_at DESC, id DESC OFFSET $4",
                 [
                     PRODUCED.into(),
                     newest.id.into(),
-                    (figure_picture::KEEP as i64 - 1).into(),
+                    worn.into(),
+                    (figure_picture::KEEP as i64).into(),
                 ],
             ))
             .await
@@ -248,6 +293,8 @@ async fn made(
     client: &see_through::SeeThroughClient,
     portrait: &image_generation::ImageReference,
 ) -> Option<MediaAsset> {
+    // One kept that cannot be looked at now is not made again over it.
+    kept.asset().await.ok()?;
     let upscale = || client.upscale((portrait.bytes.to_vec(), portrait.media_type.clone()));
     let site = rig_jobs::Storage::site();
     enlarged_once(&site, &portrait.bytes, kept, in_time(upscaled(upscale))).await
@@ -494,8 +541,11 @@ pub async fn ask_finer_picture(
     }
     let master = &asked.source_master_asset_id;
     let kept = Kept::of(db, user_id, (master.as_str(), &portrait.bytes));
-    if kept.asset().await?.is_some() {
-        return state("ready");
+    match kept.asset().await {
+        Ok(Some(_)) => return state("ready"),
+        Ok(None) => {}
+        // There, and not to be looked at now: none this time.
+        Err(_) => return state("none"),
     }
     match enlarging(&rig_jobs::Storage::site(), &portrait.bytes) {
         Enlarging::UnderWay => return state("making"),
@@ -521,7 +571,8 @@ pub async fn get_finer_picture(
     let (user_id, portrait) = portrait_of(&db, &claims, &asked).await?;
     let url = asked.source_master_asset_id.as_str();
     let kept = Kept::of(db, user_id, (url, &portrait.bytes));
-    let (picture, mime) = kept.read().await?.ok_or_else(missing)?;
+    let found = kept.read().await.ok().flatten();
+    let (picture, mime) = found.ok_or_else(missing)?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
