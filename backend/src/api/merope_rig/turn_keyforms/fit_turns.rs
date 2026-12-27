@@ -28,6 +28,7 @@ use futures::future::join_all;
 
 use super::{
     ApiResult, Stage, TURN_SIDES, TURNED_REDOS, TurnCache, decompose_checked, draw_turn, fit,
+    hair_length::{self, Hair},
     hair_misfit,
     judge::{Judgements, Judging, Redraw, Turned},
     turn_prompts, update,
@@ -75,7 +76,8 @@ pub(super) trait Steps: Sync {
     /// The turn `index` drawn once more.
     fn draw(&self, index: usize) -> impl Future<Output = ApiResult<Vec<u8>>> + Send;
     /// A turned drawing decomposed, redone when faulty as any turned one is.
-    fn decompose(&self, png: &[u8]) -> impl Future<Output = ApiResult<Vec<u8>>> + Send;
+    /// None when it cannot join the others (`hair_length::drawn_again`).
+    fn decompose(&self, png: &[u8]) -> impl Future<Output = ApiResult<Option<Vec<u8>>>> + Send;
     /// The turn `index` drawn again, `turned`, judged against `front` as the
     /// judged turns are (`Judging::redraw`).
     fn judge(
@@ -310,7 +312,13 @@ async fn drawn_again(
         }
     };
     // Decomposed apart from the cached one, which stays the drawing's until this one wins.
-    let psd = steps.decompose(&png).await?;
+    let Some(psd) = steps.decompose(&png).await? else {
+        tracing::warn!(
+            side,
+            "the turn drawn again has hair the others have not; the first fit stands"
+        );
+        return Ok(None);
+    };
     let measuring = steps.hair_fit(front.0.clone(), psd.clone());
     let after = match tokio::time::timeout(steps.hair_fit_wait(), measuring).await {
         // No front hair fitted on it reads as the report's missing figure does: no better.
@@ -406,7 +414,13 @@ pub(super) async fn redraw_by_report(
         }
     };
     // Decomposed apart from the cached one, which stays the drawing's until this one wins.
-    let psd = steps.decompose(&png).await?;
+    let Some(psd) = steps.decompose(&png).await? else {
+        tracing::warn!(
+            side,
+            "the turn drawn again has hair the others have not; the first fit stands"
+        );
+        return Ok(((decompositions, pictures), first));
+    };
     let front = (decompositions[0].clone(), pictures[0].clone());
     let Some(judgement) = judged(steps, front, index, &png, &psd).await else {
         return Ok(((decompositions, pictures), first));
@@ -448,6 +462,8 @@ pub(super) struct Turns<'a> {
     pub(super) client: &'a see_through::SeeThroughClient,
     pub(super) cache: &'a TurnCache,
     pub(super) options: see_through::DecomposeOptions,
+    /// What became of the hair made up in the decompositions fitted.
+    pub(super) hair: Hair,
 }
 
 impl Steps for Turns<'_> {
@@ -490,7 +506,7 @@ impl Steps for Turns<'_> {
         Judging::of(self, front).redraw(index, &turned).await
     }
 
-    async fn decompose(&self, png: &[u8]) -> ApiResult<Vec<u8>> {
+    async fn decompose(&self, png: &[u8]) -> ApiResult<Option<Vec<u8>>> {
         let bytes = axum::body::Bytes::copy_from_slice(png);
         let (psd, _) = decompose_checked(
             self.client,
@@ -501,7 +517,14 @@ impl Steps for Turns<'_> {
             None,
         )
         .await?;
-        Ok(psd)
+        let Self {
+            client,
+            cache,
+            reference,
+            hair,
+            ..
+        } = *self;
+        Ok(hair_length::drawn_again(client, cache, reference, hair, psd).await)
     }
 
     async fn keep(&self, index: usize, png: &[u8], psd: &[u8]) {
@@ -564,6 +587,8 @@ mod tests {
         unmeasured: bool,
         again_unmeasured: bool,
         draw_fails: bool,
+        /// The redraw has hair the others have not.
+        unlike: bool,
         first_fit_fails: bool,
         retried_already: bool,
         /// How the turn drawn again is judged.
@@ -595,6 +620,7 @@ mod tests {
                 unmeasured: false,
                 again_unmeasured: false,
                 draw_fails: false,
+                unlike: false,
                 first_fit_fails: false,
                 retried_already: false,
                 judging: Redraw::Passed(sound()),
@@ -700,10 +726,10 @@ mod tests {
             self.judging.clone()
         }
 
-        async fn decompose(&self, png: &[u8]) -> ApiResult<Vec<u8>> {
+        async fn decompose(&self, png: &[u8]) -> ApiResult<Option<Vec<u8>>> {
             assert_eq!(png, [AGAIN_PNG]);
             self.took(DECOMPOSE, "decomposed").await;
-            Ok(vec![AGAIN_PSD])
+            Ok((!self.unlike).then(|| vec![AGAIN_PSD]))
         }
 
         async fn keep(&self, index: usize, png: &[u8], psd: &[u8]) {
@@ -962,6 +988,14 @@ mod tests {
         assert_eq!(turns, [1, 2, 3, 4]);
         assert!(undrawn.names().contains(&"marked 1".to_string()));
         assert!(!undrawn.names().contains(&"decomposed".to_string()));
+        // Its hair not the others': the first fit stands, however close its fringe.
+        let unlike = Staged {
+            unlike: true,
+            ..Staged::of(MISFIT, 5.0)
+        };
+        let (_, turns, _) = fitted(&unlike, &mut Vec::new()).await;
+        assert_eq!(turns, [1, 2, 3, 4]);
+        assert!(!unlike.names().contains(&"judged 1".to_string()));
         // Drawn but not measured: fitted with to tell, and the report has it better.
         let unmeasured = Staged {
             again_unmeasured: true,
@@ -1150,6 +1184,14 @@ mod tests {
                 "judged 1".into(),
             ]
         );
+        // Its hair not the others': the same, and not judged.
+        let unlike = Staged {
+            unlike: true,
+            ..Staged::of(MISFIT, 5.0)
+        };
+        let (sets_after, turns, _) = by_report(&unlike, &mut judged).await;
+        assert_eq!((sets_after.0, turns), (sets().0, vec![1, 2, 3, 4]));
+        assert_eq!(unlike.names().last().unwrap(), "decomposed");
         // Sound and followed better: fitted with and kept, with its own judgement.
         let sound = Staged::of(MISFIT, 5.0);
         let mut judged = judged_before();

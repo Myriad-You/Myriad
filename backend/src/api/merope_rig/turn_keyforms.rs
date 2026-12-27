@@ -81,6 +81,7 @@ mod figure;
 mod figure_picture;
 mod finer;
 mod fit_turns;
+mod hair_length;
 mod hair_misfit;
 mod head_first;
 mod holding;
@@ -348,6 +349,13 @@ trait StepOutcome {
 impl<T, E> StepOutcome for Result<T, E> {
     fn ok(&self) -> bool {
         self.is_ok()
+    }
+}
+
+/// A step that leaves things as they were when it cannot be done.
+impl StepOutcome for hair_length::Hair {
+    fn ok(&self) -> bool {
+        true
     }
 }
 
@@ -619,7 +627,7 @@ async fn run(
             kept_or_made(cache, &name, draw).await
         })
         .collect();
-    let turns = fit_turns::Turns {
+    let mut turns = fit_turns::Turns {
         id,
         generation,
         reference,
@@ -627,6 +635,7 @@ async fn run(
         client,
         cache,
         options,
+        hair: Default::default(),
     };
     // Each turned drawing is decomposed as it comes, beside the front one; a turn drawn
     // past what the front drawing's keys can follow is drawn once more.
@@ -677,6 +686,10 @@ async fn run(
         &mut redrawn,
     );
     let mut judged = timed(id, "head-judging", judging).await?;
+    // Long hair made up under a short-haired character's clothes would be
+    // fitted onto the turned drawings' short hair.
+    let looking = hair_length::take_out_made_up(client, cache, reference, &mut decompositions);
+    turns.hair = timed(id, "hair-length", looking).await;
     update(id, |job| job.stage = Stage::Fitting);
     // The fit, with the turn whose front hair it cannot follow drawn again
     // beside it: judged as the turns were, its judgement the side's if kept.
