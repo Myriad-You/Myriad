@@ -152,13 +152,33 @@ pub fn soon(db: &DatabaseConnection) {
 /// the log is on and the owner syncs it. Never fails what called it: a
 /// comparison that does not run now runs the next time.
 pub async fn sync_now(db: &DatabaseConnection) {
-    if !super::enabled() {
-        return;
-    }
-    let Ok(site_owner) = crate::services::site_owner::site_owner_user_id(db).await else {
+    let Some(site_owner) = owner_now(db).await else {
         return;
     };
-    match sync(db, keys::root(), site_owner).await {
+    said_of(sync(db, keys::root(), site_owner).await);
+}
+
+/// [`each_minute`] for the site owner, when the log is on. Never fails what
+/// called it, as [`sync_now`].
+pub(super) async fn each_minute_now(db: &DatabaseConnection) {
+    let Some(site_owner) = owner_now(db).await else {
+        return;
+    };
+    said_of(each_minute(db, keys::root(), site_owner).await);
+}
+
+/// The site owner, when the log is on.
+async fn owner_now(db: &DatabaseConnection) -> Option<i32> {
+    if !super::enabled() {
+        return None;
+    }
+    crate::services::site_owner::site_owner_user_id(db)
+        .await
+        .ok()
+}
+
+fn said_of(synced: Result<Synced, Error>) {
+    match synced {
         Ok(synced) if synced.took > SLOW => tracing::info!(
             took_ms = synced.took.as_millis() as u64,
             written = synced.written,
@@ -170,6 +190,23 @@ pub async fn sync_now(db: &DatabaseConnection) {
             tracing::warn!(%error, "[her-log] her records were not compared with her log")
         }
     }
+}
+
+/// What is done every minute: [`sync`] while her mind is here. While it is
+/// elsewhere, or she still catches up, nothing here is compared; what is to
+/// be taken in again (`again`) is, or it would wait for another batch.
+pub(super) async fn each_minute(
+    db: &DatabaseConnection,
+    root: &dyn keys::Root,
+    site_owner: i32,
+) -> Result<Synced, Error> {
+    if super::pen::here() {
+        return sync(db, root, site_owner).await;
+    }
+    if on(db, site_owner).await? {
+        take_in_again(db, root, &super::owner(db, site_owner).await?).await;
+    }
+    Ok(Synced::default())
 }
 
 /// [`sync_now`] for the site owner `site_owner`.
@@ -188,24 +225,8 @@ pub async fn sync(
     let mut done = BTreeSet::new();
     let pictures = assets::Pictures::new(db, owner.user);
     while compare_some(db, root, &owner, &pictures, &mut done, &mut synced).await? {}
-    // Her records and memories taken in again now when anything asked it
-    // (`again`): the relay takes in only when a batch comes. Outside the
-    // comparison's transaction and its locks.
-    if let Some(taking) = super::again::take() {
-        let records = take_in(db, root, owner.user).await;
-        if let Err(error) = &records {
-            tracing::warn!(%error, "[her-log] her records were not taken in again");
-        }
-        let memories = super::memories::take_in(db, root, &owner).await;
-        if let Err(error) = &memories {
-            tracing::warn!(%error, "[her-log] her memories were not all taken in again");
-        }
-        if records.is_ok() && memories.is_ok() {
-            taking.went();
-        } else {
-            taking.failed();
-        }
-    }
+    // Outside the comparison's transaction and its locks.
+    take_in_again(db, root, &owner).await;
     // Her nodes too: what was written while the log was off, or before.
     match crate::services::agent::merope::memory_nodes::logged::catch_up_all(db, root, &owner).await
     {
@@ -214,6 +235,27 @@ pub async fn sync(
     }
     synced.took = started.elapsed();
     Ok(synced)
+}
+
+/// Her records and memories taken in again now when anything asked it
+/// (`again`): the relay takes in only when a batch comes.
+async fn take_in_again(db: &DatabaseConnection, root: &dyn keys::Root, owner: &Owner) {
+    let Some(taking) = super::again::take() else {
+        return;
+    };
+    let records = take_in(db, root, owner.user).await;
+    if let Err(error) = &records {
+        tracing::warn!(%error, "[her-log] her records were not taken in again");
+    }
+    let memories = super::memories::take_in(db, root, owner).await;
+    if let Err(error) = &memories {
+        tracing::warn!(%error, "[her-log] her memories were not all taken in again");
+    }
+    if records.is_ok() && memories.is_ok() {
+        taking.went();
+    } else {
+        taking.failed();
+    }
 }
 
 /// [`sync`] from within a taking in, which it may do itself: boxed, or its
@@ -734,8 +776,8 @@ pub async fn take_in(
             return Ok(taken);
         }
     }
-    // Compared each time meanwhile: taken in after the next comparison,
-    // batch or none.
+    // Compared each time meanwhile: taken in at the next look, batch or
+    // none.
     super::again::ask();
     Ok(0)
 }
