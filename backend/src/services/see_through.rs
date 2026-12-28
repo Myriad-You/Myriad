@@ -663,6 +663,37 @@ impl SeeThroughClient {
             })
     }
 
+    /// The Space's `short_hair`: a decomposition without the long back hair
+    /// made up under the clothes, for a character whose hair ends no lower
+    /// than the shoulders.
+    pub async fn short_hair(&self, psd: Vec<u8>) -> Result<ShortHair, SeeThroughError> {
+        validate_psd(&psd)?;
+        self.wait_until_running().await?;
+        if !self.serves("short_hair").await? {
+            return Ok(ShortHair::Clear);
+        }
+        let path = self
+            .upload_file(psd, "decomposition.psd", "image/vnd.adobe.photoshop")
+            .await?;
+        let file = json!({
+            "path": path,
+            "orig_name": "decomposition.psd",
+            "meta": { "_type": "gradio.FileData" }
+        });
+        let event_id = self.start("short_hair", json!([file])).await?;
+        let data = self
+            .await_data("short_hair", &event_id, REQUEST_TIMEOUT)
+            .await?;
+        match hair_taken(&data)? {
+            (_, 1..) => Ok(ShortHair::Untold),
+            (0, 0) => Ok(ShortHair::Clear),
+            _ => {
+                let psd = output_file_at(&self.space, &data, 1)?;
+                self.download_psd(psd).await.map(ShortHair::Without)
+            }
+        }
+    }
+
     /// The Space's `hair_fit`: how closely the front hair of a front
     /// decomposition is fitted onto a turned one's, as the full fit's report
     /// has it for that turn (`fit/front-hair/<side>/outline`: its first step,
@@ -1302,6 +1333,28 @@ pub enum HairFit {
     Outline(Option<f64>),
 }
 
+/// What `short_hair` makes of a decomposition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortHair {
+    /// No long hair under the clothes, or the Space has no such endpoint.
+    Clear,
+    /// The decomposition without what it had.
+    Without(Vec<u8>),
+    /// A large piece is there that the Space does not tell from real hair.
+    Untold,
+}
+
+/// The pixels a `short_hair` answer took and left:
+/// `[{"taken": 257268, "left": 0}, file, ..]`, or `[{"taken": 0, "left": 0}, null, ..]`.
+fn hair_taken(data: &Value) -> Result<(u64, u64), SeeThroughError> {
+    let count = |name: &str| data.pointer(&format!("/0/{name}")).and_then(Value::as_u64);
+    count("taken").zip(count("left")).ok_or_else(|| {
+        SeeThroughError::InvalidOutput(
+            "See-through returned an invalid short hair answer".to_string(),
+        )
+    })
+}
+
 /// The outline distance in a `hair_fit` answer: `{"fit": {"outline": 4.2, ..}}`, or `{"fit": null}`.
 fn hair_fit_outline(data: &Value) -> Result<Option<f64>, SeeThroughError> {
     let invalid =
@@ -1832,6 +1885,17 @@ data: [{"url":"https://24yearsold-see-through-demo.hf.space/gradio_api/file=/tmp
             json!({ "fit": null }),
         ] {
             assert!(hair_fit_outline(&incomplete).is_err(), "{incomplete}");
+        }
+    }
+
+    #[test]
+    fn a_short_hair_answer_tells_what_was_taken_and_left() {
+        let taken = json!([{ "taken": 257_268, "left": 0 }, { "path": "a.psd" }, {}]);
+        assert_eq!(hair_taken(&taken).unwrap(), (257_268, 0));
+        let none = json!([{ "taken": 0, "left": 9 }, null, {}]);
+        assert_eq!(hair_taken(&none).unwrap(), (0, 9));
+        for incomplete in [json!([]), json!([{ "taken": 1 }]), json!([{ "left": 0 }])] {
+            assert!(hair_taken(&incomplete).is_err(), "{incomplete}");
         }
     }
 
