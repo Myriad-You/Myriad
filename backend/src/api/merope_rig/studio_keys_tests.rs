@@ -53,6 +53,8 @@ const OWNERS_ONLY: &[(Method, &str)] = &[
     (Method::GET, "/see-through/status"),
     (Method::PATCH, "/see-through/token"),
     (Method::PATCH, "/see-through/space"),
+    (Method::POST, "/see-through/finer-picture"),
+    (Method::GET, "/see-through/finer-picture"),
     (Method::POST, "/see-through/turn-keyforms"),
     (Method::GET, "/see-through/turn-keyforms"),
     (Method::POST, "/full-body/x/see-through/turn-keyforms"),

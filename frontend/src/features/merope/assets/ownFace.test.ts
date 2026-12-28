@@ -1,9 +1,7 @@
-import type { RigAssetCompileEvent } from './compiler'
-import type { OwnFaceOptions, WithOwnFace } from './ownFace'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { apiService } from '../../../services/api'
-import { drawOwnFace, siteOwnFace, stuckOwnFace, withOrWithoutOwnFace } from './ownFace'
+import { drawOwnFace, siteOwnFace, stuckOwnFace } from './ownFace'
 
 const picture = new Blob([new Uint8Array([1])], { type: 'image/png' })
 const drawn = new Blob([new Uint8Array([2])], { type: 'image/png' })
@@ -105,51 +103,6 @@ test('cancelled, no more is asked for and the server is told', async (t) => {
   })
   await assert.rejects(drawOwnFace(request(starting.signal), false, 1), { name: 'AbortError' })
   assert.deepEqual(begun.map(({ method }) => method), ['post', 'delete'])
-})
-
-const made = (ownFace?: WithOwnFace['ownFace']) => ({ ownFace }) as WithOwnFace
-const refused = Object.assign(new Error('Rig compilation failed'), { status: 400 })
-
-test('offered none, the preflight runs once and is given nothing', async () => {
-  const given: unknown[] = []
-  await assert.rejects(withOrWithoutOwnFace(undefined, undefined, async (ownFace) => {
-    given.push(ownFace)
-    throw refused
-  }), refused)
-  assert.deepEqual(given, [undefined])
-})
-
-test('a package with hers that is refused is made once more without them', async () => {
-  const own: OwnFaceOptions = { draw: async () => drawn }
-  const run = (error: unknown, ownFace: WithOwnFace['ownFace']) => {
-    const given: boolean[] = []
-    const done = withOrWithoutOwnFace(own, undefined, async (offered, prepared) => {
-      given.push(offered !== undefined)
-      if (!offered) return 'plain'
-      prepared(made(ownFace))
-      throw error
-    })
-    return done.then(result => ({ result, given }), (reason: unknown) => ({ reason, given }))
-  }
-  const laid = { eyes: true, mouth: false, asked: 2 }
-  assert.deepEqual(await run(refused, laid), { result: 'plain', given: [true, false] })
-  // Too heavy an atlas is turned away on the page, with no status.
-  assert.deepEqual(await run(new Error('Rig atlas exceeds 20 MB'), laid), { result: 'plain', given: [true, false] })
-  // A figure without them, a request that failed and a cancel are what they always were.
-  const lost = Object.assign(new Error('lost'), { status: 503 })
-  const cancelled = new DOMException('cancelled', 'AbortError')
-  assert.deepEqual(await run(refused, { eyes: false, mouth: false, asked: 2 }), { reason: refused, given: [true] })
-  assert.deepEqual(await run(lost, laid), { reason: lost, given: [true] })
-  assert.deepEqual(await run(cancelled, laid), { reason: cancelled, given: [true] })
-})
-
-test('the stage says that hers are being drawn, only once they are', async () => {
-  const events: RigAssetCompileEvent[] = []
-  await withOrWithoutOwnFace({ draw: async () => drawn }, (event) => events.push(event), async (offered) => {
-    assert.equal(events.length, 0)
-    return offered?.draw(request())
-  })
-  assert.deepEqual(events, [{ stage: 'pack-atlas', status: 'started', drawing: 'own-face' }])
 })
 
 test('stuck are the drawings a part of which passed in neither try', () => {

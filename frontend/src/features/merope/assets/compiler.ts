@@ -16,8 +16,8 @@ export interface RigAssetCompileEvent {
   stage: RigAssetCompileStage
   status: 'started' | 'completed' | 'failed'
   error?: string
-  /** What the stage waits for now: eyes and a mouth of her own being drawn. */
-  drawing?: 'own-face'
+  /** What the stage waits for now: eyes and a mouth of her own being drawn, or the portrait being enlarged. */
+  drawing?: 'own-face' | 'finer-picture'
 }
 
 export interface ImportedRigAsset {
@@ -56,7 +56,7 @@ const previewRetries = new WeakMap<object, RigPreviewRetry>()
  * it to this before asking: a package that could never be stored is turned
  * away before anything is spent on analysing it.
  */
-const MAX_ATLAS_BYTES = 20 * 1024 * 1024
+export const MAX_ATLAS_BYTES = 20 * 1024 * 1024
 
 function worthSendingAgain(error: object): boolean {
   const { status } = error as { status?: unknown }

@@ -11,7 +11,7 @@ const { renderToStaticMarkup } = require('react-dom/server') as typeof import('r
 
 const PORTRAIT = '/media/assets/a/b.png'
 
-type Preflight = (file: File, onStage: () => void, signal?: AbortSignal, options?: { aiExpressions?: boolean, armVariants?: boolean, redrawOwnFace?: readonly string[] }) => Promise<unknown>
+type Preflight = (file: File, onStage: () => void, signal?: AbortSignal, options?: { aiExpressions?: boolean, armVariants?: boolean, redrawOwnFace?: readonly string[], makeFiner?: boolean }) => Promise<unknown>
 interface Handed { onPreflightRigPsd: Preflight }
 
 /** What React looks for on a component itself. */
@@ -81,9 +81,9 @@ it('what the rig panel asks of a preflight is what the asset pipeline is asked',
   const onStage = () => {}
   const { signal } = new AbortController()
   await preflight(file, onStage, signal, { aiExpressions: true, armVariants: true, redrawOwnFace: ['smileAh'] })
-  await preflight(file, onStage, signal, { aiExpressions: false, armVariants: false })
+  await preflight(file, onStage, signal, { aiExpressions: false, armVariants: false, makeFiner: true })
   assert.deepEqual(preflights, [
-    [file, PORTRAIT, onStage, 'print-1', signal, ['cry'], ['wave'], ['smileAh']],
-    [file, PORTRAIT, onStage, 'print-1', signal, [], [], undefined],
+    [file, PORTRAIT, onStage, 'print-1', signal, ['cry'], ['wave'], ['smileAh'], undefined],
+    [file, PORTRAIT, onStage, 'print-1', signal, [], [], undefined, true],
   ])
 })

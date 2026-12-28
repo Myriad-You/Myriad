@@ -663,6 +663,37 @@ impl SeeThroughClient {
             })
     }
 
+    /// The Space's `short_hair`: a decomposition without the long back hair
+    /// made up under the clothes, for a character whose hair ends no lower
+    /// than the shoulders.
+    pub async fn short_hair(&self, psd: Vec<u8>) -> Result<ShortHair, SeeThroughError> {
+        validate_psd(&psd)?;
+        self.wait_until_running().await?;
+        if !self.serves("short_hair").await? {
+            return Ok(ShortHair::Clear);
+        }
+        let path = self
+            .upload_file(psd, "decomposition.psd", "image/vnd.adobe.photoshop")
+            .await?;
+        let file = json!({
+            "path": path,
+            "orig_name": "decomposition.psd",
+            "meta": { "_type": "gradio.FileData" }
+        });
+        let event_id = self.start("short_hair", json!([file])).await?;
+        let data = self
+            .await_data("short_hair", &event_id, REQUEST_TIMEOUT)
+            .await?;
+        match hair_taken(&data)? {
+            (_, 1..) => Ok(ShortHair::Untold),
+            (0, 0) => Ok(ShortHair::Clear),
+            _ => {
+                let psd = output_file_at(&self.space, &data, 1)?;
+                self.download_psd(psd).await.map(ShortHair::Without)
+            }
+        }
+    }
+
     /// The Space's `hair_fit`: how closely the front hair of a front
     /// decomposition is fitted onto a turned one's, as the full fit's report
     /// has it for that turn (`fit/front-hair/<side>/outline`: its first step,
@@ -699,13 +730,20 @@ impl SeeThroughClient {
         hair_fit_outline(&data).map(HairFit::Outline)
     }
 
-    /// The Space's `upscale`: a standing figure's picture enlarged to 4096 px
-    /// tall by super-resolution (as it is when near that already). None when
+    /// The Space's `upscale`: a portrait, a standing figure's or a bust's,
+    /// enlarged to 4096 px tall by super-resolution (as it is when near that already). None when
     /// the Space has no such endpoint.
     pub async fn upscale(
         &self,
         (picture, media_type): (Vec<u8>, String),
     ) -> Result<Option<Vec<u8>>, SeeThroughError> {
+        // A test's client asks nothing of the real Space.
+        #[cfg(test)]
+        if let Some(enlarged) = stand_in::upscaled(&self.token) {
+            return Ok(Some(enlarged));
+        } else if self.token.is_empty() {
+            return Ok(None);
+        }
         self.wait_until_running().await?;
         if !self.serves("upscale").await? {
             return Ok(None);
@@ -962,6 +1000,10 @@ impl SeeThroughClient {
     /// stage the Hub will not tell (a private Space this token cannot read)
     /// is left to the calls that follow.
     async fn wait_until_running(&self) -> Result<(), SeeThroughError> {
+        #[cfg(test)]
+        if stand_in::answers(&self.token) {
+            return Err(SeeThroughError::SpaceUnavailable("a test's".to_string()));
+        }
         let deadline = tokio::time::Instant::now() + WAKE_TIMEOUT;
         let mut woken = false;
         loop {
@@ -1291,6 +1333,28 @@ pub enum HairFit {
     Outline(Option<f64>),
 }
 
+/// What `short_hair` makes of a decomposition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShortHair {
+    /// No long hair under the clothes, or the Space has no such endpoint.
+    Clear,
+    /// The decomposition without what it had.
+    Without(Vec<u8>),
+    /// A large piece is there that the Space does not tell from real hair.
+    Untold,
+}
+
+/// The pixels a `short_hair` answer took and left:
+/// `[{"taken": 257268, "left": 0}, file, ..]`, or `[{"taken": 0, "left": 0}, null, ..]`.
+fn hair_taken(data: &Value) -> Result<(u64, u64), SeeThroughError> {
+    let count = |name: &str| data.pointer(&format!("/0/{name}")).and_then(Value::as_u64);
+    count("taken").zip(count("left")).ok_or_else(|| {
+        SeeThroughError::InvalidOutput(
+            "See-through returned an invalid short hair answer".to_string(),
+        )
+    })
+}
+
 /// The outline distance in a `hair_fit` answer: `{"fit": {"outline": 4.2, ..}}`, or `{"fit": null}`.
 fn hair_fit_outline(data: &Value) -> Result<Option<f64>, SeeThroughError> {
     let invalid =
@@ -1575,6 +1639,44 @@ fn transport_error(error: reqwest::Error) -> SeeThroughError {
     }
 }
 
+/// What stands in for the Space in a test that has it enlarge a picture: the
+/// clients of the test's own token are given the picture it set, and refused
+/// everything else, with nothing sent.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+
+    /// By token: the picture given, and how many times it was.
+    static ENLARGED: LazyLock<Mutex<HashMap<String, (Vec<u8>, usize)>>> =
+        LazyLock::new(Default::default);
+
+    /// A token of this test's own, whose clients have any picture enlarged to `picture`.
+    pub(crate) fn enlarging_to(picture: Vec<u8>) -> String {
+        let token = format!("hf_{}", uuid::Uuid::new_v4().simple());
+        ENLARGED.lock().unwrap().insert(token.clone(), (picture, 0));
+        token
+    }
+
+    /// How many pictures the clients of `token` had enlarged.
+    pub(crate) fn enlarged(token: &str) -> usize {
+        ENLARGED.lock().unwrap()[token].1
+    }
+
+    pub(super) fn answers(token: &str) -> bool {
+        ENLARGED.lock().unwrap().contains_key(token)
+    }
+
+    pub(super) fn upscaled(token: &str) -> Option<Vec<u8>> {
+        let mut enlarged = ENLARGED.lock().unwrap();
+        let (picture, times) = enlarged.get_mut(token)?;
+        *times += 1;
+        Some(picture.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1783,6 +1885,17 @@ data: [{"url":"https://24yearsold-see-through-demo.hf.space/gradio_api/file=/tmp
             json!({ "fit": null }),
         ] {
             assert!(hair_fit_outline(&incomplete).is_err(), "{incomplete}");
+        }
+    }
+
+    #[test]
+    fn a_short_hair_answer_tells_what_was_taken_and_left() {
+        let taken = json!([{ "taken": 257_268, "left": 0 }, { "path": "a.psd" }, {}]);
+        assert_eq!(hair_taken(&taken).unwrap(), (257_268, 0));
+        let none = json!([{ "taken": 0, "left": 9 }, null, {}]);
+        assert_eq!(hair_taken(&none).unwrap(), (0, 9));
+        for incomplete in [json!([]), json!([{ "taken": 1 }]), json!([{ "left": 0 }])] {
+            assert!(hair_taken(&incomplete).is_err(), "{incomplete}");
         }
     }
 

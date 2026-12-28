@@ -32,6 +32,9 @@
 //!
 //! 任务的每一步结束时记一行耗时（`took`）：任务、步骤名、毫秒，不记内容。
 //!
+//! 站点的半身任务旁边另做一张立绘的细图（`finer`：全身那套超分），给导入时把头部做成
+//! 2 倍像素用。任务不等它，它做不成也不影响任务。
+//!
 //! 每个完成的任务整套存档（`archive`）：立绘、四张图、五份拆层、关键形与烘焙后的
 //! 拆层，每张立绘留最近两份。存档可以打包下载，也可以不再生图、拆层，只用 Space
 //! 现在的拟合重做一次，照常导入。下载的包可以传回来（`upload`），同一张立绘的
@@ -76,7 +79,9 @@ mod ending;
 mod expression;
 mod figure;
 mod figure_picture;
+mod finer;
 mod fit_turns;
+mod hair_length;
 mod hair_misfit;
 mod head_first;
 mod holding;
@@ -114,6 +119,7 @@ use figure::alongside;
 pub(super) use figure::{enlarged_figure, super_resolved};
 use figure::{fit, plain, put_back, run_figure};
 pub use figure_picture::get_full_body_figure_picture;
+pub use finer::{ask_finer_picture, get_finer_picture};
 use head_first::{HeadSplit, TileSteps, Way, head_first, in_tiles};
 use input::{JobInput, Make, PictureRef, Providers, SuppliedPicture, load_picture};
 pub(super) use launch::resume;
@@ -343,6 +349,13 @@ trait StepOutcome {
 impl<T, E> StepOutcome for Result<T, E> {
     fn ok(&self) -> bool {
         self.is_ok()
+    }
+}
+
+/// A step that leaves things as they were when it cannot be done.
+impl StepOutcome for hair_length::Hair {
+    fn ok(&self) -> bool {
+        true
     }
 }
 
@@ -614,7 +627,7 @@ async fn run(
             kept_or_made(cache, &name, draw).await
         })
         .collect();
-    let turns = fit_turns::Turns {
+    let mut turns = fit_turns::Turns {
         id,
         generation,
         reference,
@@ -622,6 +635,7 @@ async fn run(
         client,
         cache,
         options,
+        hair: Default::default(),
     };
     // Each turned drawing is decomposed as it comes, beside the front one; a turn drawn
     // past what the front drawing's keys can follow is drawn once more.
@@ -672,6 +686,10 @@ async fn run(
         &mut redrawn,
     );
     let mut judged = timed(id, "head-judging", judging).await?;
+    // Long hair made up under a short-haired character's clothes would be
+    // fitted onto the turned drawings' short hair.
+    let looking = hair_length::take_out_made_up(client, cache, reference, &mut decompositions);
+    turns.hair = timed(id, "hair-length", looking).await;
     update(id, |job| job.stage = Stage::Fitting);
     // The fit, with the turn whose front hair it cannot follow drawn again
     // beside it: judged as the turns were, its judgement the side's if kept.

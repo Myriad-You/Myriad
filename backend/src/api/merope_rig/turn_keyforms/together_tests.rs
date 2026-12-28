@@ -450,6 +450,7 @@ async fn a_check_that_fails_sends_no_turn_back() {
         client: &client,
         cache: &cache,
         options: see_through::DecomposeOptions::default(),
+        hair: Default::default(),
     };
     let turned = vec![vec![1], vec![2], vec![3], vec![4]];
     let sent_back = TurnedSteps::drawn_past(&turns, b"no decomposition".to_vec(), turned).await;

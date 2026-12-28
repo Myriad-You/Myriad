@@ -16,8 +16,10 @@ import {
   previewMeropeRigImport,
 } from '../api'
 import { persistRigAsset, preflightRigAsset } from './compiler'
+import { withOrWithoutExtras } from './extras'
 import { localizeFigureError } from './figureErrors'
-import { siteOwnFace, withOrWithoutOwnFace } from './ownFace'
+import { siteFinerMaster, WAITING_FOR_FINER } from './finerPicture'
+import { siteOwnFace } from './ownFace'
 
 export type {
   ImportedRigAsset,
@@ -32,7 +34,7 @@ export type {
  */
 async function prepareSitePsd(
   file: File,
-  options: Omit<RigPsdImportOptions, 'apiUrl'> & { ownFace?: OwnFaceOptions },
+  options: Omit<RigPsdImportOptions, 'apiUrl'> & { ownFace?: OwnFaceOptions, finerMasterUrl?: string },
 ): Promise<PreparedRigPsdImport> {
   try {
     return await prepareRigPsdImport(file, { ...options, apiUrl: API_URL })
@@ -51,33 +53,50 @@ export async function preflightRigPsdAsset(
   armVariants?: RigPsdImportOptions['armVariants'],
   /** Drawings of her own eyes and mouth the owner asked to have made anew. */
   redrawOwnFace?: readonly string[],
+  /** Has the portrait enlarged for the head when that was not done yet and it may be, and waits for it a while. */
+  makeFiner = false,
 ): Promise<RigAssetPreflight> {
-  const [skeleton, ownFace] = await Promise.all([
-    // Bound to the joints found on the worn bust, when that is this portrait.
-    getSiteSkeleton(),
-    siteOwnFace(signal, redrawOwnFace),
-  ])
-  return withOrWithoutOwnFace(ownFace, onStage, (ownFace, prepared) =>
-    preflightRigAsset(
-      file,
-      sourceMasterAssetId,
-      {
-        prepare: async (psd, options) => {
-          return prepared(await prepareSitePsd(psd, {
+  // Whatever ends the import, cancelled or failed beside it, the picture is no longer asked after, and is let go.
+  const over = new AbortController()
+  const finding = siteFinerMaster(
+    { sourceMasterAssetId, sourceGenerationFingerprint },
+    {
+      make: makeFiner,
+      signal: signal ? AbortSignal.any([signal, over.signal]) : over.signal,
+      onWait: () => onStage?.(WAITING_FOR_FINER),
+    },
+  )
+  try {
+    const [skeleton, ownFace, finer] = await Promise.all([
+      // Bound to the joints found on the worn bust, when that is this portrait.
+      getSiteSkeleton(),
+      siteOwnFace(signal, redrawOwnFace),
+      finding,
+    ])
+    return await withOrWithoutExtras({ finer, ownFace }, { signal, onStage }, ({ finerMasterUrl, ownFace, prepare, preview }) =>
+      preflightRigAsset(
+        file,
+        sourceMasterAssetId,
+        {
+          prepare: (psd, options) => prepare(() => prepareSitePsd(psd, {
             ...options,
             profile: 'bust',
             skeleton: skeleton ?? undefined,
             armVariants,
             ...(ownFace && { ownFace }),
-          }))
+            ...(finerMasterUrl && { finerMasterUrl }),
+          })),
+          preview: (...asked) => preview(() => previewMeropeRigImport(...asked)),
         },
-        preview: previewMeropeRigImport,
-      },
-      onStage,
-      sourceGenerationFingerprint,
-      signal,
-      expressions,
-    ))
+        onStage,
+        sourceGenerationFingerprint,
+        signal,
+        expressions,
+      ))
+  } finally {
+    over.abort()
+    void finding.then(({ release }) => release(), () => {})
+  }
 }
 
 export async function commitRigPsdAsset(
