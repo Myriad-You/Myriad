@@ -1053,7 +1053,7 @@
       "too-many-layers": "trop de calques pour en ajouter un autre",
       "mask-empty": "rien de ce calque n’est sous la zone peinte",
       "too-many-pieces": "trop de pièces dans la figure",
-      "picture-changed": "le calque a changé depuis qu’il a été redessiné ; redessinez-le dans Figure Studio",
+      "picture-changed": "le calque a changé depuis qu’il a été redessiné ; redessinez-le dans Charamove Studio",
       "picture-size": "l’image redessinée n’a pas la taille du calque",
       "holds-pieces": "ce calque contient des parties d’autres pièces, qui changeraient aussi",
       "old-version": "le paquet de cette figure est trop ancien pour cette modification",
