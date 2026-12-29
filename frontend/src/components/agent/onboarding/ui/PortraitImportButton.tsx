@@ -13,6 +13,8 @@ interface Props {
   appearance?: 'onboarding' | 'settings'
   disabled?: boolean
   previewUrl?: string | null
+  /** Asked before a picture is chosen, when uploading one loses something. */
+  confirm?: string
   onUploaded: (portraitUrl: string) => void | Promise<void>
   onError?: (message: string) => void
 }
@@ -23,6 +25,7 @@ export default function PortraitImportButton({
   appearance = 'onboarding',
   disabled = false,
   previewUrl = null,
+  confirm,
   onUploaded,
   onError,
 }: Props) {
@@ -97,6 +100,7 @@ export default function PortraitImportButton({
           variant="secondary"
           disabled={disabled}
           loading={busy}
+          confirm={confirm}
           onClick={pickFile}
         >
           {label}

@@ -271,7 +271,7 @@
       },
       "config-persona-motion": {
         "title": "動作調整",
-        "body": "リグを入れたあと、動作をプレビューして調整できます。"
+        "body": "リグがあるとき、ここで動作をプレビューして調整できます。"
       },
       "tapp-detail-overview": {
         "title": "概要",
@@ -1090,7 +1090,7 @@
       "importPersonaReady": "ペルソナを取り込みました。",
       "importPortraitHint": "出来上がった立ち絵をアップロードします。完了時にこの絵から視覚特徴を読み取ります。",
       "importVisualFailed": "立ち絵から視覚特徴を読めませんでした。再試行してください。",
-      "importFinish": "次へ：動かす",
+      "importFinish": "次へ：彼女を見る",
       "personaFieldGenerating": "生成中",
       "editPersona": "編集",
       "doneEditing": "完了",
@@ -1144,7 +1144,7 @@
       "portraitEditNeedsNotes": "先に直したい点を話してから、この絵をモデルに渡してください。",
       "portraitGenerateFailed": "メイン立ち絵の生成に失敗しました。再試行してください。",
       "portraitLoadFailed": "メイン立ち絵を読み込めませんでした",
-      "portraitFinish": "次へ：動かす"
+      "portraitFinish": "次へ：彼女を見る"
     }
   },
   "wallpaperStatus": {

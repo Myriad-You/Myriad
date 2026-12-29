@@ -3,7 +3,6 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
-import { minify as terserMinify } from 'terser'
 import { defineConfig, searchForWorkspaceRoot } from 'vite'
 import { backendDevProxyPlugin } from './scripts/vite/backendDevProxy.mjs'
 import { BACKEND_TARGET, CSP_NONCE_PLACEHOLDER } from './scripts/vite/constants.mjs'
@@ -112,7 +111,7 @@ function appBuild(embed) {
   }
 }
 
-/** How terser minifies what ships: the main bundle (build.terserOptions) and the workers (workerTerserPlugin). */
+/** How terser minifies what ships (build.terserOptions). */
 const TERSER_OPTIONS = {
   compress: {
     // eslint-disable-next-line node/prefer-global/process
@@ -120,33 +119,6 @@ const TERSER_OPTIONS = {
     drop_debugger: true,
     passes: 2,
   },
-}
-
-/**
- * Workers are bundled on their own, and build.minify's terser pass does not reach them (Vite minifies a worker only
- * for build.minify 'oxc', and prints the worker after its own plugins' renderChunk). A worker reaches the main build's
- * bundle as an emitted asset, not a chunk, so this minifies every JavaScript asset there, whatever its name, with the
- * main bundle's options: a worker (the PSD import's, with the rig tools in it) ships no more readable than the main
- * bundle. A JavaScript asset that still reads like source afterwards (more than one line per 2 kB) fails the build.
- */
-function workerTerserPlugin() {
-  return {
-    name: 'myriad:worker-terser',
-    apply: 'build',
-    async generateBundle(_options, bundle) {
-      for (const file of Object.values(bundle)) {
-        if (file.type !== 'asset' || !/\.m?js$/.test(file.fileName)) continue
-        const source = typeof file.source === 'string' ? file.source : new TextDecoder().decode(file.source)
-        // Vite's workers are classic scripts (iife) unless worker.format says es.
-        const module = /^\s*(?:import|export)\b/m.test(source)
-        const result = await terserMinify(source, { ...TERSER_OPTIONS, module, sourceMap: false })
-        if (!result.code) this.error(`${file.fileName}: terser gave nothing back`)
-        const lines = result.code.split('\n').length
-        if (lines > Math.max(64, result.code.length / 2048)) this.error(`${file.fileName}: ${lines} lines after terser; it would ship unminified`)
-        file.source = result.code
-      }
-    },
-  }
 }
 
 export default defineConfig(({ command }) => ({
@@ -201,8 +173,6 @@ export default defineConfig(({ command }) => ({
       'react-dom',
       'react-dom/client',
       'react-router-dom',
-      // Not on the first-paint graph; still prebundle so mid-session discovery does not 504.
-      'ag-psd',
       // lucide 是一个图标一个模块（两千多个）：不预打包时每个文档都要发两千多个请求，
       // 博客页上伴读和创作台两个嵌入页一起加载就超出 Chrome 的上限
       // （net::ERR_INSUFFICIENT_RESOURCES），两个都起不来。
@@ -240,7 +210,6 @@ export default defineConfig(({ command }) => ({
     ],
   },
   plugins: [
-    workerTerserPlugin(),
     react(),
     documentPlugin(),
     tailwindcss(),

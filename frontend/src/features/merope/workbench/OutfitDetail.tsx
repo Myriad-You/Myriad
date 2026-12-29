@@ -28,6 +28,8 @@ interface Props {
   outfit: WardrobeItem
   /** She is wearing this outfit now. */
   wearing: boolean
+  /** The worn portrait has a rig, which another portrait clears. */
+  rigReady: boolean
   /** What a full-body set is drawn from, in words. */
   reference?: string
   /** Her character with this outfit on. */
@@ -44,8 +46,6 @@ interface Props {
   onDownload: (url: string) => void
   /** A full-body set's picture or figure was redrawn, replaced or saved. */
   onFullBodyChanged?: () => void
-  seeThroughTokenConfigured: boolean
-  onSaveSeeThroughToken: (token: string) => Promise<void>
   onUploaded: (url: string) => Promise<void>
   /** A bust set's picture redrawn upright, taken: put where its upload was. */
   onTakeUpright: (file: File) => Promise<void>
@@ -56,6 +56,7 @@ interface Props {
 export function OutfitDetail({
   outfit,
   wearing,
+  rigReady,
   reference,
   identity,
   picture,
@@ -68,8 +69,6 @@ export function OutfitDetail({
   onGenerate,
   onDownload,
   onFullBodyChanged,
-  seeThroughTokenConfigured,
-  onSaveSeeThroughToken,
   onUploaded,
   onTakeUpright,
   onDesign,
@@ -79,7 +78,7 @@ export function OutfitDetail({
   const uprightSlot = wearing ? MASTER_SLOT : outfit.id
   const uprightAsked = useUprightRequested(uprightSlot)
   const o = t.agentPersona.onboarding
-  // A full-body set is never worn; its own panel draws and splits it.
+  // A full-body set is never worn as the bust; its own panel draws it.
   const standing = isFullBodyItem(outfit)
   const showWear = !standing && !wearing && Boolean(picture)
   const showGenerate = !standing && (wearing || !picture)
@@ -259,6 +258,7 @@ export function OutfitDetail({
                 <PortraitImportButton
                   appearance="settings"
                   disabled={generating}
+                  confirm={rigReady || outfit.rigAssetId ? t.merope.portraitUploadConfirm : undefined}
                   onError={reportMeropeError}
                   onUploaded={onUploaded}
                 />
@@ -283,8 +283,6 @@ export function OutfitDetail({
         <>
           <FullBodyPanel
             outfitId={outfit.id}
-            seeThroughTokenConfigured={seeThroughTokenConfigured}
-            onSaveSeeThroughToken={onSaveSeeThroughToken}
             onChanged={onFullBodyChanged}
             onDownload={onDownload}
             wearing={wearing}

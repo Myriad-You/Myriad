@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
 describe('GitHubProjectBadge wiring', () => {
-  it('puts both repo badges under the layered-rig tabs, and on Ollama docs', () => {
+  it('puts both repo badges with the rig of an outfit, and on Ollama docs', () => {
     const workbench = readFileSync(
       new URL(
-        '../../features/merope/workbench/RigImportPanel.tsx',
+        '../../features/merope/workbench/RigGroup.tsx',
         import.meta.url,
       ),
       'utf8',

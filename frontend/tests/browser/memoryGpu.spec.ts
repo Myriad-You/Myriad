@@ -18,9 +18,9 @@ test.beforeEach(async ({ page }) => {
   })
   await page.goto('/memoryGpu.html')
   await page.waitForFunction(() => Boolean(window.memoryGpu))
-  // Each measurement plays a rig the figure's rig tools postprocess from its synthetic PSD. The public figure has none
-  // (only stand-ins that fail with rigToolsAbsent); these run where the closed figure bundle is in figure/.
-  test.skip(await page.evaluate(() => window.memoryGpu.rigToolsAbsent), 'needs the closed figure bundle (scripts/figure-closed.sh): it measures a rig postprocessed by the rig tools')
+  // The counts below include her light's copy of the frame, and the light is Myriad's direction's: the public figure
+  // lights her in none. These run where the closed figure bundle is in figure/.
+  test.skip(!await page.evaluate(() => window.memoryGpu.closedFigure), 'needs the closed figure bundle (scripts/figure-closed.sh): it measures her in Myriad\'s light')
 })
 
 for (const failure of ['', 'upload', 'constructor']) {

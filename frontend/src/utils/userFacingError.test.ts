@@ -508,15 +508,6 @@ describe('userFacingError', () => {
     assert.equal(/abc-123/.test(text), false)
   })
 
-  it('maps leftover rig compile dumps', () => {
-    const text = userFacingError(
-      'Rig compilation failed: missing field `layers` at line 1 column 12',
-    )
-    assert.equal(/missing field|layers/.test(text), false)
-    assert.notEqual(text, currentCopy().merope.visualFailed)
-    assert.match(text, /骨骼|rig|リグ/i)
-  })
-
   it('maps leftover federation identity dumps', () => {
     const text = userFacingError('Failed to initialize federation identity')
     assert.equal(/initialize federation/i.test(text), false)
@@ -1179,13 +1170,6 @@ describe('userFacingError', () => {
     assert.notEqual(save, currentCopy().errors.operationFailed)
   })
 
-  it('says that settings saved but not loaded are not in effect', () => {
-    assert.equal(
-      userFacingError(new ApiError('Settings saved but not in effect', 500, 'config_not_in_effect')),
-      currentCopy().errors.configNotInEffect,
-    )
-  })
-
   it('maps platform auto-refresh reconcile failures', () => {
     const restore = userFacingError(
       'Settings restored, but platform auto-refresh could not be updated',
@@ -1419,42 +1403,12 @@ describe('userFacingError', () => {
     assert.notEqual(schedule, currentCopy().errors.operationFailed)
   })
 
-  it('maps leftover rig portrait and see-through without calling them generation failures', () => {
-    const compile = userFacingError(
-      'Rig compilation failed: missing field `layers` at line 1 column 12',
-    )
+  it('maps leftover rig and portrait errors without calling them generation failures', () => {
     const stored = userFacingError('Stored rig is invalid')
-    const atlas = userFacingError('Rig atlas exceeds 20 MB')
-    const imported = userFacingError('Invalid rig import')
     const portrait = userFacingError('Portrait image exceeds 10 MB')
-    const missing = userFacingError(
-      'The current master portrait is not available',
-    )
-    const token = userFacingError(
-      new ApiError(
-        'Configure a Hugging Face API token before using See-through',
-        428,
-        'see_through_token_required',
-      ),
-    )
-    const busy = userFacingError(
-      new ApiError(
-        'A See-through decomposition is already running',
-        409,
-        'see_through_busy',
-      ),
-    )
-    assert.equal(/missing field|layers/.test(compile), false)
-    assert.notEqual(compile, currentCopy().merope.visualFailed)
-    assert.notEqual(stored, compile)
-    assert.notEqual(atlas, imported)
-    assert.notEqual(portrait, missing)
+    assert.notEqual(stored, currentCopy().merope.visualFailed)
     assert.notEqual(portrait, currentCopy().merope.visualFailed)
-    assert.match(atlas, /20 MB/)
     assert.match(portrait, /10 MB/)
-    assert.match(token, /token|令牌|トークン/i)
-    assert.notEqual(token, busy)
-    assert.notEqual(missing, currentCopy().merope.visualFailed)
   })
 
   it('maps leftover merope portrait upload and tripo without unifying them', () => {

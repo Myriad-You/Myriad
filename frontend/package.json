@@ -39,7 +39,6 @@
   "dependencies": {
     "@myriad/figure": "workspace:*",
     "@myriad/tapp-runtime": "workspace:*",
-    "ag-psd": "^31.0.3",
     "agora-rtc-sdk-ng": "^4.24.9",
     "agora-rtm": "^2.3.0",
     "isomorphic-dompurify": "^4.6.0",

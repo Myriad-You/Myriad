@@ -62,13 +62,7 @@
     "anime25dWebglFailed": "This browser does not support WebGL2, so 2.5D motion cannot play.",
     "avatarFailed": "Could not generate the sticker avatar",
     "loadFailed": "Could not load the site face",
-    "motionSeeThroughUpstream": "See-through returned an invalid or unavailable result.",
     "portraitUploadFailed": "Could not upload the master portrait.",
-    "psdNeedAsset": "The current master portrait is missing an asset id.",
-    "psdTooLarge": "The PSD must be smaller than 32 MB.",
-    "rigCommitFailed": "Could not save the imported rig.",
-    "rigCompileFailed": "Could not compile the layered rig.",
-    "rigImportFailed": "Could not import this layered PSD.",
     "visualFailed": "Could not generate the master portrait",
     "poseCorrection": {
       "title": "Advanced: combined-pose corrections",
