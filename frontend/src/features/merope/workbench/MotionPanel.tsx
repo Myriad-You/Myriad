@@ -7,7 +7,6 @@ import type { WorkbenchDriver } from './useWorkbenchDriver'
 import { ANIME25D_MOTION_ENVELOPE_PROBES } from '@myriad/figure/workbench'
 import { useState } from 'react'
 import {
-  InfoActionCard,
   SettingGroup,
   SettingsButton,
   SliderItem,
@@ -22,7 +21,6 @@ import {
   FACE_SHIFT_BUTTONS,
   FACE_VIA_CHOICES,
   faceViaLabel,
-  inspectFields,
   SCORE_MOVE_BUTTONS,
   scoreMoveNow,
 } from './motionControls'
@@ -40,7 +38,7 @@ interface Props {
   onSavePoseCorrections?: (corrections: StoredPoseCorrections) => Promise<void>
 }
 
-/** The motion tab: expression presets, hand-set drivers, and the rig inspector. */
+/** The motion tab: expression presets and hand-set drivers. */
 export function MotionPanel({
   characterRef,
   motion,
@@ -52,7 +50,7 @@ export function MotionPanel({
 }: Props) {
   const { t } = useI18n()
   const labels = t.merope
-  const { driver, snapshot, applyDriver, patchDriver, applyPreset, resetPose } = motion
+  const { driver, applyDriver, patchDriver, applyPreset, resetPose } = motion
   const [shift, setShift] = useState('ease')
   const [via, setVia] = useState<(typeof FACE_VIA_CHOICES)[number]>('none')
   const passing = via === 'none' ? [] : [via]
@@ -330,18 +328,6 @@ export function MotionPanel({
           'bust',
           'bustY',
         ])}
-      </SettingGroup>
-      <SettingGroup
-        title={labels.anime25dInspect}
-        description={labels.inspectGroupDescription}
-        id="merope-motion-inspect"
-      >
-        <InfoActionCard
-          copyable={false}
-          fields={snapshot ? inspectFields(labels, snapshot) : undefined}
-          empty={!snapshot}
-          emptyText={labels.anime25dInspectEmpty}
-        />
       </SettingGroup>
       {motionEnabled && correctionPlayback && correctionAssetId && onSavePoseCorrections ? (
         <PoseCorrectionEditor
