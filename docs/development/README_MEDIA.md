@@ -22,7 +22,7 @@ README 里的动图都是真前端在无头 Chrome 里离线录的：页面、�
    DIST_DIR=/tmp/myriad-readme-dist PORT=4391 node scripts/spa-server.mjs
    ```
 
-4. 一份形象：在实例上用项目自带的风格参考图 [`backend/assets/merope/style-reference.png`](../../backend/assets/merope/style-reference.png) 导入生成，再把 `GET /api/merope/rig/active` 的结果存成 `active.json`，把其中纹理地址改成 `/api/merope/rig/assets/demo-atlas`、`portraitUrl` 改成 `/api/merope/rig/assets/demo-portrait`，纹理图存成同目录的 `atlas.png`。导出的形象不进仓库。
+4. 一份形象：实例上已有的那一份（站点自己不做新的），把 `GET /api/merope/rig/active` 的结果存成 `active.json`，把其中纹理地址改成 `/api/merope/rig/assets/demo-atlas`、`portraitUrl` 改成 `/api/merope/rig/assets/demo-portrait`，纹理图存成同目录的 `atlas.png`。导出的形象不进仓库。
 
 ## 环境变量
 

@@ -3,10 +3,11 @@
 > **Pending legal review.** This document, and in particular the sentence under
 > "Restrictions" that binds users, has not been reviewed by a lawyer.
 
-This document applies to character layering in Myriad: the step that splits a
+This document applies to character layering: the step that split a
 character portrait into layers (hair, face, clothes, …) and estimates their
-depth with the See-through models, and every use of the layers and depth it
-returns. The models and their licences are listed in
+depth with the See-through models when a figure was made, and every use of the
+layers and depth it returned, which the figures a site plays are built from.
+The models and their licences are listed in
 [THIRD_PARTY_MODELS.md](THIRD_PARTY_MODELS.md).
 
 ## Notice
@@ -50,6 +51,6 @@ lists the same restrictions word for word.
 
 ## Where the models run
 
-A Myriad site does not load these models. It sends the portrait to a
-See-through Space on Hugging Face, and the models run there (see
+A Myriad site does not load these models and no longer sends portraits to them.
+They ran in a See-through Space on Hugging Face (see
 [THIRD_PARTY_MODELS.md](THIRD_PARTY_MODELS.md)).
