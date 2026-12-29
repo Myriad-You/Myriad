@@ -219,34 +219,6 @@ fn limited_reader(bytes: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u
     Ok(reader)
 }
 
-/// The image decoded whole within the same edge, pixel and decode limits as
-/// `validate_bytes`, so that a picture whose header reads but whose body is
-/// cut short or corrupt is refused too. A picture whose decoded pixels take
-/// more than the decode allowance (a 16-bit RGBA one within the pixel
-/// limit, say) is refused as too large, as `validate_bytes` refuses one past
-/// its dimensions, not as an invalid image.
-pub fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, MediaError> {
-    use image::ImageDecoder;
-    decode_image_dimensions(bytes)?;
-    // The allowance is checked here, against what the pixels decode to, so
-    // that going past it reads as too large rather than as a decode error.
-    let mut reader = limited_reader(bytes)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_EDGE);
-    limits.max_image_height = Some(MAX_IMAGE_EDGE);
-    limits.max_alloc = None;
-    reader.limits(limits);
-    let decoder = reader
-        .into_decoder()
-        .map_err(|_| MediaError::invalid("Invalid image"))?;
-    if decoder.total_bytes() > MAX_DECODE_ALLOC {
-        return Err(MediaError::invalid(
-            "Image dimensions exceed the supported limit",
-        ));
-    }
-    image::DynamicImage::from_decoder(decoder).map_err(|_| MediaError::invalid("Invalid image"))
-}
-
 fn decode_image_dimensions(bytes: &[u8]) -> Result<(i32, i32), MediaError> {
     let (width, height) = limited_reader(bytes)?
         .into_dimensions()

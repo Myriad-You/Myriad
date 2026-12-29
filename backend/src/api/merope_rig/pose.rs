@@ -47,7 +47,7 @@ pub async fn save_pose_corrections(
     let persona = merope::get_persona(&db).await.map_err(internal_error)?;
     if !rig_revision_matches(
         persona.as_ref().and_then(|row| row.visual_profile.as_ref()),
-        Some(&previous),
+        &previous,
     ) {
         return Err(rig_revision_conflict());
     }
@@ -57,7 +57,7 @@ pub async fn save_pose_corrections(
         .ok_or_else(|| not_found("Site portrait is missing"))?;
     let (manifest, asset_id) =
         rewrite_pose_corrections(&previous, &master, &payload.corrections).await?;
-    bind_and_activate_outfit_rig(&db, user_id, &asset_id, &master, Some(&previous)).await?;
+    bind_and_activate_outfit_rig(&db, user_id, &asset_id, &master, &previous).await?;
     Ok(Json(json!({ "manifest": manifest, "assetId": asset_id })))
 }
 
@@ -84,15 +84,7 @@ pub async fn save_full_body_pose_corrections(
         .ok_or_else(|| not_found("The full-body set has no picture"))?;
     let (manifest, asset_id) =
         rewrite_pose_corrections(&previous, &master, &payload.corrections).await?;
-    bind_full_body_rig(
-        &db,
-        user_id,
-        &outfit_id,
-        &asset_id,
-        &master,
-        Some(&previous),
-    )
-    .await?;
+    bind_full_body_rig(&db, user_id, &outfit_id, &asset_id, &master, &previous).await?;
     Ok(Json(json!({ "manifest": manifest, "assetId": asset_id })))
 }
 
@@ -158,15 +150,7 @@ pub async fn save_full_body_stance(
         Ok(())
     })
     .await?;
-    bind_full_body_rig(
-        &db,
-        user_id,
-        &outfit_id,
-        &asset_id,
-        &master,
-        Some(&previous),
-    )
-    .await?;
+    bind_full_body_rig(&db, user_id, &outfit_id, &asset_id, &master, &previous).await?;
     Ok(Json(json!({ "manifest": manifest, "assetId": asset_id })))
 }
 
@@ -219,7 +203,7 @@ async fn rewrite_stored_playback(
     let manifest = rewrite_texture_urls(manifest, &asset_id);
     let json = serde_json::to_string_pretty(&manifest).map_err(internal_error)?;
     // The old package stays recoverable. CAS under the persona row lock prevents
-    // an overlapping import, edit or outfit switch from being overwritten.
+    // an overlapping edit or outfit switch from being overwritten.
     merope_rig::persist_package(&asset_id, &atlas, &json)
         .await
         .map_err(internal_error)?;
@@ -237,13 +221,13 @@ mod pose_correction_tests {
         let mut profile = json!({ "activeOutfitId": "one", "wardrobe": [
             { "id": "one", "rigAssetId": a }, { "id": "two", "rigAssetId": b }
         ] });
-        assert!(rig_revision_matches(Some(&profile), Some(&a)));
-        assert!(!rig_revision_matches(None, Some(&a)));
+        assert!(rig_revision_matches(Some(&profile), &a));
+        assert!(!rig_revision_matches(None, &a));
         profile["activeOutfitId"] = json!("two");
-        assert!(!rig_revision_matches(Some(&profile), Some(&a)));
+        assert!(!rig_revision_matches(Some(&profile), &a));
         profile["activeOutfitId"] = json!("one");
         profile["wardrobe"][0]["rigAssetId"] = json!(b);
-        assert!(!rig_revision_matches(Some(&profile), Some(&a)));
+        assert!(!rig_revision_matches(Some(&profile), &a));
     }
 
     #[test]

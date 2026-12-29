@@ -669,10 +669,6 @@ pub struct DynamicConfig {
 
     /// 人设形象是否开口朗读聊天回复。默认关；人设未生效时一律关。
     pub merope_speech_enabled: bool,
-    /// 导入半身时，让生图模型照她的脸画出她自己的眼睛和嘴，切进形象包（播放文档版本 10）。
-    /// 每次导入多画一到四张图，要花钱。默认关；关着时不画，导入也不收版本 10
-    /// （`api/merope_rig/own_face.rs`）。
-    pub merope_own_face_enabled: bool,
     /// 她的声音是哪一整套（见 `merope_voice_mode_resolved`）：
     /// `tts` 浏览器听写（ASR）→ Lite → 朗读（TTS）；`agora` 实时对话走声网（声网的 ASR 与
     /// TTS，中间是 Lite），打字聊天仍是 Lite + TTS；`omni` 全由 Lite 档的 Omni 听、想、说，
@@ -686,13 +682,6 @@ pub struct DynamicConfig {
     /// None = 没有编译过的骨骼，浮动层只回退主立绘。站点级——全站一份形象。
     pub agent_rig_asset_id: Option<String>,
 
-    /// Hugging Face token used only by the backend when invoking the remote
-    /// See-through ZeroGPU Space. This is a write-only host credential.
-    pub see_through_hf_token: Option<String>,
-    /// The See-through Space (`owner/name`) to decompose with; None is
-    /// Myriad's own. A Space serving `decompose` fits portraits on a canvas
-    /// of their own shape; any other pads them to a square.
-    pub see_through_space: Option<String>,
     /// Where her portrait style recipes come from: None is this build's own;
     /// a URL is a recipe service (`services::persona_style`), answered with
     /// `merope_persona_token`. A URL without a token is an error, never a
@@ -837,28 +826,6 @@ pub struct DynamicConfig {
     pub resident_quota_per_app: i32,
     /// 全站常驻名额上限
     pub resident_quota_site_total: i32,
-    // 形象 API 租户配额的默认值（租户自己没设的那几项用它）
-    /// 一个租户同时在跑的生成任务数
-    pub rig_api_concurrent_jobs: i32,
-    /// 一个租户每期能开始的生成任务数
-    pub rig_api_jobs_per_period: i32,
-    /// 「每期」是 UTC 的一天（`day`）还是一个月（`month`）
-    pub rig_api_job_period: String,
-    /// 一个租户每分钟的请求数
-    pub rig_api_requests_per_minute: i32,
-    /// 一个租户最多留着几张交来的图
-    pub rig_api_pictures_kept: i32,
-    /// 一个租户交来的图合起来最多占多少 MiB
-    pub rig_api_picture_megabytes_kept: i32,
-    /// 一个租户每期最多退回几个因平台原因失败的任务的计数
-    pub rig_api_refunds_per_period: i32,
-    /// 所有租户合起来同时在跑的生成任务数（站点自己的另算，不被租户占用）；
-    /// 默认 0：站长打开之前租户一个任务也不跑
-    pub rig_api_jobs_at_once: i32,
-    /// 租户的任务最多能有几个排着队等位置（所有租户合起来）；
-    /// 默认 -1：没设过，用池子大小（`rig_api_jobs_at_once`）的 4 倍
-    pub rig_api_jobs_queued_max: i32,
-
 
     /// 内存节约模式（高级设置）：在当前有界均衡档上再收一档，适合 ~1 GiB 主机。
     /// 默认 false = 均衡档。`MYRIAD_MEMORY_PROFILE` env 可覆盖。
@@ -1027,12 +994,9 @@ impl Default for DynamicConfig {
             ai_image_model: "openai/gpt-image-2.5-sunburst".to_string(),
             merope_enabled: false,
             merope_speech_enabled: false,
-            merope_own_face_enabled: false,
             merope_voice_mode: String::new(),
             merope_voice_voice: String::new(),
             agent_rig_asset_id: None,
-            see_through_hf_token: None,
-            see_through_space: None,
             merope_persona_url: None,
             merope_persona_token: None,
             // Tripo 3D（低模 Web 角色默认预算）
@@ -1117,17 +1081,6 @@ impl Default for DynamicConfig {
             resident_quota_per_app: 1,
             resident_quota_site_total: 3,
 
-            // 形象 API 租户配额默认值
-            rig_api_concurrent_jobs: 2,
-            rig_api_jobs_per_period: 100,
-            rig_api_job_period: "month".to_string(),
-            rig_api_requests_per_minute: 120,
-            rig_api_pictures_kept: 20,
-            rig_api_picture_megabytes_kept: 100,
-            rig_api_refunds_per_period: 5,
-            rig_api_jobs_at_once: 0,
-            rig_api_jobs_queued_max: -1,
-
             memory_saver_enabled: false,
             precise_location_enabled: false,
             memory_settling_beside: false,
@@ -1176,11 +1129,6 @@ impl DynamicConfig {
     /// 人设开口朗读。人设未生效时一律关。
     pub fn merope_speech_enabled_resolved(&self) -> bool {
         self.merope_enabled_resolved() && self.merope_speech_enabled
-    }
-
-    /// 导入时画她自己的眼睛和嘴。人设未生效时一律关。
-    pub fn merope_own_face_enabled_resolved(&self) -> bool {
-        self.merope_enabled_resolved() && self.merope_own_face_enabled
     }
 
     /// 给配置页看的事实：实际生效的是哪一套，与选的不同时为什么——

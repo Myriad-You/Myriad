@@ -160,11 +160,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run() -> anyhow::Result<()> {
-    // A short-lived child that looks at one portrait for its skeleton and exits,
-    // so the pose model's memory goes back to the system with it.
-    if std::env::args().nth(1).as_deref() == Some(services::pose_estimation::WORKER_ARG) {
-        return services::pose_estimation::worker_main();
-    }
     // Cwd .env first; crate .env fills keys when `cargo run` is from the workspace root.
     dotenvy::dotenv().ok();
     let _ = dotenvy::from_path(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".env"));
@@ -172,7 +167,6 @@ async fn run() -> anyhow::Result<()> {
     api::site_domain::load_durable_site_public_env();
 
     // Keep the guard through graceful shutdown so worker activity is flushed.
-    // Pose subprocesses return above: model inference is a separate workload.
     #[cfg(feature = "hotpath")]
     let _profile = hotpath::HotpathGuardBuilder::new("myriad-backend")
         .functions_limit(100)
@@ -232,17 +226,13 @@ async fn run() -> anyhow::Result<()> {
         role == runtime_role::RuntimeRole::PersonaWorker,
         Ordering::Release,
     );
-    // This process's one look at the rig jobs waiting for a place, shared
-    // by its routes and its timer.
-    let rig = services::rig_site::RigSite::of_process();
     let _memory_cleanup = memory_cleanup::start();
     if role == runtime_role::RuntimeRole::PersonaWorker {
-        return persona::worker::run(rig).await;
+        return persona::worker::run().await;
     }
     if role == runtime_role::RuntimeRole::FederationWorker {
-        return federation::worker::run(rig).await;
+        return federation::worker::run().await;
     }
-    let _rig_job_resumer = api::merope_rig::start_rig_job_resumer(rig.clone());
 
     // Initialise the updater proxy client. Unset env 在 production/容器内仍默认
     // `http://updater-gateway:1104`；`None` 时路由仍注册、调用返回 503。
@@ -271,7 +261,7 @@ async fn run() -> anyhow::Result<()> {
     }
     api::updater_admin::init(updater_client);
 
-    run_server(role, rig).await?;
+    run_server(role).await?;
 
     tracing::info!("👋 Backend shutdown complete");
     Ok(())
@@ -355,10 +345,7 @@ fn static_asset_cache_control(path: &str) -> &'static str {
     "no-cache"
 }
 
-async fn run_server(
-    role: runtime_role::RuntimeRole,
-    rig: services::rig_site::RigSite,
-) -> anyhow::Result<()> {
+async fn run_server(role: runtime_role::RuntimeRole) -> anyhow::Result<()> {
     SCHEMA_READY.store(false, Ordering::Release);
     // Load configuration
     let config = AppConfig::from_env()?;
@@ -687,7 +674,7 @@ async fn run_server(
 
     // Start the unified server. If this process booted without a DB, setup writes
     // DATABASE_URL and exits so the supervisor can restart with the full route table.
-    start_unified_server(config, role, rig).await
+    start_unified_server(config, role).await
 }
 
 /// 路由已挂 `admin_middleware`；`AdminClaims` 把同一个检查写进签名。
@@ -796,9 +783,8 @@ async fn restore_settings(
 async fn start_unified_server(
     config: AppConfig,
     role: runtime_role::RuntimeRole,
-    rig: services::rig_site::RigSite,
 ) -> anyhow::Result<()> {
-    router::start_unified_server(config, role, rig).await
+    router::start_unified_server(config, role).await
 }
 
 /// Common server startup logic
@@ -839,11 +825,6 @@ async fn start_server(config: AppConfig, app: Router) -> anyhow::Result<()> {
                 CONNECTION_DRAIN
             );
         }
-    }
-    // No request is answered any more: the rig jobs still running here are
-    // let go, so that a page polling one starts it again on the next process.
-    if let Ok(db) = services::process_db::database() {
-        services::rig_jobs::release_at_exit(&db).await;
     }
 
     Ok(())

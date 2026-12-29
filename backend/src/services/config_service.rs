@@ -208,7 +208,6 @@ standard_fields! {
         merope_voice_mode,
         merope_voice_voice,
         site_visibility_policy,
-        rig_api_job_period,
     ],
     opt_text: [
         ui_wallpaper_url,
@@ -262,8 +261,6 @@ standard_fields! {
         openxbl_api_key,
         psn_online_id,
         psn_npsso,
-        see_through_hf_token,
-        see_through_space,
         merope_persona_token,
         qq_bot_app_secret,
         telegram_bot_token,
@@ -336,14 +333,6 @@ standard_fields! {
         stash_hidden_idle_seconds,
         resident_quota_per_app,
         resident_quota_site_total,
-        rig_api_concurrent_jobs,
-        rig_api_jobs_per_period,
-        rig_api_requests_per_minute,
-        rig_api_pictures_kept,
-        rig_api_picture_megabytes_kept,
-        rig_api_refunds_per_period,
-        rig_api_jobs_at_once,
-        rig_api_jobs_queued_max,
     ],
 }
 
@@ -611,12 +600,6 @@ impl ConfigService {
                 .as_bool()
                 .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
                 .unwrap_or(config.merope_speech_enabled);
-        }
-        if let Some(v) = map.get("merope_own_face_enabled") {
-            config.merope_own_face_enabled = v
-                .as_bool()
-                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
-                .unwrap_or(config.merope_own_face_enabled);
         }
         if let Some(v) = map.get("agent_rig_asset_id") {
             config.agent_rig_asset_id = v
@@ -1123,13 +1106,13 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (waited, space) = runtime.block_on(async {
+        let (waited, name) = runtime.block_on(async {
             let target = Arc::new(tokio::sync::RwLock::new(
                 crate::config::DynamicConfig::default(),
             ));
             let (reading, read_started) = tokio::sync::oneshot::channel::<()>();
             let (release, released) = tokio::sync::oneshot::channel::<()>();
-            // The reload has read the stored settings: no space in them yet.
+            // The reload has read the stored settings: no name in them yet.
             let reload = tokio::spawn({
                 let target = target.clone();
                 async move {
@@ -1142,12 +1125,12 @@ mod tests {
                 }
             });
             read_started.await.unwrap();
-            // Its row stored since, the space is set.
+            // Its row stored since, the name is set.
             let update = tokio::spawn({
                 let target = target.clone();
                 async move {
                     super::update_installed(&target, |config| {
-                        config.see_through_space = Some("owner/space".into());
+                        config.x_username = Some("nova".into());
                     })
                     .await;
                 }
@@ -1159,14 +1142,14 @@ mod tests {
             release.send(()).unwrap();
             reload.await.unwrap().unwrap();
             update.await.unwrap();
-            let space = target.read().await.see_through_space.clone();
-            (waited, space)
+            let name = target.read().await.x_username.clone();
+            (waited, name)
         });
         memory_profile::apply(previous_profile);
         outbound_security::set_fake_ip_ranges(&previous_outbound).unwrap();
 
         assert!(waited, "the field waits for the reload in progress");
-        assert_eq!(space.as_deref(), Some("owner/space"));
+        assert_eq!(name.as_deref(), Some("nova"));
     }
 
     /// A reload asked for while a row is stored and its field set in one turn
@@ -1183,7 +1166,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (waited, space) = runtime.block_on(async {
+        let (waited, name) = runtime.block_on(async {
             let target = Arc::new(tokio::sync::RwLock::new(
                 crate::config::DynamicConfig::default(),
             ));
@@ -1199,10 +1182,10 @@ mod tests {
                         |_| async move {
                             storing.send(()).unwrap();
                             released.await.unwrap();
-                            *stored.lock().unwrap() = Some("owner/space".into());
+                            *stored.lock().unwrap() = Some("nova".into());
                             Ok::<_, ()>(())
                         },
-                        |config, ()| config.see_through_space = Some("owner/space".into()),
+                        |config, ()| config.x_username = Some("nova".into()),
                     )
                     .await
                 }
@@ -1213,7 +1196,7 @@ mod tests {
                 async move {
                     super::reload_with(&target, async move {
                         Ok(crate::config::DynamicConfig {
-                            see_through_space: stored.lock().unwrap().clone(),
+                            x_username: stored.lock().unwrap().clone(),
                             ..Default::default()
                         })
                     })
@@ -1227,14 +1210,14 @@ mod tests {
             release.send(()).unwrap();
             write.await.unwrap().unwrap();
             reload.await.unwrap().unwrap();
-            let space = target.read().await.see_through_space.clone();
-            (waited, space)
+            let name = target.read().await.x_username.clone();
+            (waited, name)
         });
         memory_profile::apply(previous_profile);
         outbound_security::set_fake_ip_ranges(&previous_outbound).unwrap();
 
         assert!(waited, "the reload waits for the turn of the store");
-        assert_eq!(space.as_deref(), Some("owner/space"));
+        assert_eq!(name.as_deref(), Some("nova"));
     }
 
     /// What is stored is decided on the config installed once the turn is
@@ -1714,42 +1697,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_rig_api_quota_defaults_from_database_config() {
-        let config = ConfigService::parse_config(HashMap::from([
-            ("rig_api_concurrent_jobs".into(), json!(3)),
-            ("rig_api_jobs_per_period".into(), json!(250)),
-            ("rig_api_job_period".into(), json!("day")),
-            ("rig_api_requests_per_minute".into(), json!(600)),
-            ("rig_api_jobs_at_once".into(), json!(4)),
-            ("rig_api_pictures_kept".into(), json!(7)),
-            ("rig_api_picture_megabytes_kept".into(), json!(64)),
-            ("rig_api_refunds_per_period".into(), json!(3)),
-        ]));
-        assert_eq!(config.rig_api_refunds_per_period, 3);
-        assert_eq!(config.rig_api_jobs_at_once, 4);
-        assert_eq!(config.rig_api_pictures_kept, 7);
-        assert_eq!(config.rig_api_picture_megabytes_kept, 64);
-        assert_eq!(config.rig_api_concurrent_jobs, 3);
-        assert_eq!(config.rig_api_jobs_per_period, 250);
-        assert_eq!(config.rig_api_job_period, "day");
-        assert_eq!(config.rig_api_requests_per_minute, 600);
-
-        let unset = ConfigService::parse_config(HashMap::new());
-        let defaults = DynamicConfig::default();
-        assert_eq!(
-            unset.rig_api_concurrent_jobs,
-            defaults.rig_api_concurrent_jobs
-        );
-        assert_eq!(unset.rig_api_job_period, "month");
-        assert_eq!(unset.rig_api_jobs_at_once, defaults.rig_api_jobs_at_once);
-        assert_eq!(unset.rig_api_pictures_kept, defaults.rig_api_pictures_kept);
-        assert_eq!(
-            unset.rig_api_picture_megabytes_kept,
-            defaults.rig_api_picture_megabytes_kept
-        );
-    }
-
-    #[test]
     fn parses_merope_flag_from_database_config() {
         let on =
             ConfigService::parse_config(HashMap::from([("merope_enabled".into(), json!(true))]));
@@ -1786,17 +1733,6 @@ mod tests {
 
         let missing = ConfigService::parse_config(HashMap::new());
         assert!(!missing.merope_speech_enabled);
-    }
-
-    #[test]
-    fn parses_merope_own_face_flag_from_database_config() {
-        let read = |value: Option<serde_json::Value>| {
-            let rows = value.map(|value| ("merope_own_face_enabled".to_string(), value));
-            ConfigService::parse_config(rows.into_iter().collect()).merope_own_face_enabled
-        };
-        assert!(read(Some(json!(true))) && read(Some(json!("true"))));
-        // Off unless it was turned on.
-        assert!(!read(None) && !read(Some(json!(false))) && !read(Some(json!("yes"))));
     }
 
     #[test]
@@ -1952,28 +1888,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_see_through_hf_token_from_database_config() {
-        assert!(crate::services::data_key::is_sensitive_config_key(
-            "see_through_hf_token"
-        ));
-
-        let configured = ConfigService::parse_config(HashMap::from([(
-            "see_through_hf_token".into(),
-            json!("hf_test_token"),
-        )]));
-        assert_eq!(
-            configured.see_through_hf_token.as_deref(),
-            Some("hf_test_token")
-        );
-
-        let empty = ConfigService::parse_config(HashMap::from([(
-            "see_through_hf_token".into(),
-            json!("  "),
-        )]));
-        assert_eq!(empty.see_through_hf_token, None);
-    }
-
-    #[test]
     fn parses_merope_persona_service_from_database_config() {
         assert!(crate::services::data_key::is_sensitive_config_key(
             "merope_persona_token"
@@ -2022,26 +1936,6 @@ mod tests {
             json!(" "),
         )]));
         assert_eq!(empty.merope_persona_token, None);
-    }
-
-    #[test]
-    fn parses_see_through_space_from_database_config() {
-        assert!(!crate::services::data_key::is_sensitive_config_key(
-            "see_through_space"
-        ));
-        let configured = ConfigService::parse_config(HashMap::from([(
-            "see_through_space".into(),
-            json!("SomekawaHitomi/see-through-demo"),
-        )]));
-        assert_eq!(
-            configured.see_through_space.as_deref(),
-            Some("SomekawaHitomi/see-through-demo")
-        );
-        let empty = ConfigService::parse_config(HashMap::from([(
-            "see_through_space".into(),
-            json!(""),
-        )]));
-        assert_eq!(empty.see_through_space, None);
     }
 
     #[test]

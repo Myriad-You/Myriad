@@ -1167,7 +1167,7 @@ mod settings_backup_tests {
             entry("github_enabled"),
             entry("island_show_tapp"),
             entry("user_perm_federation_post"),
-            entry("see_through_hf_token"),
+            entry("merope_persona_token"),
             entry("removed_setting"),
             entry("pet_enabled"),
         ]);
@@ -1180,7 +1180,7 @@ mod settings_backup_tests {
                 .iter()
                 .any(|e| e.key == "user_perm_federation_post")
         );
-        assert!(plan.entries.iter().any(|e| e.key == "see_through_hf_token"));
+        assert!(plan.entries.iter().any(|e| e.key == "merope_persona_token"));
         assert!(plan.entries.iter().any(|e| e.key == "removed_setting"));
         assert_eq!(plan.preview.ignored_keys, vec!["pet_enabled"]);
         assert_eq!(plan.preview.preserve_count, 0);

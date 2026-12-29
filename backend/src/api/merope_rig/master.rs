@@ -1,15 +1,12 @@
 //! 立绘血统：装配包只认生成它的那张立绘和那份生成契约。
 
-use axum::{Json, http::StatusCode};
 use myriad_merope::{
     CharacterAssetProfile, RigManifest, build_character_asset_contract,
     character_asset_contract_fingerprint, portrait_rendering_keeps_lineage,
 };
-use sea_orm::DatabaseConnection;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{ApiResult, internal_error, not_found};
-use crate::services::agent::merope;
+use super::{ApiResult, internal_error};
 
 /// A master portrait and what it is: the worn bust, or a full-body set's
 /// picture. Only a rig of that profile descends from it.
@@ -103,26 +100,6 @@ pub(super) enum MasterSlot<'a> {
     FullBody(&'a str),
 }
 
-impl MasterSlot<'_> {
-    pub(super) fn profile(self) -> CharacterAssetProfile {
-        match self {
-            Self::WornBust => CharacterAssetProfile::Bust,
-            Self::FullBody(_) => CharacterAssetProfile::FullBody,
-        }
-    }
-}
-
-pub(super) async fn current_master(
-    db: &DatabaseConnection,
-    slot: MasterSlot<'_>,
-) -> ApiResult<Option<MasterProvenance>> {
-    let persona = merope::get_persona(db).await.map_err(internal_error)?;
-    let Some(persona) = persona else {
-        return Ok(None);
-    };
-    Ok(master_for(&persona, slot))
-}
-
 pub(super) fn master_for(
     persona: &crate::models::entities::agent_persona::Model,
     slot: MasterSlot<'_>,
@@ -188,30 +165,6 @@ pub(super) fn master_from_persona(
     })
 }
 
-pub(super) async fn require_master_match(
-    db: &DatabaseConnection,
-    slot: MasterSlot<'_>,
-    source_master_asset_id: &str,
-    source_generation_fingerprint: Option<&str>,
-) -> ApiResult<MasterProvenance> {
-    let stored = current_master(db, slot)
-        .await?
-        .ok_or_else(|| not_found("Site portrait is missing"))?;
-    let supplied_fingerprint = source_generation_fingerprint.map(str::to_ascii_lowercase);
-    if stored.asset_id != source_master_asset_id
-        || stored.generation_fingerprint != supplied_fingerprint
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({
-                "error": "Character master asset or generation contract changed before rig import",
-                "code": "character_asset_provenance_changed"
-            })),
-        ));
-    }
-    Ok(stored)
-}
-
 /// A rig descends from a master of its own profile: a full-body rig never
 /// stands in for the bust, nor a bust rig for the full figure.
 pub(super) fn manifest_matches_master(manifest: &RigManifest, master: &MasterProvenance) -> bool {
@@ -232,6 +185,7 @@ mod tests {
     use myriad_merope::{
         RIG_SCHEMA_VERSION, RigBone, RigPart, RigPoint, RigQuality, RigSize, RigTexture, RigVertex,
     };
+    use serde_json::json;
 
     use super::*;
 

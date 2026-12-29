@@ -228,7 +228,6 @@ fn reported_cost(cost: f64, model: &str) -> f64 {
             kept,
             model,
             task = call.as_ref().map(|call| call.task_id.as_str()),
-            call = call.as_ref().and_then(|call| call.call_id.as_deref()),
             unwritten,
             held_back,
             "a provider reported a call's cost {what}; kept within bounds"
@@ -505,10 +504,8 @@ mod tests {
         let model = format!("misreporting-{}", uuid::Uuid::new_v4().simple());
         let answer =
             |cost: f64| json!({"model": model, "usage": {"input_tokens": 1, "cost": cost}});
-        let attribution = crate::services::ai_cost_ledger::AiLedgerAttribution {
-            call_id: Some("call_misreported".into()),
-            ..crate::services::ai_cost_ledger::AiLedgerAttribution::site(7, "test", "out-of-range")
-        };
+        let attribution =
+            crate::services::ai_cost_ledger::AiLedgerAttribution::site(7, "test", "out-of-range");
         let kept =
             crate::services::ai_cost_ledger::with_ai_ledger_attribution(attribution, async {
                 [
@@ -532,10 +529,7 @@ mod tests {
             1,
             "the second within the minute is counted, not written: {text}"
         );
-        assert!(
-            below[0].contains("call_misreported") && below[0].contains("out-of-range"),
-            "{text}"
-        );
+        assert!(below[0].contains("out-of-range"), "{text}");
         assert!(
             below[0].contains(&model) && below[0].contains("cost=-3"),
             "{text}"

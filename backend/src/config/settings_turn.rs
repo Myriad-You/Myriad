@@ -6,8 +6,7 @@ use crate::GLOBAL_DYNAMIC_CONFIG;
 
 /// The turn at the process's settings: a test changes them only while it
 /// holds it, so one never reads a switch another set for itself. Taken by
-/// `SettingsTurn`. A test that also takes
-/// `turn_keyforms::together::JOB_TESTS` takes that first.
+/// `SettingsTurn`.
 pub(crate) static DYNAMIC_CONFIG_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 type PutBack = Box<dyn FnOnce(&mut DynamicConfig) + Send>;

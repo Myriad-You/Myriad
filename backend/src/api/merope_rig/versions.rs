@@ -319,19 +319,11 @@ async fn use_on(
     if version != previous {
         match slot {
             MasterSlot::WornBust => {
-                bind_and_activate_outfit_rig(db, user_id, &version, &figure.master, Some(&previous))
+                bind_and_activate_outfit_rig(db, user_id, &version, &figure.master, &previous)
                     .await?
             }
             MasterSlot::FullBody(outfit) => {
-                bind_full_body_rig(
-                    db,
-                    user_id,
-                    outfit,
-                    &version,
-                    &figure.master,
-                    Some(&previous),
-                )
-                .await?
+                bind_full_body_rig(db, user_id, outfit, &version, &figure.master, &previous).await?
             }
         }
     }
