@@ -83,6 +83,10 @@ export default function SiteMotionWorkbench({
   } = face
   const sticker = useStickerAvatar(portraitUrl, t.merope.avatarFailed)
   const persona = usePersonaWardrobe({ face, onPortraitReplaced: sticker.voided })
+  const latestPersona = useRef(persona)
+  useEffect(() => {
+    latestPersona.current = persona
+  })
   const {
     personaSnapshot,
     structuredPersona,
@@ -183,13 +187,15 @@ export default function SiteMotionWorkbench({
     await reload()
   }
 
-  const { adoptUploadedPortrait, takeUprightBust, createOutfitFromUpload } = portraitUploads({
+  const { adoptUploadedPortrait, takeUprightBust, createOutfitFromUpload, createOutfitFromChara } = portraitUploads({
     loadFace,
     reload,
     voidSticker: sticker.voided,
     applyVisualFromPortrait: persona.applyVisualFromPortrait,
-    addOutfit: persona.addOutfit,
-    deleteOutfit: persona.deleteOutfit,
+    // As they are when called: each saves the whole persona, which may have changed while a file was read or sent.
+    addOutfit: (item, options) => latestPersona.current.addOutfit(item, options),
+    deleteOutfit: id => latestPersona.current.deleteOutfit(id),
+    fillOutfit: persona.fillOutfit,
     manage: persona.setManagingOutfitId,
   })
 
@@ -389,6 +395,7 @@ export default function SiteMotionWorkbench({
       onDelete={persona.deleteOutfit}
       onCreated={persona.createOutfit}
       onUpload={createOutfitFromUpload}
+      onUploadChara={createOutfitFromChara}
     />
     {visualIdentityView('character')}
     </div>

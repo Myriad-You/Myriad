@@ -76,7 +76,7 @@ Single-tenant. Public or private. PostgreSQL. UI: `zh-CN` · `zh-TW` · `en-US` 
 </p>
 
 - **Moves in the browser**: the layered upper-body portrait is played live in the browser ([Anime2.5DRig](https://github.com/852wa/Anime2.5DRig)); the server does no GPU inference.
-- **Portrait and motion**: the main portrait can be generated or uploaded. The site plays layered figures that are already made, and you can adjust them and switch between them; it does not turn a new portrait into one. Blinking, mouth shapes and head and body sway all work on the layers.
+- **Portrait and motion**: the main portrait can be generated or uploaded. The site plays layered figures that are already made, and you can adjust them and switch between them; it does not turn a new portrait into one. A figure made elsewhere, such as in Charamove Studio, is added to the wardrobe as a `.chara` file. Blinking, mouth shapes and head and body sway all work on the layers.
 - **Expressions and gestures**: try them in the workbench; in conversation she picks her own. Some expressions draw symbols such as tears, notes or dizzy spirals.
 
 - **Turns are drawn, not computed**: when a figure is made, an image-editing model redraws the same illustration with the head turned about 30° left, right, up and down; after layer decomposition each part's keyform is measured from those views. Playback is a deterministic mesh deformation with no inference. Method and measurements are in the technical report [*Drawn, Not Computed: Measuring Live2D-Style Turn Keyforms from Generated Views of a Single Anime Illustration*](https://zenodo.org/records/23598773).

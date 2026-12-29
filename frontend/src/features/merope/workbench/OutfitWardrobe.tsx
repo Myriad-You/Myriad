@@ -4,6 +4,7 @@ import type {
   UpperBodyVisualIdentity,
 } from '../../../components/agent/onboarding/onboardingTypes'
 import type { WardrobeItem } from '../persona/wardrobe'
+import type { CharaFigure } from './charaPackage'
 import { useRef, useState } from 'react'
 import { generationFailureMessage } from '../../../components/agent/onboarding/generationError'
 import {
@@ -18,6 +19,7 @@ import { useI18n } from '../../../contexts/I18nContext'
 import { agentService } from '../../../services/agent'
 import { siteMediaUrl } from '../../../utils/siteMediaUrl'
 import { showStickyToast } from '../../../utils/toastManager'
+import { userFacingError } from '../../../utils/userFacingError'
 import {
   applyOutfit,
   isDefaultWardrobeItem,
@@ -29,6 +31,7 @@ import {
   sortWardrobe,
   wardrobeItemLabel,
 } from '../persona/wardrobe'
+import { readChara } from './charaPackage'
 import { ChoiceRow } from './ChoiceRow'
 import '../../../components/agent/PersonaOnboarding.css'
 
@@ -50,6 +53,8 @@ interface Props {
   onCreated: (item: WardrobeItem, identity: UpperBodyVisualIdentity) => Promise<void>
   /** Adds a set from the owner's own picture instead of a generated one. */
   onUpload: (item: WardrobeItem, file: File) => Promise<void>
+  /** Adds a set from a finished figure (`.chara`), bust or full body as the file is. */
+  onUploadChara: (item: WardrobeItem, figure: CharaFigure) => Promise<void>
 }
 
 export default function OutfitWardrobe({
@@ -68,6 +73,7 @@ export default function OutfitWardrobe({
   onDelete,
   onCreated,
   onUpload,
+  onUploadChara,
 }: Props) {
   const { t } = useI18n()
   const labels = t.merope
@@ -76,7 +82,7 @@ export default function OutfitWardrobe({
   const [composing, setComposing] = useState(false)
   const [style, setStyle] = useState<ClothingStyle | null>(null)
   const [fullBody, setFullBody] = useState(false)
-  const [source, setSource] = useState<'generate' | 'upload'>('generate')
+  const [source, setSource] = useState<'generate' | 'upload' | 'chara'>('generate')
   const uploadRef = useRef<HTMLInputElement>(null)
   const [referenceId, setReferenceId] = useState<string | null>(null)
   const [itemName, setItemName] = useState('')
@@ -91,7 +97,8 @@ export default function OutfitWardrobe({
       !isFullBodyItem(item) &&
       (item.portraitAssetId || (item.id === activeId && portraitUrl)),
   )
-  const uploadMode = source === 'upload'
+  const charaMode = source === 'chara'
+  const uploadMode = source === 'upload' || charaMode
   const reference = fullBody && !uploadMode
     ? (references.find((item) => item.id === referenceId) ?? null)
     : null
@@ -109,31 +116,26 @@ export default function OutfitWardrobe({
   const labelOf = (item: WardrobeItem) =>
     wardrobeItemLabel(item, styleNames, labels.wardrobeDefault)
 
+  const tell = (message: string) =>
+    showStickyToast({ message, type: 'error', replaceKey: 'merope-wardrobe' })
+
   const manageItem = (item: WardrobeItem) => {
     void onManage(item).catch((reason) => {
-      showStickyToast({
-        message: generationFailureMessage(
-          reason,
-          labels.wardrobeApplyFailed,
-          o.generationTimeout,
-        ),
-        type: 'error',
-        replaceKey: 'merope-wardrobe',
-      })
+      tell(generationFailureMessage(
+        reason,
+        labels.wardrobeApplyFailed,
+        o.generationTimeout,
+      ))
     })
   }
 
   const removeItem = (id: string) => {
     void onDelete(id).catch((reason) => {
-      showStickyToast({
-        message: generationFailureMessage(
-          reason,
-          labels.wardrobeDeleteFailed,
-          o.generationTimeout,
-        ),
-        type: 'error',
-        replaceKey: 'merope-wardrobe',
-      })
+      tell(generationFailureMessage(
+        reason,
+        labels.wardrobeDeleteFailed,
+        o.generationTimeout,
+      ))
     })
   }
 
@@ -154,27 +156,22 @@ export default function OutfitWardrobe({
     const name =
       parseWardrobeName(itemName) ??
       parseWardrobeName(file.name.replace(/\.[^.]+$/, ''))
-    const item: WardrobeItem = {
-      id: newWardrobeId(),
-      clothingStyle: current?.clothingStyle ?? 'everyday',
-      outfit: identity.outfit,
-      ...(fullBody ? { profile: 'fullBody' as const } : {}),
-      ...(name ? { name } : {}),
-    }
     setGenerating(true)
     try {
-      await onUpload(item, file)
+      const figure = charaMode ? await readChara(file) : null
+      const item: WardrobeItem = {
+        id: newWardrobeId(),
+        clothingStyle: current?.clothingStyle ?? 'everyday',
+        outfit: identity.outfit,
+        ...((figure ? figure.fullBody : fullBody) ? { profile: 'fullBody' as const } : {}),
+        ...(name ? { name } : {}),
+      }
+      await (figure ? onUploadChara(item, figure) : onUpload(item, file))
       resetDrawer()
     } catch (reason) {
-      showStickyToast({
-        message: generationFailureMessage(
-          reason,
-          labels.portraitUploadFailed,
-          o.generationTimeout,
-        ),
-        type: 'error',
-        replaceKey: 'merope-wardrobe',
-      })
+      tell(charaMode
+        ? userFacingError(reason, labels.charaFailed)
+        : generationFailureMessage(reason, labels.portraitUploadFailed, o.generationTimeout))
     } finally {
       setGenerating(false)
     }
@@ -200,15 +197,11 @@ export default function OutfitWardrobe({
         await onCreated(item, applyOutfit(identity, item))
         resetDrawer()
       } catch (reason) {
-        showStickyToast({
-          message: generationFailureMessage(
-            reason,
-            o.visualDesignFailed,
-            o.generationTimeout,
-          ),
-          type: 'error',
-          replaceKey: 'merope-wardrobe',
-        })
+        tell(generationFailureMessage(
+          reason,
+          o.visualDesignFailed,
+          o.generationTimeout,
+        ))
       } finally {
         setGenerating(false)
       }
@@ -242,19 +235,15 @@ export default function OutfitWardrobe({
       await onCreated(item, nextIdentity)
       resetDrawer()
     } catch (reason) {
-      showStickyToast({
-        message: generationFailureMessage(
-          reason,
-          o.visualDesignFailed,
-          o.generationTimeout,
-          {
-            visual_identity_invalid: o.visualDesignFailed,
-            portrait_generation_failed: o.portraitGenerateFailed,
-          },
-        ),
-        type: 'error',
-        replaceKey: 'merope-wardrobe',
-      })
+      tell(generationFailureMessage(
+        reason,
+        o.visualDesignFailed,
+        o.generationTimeout,
+        {
+          visual_identity_invalid: o.visualDesignFailed,
+          portrait_generation_failed: o.portraitGenerateFailed,
+        },
+      ))
     } finally {
       setGenerating(false)
     }
@@ -408,19 +397,21 @@ export default function OutfitWardrobe({
       ) : null}
       {composing ? (
         <div className="merope-wardrobe__drawer">
-          <ChoiceRow
-            label={labels.fullBody.kind}
-            value={fullBody ? 'fullBody' : 'bust'}
-            disabled={blocked}
-            options={[
-              { value: 'bust', label: labels.fullBody.kindBust },
-              { value: 'fullBody', label: labels.fullBody.kindFullBody },
-            ]}
-            onChange={(value) => {
-              setFullBody(value === 'fullBody')
-              setReferenceId(null)
-            }}
-          />
+          {charaMode ? null : (
+            <ChoiceRow
+              label={labels.fullBody.kind}
+              value={fullBody ? 'fullBody' : 'bust'}
+              disabled={blocked}
+              options={[
+                { value: 'bust', label: labels.fullBody.kindBust },
+                { value: 'fullBody', label: labels.fullBody.kindFullBody },
+              ]}
+              onChange={(value) => {
+                setFullBody(value === 'fullBody')
+                setReferenceId(null)
+              }}
+            />
+          )}
           <ChoiceRow
             label={labels.wardrobeSource}
             value={source}
@@ -428,6 +419,7 @@ export default function OutfitWardrobe({
             options={[
               { value: 'generate', label: labels.wardrobeSourceGenerate },
               { value: 'upload', label: labels.wardrobeSourceUpload },
+              { value: 'chara', label: labels.wardrobeSourceChara },
             ]}
             onChange={(value) => {
               setSource(value)
@@ -556,15 +548,18 @@ export default function OutfitWardrobe({
           )}
           {uploadMode ? (
             <p className="merope-motion-home__help">
-              {fullBody
-                ? labels.wardrobeUploadHintFullBody
-                : labels.wardrobeUploadHintBust}
+              {charaMode
+                ? labels.charaHint
+                : fullBody
+                  ? labels.wardrobeUploadHintFullBody
+                  : labels.wardrobeUploadHintBust}
             </p>
           ) : null}
           <input
             ref={uploadRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp"
+            // A phone may grey out every file of an ending it does not know.
+            accept={charaMode ? undefined : 'image/png,image/jpeg,image/webp'}
             hidden
             onChange={(event) => {
               const file = event.currentTarget.files?.[0]
@@ -581,7 +576,7 @@ export default function OutfitWardrobe({
                 loading={generating}
                 onClick={() => uploadRef.current?.click()}
               >
-                {generating ? labels.wardrobeUploadAdding : labels.wardrobeUploadAdd}
+                {generating ? labels.wardrobeUploadAdding : charaMode ? labels.charaAdd : labels.wardrobeUploadAdd}
               </SettingsButton>
             ) : (
               <SettingsButton

@@ -7,7 +7,7 @@ import type { FigureSlot, FigureVersion, Outcome, SavedFigure } from './piecesAp
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../../contexts/I18nContext'
 import { userFacingError } from '../../../../utils/userFacingError'
-import { armLayers, draftFrom, hairLayers, named, pieceRows, recordFrom, rowOfLayer, sameDraft, withChange } from './edits'
+import { armLayers, draftFrom, hairLayers, isBaseOf, named, pieceRows, recordFrom, rowOfLayer, sameDraft, withChange } from './edits'
 import { rowName } from './pieceNames'
 import { listFigureVersions, loadPackageManifest, saveFigureEdits, switchFigureVersion } from './piecesApi'
 
@@ -20,7 +20,7 @@ interface Options {
   onChanged: (saved: SavedFigure) => Promise<void>
 }
 
-/** The package edits are made on: loading, there, or not on this site (edited elsewhere). */
+/** The package edits are made on: loading, there, or not on this site for this figure (edited elsewhere). */
 type Base = { state: 'loading' } | { state: 'missing' } | { state: 'failed', message: string } | { state: 'ready', id: string, manifest: MeropeRigManifest }
 
 const EMPTY: Draft = { changes: {}, unmatched: [] }
@@ -51,7 +51,7 @@ export function usePieceEditing({ slot, manifest, assetId, onChanged }: Options)
     setBase({ state: 'loading' })
     loadPackageManifest(baseId).then(
       (found) => {
-        if (!cancelled) setBase(found ? { state: 'ready', id: baseId, manifest: found } : { state: 'missing' })
+        if (!cancelled) setBase(found && isBaseOf(found, manifest) ? { state: 'ready', id: baseId, manifest: found } : { state: 'missing' })
       },
       (reason) => {
         if (!cancelled) setBase({ state: 'failed', message: userFacingError(reason, words.loadFailed) })

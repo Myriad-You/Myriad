@@ -1,4 +1,5 @@
 import type { UpperBodyVisualIdentity } from '../../../components/agent/onboarding/onboardingTypes'
+import type { WardrobeItem } from './wardrobe'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
@@ -13,12 +14,14 @@ import {
   isFullBodyItem,
   parseWardrobe,
   parseWardrobeName,
+  profileWithFigure,
   seedWardrobeFromIdentity,
   sortWardrobe,
   stampPortrait,
   syncActiveOutfit,
   wardrobeItemLabel,
   withCharacter,
+  withFigure,
   writeOutfit,
 } from './wardrobe'
 
@@ -458,4 +461,13 @@ test('the worn full body is read only when it is a full-body set in the wardrobe
   )
   assert.equal(activeFullBodyIdFromProfile({}, items), null)
   assert.equal(activeFullBodyIdFromProfile(null, items), null)
+})
+
+test('a figure brought in goes into its set, in what is shown and in what is saved', () => {
+  const figure = { portraitAssetId: '/media/assets/a/p.png', rigAssetId: 'b'.repeat(64) }
+  const kept = { id: 'kept', clothingStyle: 'everyday', outfit: {} } as unknown as WardrobeItem
+  const items = [kept, { ...kept, id: 'new' }]
+  assert.deepEqual(withFigure(items, 'new', figure), [kept, { ...kept, id: 'new', ...figure }])
+  const stored = { language: 'zh-CN', wardrobe: [{ id: 'kept', later: 1 }, { id: 'new' }] }
+  assert.deepEqual(profileWithFigure(stored, 'new', figure), { language: 'zh-CN', wardrobe: [{ id: 'kept', later: 1 }, { id: 'new', ...figure }] })
 })

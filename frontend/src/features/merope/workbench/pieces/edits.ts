@@ -56,6 +56,15 @@ export interface Playback {
   editBase?: string
 }
 
+/**
+ * Whether `found`, the package named as what `edited` was made on, is of the same figure here. One
+ * brought in from elsewhere names its set's own picture, while the package it was made on, when that
+ * is on this site too, is another set's.
+ */
+export function isBaseOf(found: { sourceMasterAssetId?: string }, edited: { sourceMasterAssetId?: string }): boolean {
+  return found.sourceMasterAssetId === edited.sourceMasterAssetId
+}
+
 /** One thing in the panel: a piece, or (on a package split the old way) a layer. */
 export interface PieceRow {
   /** What a step names (docs/edit-record.md §2). */

@@ -124,20 +124,54 @@ pub(super) fn carried(manifest: &RigManifest) -> ApiResult<Option<(String, EditR
 }
 
 fn carried_in(playback: Option<&Value>) -> ApiResult<Option<(String, EditRecord)>> {
-    let Some(playback) = playback else {
+    let Some(base) = base_in(playback)? else {
         return Ok(None);
     };
-    let (record, base) = (playback.get("editRecord"), playback.get("editBase"));
-    if record.is_none() && base.is_none() {
-        return Ok(None);
-    }
-    let base = base
-        .and_then(Value::as_str)
-        .and_then(merope_rig::normalize_asset_id)
-        .ok_or_else(|| internal_error("stored rig's editBase is not a package id"))?;
+    let record = playback.and_then(|playback| playback.get("editRecord"));
     let record = serde_json::from_value(record.cloned().unwrap_or(Value::Null))
         .map_err(|error| internal_error(format!("stored rig's editRecord: {error}")))?;
     Ok(Some((base, record)))
+}
+
+/// The base alone: a figure brought in (`chara`) may carry a record with steps not known here,
+/// which matters only once the record is to be applied again.
+fn base_in(playback: Option<&Value>) -> ApiResult<Option<String>> {
+    let Some(playback) = playback else {
+        return Ok(None);
+    };
+    let base = playback.get("editBase");
+    if base.is_none() && playback.get("editRecord").is_none() {
+        return Ok(None);
+    }
+    base.and_then(Value::as_str)
+        .and_then(merope_rig::normalize_asset_id)
+        .map(Some)
+        .ok_or_else(|| internal_error("stored rig's editBase is not a package id"))
+}
+
+/// What the package a record made was made on.
+pub(super) enum Base {
+    /// No record made it.
+    Itself,
+    /// Not here, or here as another set's: the figure was edited elsewhere and brought in.
+    Elsewhere,
+    Here(String, Box<RigManifest>),
+}
+
+pub(super) async fn base_of(current: &RigManifest, master: &MasterProvenance) -> ApiResult<Base> {
+    let Some(base) = base_in(current.anime25d_playback.as_ref())? else {
+        return Ok(Base::Itself);
+    };
+    let Ok(manifest) = load_stored_manifest(&base).await else {
+        return Ok(Base::Elsewhere);
+    };
+    if !manifest_matches_master(&manifest, master) {
+        return Ok(Base::Elsewhere);
+    }
+    if !package_identity_matches(&base, &manifest).await? {
+        return Err(internal_error("an edited rig's base does not match it"));
+    }
+    Ok(Base::Here(base, Box::new(manifest)))
 }
 
 /// `record` on the base of `previous` (`previous` itself when no record made it), stored.
@@ -152,19 +186,10 @@ async fn edit_on_base(
     {
         return Err(rig_revision_conflict());
     }
-    let (base, manifest) = match carried(&current)? {
-        None => (previous.to_owned(), current),
-        Some((base, _)) => {
-            let manifest = load_stored_manifest(&base)
-                .await
-                .map_err(|_| base_missing())?;
-            if !manifest_matches_master(&manifest, master)
-                || !package_identity_matches(&base, &manifest).await?
-            {
-                return Err(internal_error("an edited rig's base does not match it"));
-            }
-            (base, manifest)
-        }
+    let (base, manifest) = match base_of(&current, master).await? {
+        Base::Itself => (previous.to_owned(), current),
+        Base::Elsewhere => return Err(base_missing()),
+        Base::Here(base, manifest) => (base, *manifest),
     };
     apply_and_store(&base, manifest, record).await
 }
@@ -478,5 +503,7 @@ mod tests {
         playback["editBase"] = json!("b".repeat(64));
         playback["editRecord"] = json!({ "steps": [] });
         assert!(carried_in(Some(&playback)).is_err());
+        // Whose base it is can still be told.
+        assert_eq!(base_in(Some(&playback)).unwrap(), Some("b".repeat(64)));
     }
 }
