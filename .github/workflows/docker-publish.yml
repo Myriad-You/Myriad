@@ -262,7 +262,7 @@ jobs:
         with:
           submodules: true
 
-      # The deployed site is the full figure: the public mechanism in figure/ plus Myriad's direction and rig tools.
+      # The deployed site is the full figure: the public mechanism in figure/ plus Myriad's direction.
       # Without the deploy key this job fails, so no release ships the public stand-ins.
       - uses: ./.github/actions/figure-closed
         with:

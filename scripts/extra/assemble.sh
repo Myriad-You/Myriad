@@ -100,7 +100,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     if [ -f figure/CLOSED_BUNDLE ]; then
         grep -E '^(mechanism|closed) ' figure/CLOSED_BUNDLE
     elif [ "${FIGURE:-closed}" = public ]; then
-        warn "building with the public figure (FIGURE=public): no direction of Myriad's, rig tools only as stand-ins"
+        warn "building with the public figure (FIGURE=public): no direction of Myriad's"
     else
         err "✗ figure/ is the public figure, not the closed bundle: run scripts/figure-closed.sh first (docs/development/BUILD.md), or set FIGURE=public to build the public one on purpose"
         exit 1

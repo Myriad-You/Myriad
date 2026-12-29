@@ -1,12 +1,12 @@
 #!/bin/sh
-# Puts the closed figure bundle in figure/: the public mechanism the figure/ submodule pins, with Myriad's direction,
-# rig tools and closed entries, as merope-figure-kit's scripts/closed-bundle.mjs builds it at the commit figure.closed
-# names. The deployed site is built from it; a build of figure/ as it is plays rigs with the default direction and its
-# rig tools are stand-ins that fail with rigToolsAbsent. The bundle's package.json has the same dependency fields as
-# the public one, so frontend/pnpm-lock.yaml installs either.
+# Puts the closed figure bundle in figure/: the public mechanism the figure/ submodule pins, with Myriad's direction
+# and closed entries, as merope-figure-kit's scripts/closed-bundle.mjs builds it at the commit figure.closed names. The
+# kit's rig tools stay out of it (--without-rig): the site plays figures and makes none. The deployed site is built
+# from the bundle; a build of figure/ as it is plays figures with the default direction. The bundle's package.json has
+# the same dependency fields as the public one, so frontend/pnpm-lock.yaml installs either.
 #
 # The merope-figure-kit checkout comes from $FIGURE_CLOSED_DIR (a developer's clone) or ./.figure-closed (where the deploy
-# job checks it out with its deploy key). Without one this fails: nothing is built from the stand-ins by mistake.
+# job checks it out with its deploy key). Without one this fails: nothing is built from the public figure by mistake.
 #
 #   scripts/figure-closed.sh                 swap figure/ for the closed bundle
 #   git submodule update --force figure && git -C figure clean -fd
@@ -45,7 +45,7 @@ else
 fi
 
 [ "$(git -C "$closed" rev-parse HEAD)" = "$rev" ] || fail "the merope-figure-kit checkout is not at $rev"
-node "$closed/scripts/closed-bundle.mjs" "$work/bundle" --mechanism "$root/figure"
+node "$closed/scripts/closed-bundle.mjs" "$work/bundle" --mechanism "$root/figure" --without-rig
 grep -qx "closed $rev" "$work/bundle/CLOSED_BUNDLE" || fail "the bundle was not built from $rev"
 
 # node_modules stays: the bundle has the public package's dependency fields byte for byte, so what is installed
