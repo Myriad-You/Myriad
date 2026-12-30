@@ -78,10 +78,10 @@
 </p>
 
 - **ブラウザの中で動く**：レイヤー分けした上半身の立ち絵をブラウザがその場で再生します（[Anime2.5DRig](https://github.com/852wa/Anime2.5DRig)）。サーバーで GPU 推論はしません。
-- **立ち絵から動くまで**：メインの立ち絵は生成もアップロードもできます。レイヤーは PSD から、またはレイヤー分割サービスで自動で分けられます。まばたき、口の形、頭と体の揺れはレイヤーの上で動きます。
+- **立ち絵と動き**：メインの立ち絵は生成もアップロードもできます。サイトは出来上がったレイヤー分けの姿を再生し、調整や着替えもできますが、新しい立ち絵を動く姿に仕立てることはしません。まばたき、口の形、頭と体の揺れはレイヤーの上で動きます。
 - **表情と動作**：ワークベンチで試せて、会話中は彼女が自分で選びます。表情によっては涙、音符、ぐるぐるのような記号が描かれます。
 
-- **振り向きは「描いて」作る**：取り込み時に画像編集モデルで同じ立ち絵を、頭が左右上下にそれぞれ約 30° 向いた姿に描き直させ、レイヤー分解したうえで部位ごとにキーフォームを測ります。再生は決定的なメッシュ変形で、推論はしません。手法と計測は技術報告 [*Drawn, Not Computed*](https://zenodo.org/records/23598773) にまとめています。
+- **振り向きは「描いて」作る**：姿を作るときに画像編集モデルで同じ立ち絵を、頭が左右上下にそれぞれ約 30° 向いた姿に描き直させ、レイヤー分解したうえで部位ごとにキーフォームを測ります。再生は決定的なメッシュ変形で、推論はしません。手法と計測は技術報告 [*Drawn, Not Computed*](https://zenodo.org/records/23598773) にまとめています。
 
 <details>
 <summary>引用</summary>
@@ -560,7 +560,7 @@ Tapp の契約とツール（`tapp/crates/tapp-contract`、`tapp/shared/tapp_san
 
 2.5D 再生：[Anime2.5DRig](https://github.com/852wa/Anime2.5DRig)（MIT）。
 
-立ち絵のレイヤー分割は See-through のモデルを使います。ライセンスは CreativeML Open RAIL++-M と CreativeML Open RAIL-M で、その利用制限に従います：[サードパーティのモデル](docs/legal/THIRD_PARTY_MODELS.md)と[利用制限](docs/legal/MODEL_USE_RESTRICTIONS.md)を参照。
+彼女のレイヤー分けは See-through のモデルで行ったものです。ライセンスは CreativeML Open RAIL++-M と CreativeML Open RAIL-M で、その利用制限に従います：[サードパーティのモデル](docs/legal/THIRD_PARTY_MODELS.md)と[利用制限](docs/legal/MODEL_USE_RESTRICTIONS.md)を参照。
 
 <br/>
 

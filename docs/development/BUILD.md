@@ -92,33 +92,20 @@ errors and trace), the live entries (`@myriad/figure/anime25drig`, `motion`,
 `@myriad/figure/testing` for tests. A name the site needs that no entry lists
 is added to the right entry in figure first.
 
-The submodule carries no rig tools (the asset postprocess of a PSD, rig
-diagnosis, the Node postprocess behind `@myriad/figure/rig/node`) and no
-direction of Myriad's own. `rig` and `rig/node` still export the tools' names
-and call shapes, as stand-ins: each fails at once with the `FigureError`
-`rigToolsAbsent` (its `tool` param names the call; one that returns a promise
-rejects, the others throw), which the site words as `rigToolsAbsent` in
-`frontend/src/i18n/merope.*.json`. The closed
-figure's rig tools name the step the asset postprocess (`postprocessRigPsd`,
-`PostprocessedRigPsd`, `RigPsdPostprocessOptions`; `postprocessAnime25DRigPsd`
-in `./testing`) and keep the names the public mechanism has
-(`prepareRigPsdImport`, `PreparedRigPsdImport`, `RigPsdImportOptions`,
-`prepareAnime25DRigPsd`) as `@deprecated` aliases of them. The public mechanism
-has only those older names, its stand-ins among them, so the site and
-`frontend/packages/figure-interface` use the older ones: with the new names a
-build from the public figure would not type-check. They move to the new names
-once the public mechanism exports them. A build from the
-submodule as it is plays existing rigs with the default direction, and the rig
-workbench's import says the tools are absent. The deployed site uses the full
+The submodule carries no direction of Myriad's own: a build from it as it is
+plays figures with the default direction. The deployed site uses the closed
 figure: the deploy job replaces `figure/` with the closed figure bundle (the
 same public tree, the same `package.json` dependency fields, plus Myriad's
-direction and rig tools) before `pnpm install --frozen-lockfile`, so the
-lockfile is the same either way; `scripts/figure-closed.sh` does the swap, in
-the deploy job and on a developer machine with access to the bundle.
+direction) before `pnpm install --frozen-lockfile`, so the lockfile is the same
+either way; `scripts/figure-closed.sh` does the swap, in the deploy job and on a
+developer machine with access to the bundle. The tools that make a figure from
+a portrait are in neither: the site plays, edits and switches figures already
+made. (`@myriad/figure/rig` still exports the tools' names as stand-ins that
+fail with the `FigureError` `rigToolsAbsent`; the site calls none of them.)
 
 The closed bundle is built from the private
 [merope-figure-kit](https://github.com/Myriad-You/merope-figure-kit) at the commit
-`figure.closed` names, by its `scripts/closed-bundle.mjs`, taking the mechanism
+`figure.closed` names, by its `scripts/closed-bundle.mjs --without-rig`, taking the mechanism
 from `figure/` itself; that commit must pin the same public commit `figure/` is
 at, or the script stops. On a developer machine with a clone of merope-figure-kit:
 
@@ -133,22 +120,20 @@ In CI, `.github/actions/figure-closed` checks merope-figure-kit out at
 `FIGURE_CLOSED_DEPLOY_KEY` and runs the script, before the frontend install.
 The jobs that build the frontend for release (`frontend-assets` in
 `docker-publish.yml` and `release.yml`) require it: without the secret they
-fail, so no release ships the stand-ins. The frontend checks in `ci.yml` use it
+fail, so no release ships the public figure. The frontend checks in `ci.yml` use it
 where the secret is (pushes, pull requests from this repository) and run
 everything against the closed figure; a pull request from a fork gets no
 secrets, so they keep the public `figure/`, say so in the job summary, and the
 tests that need the closed figure skip. Those tests find out from the figure
-itself (`frontend/src/features/merope/closedFigure.test-support.ts`: the public
-rig tools fail with `rigToolsAbsent`), not from the environment, so they never
+itself (`frontend/src/features/merope/closedFigure.test-support.ts`: only
+Myriad's direction names the light she stands in), not from the environment, so they never
 skip where the closed figure is installed:
 
-- `frontend/src/features/merope/assets/compiler.test.ts`: eight tests that run
-  the rig compiler, which diagnoses the postprocessed rig with the rig tools;
 - `frontend/src/features/merope/motion/playbackDirection.test.ts` and
   `frontend/src/features/merope/presence/performancePipeline.test.ts`: one test
   each that plays Myriad's direction (the public figure plays its default one);
-- `frontend/tests/browser/memoryGpu.spec.ts`: every test, since each measures a
-  rig the rig tools postprocess from the figure's synthetic PSD.
+- `frontend/tests/browser/memoryGpu.spec.ts`: every test, since the memory they count
+  includes the light Myriad's direction puts her in;
 - `frontend/tests/browser/speech.spec.ts` (`cancelled TTS cannot block the next
   real WebAudio playback or its body behavior`): only its body-behavior
   assertion, which needs Myriad's co-speech gestures; the rest of the test runs.
@@ -160,7 +145,7 @@ the mechanism moves too).
 script refuse anything else (a branch or tag would build from wherever it
 moved to), check that the checkout is that commit, and the CI jobs then check
 that `figure/` is the closed bundle built from it (its `CLOSED_BUNDLE` stamp,
-its rig entry being the rig tools). The jobs that build images with the closed
+Myriad's direction in it, the rig tools not). The jobs that build images with the closed
 figure keep no build cache (`no-cache: true` in `frontend-assets`): its
 builder layers hold the closed figure's source, and a GitHub Actions cache of
 a branch can be read by pull requests against it. Only the built `dist/`
@@ -412,8 +397,7 @@ cargo run -p migration
 Local verification of a Dockerfile. The frontend image is built from whatever
 is in `figure/`, and refuses the public figure unless told otherwise: put the
 closed figure in first, or pass `--build-arg FIGURE=public` to build the public
-one on purpose (its rig tools are stand-ins and it plays the default
-direction). `scripts/build-and-pack.ps1` builds the same Dockerfile and needs
+one on purpose (it plays the default direction). `scripts/build-and-pack.ps1` builds the same Dockerfile and needs
 the same.
 
 ```bash

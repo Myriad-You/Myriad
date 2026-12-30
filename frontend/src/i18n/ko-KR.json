@@ -271,7 +271,7 @@
       },
       "config-persona-motion": {
         "title": "동작",
-        "body": "리그를 가져온 뒤 동작을 미리보고 조정합니다."
+        "body": "리그가 있으면 여기서 동작을 미리보고 조정합니다."
       },
       "tapp-detail-overview": {
         "title": "개요",
@@ -1090,7 +1090,7 @@
       "importPersonaReady": "페르소나가 자리 잡았습니다.",
       "importPortraitHint": "완성된 스탠딩을 올리세요. 이 이미지에서 시각 특징을 읽습니다.",
       "importVisualFailed": "스탠딩에서 시각 특징을 읽지 못했습니다. 다시 시도하세요.",
-      "importFinish": "다음: 움직이게 하기",
+      "importFinish": "다음: 그녀 보기",
       "personaFieldGenerating": "생성 중",
       "editPersona": "편집",
       "doneEditing": "완료",
@@ -1144,7 +1144,7 @@
       "portraitEditNeedsNotes": "바꿀 점을 말한 뒤 이 스탠딩을 모델에 보내세요.",
       "portraitGenerateFailed": "메인 스탠딩을 만들지 못했습니다. 다시 시도하세요.",
       "portraitLoadFailed": "메인 스탠딩을 불러오지 못했습니다",
-      "portraitFinish": "다음: 움직이게 하기"
+      "portraitFinish": "다음: 그녀 보기"
     }
   },
   "wallpaperStatus": {

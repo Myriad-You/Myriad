@@ -1,4 +1,4 @@
-//! 全身套装：衣柜里独立的一套，有自己的立绘、拆层和骨骼。可以照选定的半身那套重画，
+//! 全身套装：衣柜里独立的一套，有自己的立绘和形象包。可以照选定的半身那套重画，
 //! 也可以直接按设计画；穿着的全身另记一处，面板始终播半身。全身只读写自己那一套，
 //! 不碰半身的形象，也不碰面板正在播的那份。
 
@@ -19,9 +19,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{
-    ApiResult, bad_request,
-    import::{import_rig, preview_rig, spawn_part_inventory},
-    internal_error,
+    ApiResult, bad_request, internal_error,
     master::{MasterProvenance, MasterSlot, master_for},
     not_found,
     package::figure_json,
@@ -411,16 +409,14 @@ pub(super) async fn bind_full_body_rig(
     outfit_id: &str,
     asset_id: &str,
     expected: &MasterProvenance,
-    expected_rig: Option<&str>,
+    expected_rig: &str,
 ) -> ApiResult<()> {
     let transaction = db.begin().await.map_err(internal_error)?;
     let written = async {
         let row = lock_persona(&transaction).await?;
-        if let Some(rig) = expected_rig {
-            let current = full_body_set(Some(&row), outfit_id)?.rig_asset_id;
-            if current.as_deref() != Some(rig) {
-                return Err(super::package::rig_revision_conflict());
-            }
+        let current = full_body_set(Some(&row), outfit_id)?.rig_asset_id;
+        if current.as_deref() != Some(expected_rig) {
+            return Err(super::package::rig_revision_conflict());
         }
         if master_for(&row, MasterSlot::FullBody(outfit_id)).as_ref() != Some(expected) {
             return Err((
@@ -509,30 +505,6 @@ pub async fn get_full_body(
         .as_ref()
         .and_then(|row| master_for(row, MasterSlot::FullBody(&outfit_id)));
     figure_json(master, set.rig_asset_id).await
-}
-
-pub async fn preview_full_body_rig(
-    State(db): State<DatabaseConnection>,
-    Extension(claims): Extension<Claims>,
-    Path(outfit_id): Path<String>,
-    multipart: Multipart,
-) -> ApiResult<Json<Value>> {
-    preview_rig(&db, &claims, multipart, MasterSlot::FullBody(&outfit_id)).await
-}
-
-pub async fn import_full_body_rig(
-    State(db): State<DatabaseConnection>,
-    Extension(claims): Extension<Claims>,
-    Path(outfit_id): Path<String>,
-    multipart: Multipart,
-) -> ApiResult<Json<Value>> {
-    let mut imported =
-        import_rig(&db, &claims, multipart, MasterSlot::FullBody(&outfit_id)).await?;
-    super::edits::bind_imported(&db, &mut imported, MasterSlot::FullBody(&outfit_id)).await?;
-    spawn_part_inventory(&db, &imported, Some(outfit_id.clone()));
-    Ok(Json(
-        json!({ "manifest": imported.manifest, "assetId": imported.asset_id }),
-    ))
 }
 
 #[cfg(test)]

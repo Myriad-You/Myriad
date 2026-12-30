@@ -1,17 +1,23 @@
 import type { Anime25DPart, Anime25DPartProfile } from '@myriad/figure/workbench'
+import { SettingGroup } from '../../../components/settings'
 import { useI18n } from '../../../contexts/I18nContext'
 
 type Labels = ReturnType<typeof useI18n>['t']['merope']
 
-/** The parts the import's vision inventory found moving on their own, and how each moves. */
-export function PartProfileSummary({ profile, titled = true }: { profile: Anime25DPartProfile | undefined; titled?: boolean }) {
+/** The parts of the figure on stage that move on their own, as its package lists them, and how each moves. */
+export function PartProfileSummary({ profile }: { profile: Anime25DPartProfile | undefined }) {
   const { t, format } = useI18n()
   const labels = t.merope
-  if (!profile?.parts.length) return null
+  if (profile?.source !== 'ai-vision' || !profile.parts.length) return null
   return (
-    <div className="merope-motion-rig__checks">
-      {titled ? <b>{labels.rigPartsTitle}</b> : null}
-      <p className="merope-motion-rig__hint">{labels.rigPartsHint}</p>
+    <SettingGroup
+      title={labels.rigPartsTitle}
+      description={labels.rigPartsHint}
+      descriptionVisible
+      collapsible
+      defaultExpanded={false}
+      id="merope-moving-parts"
+    >
       <ul className="merope-motion-rig__issues">
         {profile.parts.map((part) => (
           <li key={`${part.name}:${part.anchor.join(',')}`}>
@@ -19,7 +25,7 @@ export function PartProfileSummary({ profile, titled = true }: { profile: Anime2
           </li>
         ))}
       </ul>
-    </div>
+    </SettingGroup>
   )
 }
 

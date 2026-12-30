@@ -2,7 +2,6 @@ import type { Anime25DPlaybackDocument } from '@myriad/figure/anime25drig'
 import type { RefObject } from 'react'
 import type { RigCharacterHandle } from '../character/RigCharacter'
 import type { DriverSliderKey } from './motionControls'
-import type { MovingPartsSearch } from './MovingPartsPanel'
 import type { StoredPoseCorrections } from './poseCorrectionPackage'
 import type { WorkbenchDriver } from './useWorkbenchDriver'
 import { ANIME25D_MOTION_ENVELOPE_PROBES } from '@myriad/figure/workbench'
@@ -27,7 +26,7 @@ import {
   SCORE_MOVE_BUTTONS,
   scoreMoveNow,
 } from './motionControls'
-import { MovingPartsPanel } from './MovingPartsPanel'
+import { PartProfileSummary } from './PartProfileSummary'
 import { PoseCorrectionEditor } from './PoseCorrectionEditor'
 
 interface Props {
@@ -39,8 +38,6 @@ interface Props {
   /** Where corrections save, in words. */
   correctionTarget?: string
   onSavePoseCorrections?: (corrections: StoredPoseCorrections) => Promise<void>
-  /** Looks for the staged figure's moving parts again. */
-  movingParts?: MovingPartsSearch
 }
 
 /** The motion tab: expression presets, hand-set drivers, and the rig inspector. */
@@ -52,7 +49,6 @@ export function MotionPanel({
   correctionAssetId,
   correctionTarget = '',
   onSavePoseCorrections,
-  movingParts,
 }: Props) {
   const { t } = useI18n()
   const labels = t.merope
@@ -358,9 +354,7 @@ export function MotionPanel({
           onSave={onSavePoseCorrections}
         />
       ) : null}
-      {correctionPlayback && movingParts ? (
-        <MovingPartsPanel key={`parts-${correctionAssetId ?? ''}`} playback={correctionPlayback} target={correctionTarget} search={movingParts} />
-      ) : null}
+      <PartProfileSummary profile={correctionPlayback?.partProfile} />
     </>
   )
 }

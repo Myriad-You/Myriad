@@ -271,7 +271,7 @@
       },
       "config-persona-motion": {
         "title": "动作调整",
-        "body": "导入骨骼后可预览并调整动作。"
+        "body": "有骨骼时，可在此预览并调整动作。"
       },
       "tapp-detail-overview": {
         "title": "概览",
@@ -1090,7 +1090,7 @@
       "importPersonaReady": "人设已就位。",
       "importPortraitHint": "上传现成的主立绘。收尾时会按这张图补上视觉特征。",
       "importVisualFailed": "没能从主立绘读出视觉特征，请重试",
-      "importFinish": "下一步：让她动起来",
+      "importFinish": "下一步：看看她",
       "personaFieldGenerating": "生成中",
       "editPersona": "编辑",
       "doneEditing": "完成",
@@ -1144,7 +1144,7 @@
       "portraitEditNeedsNotes": "先说要改的地方，再交给模型调整这张图。",
       "portraitGenerateFailed": "主立绘生成失败，请重试",
       "portraitLoadFailed": "读取主立绘失败",
-      "portraitFinish": "下一步：让她动起来"
+      "portraitFinish": "下一步：看看她"
     }
   },
   "wallpaperStatus": {

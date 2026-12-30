@@ -1,30 +1,20 @@
 //! Anime2.5D rig store.
 //!
 //! Packages live on disk by content id and can coexist. The live pointer is
-//! the worn outfit's package. Atlas validation walks PNG chunks and inflates
-//! IDAT (no RGBA bitmap); truncated/invalid zlib fails before adopt.
-//! Compilation stays in `myriad-merope`.
+//! the worn outfit's package.
 
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
 use myriad_merope::RigManifest;
-use once_cell::sync::Lazy;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::services::data_paths;
 
 pub const ATLAS_FILENAME: &str = "atlas.png";
 pub const MANIFEST_FILENAME: &str = "manifest.json";
-
-const PNG_SIG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 pub fn normalize_asset_id(raw: &str) -> Option<String> {
     let value = raw.trim();
@@ -59,132 +49,6 @@ pub fn atlas_path(asset_id: &str) -> PathBuf {
 
 pub fn manifest_path(asset_id: &str) -> PathBuf {
     asset_dir(asset_id).join(MANIFEST_FILENAME)
-}
-
-/// The size an atlas may have, whether read from its PNG or only declared by
-/// the source a preview compiles from.
-pub fn check_atlas_size(width: u32, height: u32) -> Result<(), String> {
-    let side = 256..=8_192u32;
-    if side.contains(&width) && side.contains(&height) {
-        Ok(())
-    } else {
-        Err("Rig atlas must be between 256 and 8192 pixels on each side".to_string())
-    }
-}
-
-/// Validates the browser-produced RGBA8 atlas stream without materializing
-/// pixels. Structural truncation and invalid zlib data must fail before a rig
-/// package can be activated.
-pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
-    if bytes.len() < 8 || !bytes.starts_with(PNG_SIG) {
-        return Err("Rig atlas must be a PNG image".to_string());
-    }
-    let mut offset = PNG_SIG.len();
-    let mut dimensions = None;
-    let mut compressed = Vec::new();
-    let mut saw_iend = false;
-    while offset < bytes.len() {
-        let header_end = offset
-            .checked_add(8)
-            .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| "Rig atlas PNG is truncated".to_string())?;
-        let length = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
-        let chunk_type = &bytes[offset + 4..header_end];
-        let data_end = header_end
-            .checked_add(length)
-            .filter(|end| {
-                end.checked_add(4)
-                    .is_some_and(|crc_end| crc_end <= bytes.len())
-            })
-            .ok_or_else(|| "Rig atlas PNG chunk is truncated".to_string())?;
-        let chunk_end = data_end + 4;
-        let data = &bytes[header_end..data_end];
-        match chunk_type {
-            b"IHDR" if dimensions.is_none() && offset == PNG_SIG.len() && length == 13 => {
-                let width = u32::from_be_bytes(data[0..4].try_into().unwrap());
-                let height = u32::from_be_bytes(data[4..8].try_into().unwrap());
-                if data[8..13] != [8, 6, 0, 0, 0] {
-                    return Err("Rig atlas PNG must be non-interlaced RGBA8".to_string());
-                }
-                dimensions = Some((width, height));
-            }
-            b"IHDR" => return Err("Rig atlas PNG has an invalid IHDR".to_string()),
-            b"IDAT" if dimensions.is_some() && !saw_iend => {
-                compressed.extend_from_slice(data);
-            }
-            b"IEND" if length == 0 && chunk_end == bytes.len() => {
-                saw_iend = true;
-            }
-            b"IEND" => return Err("Rig atlas PNG has an invalid IEND".to_string()),
-            _ if dimensions.is_none() || saw_iend => {
-                return Err("Rig atlas PNG chunk order is invalid".to_string());
-            }
-            _ => {}
-        }
-        offset = chunk_end;
-    }
-    let (width, height) =
-        dimensions.ok_or_else(|| "Rig atlas PNG is missing an IHDR".to_string())?;
-    check_atlas_size(width, height)?;
-    if !saw_iend || compressed.is_empty() {
-        return Err("Rig atlas PNG is incomplete".to_string());
-    }
-    let row_bytes = usize::try_from(width)
-        .ok()
-        .and_then(|width| width.checked_mul(4))
-        .and_then(|width| width.checked_add(1))
-        .ok_or_else(|| "Rig atlas PNG dimensions overflow".to_string())?;
-    // Validate one scanline at a time: at 8192² the old full inflated buffer
-    // cost 256 MiB. This scratch buffer is at most 32 KiB + one filter byte.
-    let invalid = || "Rig atlas PNG pixel stream is invalid".to_string();
-    let mut decoded = flate2::read::ZlibDecoder::new(compressed.as_slice());
-    let mut row = vec![0; row_bytes];
-    for _ in 0..height {
-        decoded.read_exact(&mut row).map_err(|_| invalid())?;
-        if row[0] > 4 {
-            return Err(invalid());
-        }
-    }
-    // Read through the zlib trailer/checksum; surplus pixels are also invalid.
-    if decoded.read(&mut [0]).map_err(|_| invalid())? != 0 {
-        return Err("Rig atlas PNG pixel stream is invalid".to_string());
-    }
-    Ok((width, height))
-}
-
-#[derive(Debug)]
-pub enum PngValidationError {
-    Busy,
-    Invalid(String),
-    WorkerFailed,
-}
-
-static PNG_VALIDATORS: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(2)));
-
-/// No bitmap, no CPU-heavy inflate on an async request worker, no unbounded
-/// queue of uploads waiting for a decoder. The task owns the permit even when
-/// its HTTP request disappears: spawn_blocking itself cannot be cancelled.
-pub async fn validate_png_dimensions(
-    bytes: Vec<u8>,
-) -> Result<(Vec<u8>, (u32, u32)), PngValidationError> {
-    validate_png_with_pool(bytes, PNG_VALIDATORS.clone(), png_dimensions).await
-}
-
-async fn validate_png_with_pool(
-    bytes: Vec<u8>,
-    pool: Arc<Semaphore>,
-    validate: impl FnOnce(&[u8]) -> Result<(u32, u32), String> + Send + 'static,
-) -> Result<(Vec<u8>, (u32, u32)), PngValidationError> {
-    let permit = pool
-        .try_acquire_owned()
-        .map_err(|_| PngValidationError::Busy)?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let dimensions = validate(&bytes).map_err(PngValidationError::Invalid)?;
-        Ok((bytes, dimensions))
-    })
-    .await
-    .map_err(|_| PngValidationError::WorkerFailed)?
 }
 
 pub async fn persist_package(
@@ -303,107 +167,11 @@ pub async fn mirror_active_asset(asset_id: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::{Compression, write::ZlibEncoder};
     use myriad_merope::{
         CharacterAssetProfile, RIG_IR_VERSION, RIG_SCHEMA_VERSION, RigBone, RigManifest, RigPart,
         RigPoint, RigQuality, RigTexture, RigVertex,
     };
-    use std::{collections::HashMap, io::Write};
-
-    fn push_png_chunk(bytes: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
-        bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(name);
-        bytes.extend_from_slice(data);
-        bytes.extend_from_slice(&0u32.to_be_bytes());
-    }
-
-    fn rgba_png(width: u32, height: u32) -> Vec<u8> {
-        rgba_png_stream(width, height, 0, 0)
-    }
-
-    fn rgba_png_stream(width: u32, height: u32, filter: u8, extra: usize) -> Vec<u8> {
-        let mut bytes = PNG_SIG.to_vec();
-        let mut ihdr = Vec::with_capacity(13);
-        ihdr.extend_from_slice(&width.to_be_bytes());
-        ihdr.extend_from_slice(&height.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-        push_png_chunk(&mut bytes, b"IHDR", &ihdr);
-
-        let row_bytes = width as usize * 4 + 1;
-        let mut row = vec![0; row_bytes];
-        row[0] = filter;
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        for _ in 0..height {
-            encoder.write_all(&row).unwrap();
-        }
-        encoder.write_all(&vec![0; extra]).unwrap();
-        push_png_chunk(&mut bytes, b"IDAT", &encoder.finish().unwrap());
-        push_png_chunk(&mut bytes, b"IEND", &[]);
-        bytes
-    }
-
-    #[test]
-    fn validates_complete_rgba_atlas_stream() {
-        assert_eq!(png_dimensions(&rgba_png(256, 256)).unwrap(), (256, 256));
-        assert_eq!(png_dimensions(&rgba_png(1024, 1024)).unwrap(), (1024, 1024));
-        assert!(png_dimensions(&rgba_png(64, 64)).is_err());
-        let truncated = rgba_png(256, 256);
-        assert!(png_dimensions(&truncated[..truncated.len() - 8]).is_err());
-        assert!(png_dimensions(b"not-a-png").is_err());
-    }
-
-    #[test]
-    fn validates_maximum_atlas_without_a_full_bitmap_and_rejects_invalid_scanlines() {
-        assert_eq!(png_dimensions(&rgba_png(8192, 8192)).unwrap(), (8192, 8192));
-        for filter in 0..=4 {
-            assert!(png_dimensions(&rgba_png_stream(256, 256, filter, 0)).is_ok());
-        }
-        assert!(png_dimensions(&rgba_png_stream(256, 256, 5, 0)).is_err());
-        assert!(png_dimensions(&rgba_png_stream(256, 256, 0, 1)).is_err());
-        let mut checksum = rgba_png(256, 256);
-        // IDAT is followed by its CRC and the 12-byte IEND. Corrupt Adler32.
-        let last_zlib_byte = checksum.len() - 17;
-        checksum[last_zlib_byte] ^= 0xff;
-        assert!(png_dimensions(&checksum).is_err());
-    }
-
-    #[tokio::test]
-    async fn decoder_permit_survives_cancelled_http_waiter() {
-        let pool = Arc::new(Semaphore::new(1));
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let worker_pool = pool.clone();
-        let task = tokio::spawn(async move {
-            validate_png_with_pool(vec![], worker_pool, move |_| {
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                Ok((256, 256))
-            })
-            .await
-        });
-        started_rx.await.unwrap();
-        task.abort();
-        let _ = task.await;
-        assert!(matches!(
-            validate_png_with_pool(vec![], pool.clone(), png_dimensions).await,
-            Err(PngValidationError::Busy)
-        ));
-        release_tx.send(()).unwrap();
-        let permit = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            pool.clone().acquire_owned(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        drop(permit);
-        let bytes = rgba_png(256, 256);
-        let (returned, dimensions) = validate_png_with_pool(bytes.clone(), pool, png_dimensions)
-            .await
-            .unwrap();
-        assert_eq!(returned, bytes);
-        assert_eq!(dimensions, (256, 256));
-    }
+    use std::collections::HashMap;
 
     fn sample_manifest(master: &str, fingerprint: Option<String>) -> RigManifest {
         RigManifest {

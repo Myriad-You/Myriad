@@ -508,20 +508,13 @@ jobs:
           MYRIAD_MEMORY_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
           PORTRAIT_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
         run: cargo test --workspace --locked -- services::agent::merope services::agent::memory
-      # Rig generation jobs: their records, leases, cancel and spend, and the
-      # turn keys pipeline writing through them. They skip without a database too.
-      - name: Rig generation jobs against a database
+      # Which portrait a figure belongs to, and where a portrait's style comes
+      # from. They skip without a database too.
+      - name: Figure lineage and portrait style against a database
         env:
           MYRIAD_TEST_DB: required
           MYRIAD_MEDIA_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
-        run: timeout --signal=TERM --kill-after=60s 25m cargo test --workspace --locked -- services::rig_jobs api::merope_rig::turn_keyforms api::merope_rig::lineage_tests api::merope_rig::style_source_tests
-      # The rig API's tenants, keys and quotas, the quotas raced from two
-      # pools at once, and its routes through the site's router.
-      - name: Rig API tenants, keys and quotas against a database
-        env:
-          MYRIAD_TEST_DB: required
-          MYRIAD_MEDIA_TEST_DATABASE_URL: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_media_test
-        run: timeout --signal=TERM --kill-after=60s 25m cargo test --workspace --locked -- services::rig_api api::rig_api
+        run: timeout --signal=TERM --kill-after=60s 25m cargo test --workspace --locked -- api::merope_rig::lineage_tests api::merope_rig::style_source_tests
       - name: Federation outbox and delivery lease database contracts
         env:
           MYRIAD_SCHEMA_DRIFT_DB: postgres://myriad:myriad_ci@127.0.0.1:5432/myriad_drift

@@ -1,6 +1,6 @@
 // @myriad/figure/workbench: what the site uses from this entry.
-export type { Anime25DDebugSnapshot, Anime25DPsdDefectKind, Anime25DPsdReconciliation } from './declarations'
-export { ANGRY_EXPRESSION_PRESET, ANIME25D_PSD_DEFECT_COLORS, ANIME25D_PSD_REPAIRED_COLOR, BODY_CONTROL_DRIVERS, CRY_EXPRESSION_PRESET, DIZZY_EXPRESSION_PRESET, LOVESTRUCK_EXPRESSION_PRESET, MANIAC_EXPRESSION_PRESET, mappedControlValue, PreviewMotionScope, SILLY_EXPRESSION_PRESET, SPEECHLESS_EXPRESSION_PRESET, SQUEEZE_EXPRESSION_PRESET, THINKING_EXPRESSION_PRESET } from './declarations'
+export type { Anime25DDebugSnapshot } from './declarations'
+export { ANGRY_EXPRESSION_PRESET, BODY_CONTROL_DRIVERS, CRY_EXPRESSION_PRESET, DIZZY_EXPRESSION_PRESET, LOVESTRUCK_EXPRESSION_PRESET, MANIAC_EXPRESSION_PRESET, mappedControlValue, PreviewMotionScope, SILLY_EXPRESSION_PRESET, SPEECHLESS_EXPRESSION_PRESET, SQUEEZE_EXPRESSION_PRESET, THINKING_EXPRESSION_PRESET } from './declarations'
 export type { Anime25DDriver } from '@myriad-you/figure-player'
 export { FACE_PRESETS, PLAIN_FACE, SCORE_MOVES, tierExtent } from '@myriad-you/figure-player/contract'
 export type { Anime25DPart, Anime25DPartProfile } from '@myriad-you/figure-player/internals'

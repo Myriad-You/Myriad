@@ -104,18 +104,13 @@ describe('shared HTTP failures', () => {
     assert.equal(sent.length, 1)
   })
 
-  it('leaves the refusals of a drawing to the page that asked for it, and says every other 429', async () => {
+  it('says a 429 that is not waited out', async () => {
     // Past the pause between two of these notices, whatever was said before.
     const later = Date.now() + 60_000
     mock.method(Date, 'now', () => later)
     const said: string[] = []
     const unsubscribe = subscribeToast(({ message }) => said.push(message))
     try {
-      for (const code of ['own_face_daily_limit', 'own_face_busy']) {
-        replies.push({ status: 429, body: { error: 'No more', code } })
-        await assert.rejects(apiService.post('/own-face/drawings', {}), { name: 'ApiError', status: 429, code })
-      }
-      assert.deepEqual(said, [])
       replies.push({ status: 429, body: { error: 'Slow down', code: 'rate_limited' } })
       await assert.rejects(apiService.post('/write', {}), { name: 'ApiError', status: 429 })
       assert.equal(said.length, 1)

@@ -271,7 +271,7 @@
       },
       "config-persona-motion": {
         "title": "Mouvement",
-        "body": "Prévisualisez et ajustez le mouvement après l'importation d'un rig."
+        "body": "Prévisualisez et ajustez le mouvement ici quand il y a un rig."
       },
       "tapp-detail-overview": {
         "title": "Aperçu",
@@ -1090,7 +1090,7 @@
       "importPersonaReady": "Persona en place.",
       "importPortraitHint": "Importez un portrait fini. Les traits visuels seront lus sur cette image.",
       "importVisualFailed": "Impossible de lire les traits visuels du portrait. Réessayez.",
-      "importFinish": "Ensuite : la faire bouger",
+      "importFinish": "Ensuite : la voir",
       "personaFieldGenerating": "Génération",
       "editPersona": "Modifier",
       "doneEditing": "Terminé",
@@ -1144,7 +1144,7 @@
       "portraitEditNeedsNotes": "Dites quoi changer avant d'envoyer ce portrait au modèle.",
       "portraitGenerateFailed": "Impossible de générer le portrait principal. Réessayez.",
       "portraitLoadFailed": "Impossible de charger le portrait principal",
-      "portraitFinish": "Ensuite : la faire bouger"
+      "portraitFinish": "Ensuite : la voir"
     }
   },
   "wallpaperStatus": {

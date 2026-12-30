@@ -1,18 +1,18 @@
 # Third-party models
 
-This document lists the open model weights in Myriad's character layering path
-only, the pose model the backend runs on the same portraits, and the optional
-local memory recall model, with the licences their publishers state. Myriad ships none of these weights. Hosted
-image-generation and 3D services that the figure pipeline calls have their own
-terms and are not covered here.
+This document lists the open model weights the layered figures a Myriad site
+plays were made with, and the optional local memory recall model, with the
+licences their publishers state. The site no longer makes figures: it runs none
+of the figure models and sends no portrait to them. Myriad ships none of these
+weights. Hosted image-generation and 3D services have their own terms and are
+not covered here.
 
 ## Character layering (See-through)
 
-Character layering splits a portrait into layers and estimates their depth. The
-backend does not load these models: it sends the portrait to a See-through Space
-on Hugging Face (`backend/src/services/see_through.rs`; `DEFAULT_SPACE` unless
-the site owner names another Space), and the models run there. Based on the
-default Space's implementation (built on upstream
+Character layering splits a portrait into layers and estimates their depth.
+Figures made on a Myriad site before it stopped making them were layered in a
+See-through Space on Hugging Face, which the site sent the portrait to. Based
+on the default Space's implementation (built on upstream
 [shitagaki-lab/see-through](https://github.com/shitagaki-lab/see-through); the
 hosted Space's repository is protected), it loads at runtime:
 
@@ -22,7 +22,7 @@ hosted Space's repository is protected), it loads at runtime:
 | [See-through Marigold Depth](https://huggingface.co/layerdifforg/seethroughv0.0.1_marigold) | The whole repository at start-up (`REPO_DEPTH` in `app.py`, which names it `24yearsold/seethroughv0.0.1_marigold`; Hugging Face redirects that name here) | Depth of each layer |
 | [Marigold Depth v1.1](https://huggingface.co/prs-eth/marigold-depth-v1-1) `text_encoder` and `tokenizer` | On the first depth pass, to encode the empty prompt (`encode_empty_text` in `common/modules/marigold/marigold_depth_pipeline.py`); the result is cached in the Space's `workspace/` | Empty-prompt embedding for the depth model |
 | [AnimeMangaInpainting](https://huggingface.co/dreMaz/AnimeMangaInpainting) `lama_large_512px.ckpt` | During decomposition on a GPU, to fill the hidden parts of layers (`load_lama_mpe` in `annotators/lama_inpainter/__init__.py`, called from `_inpaint` in `common/utils/inference_utils.py`); also by the `refine` endpoint | Inpainting |
-| [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) `RealESRGAN_x4plus_anime_6B.pth` | When the `upscale` endpoint is called (`upscale.py`), which the backend does to enlarge a full-body picture before layering | Super-resolution |
+| [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) `RealESRGAN_x4plus_anime_6B.pth` | When the `upscale` endpoint is called (`upscale.py`), which was done to enlarge a full-body picture before layering | Super-resolution |
 
 The Space's code also contains loaders for other weights (Segment Anything,
 TinyViT, Hyper-SD LoRAs, Animagine XL 4.0, Qwen-Image-Layered) in research
@@ -60,7 +60,7 @@ is licensed under Apache-2.0.
 
 | Model | Where it runs | Licence |
 | --- | --- | --- |
-| [DWPose](https://huggingface.co/yzd-v/DWPose) `dw-ll_ucoco_384` | The Myriad backend, to find joints on the portrait (`backend/src/services/pose_estimation.rs`) | Apache-2.0 (as tagged by its publisher). The weights were trained on whole-body keypoint data (COCO-WholeBody and UBody) whose annotations are licensed for research and non-commercial use by their owner. The tag describes the weights' stated licence only. |
+| [DWPose](https://huggingface.co/yzd-v/DWPose) `dw-ll_ucoco_384` | Formerly the Myriad backend, to find joints on the portrait when a figure was made; the joints found are kept in the figure | Apache-2.0 (as tagged by its publisher). The weights were trained on whole-body keypoint data (COCO-WholeBody and UBody) whose annotations are licensed for research and non-commercial use by their owner. The tag describes the weights' stated licence only. |
 
 ## Memory recall (Mneme Embedding, optional)
 

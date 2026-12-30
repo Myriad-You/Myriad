@@ -112,9 +112,6 @@ pub enum ImageGenerationError {
     NotConfigured(String),
     UnsupportedProvider(String),
     Provider(String),
-    /// The provider did not take the request up: no connection was made, it dropped before an answer came,
-    /// or the answer was a 5xx that is not a time-out. As far as the failure tells, nothing was drawn.
-    Unserved(String),
     InvalidResponse(String),
 }
 
@@ -123,7 +120,6 @@ impl std::fmt::Display for ImageGenerationError {
         match self {
             Self::NotConfigured(message)
             | Self::Provider(message)
-            | Self::Unserved(message)
             | Self::InvalidResponse(message) => formatter.write_str(message),
             Self::UnsupportedProvider(provider) => {
                 write!(formatter, "unsupported image provider: {provider}")
@@ -140,9 +136,7 @@ pub fn image_generation_failure_code(error: &ImageGenerationError) -> &'static s
         ImageGenerationError::NotConfigured(_) => "image_provider_unconfigured",
         ImageGenerationError::UnsupportedProvider(_) => "image_provider_unsupported",
         ImageGenerationError::InvalidResponse(_) => "image_provider_invalid_response",
-        ImageGenerationError::Provider(message) | ImageGenerationError::Unserved(message) => {
-            classify_provider_message(message)
-        }
+        ImageGenerationError::Provider(message) => classify_provider_message(message),
     }
 }
 
@@ -423,7 +417,6 @@ async fn generate_image_provider(
         .map(|image| (image, None));
     }
     let client = get_long_running_client().await;
-    let asked = std::time::Instant::now();
     let response = if config.provider == "openai" {
         if !references.is_empty() {
             let endpoint = format!("{}/images/edits", config.base_url);
@@ -459,83 +452,15 @@ async fn generate_image_provider(
             .send()
             .await
     }
-    .map_err(|error| {
-        let message = display_error(&error);
-        if unanswered(&error, asked.elapsed()) {
-            ImageGenerationError::Unserved(message)
-        } else {
-            ImageGenerationError::Provider(message)
-        }
-    })?;
-    let answered_after = asked.elapsed();
-    read_image_api_response(response, config, width, height)
-        .await
-        .map_err(|error| served_by(answered_after, error))
+    .map_err(|error| ImageGenerationError::Provider(display_error(&error)))?;
+    read_image_api_response(response, config, width, height).await
 }
 
-/// How long a request may have been out and still surely not be drawn: a picture takes far longer. A
-/// connection that drops, or a 5xx that comes, later than this may be the end of a drawing already made and
-/// charged for, and is not asked for again.
-const UNSERVED_WITHIN: Duration = Duration::from_secs(10);
-
-/// A request that failed with no answer and not for want of time: no connection was made (one that timed out
-/// being made sent nothing either), or it dropped before the provider answered, `waited` after it was sent and
-/// within UNSERVED_WITHIN. One that ran out of time waiting for its answer is not among them, nor one that
-/// dropped later: its picture may be drawn, and charged for, all the same.
-fn unanswered(error: &reqwest::Error, waited: Duration) -> bool {
-    error.is_connect() || (error.is_request() && !error.is_timeout() && waited < UNSERVED_WITHIN)
-}
-
-/// A failure of an answer that came `waited` after the request was sent: one that came too late to be
-/// `Unserved` is the provider's failure like any other.
-fn served_by(waited: Duration, error: ImageGenerationError) -> ImageGenerationError {
-    match error {
-        ImageGenerationError::Unserved(message) if waited >= UNSERVED_WITHIN => {
-            ImageGenerationError::Provider(message)
-        }
-        error => error,
-    }
-}
-
-/// What a provider's answer that is not a success fails with. A 5xx is `Unserved`, except the two that say
-/// time ran out on the way (504, and 524 of a proxy before it), and except one whose words are about credit,
-/// the key or a rate limit, which asking again does not change.
 fn http_failure(provider: &str, status: reqwest::StatusCode, body: &str) -> ImageGenerationError {
-    let message = format!(
+    ImageGenerationError::Provider(format!(
         "{} image API returned HTTP {status}: {body}",
         provider_label(provider)
-    );
-    let unserved = status.is_server_error()
-        && !matches!(status.as_u16(), 504 | 524)
-        && classify_provider_message(&message) == "portrait_generation_failed";
-    if unserved {
-        ImageGenerationError::Unserved(message)
-    } else {
-        ImageGenerationError::Provider(message)
-    }
-}
-
-/// How long a request the provider did not take up waits before it is made once more.
-const UNSERVED_RETRY_WAIT: Duration = Duration::from_secs(5);
-
-/// `draw`, made once more after a short wait when the provider did not take the request up (`Unserved`), so
-/// that what was drawn and paid for before it is not thrown away over a dropped connection. Every other
-/// failure ends it at once: a time-out may be charged for already, and a refusal, a rate limit or spent credit
-/// would be answered the same way again. A second failure is the one returned.
-pub async fn once_more_when_unserved<T, F>(
-    mut draw: impl FnMut() -> F,
-) -> Result<T, ImageGenerationError>
-where
-    F: std::future::Future<Output = Result<T, ImageGenerationError>>,
-{
-    match draw().await {
-        Err(error @ ImageGenerationError::Unserved(_)) => {
-            tracing::warn!(%error, "the image provider did not take the request up; asked once more");
-            tokio::time::sleep(UNSERVED_RETRY_WAIT).await;
-            draw().await
-        }
-        answered => answered,
-    }
+    ))
 }
 
 fn image_edit_form(
@@ -1049,52 +974,19 @@ const NAMED_RATIOS: [(u32, u32, &str); 7] = [
     (9, 16, "9:16"),
 ];
 
-/// GPT Image 1 draws at one of three sizes (`image_size_param`).
-const GPT_IMAGE_1_RATIOS: [(u32, u32, &str); 3] = [(1, 1, ""), (3, 2, ""), (2, 3, "")];
-
 /// The named ratio closest to `width` x `height`; an exact one is itself.
 pub fn named_aspect_ratio(width: u32, height: u32) -> &'static str {
-    nearest_ratio(&NAMED_RATIOS, width, height).2
-}
-
-fn nearest_ratio(
-    ratios: &[(u32, u32, &'static str)],
-    width: u32,
-    height: u32,
-) -> (u32, u32, &'static str) {
     let wanted = (f64::from(width.max(1)) / f64::from(height.max(1))).ln();
-    ratios
+    NAMED_RATIOS
         .iter()
-        .copied()
         .min_by(|a, b| {
-            let off =
-                |(w, h, _): (u32, u32, &str)| (wanted - (f64::from(w) / f64::from(h)).ln()).abs();
-            off(*a).total_cmp(&off(*b))
+            let off = |(w, h, _): &(u32, u32, &str)| {
+                (wanted - (f64::from(*w) / f64::from(*h)).ln()).abs()
+            };
+            off(a).total_cmp(&off(b))
         })
         .expect("ratios")
-}
-
-/// The shape, as `(width, height)` in any unit, of the picture the provider
-/// draws for a `width` x `height` request. Providers that take a ratio by
-/// name or a few fixed sizes draw at one of those, not at the request's own
-/// shape; a caller that must line the picture up with a source pads the
-/// source to this shape first.
-pub fn drawn_aspect(config: &ImageGenerationConfig, width: u32, height: u32) -> (u32, u32) {
-    let width = width.max(1);
-    let height = height.max(1);
-    let (w, h, _) = match config.provider.as_str() {
-        "gemini" | "openrouter" => nearest_ratio(&NAMED_RATIOS, width, height),
-        "volcengine" | "ark" | "seedream" => return (width, height),
-        _ if is_gpt_image_1(&config.model) => nearest_ratio(&GPT_IMAGE_1_RATIOS, width, height),
-        _ if is_gpt_image_2(&config.model)
-            && snap_multiple(width, 16).saturating_mul(snap_multiple(height, 16))
-                < GPT_IMAGE_2_MIN_PIXELS =>
-        {
-            (1, 1, "")
-        }
-        _ => return (width, height),
-    };
-    (w, h)
+        .2
 }
 
 fn reference_file_name(media_type: &str) -> &'static str {
@@ -1750,29 +1642,6 @@ mod tests {
     }
 
     #[test]
-    fn the_drawn_aspect_is_what_the_provider_draws_at() {
-        let config = |provider: &str, model: &str| ImageGenerationConfig {
-            provider: provider.to_string(),
-            model: model.to_string(),
-            api_key: "secret".to_string(),
-            base_url: "https://example.com/v1".to_string(),
-        };
-        let openrouter = config("openrouter", "openai/gpt-image-2");
-        assert_eq!(drawn_aspect(&openrouter, 1278, 1230), (1, 1));
-        assert_eq!(drawn_aspect(&openrouter, 1152, 1536), (3, 4));
-        let gemini = config("gemini", "gemini-3.1-flash-image");
-        assert_eq!(drawn_aspect(&gemini, 900, 1350), (2, 3));
-        let gpt_image_1 = config("openai", "gpt-image-1");
-        assert_eq!(drawn_aspect(&gpt_image_1, 1152, 1536), (2, 3));
-        assert_eq!(drawn_aspect(&gpt_image_1, 1278, 1230), (1, 1));
-        let gpt_image_2 = config("openai", "gpt-image-2");
-        assert_eq!(drawn_aspect(&gpt_image_2, 1278, 1230), (1278, 1230));
-        assert_eq!(drawn_aspect(&gpt_image_2, 1000, 512), (1, 1));
-        let ark = config("volcengine", "seedream-4-0");
-        assert_eq!(drawn_aspect(&ark, 1278, 1230), (1278, 1230));
-    }
-
-    #[test]
     fn openrouter_only_sends_optional_parameters_known_to_be_supported() {
         let generic = ImageGenerationConfig {
             provider: "openrouter".to_string(),
@@ -2327,38 +2196,12 @@ mod tests {
     }
 
     #[test]
-    fn a_5xx_is_unserved_unless_time_ran_out_or_asking_again_cannot_help() {
-        let failed = |status: u16, body: &str| {
-            let status = reqwest::StatusCode::from_u16(status).unwrap();
-            http_failure("openrouter", status, body)
-        };
-        for status in [500, 502, 503, 520] {
-            let failure = failed(status, "");
-            assert!(
-                matches!(failure, ImageGenerationError::Unserved(_)),
-                "{status}"
-            );
-        }
-        // Time ran out on the way: the picture may be drawn, and charged for.
-        for status in [504, 524] {
-            let failure = failed(status, "");
-            assert!(
-                matches!(failure, ImageGenerationError::Provider(_)),
-                "{status}"
-            );
-        }
-        // The provider answered for itself: the same request is answered the same way.
-        for status in [400, 401, 402, 403, 422, 429] {
-            let failure = failed(status, "");
-            assert!(
-                matches!(failure, ImageGenerationError::Provider(_)),
-                "{status}"
-            );
-        }
-        let spent = failed(503, "upstream quota exceeded");
-        assert!(matches!(spent, ImageGenerationError::Provider(_)));
-        // Told to the owner in the words, and under the code, of any provider failure.
-        let broken = failed(500, "boom");
+    fn a_provider_failure_is_told_in_its_words() {
+        let broken = http_failure(
+            "openrouter",
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "boom",
+        );
         assert_eq!(
             broken.to_string(),
             "OpenRouter image API returned HTTP 500 Internal Server Error: boom"
@@ -2367,118 +2210,5 @@ mod tests {
             image_generation_failure_code(&broken),
             "portrait_generation_failed"
         );
-    }
-
-    #[tokio::test]
-    async fn a_request_without_an_answer_is_unserved_unless_time_ran_out_waiting_for_it() {
-        // Time enough that a busy machine does not run out of it before the refusal or the drop is seen;
-        // only the request that is held is given little.
-        let failure = |address: std::net::SocketAddr, within: Duration| {
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(within)
-                .build()
-                .unwrap();
-            let asked = client.get(format!("http://{address}/")).send();
-            async move { asked.await.unwrap_err() }
-        };
-        let (soon, late) = (Duration::ZERO, UNSERVED_WITHIN);
-        let (patient, brief) = (Duration::from_secs(10), Duration::from_millis(200));
-        // Nothing listens there: no connection is made.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_at = closed.local_addr().unwrap();
-        drop(closed);
-        let error = failure(closed_at, patient).await;
-        assert!(error.is_connect() && unanswered(&error, soon) && unanswered(&error, late));
-        // Taken and dropped with no answer.
-        let dropping = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dropped_at = dropping.local_addr().unwrap();
-        let dropper = tokio::spawn(async move {
-            while let Ok((stream, _)) = dropping.accept().await {
-                drop(stream);
-            }
-        });
-        let error = failure(dropped_at, patient).await;
-        assert!(!error.is_timeout() && unanswered(&error, soon));
-        // Dropped after time enough to draw: the picture may be made.
-        assert!(!unanswered(&error, late));
-        // Taken and held: time runs out waiting for the answer, which may yet be drawn.
-        let holding = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let held_at = holding.local_addr().unwrap();
-        let holder = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = holding.accept().await {
-                held.push(stream);
-            }
-        });
-        let error = failure(held_at, brief).await;
-        assert!(error.is_timeout() && !unanswered(&error, soon));
-        dropper.abort();
-        holder.abort();
-    }
-
-    #[test]
-    fn a_failure_that_came_after_time_enough_to_draw_is_not_unserved() {
-        let unserved = || ImageGenerationError::Unserved("HTTP 502".to_string());
-        assert!(matches!(
-            served_by(UNSERVED_WITHIN - Duration::from_millis(1), unserved()),
-            ImageGenerationError::Unserved(_)
-        ));
-        let late = served_by(UNSERVED_WITHIN, unserved());
-        assert!(matches!(&late, ImageGenerationError::Provider(message) if message == "HTTP 502"));
-        // Any other failure is as it was, whenever it came.
-        assert!(matches!(
-            served_by(
-                UNSERVED_WITHIN,
-                ImageGenerationError::Provider("refused".to_string())
-            ),
-            ImageGenerationError::Provider(_)
-        ));
-    }
-
-    /// What `once_more_when_unserved` comes to over these answers, and how many of them it asked for.
-    async fn drawn_over(
-        answers: Vec<Result<u8, ImageGenerationError>>,
-    ) -> (Result<u8, ImageGenerationError>, usize) {
-        let answers = std::sync::Mutex::new(std::collections::VecDeque::from(answers));
-        let asked = std::sync::atomic::AtomicUsize::new(0);
-        let drawn = once_more_when_unserved(|| {
-            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let answer = answers.lock().unwrap().pop_front();
-            async move { answer.expect("asked more often than there are answers") }
-        })
-        .await;
-        (drawn, asked.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn only_a_request_the_provider_did_not_take_up_is_made_once_more() {
-        use ImageGenerationError::{InvalidResponse, Provider, Unserved};
-        let unreached = || Unserved("error sending request: client error (Connect)".into());
-        // Drawn at once: asked once, with no wait.
-        let began = tokio::time::Instant::now();
-        assert_eq!(drawn_over(vec![Ok(7)]).await, (Ok(7), 1));
-        assert!(began.elapsed() < UNSERVED_RETRY_WAIT);
-        // Not taken up, then drawn: kept, after the wait.
-        let drawn = drawn_over(vec![Err(unreached()), Ok(7)]).await;
-        assert_eq!(drawn, (Ok(7), 2));
-        assert!(began.elapsed() >= UNSERVED_RETRY_WAIT);
-        // Not taken up twice: the second failure, and no third try.
-        let broken = http_failure("openrouter", reqwest::StatusCode::BAD_GATEWAY, "");
-        assert!(matches!(broken, Unserved(_)));
-        let drawn = drawn_over(vec![Err(unreached()), Err(broken.clone()), Ok(7)]).await;
-        assert_eq!(drawn, (Err(broken), 2));
-        // A time-out may be charged for already, and the rest would be answered the same way again.
-        for failure in [
-            Provider("error sending request: operation timed out".into()),
-            http_failure("openrouter", reqwest::StatusCode::GATEWAY_TIMEOUT, ""),
-            http_failure("openrouter", reqwest::StatusCode::BAD_REQUEST, "refused"),
-            http_failure("openrouter", reqwest::StatusCode::PAYMENT_REQUIRED, ""),
-            http_failure("openrouter", reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
-            InvalidResponse("image provider returned no image".into()),
-        ] {
-            let drawn = drawn_over(vec![Err(failure.clone()), Ok(7)]).await;
-            assert_eq!(drawn, (Err(failure), 1));
-        }
     }
 }

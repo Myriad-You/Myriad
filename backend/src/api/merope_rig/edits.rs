@@ -3,8 +3,7 @@
 //! 改包程序是播放器仓库里的 `myriad-figure-edit`（docs/edit-record.md），各端共用这一份。加件的图、划像素和标袖子的
 //! 遮罩、补画的图按内容另存（`edit_images.rs`），记录里只写它们的 hash。记录总是整份作用在
 //! 底包（建好时的包）上；做出来的包带着记录和底包 id（`editRecord`、`editBase`），所以：保存＝整份记录作用在
-//! 底包上；重建形象＝把被替换的包带的记录作用到新包上（`bind_imported`）；记录以外的改动（姿势修形、找部件、
-//! 站姿）先改底包再照记录做（`pose::rewrite_playback`）。
+//! 底包上；记录以外的改动（姿势修形、站姿）先改底包再照记录做（`pose::rewrite_playback`）。
 
 use axum::{
     Extension, Json,
@@ -21,7 +20,6 @@ use super::{
     ApiError, ApiResult, bad_request,
     edit_images::{StoredImages, image_invalid, images_missing},
     full_body::{bind_full_body_rig, full_body_set},
-    import::ImportedRig,
     internal_error,
     master::{
         MasterProvenance, MasterSlot, manifest_matches_master, master_for, master_from_persona,
@@ -60,7 +58,7 @@ pub async fn save_edits(
     let persona = merope::get_persona(&db).await.map_err(internal_error)?;
     if !rig_revision_matches(
         persona.as_ref().and_then(|row| row.visual_profile.as_ref()),
-        Some(&previous),
+        &previous,
     ) {
         return Err(rig_revision_conflict());
     }
@@ -69,7 +67,7 @@ pub async fn save_edits(
         .and_then(master_from_persona)
         .ok_or_else(|| not_found("Site portrait is missing"))?;
     let edited = edit_on_base(&previous, &master, payload.record).await?;
-    bind_and_activate_outfit_rig(&db, user_id, &edited.asset_id, &master, Some(&previous)).await?;
+    bind_and_activate_outfit_rig(&db, user_id, &edited.asset_id, &master, &previous).await?;
     Ok(Json(edited.into_json()))
 }
 
@@ -100,7 +98,7 @@ pub async fn save_full_body_edits(
         &outfit_id,
         &edited.asset_id,
         &master,
-        Some(&previous),
+        &previous,
     )
     .await?;
     Ok(Json(edited.into_json()))
@@ -289,100 +287,6 @@ fn edit_refused(error: EditError) -> ApiError {
     }
 }
 
-/// The playback of an upload, without what only an edit record writes.
-pub(super) fn without_edit_fields(mut playback: Value) -> Value {
-    if let Some(object) = playback.as_object_mut() {
-        object.remove("editRecord");
-        object.remove("editBase");
-    }
-    playback
-}
-
-/// Binds a figure built again for `slot` (`imported`, made the bound package). The record the
-/// slot's package carries goes on the new package first, unless the portrait changed (the record
-/// is void then); the result is bound only while the package it replaces is still the slot's,
-/// and tried again on the one that took its place meanwhile (a part search saving, say).
-pub(super) async fn bind_imported(
-    db: &DatabaseConnection,
-    imported: &mut ImportedRig,
-    slot: MasterSlot<'_>,
-) -> ApiResult<()> {
-    let (built_id, built) = (imported.asset_id.clone(), imported.manifest.clone());
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        let (expected, record) = record_to_replay(db, slot, &built_id, &built).await?;
-        let (asset_id, manifest) = match record {
-            Some(record) => {
-                let edited = apply_and_store(&built_id, built.clone(), record).await?;
-                (edited.asset_id, edited.manifest)
-            }
-            None => (built_id.clone(), built.clone()),
-        };
-        let (user, master) = (imported.user_id, &imported.master);
-        let bound = match slot {
-            MasterSlot::WornBust => {
-                bind_and_activate_outfit_rig(db, user, &asset_id, master, expected.as_deref()).await
-            }
-            MasterSlot::FullBody(outfit) => {
-                bind_full_body_rig(db, user, outfit, &asset_id, master, expected.as_deref()).await
-            }
-        };
-        match bound {
-            // Only another package taking the slot is worth another go; a changed portrait is not.
-            Err((status, Json(body)))
-                if status == StatusCode::CONFLICT
-                    && body["code"] == "rig_asset_changed"
-                    && expected.is_some()
-                    && tries < 3 =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-            Ok(()) => {
-                imported.asset_id = asset_id;
-                imported.manifest = manifest;
-                return Ok(());
-            }
-        }
-    }
-}
-
-/// The package a figure built for `slot` replaces, to bind against, and the record to apply
-/// first. Nothing to bind against when the slot's package carries no record that still applies:
-/// an import takes the slot as it always has.
-async fn record_to_replay(
-    db: &DatabaseConnection,
-    slot: MasterSlot<'_>,
-    built_id: &str,
-    built: &RigManifest,
-) -> ApiResult<(Option<String>, Option<EditRecord>)> {
-    let persona = merope::get_persona(db).await.map_err(internal_error)?;
-    let current = match slot {
-        MasterSlot::WornBust => myriad_merope::active_outfit_rig_asset_id(
-            persona.as_ref().and_then(|row| row.visual_profile.as_ref()),
-        ),
-        MasterSlot::FullBody(outfit) => full_body_set(persona.as_ref(), outfit)
-            .ok()
-            .and_then(|set| set.rig_asset_id),
-    };
-    let Some(current) = current.filter(|current| current != built_id) else {
-        return Ok((None, None));
-    };
-    // Unreadable, it may have carried a record: bound only while it is still the slot's.
-    let Ok(replaced) = load_stored_manifest(&current).await else {
-        return Ok((Some(current), None));
-    };
-    let Some((_, record)) = carried(&replaced)? else {
-        return Ok((None, None));
-    };
-    if built.source_master_asset_id.as_deref() != Some(record.basis.source_master_asset_id.as_str())
-    {
-        return Ok((None, None));
-    }
-    Ok((Some(current), Some(record)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{super::edit_images::tests::TempStore, *};
@@ -556,16 +460,6 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "edit_image_invalid");
         assert_eq!(body["images"], json!([broken]));
-    }
-
-    #[test]
-    fn an_upload_cannot_bring_what_only_a_record_writes() {
-        let playback = json!({ "kind": "k", "editRecord": {}, "editBase": "b", "layers": [] });
-        assert_eq!(
-            without_edit_fields(playback),
-            json!({ "kind": "k", "layers": [] })
-        );
-        assert_eq!(without_edit_fields(json!(null)), json!(null));
     }
 
     #[test]

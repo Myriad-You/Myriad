@@ -216,16 +216,10 @@ export function figureContract(figure: FigureEntries): void {
     assert.equal(rig.isLiveMeropeManifest(manifest), true)
     assert.equal(rig.isLiveMeropeManifest({ ...manifest, anime25dPlayback: undefined }), false)
     assert.equal(rig.isRigManifest({ ...manifest, textures: [{ ...manifest.textures[0], url: 'https://elsewhere.example/atlas.png' }] }), false)
-    const keys = { canvas: [manifest.canvas.width, manifest.canvas.height], keyforms: manifest.anime25dPlayback.turnKeyforms }
-    assert.equal(rig.isDocumentTurnKeyforms(keys), true)
-    assert.equal(rig.isDocumentTurnKeyforms({ ...keys, canvas: [0, 10] }), false)
     for (const value of [null, undefined, 1, 'rig', [], {}]) {
       assert.equal(rig.isRigManifest(value), false)
       assert.equal(rig.isLiveMeropeManifest(value), false)
-      assert.equal(rig.isDocumentTurnKeyforms(value), false)
     }
-    assert.ok(rig.AUTHORED_EXPRESSION_KINDS.length > 0)
-    assert.equal(new Set(rig.AUTHORED_EXPRESSION_KINDS).size, rig.AUTHORED_EXPRESSION_KINDS.length)
   })
 
   test('figure contract: every face preset reaches a driver at a known tier', () => {

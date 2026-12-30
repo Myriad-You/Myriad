@@ -1,8 +1,7 @@
 // Every declaration the entries name, with what they refer to. Behaviour types keep only the
 // members the site uses; data types are whole. Rendering types come from @myriad-you/figure-player.
 import type { Anime25DDriver, Anime25DPlaybackDocument, Anime25DTouchRegion, FigureLight, ResolvedFigureLight, Anime25DDebugSnapshot as StageDebugSnapshot, VisibleTouchHit } from '@myriad-you/figure-player'
-import type { AuthoredExpressionKind, BodyControl, BodyPose, CharacterAssetProfile, MeropeActivity, MeropePerformanceEventDetail, MeropeRigImportSource, MeropeRigManifest, PerformanceBaseline, PerformanceCue, PerformanceDirective, RigBehaviorFunction, RigBehaviorPhase, RigMotionStyle, RigPoint, RigSize, RigStateSummary, ScoreMove } from '@myriad-you/figure-player/contract'
-import type { Anime25DTurnKeyforms, ArmVariantGesture } from '@myriad-you/figure-player/internals'
+import type { BodyControl, BodyPose, MeropeActivity, MeropePerformanceEventDetail, MeropeRigManifest, PerformanceBaseline, PerformanceCue, PerformanceDirective, RigBehaviorFunction, RigBehaviorPhase, RigMotionStyle, RigStateSummary, ScoreMove } from '@myriad-you/figure-player/contract'
 import type { PoseCorrection, PoseCorrectionStagePick, PoseCorrectionStageSource, PoseCorrectionSurface } from '@myriad-you/figure-player/workbench'
 
 export declare function activityExpressionDriverPatch(thinking: boolean): Readonly<ActivityExpressionDriver>
@@ -269,41 +268,6 @@ export declare class TouchMotionSource {
   release(owner?: string, preserveEncounter?: boolean): void
 }
 
-/**
- * A gesture arm the image model drew on the portrait: `side` is the arm it
- * changed on the picture, `hand` points on that hand and `keypoints` the pose
- * model's joints on the whole picture (COCO-WholeBody `[x, y, score]`), in
- * the portrait's pixels.
- */
-export interface ArmVariantSource {
-  gesture: ArmVariantGesture
-  side: 'left' | 'right'
-  url: string
-  hand?: ReadonlyArray<readonly [number, number]>
-  keypoints?: ReadonlyArray<readonly [number, number, number]>
-}
-
-/** Remembers the keys that go with a decomposition file until it is imported. */
-export declare function attachTurnKeyforms(file: Blob, keys: DocumentTurnKeyforms): void
-
-/**
- * The joints the backend found on a master portrait (DWPose, COCO-WholeBody):
- * `[x, y, score]` per keypoint, in that portrait's own pixels.
- */
-export interface DetectedSkeleton {
-  sourceMasterAssetId: string
-  model: string
-  width: number
-  height: number
-  keypoints: ReadonlyArray<readonly [number, number, number]>
-}
-
-export declare function diagnoseRig(manifest: MeropeRigManifest, motionExposure?: readonly MotionExposureFinding[]): RigDiagnosticReport
-
-export type PreparedRigPsdImport = PreparedAnime25DRigImport
-
-export declare function prepareRigPsdImport(file: File, arg1: RigPsdImportOptions): Promise<PreparedRigPsdImport>
-
 export interface RigMotionPort {
   setMotionPolicy: (policy: MotionChannelPolicy) => void
   setBearing: (bearing: RigBearing | null) => void
@@ -321,23 +285,6 @@ export interface RigMotionPort {
   setMusicSignal: (drive: MusicMotionSignal | null) => void
   playBehaviorPlan: (plan: BehaviorPlan) => readonly BehaviorRealizerReport[]
   stopBehaviorPlan: (planId?: string) => void
-}
-
-export interface RigPsdImportOptions {
-  sourceMasterAssetId: string
-  /** Where the API serving the master portrait lives; empty is the page's own origin. */
-  apiUrl: string
-  onStage?: (stage: 'validated' | 'packing') => void
-  sourceGenerationFingerprint?: string
-  signal?: AbortSignal
-  expressions?: ReadonlyArray<{ kind: AuthoredExpressionKind; url: string }>
-  /** Gesture arms drawn on the portrait; only a bust takes them. */
-  armVariants?: ReadonlyArray<ArmVariantSource>
-  /** The bust by default. */
-  profile?: CharacterAssetProfile
-  skeleton?: DetectedSkeleton
-  /** The picture the decomposition was cut from when it is not the master itself (an enlarged figure's). */
-  referenceUrl?: string
 }
 
 export interface SpeechArticulation {
@@ -505,39 +452,9 @@ export interface VisemeSpan {
 
 export declare const ANGRY_EXPRESSION_PRESET: Readonly<Partial<Anime25DDriver>>
 
-export declare const ANIME25D_PSD_DEFECT_COLORS: Readonly<
-  Record<Anime25DPsdDefectKind, readonly [number, number, number]>
->
-
-export declare const ANIME25D_PSD_REPAIRED_COLOR: readonly [34, 197, 94]
-
 /** The stage's snapshot (Anime25DStage.debugSnapshot), with what her motion envelope moved between channels. */
 export interface Anime25DDebugSnapshot extends StageDebugSnapshot {
   motionEnvelope: { highCollar: boolean; armMotion: boolean; pitchLimit: number; torsoLimit: number; armLimit: number; } & { transferredEnergy: number; }
-}
-
-/**
- * Why the rest composite disagrees with the source illustration at a spot:
- * - `buried`: a lower layer holds the right art but another layer covers it.
- * - `missing`: the illustration shows art there that no layer carries.
- * - `spurious`: a layer paints where the illustration shows only background.
- * - `mismatch`: the visible layer holds different art and none below fits.
- */
-export type Anime25DPsdDefectKind = 'buried' | 'missing' | 'spurious' | 'mismatch'
-
-export interface Anime25DPsdReconciliation {
-  status: 'reconciled' | 'reference-mismatch'
-  /** Share of opaque composite pixels whose colour matches the source. */
-  agreement: number
-  /** Opaque composite pixels compared against the source. */
-  contentArea: number
-  /** False when the source background is not flat enough to tell art from it. */
-  backgroundKnown: boolean
-  regions: Anime25DPsdDefectRegion[]
-  /** Regions import already fixed; `regions` lists what remains after that. */
-  repairs: { revealed: number; recovered: number }
-  /** Source-shaded overview of the content with defect pixels coloured. */
-  heatmap: { width: number; height: number; data: Uint8ClampedArray } | null
 }
 
 export declare const BODY_CONTROL_DRIVERS: { readonly headTurn: 'headYaw'; readonly headNod: 'headPitch'; readonly headTilt: 'headRoll'; readonly torsoTurn: 'torsoTurn'; readonly torsoLean: 'bodyLean'; readonly torsoRise: 'bodyLift'; readonly torsoPitch: 'bodyPitch'; readonly gazeHorizontal: 'gazeX'; readonly gazeVertical: 'gazeY'; readonly leftArmRaise: 'armRaiseL'; readonly rightArmRaise: 'armRaiseR'; readonly leftArmSwing: 'armSwingL'; readonly rightArmSwing: 'armSwingR'; readonly eyeOpenLeft: 'lidL'; readonly eyeOpenRight: 'lidR'; readonly eyeSmile: 'eyeSmile'; readonly eyeWide: 'eyeWide'; readonly browLift: 'browLift'; readonly browTiltLeft: 'browTiltL'; readonly browTiltRight: 'browTiltR'; readonly mouthSmile: 'lipCurve'; readonly mouthOpen: 'jaw'; readonly mouthWide: 'mouthWide'; readonly mouthRound: 'mouthRound'; readonly mouthNarrow: 'mouthNarrow'; readonly mouthSeal: 'mouthSeal'; readonly angry: 'anger'; readonly speechless: 'speechless'; readonly maniac: 'maniac'; readonly silly: 'silly'; readonly lovestruck: 'lovestruck'; readonly cry: 'eyeCry'; readonly dizzy: 'eyeDizzy'; readonly hairSway: 'fhAmp'; readonly chestSway: 'bust'; readonly musicNotes: 'accentNotes'; readonly questionMark: 'accentQuestion'; readonly sleepZ: 'accentSleep'; readonly sparkles: 'accentSparkle'; readonly blush: 'accentBlush'; readonly leftHandWave: 'handWaveL'; readonly leftHandPoint: 'handPointL'; readonly leftHandChest: 'handChestL'; readonly leftHandChin: 'handChinL'; readonly rightHandWave: 'handWaveR'; readonly rightHandPoint: 'handPointR'; readonly rightHandChest: 'handChestR'; readonly rightHandChin: 'handChinR'; }
@@ -866,53 +783,6 @@ export interface ResolvedScoreBeat {
   move?: ScoreMove
 }
 
-/** Keys measured on a decomposition, in its document's pixels. */
-export interface DocumentTurnKeyforms {
-  canvas: [number, number]
-  keyforms: Anime25DTurnKeyforms
-  /** A standing figure's body turn keys (bodyTurnKeyforms), on the same document. */
-  bodyKeyforms?: Anime25DTurnKeyforms
-}
-
-export interface MotionExposureFinding {
-  check: MotionExposureCheck
-  side: EyeSide | null
-  /** Hole pixels the motion uncovers, as a share of the moving part's paint. */
-  share: number
-  /** Where the hole opens, in layer (canvas) pixels. */
-  bounds: { x: number; y: number; width: number; height: number }
-}
-
-export interface RigDiagnosticReport {
-  profile?: 'face-rig' | 'anime25d'
-  score: number
-  issues: RigDiagnostic[]
-  capabilities: {
-    facial: boolean
-    lipSync: boolean
-    gaze: boolean
-    secondaryMotion: boolean
-    facialVariants: boolean
-    deformableSkinning: boolean
-    outfitAware: boolean
-    collisionAware: boolean
-    presentationCoverage: boolean
-  }
-}
-
-export interface PreparedAnime25DRigImport {
-  atlas: Blob
-  analysisReference: Blob
-  source: MeropeRigImportSource
-  partCount: number
-  /** Diagnosis against the source illustration; absent without one. */
-  reconciliation: Anime25DPsdReconciliation | null
-  /** Holes a blink or a spoken vowel would open in the face. */
-  motionExposure: MotionExposureFinding[]
-  /** The document and where the playback frame cuts it, for keys measured on the document. */
-  documentFrame: { width: number; height: number; x: number; y: number }
-}
-
 export interface BehaviorRealizerReport {
   behaviorId: string
   result: 'accepted' | 'rejected'
@@ -964,15 +834,6 @@ export interface SpeechAccentAnchor {
   gesture?: SpeechGesture | 'none'
   offsetMs: number
   intensity: number
-}
-
-export interface Anime25DPsdDefectRegion {
-  kind: Anime25DPsdDefectKind
-  /** Pixels in PSD document space. */
-  area: number
-  box: RigRect
-  /** The covered layer for `buried`, else the visible layer, if any. */
-  role: string | null
 }
 
 export type MotionChannel = 'expression' | 'mouth' | 'gaze' | 'headBody'
@@ -1128,28 +989,6 @@ export interface SingingCue {
   openness?: number
 }
 
-/**
- * What a fading part uncovers. A decomposed portrait composites back to the
- * original at rest, yet a blink or a spoken vowel fades a part off the skin
- * meant to lie below it; wherever that skin was never painted, the rig opens a
- * hole. Holes are transparent pixels the skin's own paint closes in on, so the
- * silhouette is never counted, and hair behind the face cannot hide a face
- * left unpainted. (A glance needs no check: irises are clipped to the white.)
- */
-export type MotionExposureCheck = 'face-under-eyes' | 'face-under-mouth'
-
-export type EyeSide = 'left' | 'right'
-
-export interface RigDiagnostic {
-  code: string
-  severity: RigDiagnosticSeverity
-  message: string
-  clipId?: string
-  boneId?: string
-}
-
-export type RigRect = RigPoint & RigSize
-
 export type SpeechGesture = 'hesitate' | 'tease' | 'check-in' | 'laugh' | 'question' | 'contrast'
 
 export interface MotionLease {
@@ -1176,5 +1015,3 @@ export interface SingingApply {
 }
 
 export type BehaviorPhase = RigBehaviorPhase
-
-export type RigDiagnosticSeverity = 'error' | 'warning' | 'info'

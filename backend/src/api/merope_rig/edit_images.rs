@@ -1,9 +1,8 @@
 //! 编辑记录用到的图：`add` 的件图、`assign` 和 `region` 的遮罩、`replace` 补画过的图。
 //!
 //! 记录里只写图的 SHA-256（docs/edit-record.md §1），图本身先单独传上来，按内容存在
-//! `merope/edit-images/<hash>.png`，和桌面工作室的 `images/` 一样从不删除：保存时照记录做要用，
-//! 重建形象时把记录作用到新包上（`edits::bind_imported`）也要用。照记录做时缺哪张图，回 409
-//! `edit_image_missing` 并列出缺的；传上来的不是那张图或不是能用的 PNG，回 400 `edit_image_invalid`；
+//! `merope/edit-images/<hash>.png`，和桌面工作室的 `images/` 一样从不删除：保存时照记录做要用。
+//! 照记录做时缺哪张图，回 409 `edit_image_missing` 并列出缺的；传上来的不是那张图或不是能用的 PNG，回 400 `edit_image_invalid`；
 //! 超过 `EDIT_IMAGE_MAX` 的，回 413 `edit_image_too_large`；请求体中途断掉的，回 400
 //! `media_upload_unreadable`；`READ_WITHIN` 内没传完的，回 408 `edit_image_timed_out`。
 //!
@@ -45,14 +44,13 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Where the images are kept, under the site's data directory.
 const EDIT_IMAGES_DIR: &str = "merope/edit-images";
 
-/// How often the periodic cleanup looks for them (`sweep_partials`), as for the rig's own
-/// (`turn_keyforms::supplied::SWEEP_EVERY`): the directory only grows.
+/// How often the periodic cleanup looks for them (`sweep_partials`): the
+/// directory only grows.
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// How long a temporary file a write was filling may be left before the periodic sweep removes
 /// it: one only a process that died while writing leaves (a failed write removes its own at
-/// once), far past any write of `EDIT_IMAGE_MAX` bytes. Its age is its modification time, as
-/// for the turn keys archives' (`turn_keyforms::archive::PARTIAL_STALE`).
+/// once), far past any write of `EDIT_IMAGE_MAX` bytes. Its age is its modification time.
 const PARTIAL_STALE: Duration = Duration::from_secs(60 * 60);
 
 #[cfg(test)]
@@ -60,8 +58,7 @@ tokio::task_local! {
     /// The directory the test whose request this is keeps its images in, for its request only
     /// (a router called in place runs in the test's task).
     pub(super) static TEST_ROOT: PathBuf;
-    /// How long the body of the test's request may take to come, for its request only, as
-    /// `turn_keyforms::tenant_upload::TEST_READ_DEADLINES`.
+    /// How long the body of the test's request may take to come, for its request only.
     pub(super) static TEST_READ_WITHIN: Duration;
 }
 
@@ -286,8 +283,7 @@ fn image_too_large() -> ApiError {
     )
 }
 
-/// How long an image's whole body may take to come, as a rig API picture's
-/// (`turn_keyforms::tenant_upload::READ_WITHIN`). The copy of `edit_image_timed_out` says 60
+/// How long an image's whole body may take to come. The copy of `edit_image_timed_out` says 60
 /// seconds: change it with this.
 const READ_WITHIN: Duration = Duration::from_secs(60);
 
@@ -312,8 +308,7 @@ fn body_cut_off(error: &dyn std::fmt::Display) -> ApiError {
     )
 }
 
-/// An image's body not sent within `READ_WITHIN`, as a rig API picture's is answered 408
-/// (`rig_api_picture_timed_out`).
+/// An image's body not sent within `READ_WITHIN`: 408.
 fn body_timed_out() -> ApiError {
     tracing::info!("an edit image's body was not sent in time");
     (

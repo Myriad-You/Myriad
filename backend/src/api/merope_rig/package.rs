@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     middleware::auth::Claims,
-    services::{agent::merope, merope_rig, retained_cache::RetainedCache, rig_chest_analysis},
+    services::{agent::merope, merope_rig, retained_cache::RetainedCache, rig_chest_profile},
 };
 
 pub(super) fn rewrite_texture_urls(mut manifest: RigManifest, asset_id: &str) -> RigManifest {
@@ -82,7 +82,7 @@ pub(super) async fn bind_and_activate_outfit_rig(
     user_id: i32,
     asset_id: &str,
     expected: &MasterProvenance,
-    expected_rig: Option<&str>,
+    expected_rig: &str,
 ) -> ApiResult<()> {
     let transaction = db.begin().await.map_err(internal_error)?;
     merope::api::store::lock_persona_on(&transaction)
@@ -142,9 +142,8 @@ pub(super) async fn bind_and_activate_outfit_rig(
     Ok(())
 }
 
-pub(super) fn rig_revision_matches(profile: Option<&Value>, expected: Option<&str>) -> bool {
-    expected
-        .is_none_or(|id| myriad_merope::active_outfit_rig_asset_id(profile).as_deref() == Some(id))
+pub(super) fn rig_revision_matches(profile: Option<&Value>, expected: &str) -> bool {
+    myriad_merope::active_outfit_rig_asset_id(profile).as_deref() == Some(expected)
 }
 
 pub(super) fn rig_revision_conflict() -> ApiError {
@@ -182,7 +181,7 @@ pub(super) async fn figure_json(
                 ) {
                     if master.gender == "male" {
                         if let Some(playback) = manifest.anime25d_playback.as_mut() {
-                            rig_chest_analysis::apply_male_policy(playback);
+                            rig_chest_profile::apply_male_policy(playback);
                         }
                     }
                     let manifest = rewrite_texture_urls(manifest, &asset_id);
@@ -266,7 +265,7 @@ pub(crate) async fn wardrobe_outfit_face(
             {
                 if gender == "male" {
                     if let Some(playback) = manifest.anime25d_playback.as_mut() {
-                        rig_chest_analysis::apply_male_policy(playback);
+                        rig_chest_profile::apply_male_policy(playback);
                     }
                 }
                 let manifest = rewrite_texture_urls(manifest, rig_id);

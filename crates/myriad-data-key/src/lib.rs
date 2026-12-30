@@ -128,7 +128,7 @@ impl DataKey {
     /// HMAC-SHA256 under the data key over a fixed label, the length of
     /// `purpose` (4 bytes, big-endian) and `purpose`, so no two purposes and
     /// no other use of the data key give the same bytes. `purpose` is a
-    /// constant naming one use (`"rig-api-key-hash-v1"`), never input from a
+    /// constant naming one use (`"avatar-cache-name-v1"`), never input from a
     /// request. The result is as secret as the data key: it is used inside
     /// this process and never stored, logged or sent anywhere.
     pub fn derive_subkey(&self, purpose: &'static str) -> [u8; KEY_LEN] {
@@ -141,11 +141,9 @@ impl DataKey {
         mac.finalize().into_bytes().into()
     }
 
-    /// A data key of the given bytes, for tests: this crate's, and those of
-    /// crates that turn on its `test-key` feature as a dev-dependency. Not
-    /// in a build that ships.
-    #[cfg(any(test, feature = "test-key"))]
-    pub fn from_key_bytes(key: [u8; KEY_LEN]) -> Self {
+    /// A data key of the given bytes, for this crate's tests.
+    #[cfg(test)]
+    fn from_key_bytes(key: [u8; KEY_LEN]) -> Self {
         Self {
             key,
             source: KeySource::Env,

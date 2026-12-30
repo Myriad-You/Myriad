@@ -36,9 +36,7 @@ fn connection_options(url: &str) -> ConnectOptions {
     options
 }
 
-/// `rig`: this process's look at the rig jobs waiting, which the jobs its
-/// routes claim and run (`/api/merope/rig`) ask when they end.
-pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> {
+pub async fn run() -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     crate::services::data_key::init_existing()?;
     let config = AppConfig::from_env()?;
@@ -77,7 +75,6 @@ pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> 
         db.clone(),
         crate::GLOBAL_CONFIG.clone(),
         crate::GLOBAL_DYNAMIC_CONFIG.clone(),
-        rig,
     );
     let domain = crate::router::build_persona_router(app_state.clone())
         .with_state(app_state)
@@ -161,9 +158,6 @@ pub async fn run(rig: crate::services::rig_site::RigSite) -> anyhow::Result<()> 
             http.abort();
         }
     }
-    // No request is answered any more: the rig jobs still running here are
-    // let go, so that a page polling one starts it again on the next process.
-    crate::services::rig_jobs::release_at_exit(&db).await;
     super::shutdown().await;
     crate::services::jobs::shutdown(crate::services::jobs::SHUTDOWN_DRAIN).await;
     result
@@ -499,7 +493,7 @@ mod tests {
     #[test]
     fn long_work_outlasts_the_browser_wait() {
         let browser = Duration::from_secs(15 * 60);
-        assert!(work_timeout("/api/merope/rig/import/preview") > browser);
+        assert!(work_timeout("/api/merope/rig/portrait") > browser);
         assert!(work_timeout("/api/merope/rig") > browser);
         assert!(work_timeout("/api/agent/persona/draft") > browser);
         assert_eq!(work_timeout("/api/merope/rigs"), WORK_TIMEOUT);

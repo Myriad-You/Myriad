@@ -26,13 +26,11 @@ use super::report_dna::sanitize_onboarding_tags_for_language;
 // core's (`myriad_merope::persona`), the same the app checks with.
 use myriad_merope::{persona_draft_meets_generation_quality, persona_matches_ui_language};
 
-mod arms;
 mod names;
 mod upright;
 mod vision;
 mod vision_call;
 
-pub use arms::*;
 pub use names::*;
 pub use upright::*;
 pub use vision::*;

@@ -271,7 +271,7 @@
       },
       "config-persona-motion": {
         "title": "Motion",
-        "body": "Preview and adjust motion after a rig is imported."
+        "body": "Preview and adjust her motion here when she has a rig."
       },
       "tapp-detail-overview": {
         "title": "Overview",
@@ -1090,7 +1090,7 @@
       "importPersonaReady": "Persona is in place.",
       "importPortraitHint": "Upload a finished portrait. Visual features will be read from this image.",
       "importVisualFailed": "Could not read visual features from the portrait. Try again.",
-      "importFinish": "Next: make her move",
+      "importFinish": "Next: see her",
       "personaFieldGenerating": "Generating",
       "editPersona": "Edit",
       "doneEditing": "Done",
@@ -1144,7 +1144,7 @@
       "portraitEditNeedsNotes": "Say what to change before sending this portrait to the model.",
       "portraitGenerateFailed": "Could not generate the master portrait. Try again.",
       "portraitLoadFailed": "Could not load the master portrait",
-      "portraitFinish": "Next: make her move"
+      "portraitFinish": "Next: see her"
     }
   },
   "wallpaperStatus": {

@@ -78,10 +78,10 @@
 </p>
 
 - **在浏览器里动**：上半身分层立绘由浏览器实时播放（[Anime2.5DRig](https://github.com/852wa/Anime2.5DRig)），服务器不做 GPU 推理。
-- **从立绘到会动**：主立绘可以生成也可以上传；分层来自 PSD，也可以交给拆层服务自动拆。眨眼、口型、头身摆动都在分层上做。
+- **立绘和动作**：主立绘可以生成也可以上传。站点播放已经做好的分层形象，可以调整、可以换着穿，但不把新立绘做成会动的形象。眨眼、口型、头身摆动都在分层上做。
 - **表情和动作**：工作台里能直接试，聊天时她自己挑；有些表情会画上泪滴、音符、晕眩圈这样的符号。
 
-- **转头是「画」出来的**：导入时让图像编辑模型把同一张立绘重画成头向左右上下各转约 30° 的样子，拆层后逐个部件量出关键形；播放只是确定性的网格变形，不做推理。做法和测量见技术报告 [*Drawn, Not Computed*](https://zenodo.org/records/23598773)。
+- **转头是「画」出来的**：做形象时让图像编辑模型把同一张立绘重画成头向左右上下各转约 30° 的样子，拆层后逐个部件量出关键形；播放只是确定性的网格变形，不做推理。做法和测量见技术报告 [*Drawn, Not Computed*](https://zenodo.org/records/23598773)。
 
 <details>
 <summary>引用</summary>
@@ -560,7 +560,7 @@ Tapp 契约与工具（`tapp/crates/tapp-contract`、`tapp/shared/tapp_sandbox_c
 
 2.5D 播放：[Anime2.5DRig](https://github.com/852wa/Anime2.5DRig)（MIT）。
 
-立绘拆层用 See-through 的模型，许可为 CreativeML Open RAIL++-M 与 CreativeML Open RAIL-M，受其中的使用限制约束：见[第三方模型](docs/legal/THIRD_PARTY_MODELS.md)和[使用限制](docs/legal/MODEL_USE_RESTRICTIONS.md)。
+她的分层形象是用 See-through 的模型拆出来的，许可为 CreativeML Open RAIL++-M 与 CreativeML Open RAIL-M，受其中的使用限制约束：见[第三方模型](docs/legal/THIRD_PARTY_MODELS.md)和[使用限制](docs/legal/MODEL_USE_RESTRICTIONS.md)。
 
 <br/>
 

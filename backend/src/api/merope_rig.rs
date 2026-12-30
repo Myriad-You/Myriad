@@ -1,15 +1,15 @@
 //! Site-wide Anime2.5D face for Agent 人设.
 //!
-//! Owner writes the compiled package. Guests read the same public atlas and
-//! manifest. Arm fragments (`rigid-*-arm-fragment`) are required.
-//! Independently articulated limbs are outside this API contract.
+//! Portraits, the figures already made and what the owner changes about them.
+//! A figure is not made here from a portrait: its package is kept, worn and
+//! edited. Guests read the same public atlas and manifest.
 
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
     http::StatusCode,
     middleware::from_fn_with_state,
-    routing::{delete, get, patch, post, put},
+    routing::{delete, get, patch, post},
 };
 use myriad_error::AppError;
 use sea_orm::DatabaseConnection;
@@ -17,34 +17,23 @@ use serde_json::{Value, json};
 
 use crate::{
     middleware::auth::Claims,
-    services::{image_generation, rig_site::RigSite, site_owner::site_owner_user_id},
+    services::{image_generation, site_owner::site_owner_user_id},
     state::AppState,
 };
 
-mod arm_variants;
 mod avatar;
-mod decompose;
 mod edit_images;
 #[cfg(test)]
 mod edit_images_tests;
 mod edits;
-mod expressions;
 mod full_body;
-mod import;
 #[cfg(test)]
 mod lineage_tests;
 mod master;
-mod own_face;
-mod own_face_daily;
-#[cfg(test)]
-mod own_face_tests;
 mod package;
-mod parts;
 mod portrait;
 mod portrait_upload;
 mod pose;
-mod skeleton;
-mod staged_parts;
 mod studio;
 mod studio_keys;
 #[cfg(test)]
@@ -52,43 +41,11 @@ mod studio_keys_tests;
 mod style_source;
 #[cfg(test)]
 mod style_source_tests;
-mod turn_keyforms;
-pub(crate) use edit_images::sweep_partials as prune_edit_image_partials;
-pub(crate) use turn_keyforms::supplied::sweep as prune_supplied_pictures;
-
-/// How often this process looks for rig jobs waiting for a place.
-const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Rig jobs waiting for a place (never started, or put back when their
-/// process went away), run here from their records
-/// (`turn_keyforms::launch::resume`), every `RESUME_EVERY`, with the site's
-/// settings as they are then. Stopped with the process's job runner. A run
-/// of this process that ends, and a job accepted waiting, have the waiting
-/// jobs looked for at once besides (`turn_keyforms::launch::take_up_soon`);
-/// all of them go through `site`'s one look, so no two passes run at once.
-pub(crate) fn start_rig_job_resumer(site: RigSite) -> crate::services::jobs::JobHandle {
-    crate::services::jobs::jobs().periodic(
-        "rig job resume",
-        crate::services::jobs::Every::new(RESUME_EVERY),
-        move || {
-            let site = site.clone();
-            async move {
-                turn_keyforms::resume(&site).await;
-            }
-        },
-    )
-}
-/// The rig API's jobs (`/rig-api/v1/pictures`, `/rig-api/v1/jobs`).
-pub(crate) use turn_keyforms::tenant as rig_api_jobs;
-#[cfg(test)]
-pub(crate) use turn_keyforms::tenant_gone::remove_rows as remove_rig_api_tenant_rows;
-pub(crate) use turn_keyforms::tenant_gone::remove_tenant as remove_rig_api_tenant;
-mod turns;
 mod upright;
 mod versions;
 
+pub(crate) use edit_images::sweep_partials as prune_edit_image_partials;
 pub(crate) use package::{cleanup_verified_packages, wardrobe_outfit_face};
-pub(crate) use staged_parts::sweep as cleanup_staged_parts;
 
 /// The turn at the process's settings, where the tests here have taken it.
 #[cfg(test)]
@@ -113,11 +70,6 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
     let owner = Router::new()
         .route("/", get(package::get_site_rig))
         .route("/portrait", post(portrait::generate_portrait))
-        .route("/skeleton", get(skeleton::get_skeleton))
-        .route(
-            "/full-body/{outfit_id}/skeleton",
-            get(skeleton::get_full_body_skeleton),
-        )
         .route("/full-body/{outfit_id}", get(full_body::get_full_body))
         .route(
             "/full-body/{outfit_id}/portrait",
@@ -128,48 +80,7 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             post(full_body::upload_full_body_portrait)
                 .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
-        .route(
-            "/full-body/{outfit_id}/import",
-            post(full_body::import_full_body_rig)
-                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
-        )
-        .route(
-            "/full-body/{outfit_id}/import/preview",
-            post(full_body::preview_full_body_rig)
-                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
-        )
         .route("/avatar", post(avatar::generate_sticker_avatar))
-        .route("/arm-variants", get(arm_variants::list_arm_variants))
-        .route(
-            "/arm-variants/{key}",
-            post(arm_variants::generate_arm_variant),
-        )
-        .route(
-            "/full-body/{outfit_id}/arm-variants",
-            get(arm_variants::list_full_body_arm_variants),
-        )
-        .route(
-            "/full-body/{outfit_id}/arm-variants/{key}",
-            post(arm_variants::generate_full_body_arm_variant),
-        )
-        .route("/expressions", get(expressions::list_expressions))
-        .route(
-            "/expressions/{kind}",
-            post(expressions::generate_expression),
-        )
-        .route("/own-face", get(own_face::own_face_offered))
-        .route(
-            "/own-face/drawings",
-            post(own_face::start_drawing).layer(DefaultBodyLimit::max(own_face::MAX_BODY_BYTES)),
-        )
-        .route(
-            "/own-face/drawings/{id}",
-            get(own_face::drawing_standing).delete(own_face::call_drawing_off),
-        )
-        .route(
-            "/own-face/drawings/{id}/picture",
-            get(own_face::drawing_picture),
-        )
         .route(
             "/outfits/{outfit_id}/portrait/upload",
             post(portrait_upload::upload_outfit_portrait)
@@ -189,104 +100,8 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             post(style_source::probe_persona_style),
         )
         .route(
-            "/see-through/status",
-            get(decompose::get_see_through_status),
-        )
-        .route(
-            "/see-through/token",
-            patch(decompose::update_see_through_token),
-        )
-        .route(
-            "/see-through/space",
-            patch(decompose::update_see_through_space),
-        )
-        .route(
-            "/see-through/finer-picture",
-            post(turn_keyforms::ask_finer_picture).get(turn_keyforms::get_finer_picture),
-        )
-        .route(
-            "/see-through/turn-keyforms",
-            post(turn_keyforms::start_turn_keyforms).get(turn_keyforms::running_turn_keyforms),
-        )
-        .route(
-            "/full-body/{outfit_id}/see-through/turn-keyforms",
-            post(turn_keyforms::start_full_body_turn_keyforms),
-        )
-        .route(
-            "/full-body/{outfit_id}/see-through/figure/picture",
-            get(turn_keyforms::get_full_body_figure_picture),
-        )
-        .route(
-            "/see-through/turn-keyforms/{job_id}",
-            get(turn_keyforms::get_turn_keyforms),
-        )
-        .route(
-            "/see-through/turn-keyforms/{job_id}/record",
-            get(turn_keyforms::get_turn_keyforms_record),
-        )
-        .route(
-            "/see-through/turn-keyforms/{job_id}/cancel",
-            post(turn_keyforms::cancel_turn_keyforms),
-        )
-        .route(
-            "/see-through/turn-keyforms/{job_id}/dismiss",
-            post(turn_keyforms::dismiss_turn_keyforms),
-        )
-        .route(
-            "/see-through/turn-keyforms/{job_id}/psd",
-            get(turn_keyforms::get_turn_keyforms_psd),
-        )
-        .route(
-            "/see-through/turn-keyforms/{job_id}/keyforms",
-            get(turn_keyforms::get_turn_keyforms_keys),
-        )
-        .route(
-            "/see-through/turn-archives",
-            get(turn_keyforms::list_turn_archives),
-        )
-        .route(
-            "/see-through/turn-archives/{archive_id}",
-            delete(turn_keyforms::delete_turn_archive),
-        )
-        .route(
-            "/see-through/turn-archive-uploads/{upload_id}",
-            put(turn_keyforms::put_turn_archive_piece)
-                .layer(DefaultBodyLimit::max(turn_keyforms::UPLOAD_PIECE_MAX))
-                .post(turn_keyforms::finish_turn_archive_upload),
-        )
-        .route(
-            "/full-body/{outfit_id}/see-through/turn-archive-uploads/{upload_id}",
-            post(turn_keyforms::finish_full_body_turn_archive_upload),
-        )
-        .route(
-            "/see-through/turn-archives/{archive_id}/zip",
-            get(turn_keyforms::download_turn_archive),
-        )
-        .route(
-            "/see-through/turn-archives/{archive_id}/refit",
-            post(turn_keyforms::refit_turn_archive),
-        )
-        .route(
-            "/see-through/turn-archives/{archive_id}/load",
-            post(turn_keyforms::load_turn_archive),
-        )
-        .route(
             "/full-body/{outfit_id}/stance",
             patch(pose::save_full_body_stance),
-        )
-        .route(
-            "/full-body/{outfit_id}/parts",
-            post(parts::find_full_body_parts).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
-        )
-        .route(
-            "/parts",
-            post(parts::find_site_rig_parts)
-                .get(parts::running_part_searches)
-                .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
-        )
-        .route(
-            "/parts/staged/{search_id}",
-            get(staged_parts::staged_part_search),
         )
         .route(
             "/full-body/{outfit_id}/pose-corrections",
@@ -301,16 +116,6 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             get(studio_keys::list_keys).post(studio_keys::add_key),
         )
         .route("/studio/keys/{key_id}", delete(studio_keys::remove_key))
-        .route(
-            "/import",
-            post(import::import_site_rig)
-                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
-        )
-        .route(
-            "/import/preview",
-            post(import::preview_site_rig)
-                .layer(DefaultBodyLimit::max(import::MAX_RIG_IMPORT_BODY_BYTES)),
-        )
         .route_layer(from_fn_with_state(
             app_state.clone(),
             crate::middleware::auth::auth_middleware,

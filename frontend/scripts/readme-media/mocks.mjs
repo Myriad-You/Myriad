@@ -226,10 +226,6 @@ export function installRig(L) {
   if (!RIG_DIR) throw new Error('README_MEDIA_RIG is not set')
   mocks.push({ url: '/api/merope/rig/active', body: JSON.parse(fs.readFileSync(path.join(RIG_DIR, 'active.json'), 'utf8')) })
   mocks.push({ url: '/api/merope/rig/assets/demo-atlas', body: fs.readFileSync(path.join(RIG_DIR, 'atlas.png')), ct: 'image/png' })
-  mocks.push({ url: '/api/merope/rig/see-through/status', body: {} })
-  mocks.push({ url: '/api/merope/rig/parts', body: { parts: [] } })
-  mocks.push({ url: '/api/merope/rig/expressions', body: { expressions: {}, drawing: [] } })
-  mocks.push({ url: /^\/api\/merope\/rig\/see-through\/turn-keyforms/, body: { job: null } })
   mocks.push({ url: '/api/agent/persona/visual-from-portrait', method: 'POST', body: { visualIdentity: {}, clothingStyle: '' } })
   mocks.push({ url: '/api/agent/persona', method: 'PUT', body: async (req) => ({ name: C.PERSONA, portraitAssetId: null, avatarAssetId: null, hasCustomPersona: true, ...JSON.parse(req.postData() || '{}') }) })
   // The live rig covers the master portrait; it only needs to exist.

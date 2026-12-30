@@ -1,6 +1,5 @@
 import type { UpperBodyVisualIdentityKey } from '../../../components/agent/onboarding/onboardingTypes'
 import type { RigCharacterHandle } from '../character/RigCharacter'
-import type { TurnArchiveUse, TurnKeyformsBeside, TurnKeyformsStatus } from '../turnKeyformsApi'
 import type { StoredPoseCorrections } from './poseCorrectionPackage'
 import { isAnime25DPlayback } from '@myriad/figure/anime25drig'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
@@ -23,30 +22,24 @@ import {
   saveFullBodyPoseCorrections,
   saveRigPoseCorrections,
 } from '../api'
-import { commitRigPsdAsset, preflightRigPsdAsset } from '../assets/pipeline'
 import RigCharacter from '../character/RigCharacter'
 import { notifyFaceUpdated } from '../events/updates'
 import { useRigPreviewMotionLifecycle } from '../motion/useRigMotionLifecycle'
 import { applyOutfit, isFullBodyItem, sortWardrobe, wardrobeItemLabel } from '../persona/wardrobe'
-import { decomposeWithTurnKeyforms, resumeTurnKeyforms } from '../turnKeyformsApi'
 import Anime25DWorkbench from './Anime25DWorkbench'
 import FieldHistory from './FieldHistory'
 import { FullBodyStageSwitch } from './FullBodyStageSwitch'
-import { stagedMovingPartsSearch } from './movingPartsSearch'
 import { OutfitDetail } from './OutfitDetail'
 import OutfitWardrobe from './OutfitWardrobe'
 import PersonaFieldHistory from './PersonaFieldHistory'
 import PersonaZoneField from './PersonaZoneField'
 import { PiecesPanel } from './pieces/PiecesPanel'
 import { portraitUploads } from './portraitUploads'
-import { activeRigMode } from './rigMode'
+import { hasRigFor } from './rigReady'
 import { useAddressee } from './useAddressee'
-import { useAiExpressions } from './useAiExpressions'
-import { useArmVariants } from './useArmVariants'
 import { useFullBodyStage } from './useFullBodyStage'
 import { usePersonaRestore } from './usePersonaRestore'
 import { usePersonaWardrobe } from './usePersonaWardrobe'
-import { useSeeThroughToken } from './useSeeThroughToken'
 import { generationPending, useServerGeneration } from './useServerGeneration'
 import { useSiteFace } from './useSiteFace'
 import { useStickerAvatar } from './useStickerAvatar'
@@ -112,9 +105,6 @@ export default function SiteMotionWorkbench({
     persona.setPersonaSnapshot,
     t.errors.addresseeSaveFailed,
   )
-  const seeThrough = useSeeThroughToken(t.merope.seeThroughStatusFailed)
-  const aiExpressions = useAiExpressions(portraitUrl)
-  const armVariants = useArmVariants(portraitUrl)
   // The stage plays the worn bust, or any full-body set in the wardrobe.
   const fullBody = useFullBodyStage(wardrobeItems, persona.activeFullBodyId)
   const staged = fullBody.staged
@@ -166,81 +156,7 @@ export default function SiteMotionWorkbench({
     }
   }, [adopt, forget, hydrateAddressee, setStickerUrl])
 
-  const { references: expressionReferences } = aiExpressions
-  const { references: armVariantReferences } = armVariants
-  const preflightRigPsd = useCallback(
-    async (
-      file: File,
-      onStage: NonNullable<Parameters<typeof preflightRigPsdAsset>[2]>,
-      signal?: AbortSignal,
-      options?: { aiExpressions?: boolean; armVariants?: boolean; redrawOwnFace?: readonly string[]; makeFiner?: boolean },
-    ) => {
-      if (!portraitUrl) throw new Error(t.merope.assetNeedsPortrait)
-      return preflightRigPsdAsset(
-        file,
-        portraitUrl,
-        onStage,
-        generationFingerprint || undefined,
-        signal,
-        // The redrawn expressions and gesture arms belong to the enhanced rig only.
-        options?.aiExpressions ? expressionReferences() : [],
-        options?.armVariants ? armVariantReferences() : [],
-        options?.redrawOwnFace,
-        options?.makeFiner,
-      )
-    },
-    [armVariantReferences, expressionReferences, generationFingerprint, portraitUrl, t.merope.assetNeedsPortrait],
-  )
-
-  const decomposeRigPsd = useCallback(async (
-    onStatus: (status: TurnKeyformsStatus) => void,
-    signal: AbortSignal,
-    fromArchive?: TurnArchiveUse,
-    // The bust keys its head alone: no parts to choose.
-    _parts?: unknown,
-    beside?: TurnKeyformsBeside,
-  ) => {
-    if (!portraitUrl) throw new Error(t.merope.assetNeedsPortrait)
-    return decomposeWithTurnKeyforms(
-      { sourceMasterAssetId: portraitUrl, sourceGenerationFingerprint: generationFingerprint || undefined },
-      { fromArchive, beside, onStatus, signal },
-    )
-  }, [generationFingerprint, portraitUrl, t.merope.assetNeedsPortrait])
-
-  // The bust's split the server has that this page did not start (still running, or ended with no page there), picked up.
-  const resumeRigPsd = useCallback((onStatus: (status: TurnKeyformsStatus) => void, signal: AbortSignal) =>
-    resumeTurnKeyforms({ sourceMasterAssetId: portraitUrl ?? '', sourceGenerationFingerprint: generationFingerprint || undefined }, { onStatus, signal }),
-  [generationFingerprint, portraitUrl])
-
-  // Split once, as a job the page picks up again after a reload (resumeRigPsd).
-  const decomposePlainRigPsd = useCallback(async (signal: AbortSignal, onStatus: (status: TurnKeyformsStatus) => void, beside?: TurnKeyformsBeside) => {
-    if (!portraitUrl) throw new Error(t.merope.assetNeedsPortrait)
-    return decomposeWithTurnKeyforms(
-      { sourceMasterAssetId: portraitUrl, sourceGenerationFingerprint: generationFingerprint || undefined },
-      { plain: true, beside, onStatus, signal },
-    )
-  }, [generationFingerprint, portraitUrl, t.merope.assetNeedsPortrait])
-
-  const { reload } = persona
-  const commitRigPsd = useCallback(
-    async (
-      preflight: Parameters<typeof commitRigPsdAsset>[0],
-      onStage: NonNullable<Parameters<typeof commitRigPsdAsset>[1]>,
-    ) => {
-      const imported = await commitRigPsdAsset(preflight, onStage)
-      setRigManifest(imported.manifest)
-      await reload()
-      await loadFace()
-      notifyFaceUpdated()
-      return {
-        partCount: imported.partCount,
-        score: imported.report.score,
-      }
-    },
-    [loadFace, reload, setRigManifest],
-  )
-
-  const { setWardrobeItems } = persona
+  const { reload, setWardrobeItems } = persona
   const savePoseCorrections = useCallback(async (corrections: StoredPoseCorrections) => {
     if (!rigAssetId || !rigManifest) throw new Error(t.merope.poseCorrection.failed)
     const saved = await saveRigPoseCorrections(rigAssetId, corrections)
@@ -277,6 +193,7 @@ export default function SiteMotionWorkbench({
     manage: persona.setManagingOutfitId,
   })
 
+  const rigReady = hasRigFor(rigManifest, portraitUrl)
   // The figure on the stage moves, the bust or a staged full body.
   const stageManifest = staged ? staged.manifest : rigManifest
   const motionEnabled = Boolean(
@@ -494,6 +411,7 @@ export default function SiteMotionWorkbench({
       key={managingOutfit.id}
       outfit={managingOutfit}
       wearing={wearingNow}
+      rigReady={rigReady}
       reference={
         !managingOutfit.referenceOutfitId
           ? t.merope.fullBody.referenceNoneNote
@@ -511,8 +429,6 @@ export default function SiteMotionWorkbench({
       onWear={() => persona.wearOutfit(managingOutfit)}
       onGenerate={() => void persona.generatePortrait(managingOutfit)}
       onDownload={(url) => void downloadPicture(siteMediaUrl(url))}
-      seeThroughTokenConfigured={seeThrough.configured}
-      onSaveSeeThroughToken={seeThrough.save}
       // The server wrote the set's picture or rig.
       onFullBodyChanged={() => void persona.reload()}
       onUploaded={adoptUploadedPortrait}
@@ -574,23 +490,7 @@ export default function SiteMotionWorkbench({
           characterRef={rigCharacterRef}
           sourceMasterAssetId={portraitUrl || ''}
           sourceGenerationFingerprint={generationFingerprint || undefined}
-          seeThroughTokenConfigured={seeThrough.configured}
-          onSaveSeeThroughToken={seeThrough.save}
-          onDecomposeRigPsd={decomposeRigPsd}
-          onResumeRigPsd={resumeRigPsd}
-          onDecomposePlainPsd={decomposePlainRigPsd}
-          onPreflightRigPsd={preflightRigPsd}
-          onCommitRigPsd={commitRigPsd}
-          aiExpressions={aiExpressions.ready}
-          onGenerateAiExpressions={portraitUrl ? aiExpressions.generate : undefined}
-          aiExpressionsReady={aiExpressions.ready.length > 0}
-          aiExpressionsDrawing={aiExpressions.drawing}
-          awaitAiExpressions={aiExpressions.settled}
-          onGenerateArmVariants={portraitUrl ? armVariants.generate : undefined}
-          armVariantsReady={armVariants.ready}
-          armVariantsDrawing={armVariants.drawing}
-          awaitArmVariants={armVariants.settled}
-          activeRigMode={activeRigMode(rigManifest, portraitUrl)}
+          rigReady={rigReady}
           motionEnabled={motionEnabled}
           stageSwitch={
             fullBody.sets.length > 0 ? (
@@ -609,13 +509,6 @@ export default function SiteMotionWorkbench({
             ? format(t.merope.poseCorrection.targetFullBody, { name: wardrobeItemLabel(stagedSet, o.clothingStyle) })
             : format(t.merope.poseCorrection.targetBust, { name: wornLabel })}
           onSavePoseCorrections={stagedSet ? saveFullBodyCorrections : savePoseCorrections}
-          movingParts={stagedMovingPartsSearch(
-            staged ? staged.manifest : rigManifest,
-            staged ? staged.assetId : rigAssetId,
-            stagedSet?.id,
-            // The set or the bust now names the package the search saved.
-            async () => { await loadFace(); await reload(); notifyFaceUpdated() },
-          )}
         />
       </div>
       {portraitUrl && motionEnabled && studioHost

@@ -271,7 +271,7 @@
       },
       "config-persona-motion": {
         "title": "Bewegung",
-        "body": "Bewegung nach dem Import eines Rigs prüfen und anpassen."
+        "body": "Hier Bewegung prüfen und anpassen, wenn ein Rig da ist."
       },
       "tapp-detail-overview": {
         "title": "Überblick",
@@ -1090,7 +1090,7 @@
       "importPersonaReady": "Persona ist da.",
       "importPortraitHint": "Ein fertiges Porträt hochladen. Visuelle Merkmale werden aus diesem Bild gelesen.",
       "importVisualFailed": "Visuelle Merkmale ließen sich nicht aus dem Porträt lesen. Erneut versuchen.",
-      "importFinish": "Weiter: sie bewegen",
+      "importFinish": "Weiter: sie ansehen",
       "personaFieldGenerating": "Erzeugen",
       "editPersona": "Bearbeiten",
       "doneEditing": "Fertig",
@@ -1144,7 +1144,7 @@
       "portraitEditNeedsNotes": "Sagen, was sich ändern soll, bevor dieses Porträt an das Modell geht.",
       "portraitGenerateFailed": "Hauptporträt ließ sich nicht erzeugen. Erneut versuchen.",
       "portraitLoadFailed": "Hauptporträt ließ sich nicht laden",
-      "portraitFinish": "Weiter: sie bewegen"
+      "portraitFinish": "Weiter: sie ansehen"
     }
   },
   "wallpaperStatus": {

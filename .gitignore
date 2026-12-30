@@ -169,6 +169,7 @@ backend/data/.bootstrap-claimed
 !/frontend/tests/browser/memoryGpu.spec.ts
 !/frontend/tests/browser/fixture/memoryGpu.html
 !/frontend/tests/browser/fixture/memoryGpu.ts
+!/frontend/tests/browser/fixture/synthetic-manifest.json
 
 # Real backend + disposable Postgres business smokes
 !/frontend/tests/smoke/

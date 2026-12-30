@@ -1,6 +1,6 @@
 name: Closed figure
 description: >-
-  Puts the closed figure bundle (the public mechanism figure/ pins, with Myriad's direction and rig tools) in figure/,
+  Puts the closed figure bundle (the public mechanism figure/ pins, with Myriad's direction) in figure/,
   from merope-figure-kit at the commit figure.closed names, with the read-only deploy key. Without the key, a check
   (required false) keeps the public figure/ and says so in the job summary; a release build (required true) fails.
 
@@ -38,7 +38,7 @@ runs:
           echo "closed=true" >>"$GITHUB_OUTPUT"
           echo "rev=$rev" >>"$GITHUB_OUTPUT"
         elif [ "$REQUIRED" = true ]; then
-          echo "::error::FIGURE_CLOSED_DEPLOY_KEY is not set: this build would ship the public figure's stand-ins (no direction of Myriad's, no rig tools). See docs/development/BUILD.md."
+          echo "::error::FIGURE_CLOSED_DEPLOY_KEY is not set: this build would ship the public figure (no direction of Myriad's). See docs/development/BUILD.md."
           exit 1
         else
           echo "closed=false" >>"$GITHUB_OUTPUT"
@@ -46,8 +46,8 @@ runs:
           {
             echo "### Checked with the public figure"
             echo
-            echo "This run has no \`FIGURE_CLOSED_DEPLOY_KEY\` (pull requests from forks never get secrets; until the secret is set, no run has it), so \`figure/\` stayed the public mechanism, whose rig tools are stand-ins."
-            echo "The tests that need the closed figure (the rig compiler's, the two that play Myriad's direction, the GPU memory spec, and the body-behavior assertion of one speech test) skipped. They run on pushes and on pull requests from this repository."
+            echo "This run has no \`FIGURE_CLOSED_DEPLOY_KEY\` (pull requests from forks never get secrets; until the secret is set, no run has it), so \`figure/\` stayed the public mechanism, which plays its default direction."
+            echo "The tests that need the closed figure (the two that play Myriad's direction, the GPU memory spec, and the body-behavior assertion of one speech test) skipped. They run on pushes and on pull requests from this repository."
           } >>"$GITHUB_STEP_SUMMARY"
         fi
 
@@ -75,8 +75,8 @@ runs:
         test "$(git -C .figure-closed rev-parse HEAD)" = "$REV"
         scripts/figure-closed.sh
 
-    # What ships is the closed figure: the bundle's stamp names the pinned commit, and its rig entry is the rig tools,
-    # not the public stand-ins.
+    # What ships is the closed figure: the bundle's stamp names the pinned commit, and Myriad's direction is in it. The rig
+    # tools are not: the site makes no figures, and they would ship for nothing.
     - if: steps.key.outputs.closed == 'true'
       name: figure/ is the closed figure
       shell: bash
@@ -86,6 +86,7 @@ runs:
         grep -qx "closed $REV" figure/CLOSED_BUNDLE
         node -e '
           const pkg = require("./figure/package.json")
-          if (pkg.exports["./rig"] !== "./src/rig/index.ts") throw new Error(`figure/ rig entry is ${pkg.exports["./rig"]}, not the rig tools`)
-          for (const dir of ["direction", "rig", "closed"]) require("node:fs").accessSync(`figure/src/${dir}`)
+          if (pkg.exports["./direction"] !== "./src/closed/direction.ts") throw new Error(`figure/ direction entry is ${pkg.exports["./direction"]}, not the closed one`)
+          for (const dir of ["direction", "closed"]) require("node:fs").accessSync(`figure/src/${dir}`)
+          if (require("node:fs").existsSync("figure/src/rig")) throw new Error("figure/ has the rig tools")
         '

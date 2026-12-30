@@ -429,7 +429,6 @@ test('the wardrobe lives in settings, not in the onboarding wizard', () => {
   assert.match(closet, /isDefaultWardrobeItem/)
   assert.match(workbench, /isDefaultWardrobeItem/)
   assert.match(workbench, /wardrobeDefault/)
-  assert.match(workbench, /commitRigPsdAsset/)
   assert.match(workbench, /agentService.getPersona/)
   assert.match(tabs, /value: 'wardrobe'/)
   assert.match(tabs, /outfitLead/)

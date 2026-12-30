@@ -1,11 +1,10 @@
 import type { ReactNode } from 'react'
 import type { SiteFace } from '../api'
-import type { RigAssetCompileEvent } from '../assets/pipeline'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { LuDownload } from 'react-icons/lu'
 import { generationFailureMessage } from '../../../components/agent/onboarding/generationError'
-import { SettingGroup, SettingsButton } from '../../../components/settings'
+import { SettingsButton } from '../../../components/settings'
 import { useI18n } from '../../../contexts/I18nContext'
 import { siteMediaUrl } from '../../../utils/siteMediaUrl'
 import { userFacingError } from '../../../utils/userFacingError'
@@ -16,23 +15,17 @@ import {
   saveFullBodyStance,
   uploadFullBodyPortrait,
 } from '../api'
-import { commitFullBodyPsdAsset, preflightFullBodyPsdAsset } from '../assets/pipeline'
-import { decomposeWithTurnKeyforms, resumeTurnKeyforms } from '../turnKeyformsApi'
 import { FaceTabs } from './FaceTabs'
 import { PiecesPanel } from './pieces/PiecesPanel'
-import { RigImportPanel, RigModeTags } from './RigImportPanel'
-import { activeRigMode } from './rigMode'
+import { RigGroup } from './RigGroup'
+import { hasRigFor } from './rigReady'
 import { requestUprightCheck, useUprightRequested } from './uprightRequests'
 import { UprightSuggestion } from './UprightSuggestion'
-import { useArmVariants } from './useArmVariants'
-import { useRigImport } from './useRigImport'
 import { useServerGeneration } from './useServerGeneration'
 
 interface Props {
   /** The full-body set in the wardrobe. */
   outfitId: string
-  seeThroughTokenConfigured: boolean
-  onSaveSeeThroughToken: (token: string) => Promise<void>
   /** The set's picture was redrawn, replaced or its figure saved. */
   onChanged?: () => void
   onDownload?: (url: string) => void
@@ -50,13 +43,11 @@ interface Props {
 type Operation = 'generate' | 'upload' | 'wear' | 'stance'
 
 /**
- * A full-body set's page: its picture drawn or uploaded, then split into
- * a rig the way the bust's is. The panel keeps playing the bust.
+ * A full-body set's page: its picture drawn or uploaded, and its rig when
+ * it has one. The panel keeps playing the bust.
  */
 export function FullBodyPanel({
   outfitId,
-  seeThroughTokenConfigured,
-  onSaveSeeThroughToken,
   onChanged,
   onDownload,
   wearing,
@@ -98,51 +89,7 @@ export function FullBodyPanel({
 
   const portrait = face?.portraitUrl ?? null
   const uprightAsked = useUprightRequested(outfitId)
-  const fingerprint = face?.generationFingerprint ?? undefined
-  const activeMode = activeRigMode(face?.manifest, portrait)
-  // Gesture arms drawn on this set's own picture, for the enhanced rig.
-  const armVariants = useArmVariants(portrait, outfitId)
-  const rig = useRigImport({
-    sourceMasterAssetId: portrait ?? '',
-    sourceGenerationFingerprint: fingerprint,
-    seeThroughTokenConfigured,
-    onSaveSeeThroughToken,
-    // Enlarged, decomposed in tiles and stitched on the server, as a job keying the parts chosen.
-    onDecomposeRigPsd: (onStatus, signal, fromArchive, parts, beside) =>
-      decomposeWithTurnKeyforms(
-        { sourceMasterAssetId: portrait ?? '', sourceGenerationFingerprint: fingerprint },
-        { outfitId, fromArchive, parts, beside, onStatus, signal },
-      ),
-    // The set's split the server has that this page did not start (still running, or ended with no page there), picked up.
-    onResumeRigPsd: (onStatus, signal) =>
-      resumeTurnKeyforms({ sourceMasterAssetId: portrait ?? '', sourceGenerationFingerprint: fingerprint }, { outfitId, onStatus, signal }),
-    bodyKeysOffered: true,
-    onPreflightRigPsd: (
-      file: File,
-      onStage: (event: RigAssetCompileEvent) => void,
-      signal?: AbortSignal,
-      options?: { armVariants?: boolean },
-    ) =>
-      preflightFullBodyPsdAsset(
-        outfitId,
-        file,
-        portrait ?? '',
-        fingerprint,
-        onStage,
-        signal,
-        options?.armVariants ? armVariants.references() : [],
-      ),
-    onGenerateArmVariants: portrait ? armVariants.generate : undefined,
-    armVariantsReady: armVariants.ready,
-    armVariantsDrawing: armVariants.drawing,
-    awaitArmVariants: armVariants.settled,
-    onCommitRigPsd: async (preflight, onStage) => {
-      const imported = await commitFullBodyPsdAsset(outfitId, preflight, onStage)
-      await reload()
-      onChanged?.()
-      return { partCount: imported.partCount, score: imported.report.score }
-    },
-  })
+  const rigReady = hasRigFor(face?.manifest, portrait)
 
   const run = async (
     next: Operation,
@@ -160,7 +107,7 @@ export function FullBodyPanel({
           generationFailureMessage(
             reason,
             fallback,
-            labels.motionSeeThroughTimeout,
+            t.agentPersona.onboarding.generationTimeout,
           ),
           fallback,
         ),
@@ -320,37 +267,19 @@ export function FullBodyPanel({
         />
       ) : null}
       {portrait ? (
-        <SettingGroup
-          title={labels.rigGroup}
-          titleExtra={<RigModeTags rig={rig} activeMode={activeMode} figure="fullBody" ready={activeMode !== null} />}
-          description={labels.rigGroupDescription}
-          id="merope-motion-full-body-rig"
-        >
-          {activeMode ? (
-            <div className="merope-motion-rig">
-              <FaceTabs
-                className="merope-motion-rig__tabs"
-                ariaLabel={copy.stance}
-                value={stance}
-                options={[
-                  { value: 'ground', label: copy.stanceGround },
-                  { value: 'float', label: copy.stanceFloat },
-                ]}
-                onChange={(next) => { if (!operation) setStance(next) }}
-              />
-              <p className="merope-motion-rig__hint">{stance === 'float' ? copy.stanceFloatHint : copy.stanceGroundHint}</p>
-            </div>
-          ) : null}
-          <RigImportPanel
-            rig={rig}
-            seeThroughTokenConfigured={seeThroughTokenConfigured}
-            aiExpressions={[]}
-            canGenerateAiExpressions={false}
-            archiveOutfitId={outfitId}
-            figure="fullBody"
-            activeMode={activeMode}
+        <RigGroup id="merope-motion-full-body-rig" ready={rigReady} figure="fullBody">
+          <FaceTabs
+            className="merope-motion-rig__tabs"
+            ariaLabel={copy.stance}
+            value={stance}
+            options={[
+              { value: 'ground', label: copy.stanceGround },
+              { value: 'float', label: copy.stanceFloat },
+            ]}
+            onChange={(next) => { if (!operation) setStance(next) }}
           />
-        </SettingGroup>
+          <p className="merope-motion-rig__hint">{stance === 'float' ? copy.stanceFloatHint : copy.stanceGroundHint}</p>
+        </RigGroup>
       ) : null}
     </div>
   )

@@ -1,38 +1,34 @@
 import type { MeropeRigManifest } from '@myriad/figure/rig'
-import { FigureError } from '@myriad/figure'
 import { Anime25DPlayer } from '@myriad/figure/anime25drig'
-import { prepareAnime25DRigPsd, syntheticSeeThroughPsd } from '@myriad/figure/testing'
 import { createElement } from 'react'
 import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import Anime25DCharacter from '../../../src/features/merope/character/Anime25DCharacter'
+import { closedFigure } from '../../../src/features/merope/closedFigure.test-support'
 import { createHyalite } from '../../../src/utils/liquidGlass/vendor/hyalite'
+import synthetic from './synthetic-manifest.json'
 
-/** The rig these measurements play: the figure's synthetic PSD, postprocessed by its rig tools. */
-function importedRig() {
-  const psd = syntheticSeeThroughPsd()
-  psd.height = 300
-  return prepareAnime25DRigPsd(psd, { sourceMasterAssetId: '/unused.png' }).then(prepared => {
-    const manifest: MeropeRigManifest = {
-      ...prepared.source, schemaVersion: 1, quality: 'layered-2d', textures: [], parts: [],
+/** The atlas of synthetic-manifest.json is square, this many pixels a side. */
+const ATLAS_SIDE = 528
+
+/** The rig these measurements play: synthetic-manifest.json, a small made-up figure, on an atlas painted here. */
+async function paintedRig() {
+  const manifest = synthetic as unknown as MeropeRigManifest
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = ATLAS_SIDE
+  const paint = canvas.getContext('2d')!
+  // Uneven, so a redraw that reads other texels gives another picture.
+  for (let y = 0; y < ATLAS_SIDE; y += 16) {
+    for (let x = 0; x < ATLAS_SIDE; x += 16) {
+      paint.fillStyle = `hsl(${(x * 7 + y * 13) % 360} 60% ${40 + (x + y) % 40}%)`
+      paint.fillRect(x, y, 16, 16)
     }
-    return { manifest, playback: prepared.source.anime25dPlayback!, url: URL.createObjectURL(prepared.atlas) }
-  })
+  }
+  const atlas = await new Promise<Blob>((resolve, reject) => canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Atlas encoding failed')), 'image/png'))
+  canvas.width = canvas.height = 0
+  return { manifest, playback: manifest.anime25dPlayback!, url: URL.createObjectURL(atlas) }
 }
-
-// The public figure (the figure/ submodule as it is) has no rig tools: their stand-ins fail with rigToolsAbsent, and
-// the spec skips. The closed figure bundle (scripts/figure-closed.sh) has them.
-let rigToolsAbsent = false
-let rig: ReturnType<typeof importedRig> | null = null
-try {
-  rig = importedRig()
-}
-catch (error) {
-  if (!(error instanceof FigureError && error.code === 'rigToolsAbsent')) throw error
-  rigToolsAbsent = true
-}
-const assets = rig ?? Promise.reject(new Error('this figure has no rig tools'))
-assets.catch(() => {})
+const assets = paintedRig()
 
 function instrument(gl: WebGL2RenderingContext) {
   const kinds = ['Buffer', 'Texture', 'Program', 'Shader', 'VertexArray'] as const
@@ -307,7 +303,7 @@ function unmountCharacter() {
 }
 
 const api = {
-  rigToolsAbsent,
+  closedFigure,
   gpuCycles, glassCycles, mountCharacter, unmountCharacter,
   ticks: () => ticks,
   madeLight,
