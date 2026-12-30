@@ -1,9 +1,8 @@
 import type { ResolvedScore } from '@myriad/figure/motion'
-import type { Anime25DDebugSnapshot, Anime25DDriver, Anime25DMotionEnvelopeProbeId } from '@myriad/figure/workbench'
+import type { Anime25DDriver, Anime25DMotionEnvelopeProbeId } from '@myriad/figure/workbench'
 import type { TranslationKeys } from '../../../i18n'
 import type { BodyControl, ScoreMoveKind } from '../../../services/agent/types'
 import { ANGRY_EXPRESSION_PRESET, BODY_CONTROL_DRIVERS, CRY_EXPRESSION_PRESET, DIZZY_EXPRESSION_PRESET, FACE_PRESETS, LOVESTRUCK_EXPRESSION_PRESET, MANIAC_EXPRESSION_PRESET, mappedControlValue, SILLY_EXPRESSION_PRESET, SPEECHLESS_EXPRESSION_PRESET, SQUEEZE_EXPRESSION_PRESET, THINKING_EXPRESSION_PRESET, tierExtent } from '@myriad/figure/workbench'
-import { formatMessage, getDefaultLocale } from '../../../i18n'
 
 type Labels = TranslationKeys['merope']
 type StringLabel = {
@@ -301,97 +300,3 @@ export const DRIVER_SLIDERS: readonly DriverSlider[] = [
   { key: 'rearHairSway', label: 'anime25dPhysAmp', min: 0, max: 3 },
   { key: 'soft', label: 'anime25dSoft', min: 0, max: 3 },
 ]
-
-function fillInspect(
-  template: string,
-  vars: Record<string, string | number>,
-): string {
-  return formatMessage(getDefaultLocale(), template, vars)
-}
-
-/** The rig inspector's rows for one debug snapshot. */
-export function inspectFields(labels: Labels, snapshot: Anime25DDebugSnapshot) {
-  return [
-    {
-      key: 'layers',
-      label: labels.anime25dInspectLayers,
-      value: fillInspect(labels.anime25dInspectLayersValue, {
-        count: snapshot.layerCount,
-      }),
-      copyable: false,
-    },
-    {
-      key: 'strands',
-      label: labels.anime25dInspectStrands,
-      value: fillInspect(labels.anime25dInspectStrandsValue, {
-        strands: snapshot.strandCount,
-        layers: snapshot.hairLayerCount,
-      }),
-      copyable: false,
-    },
-    {
-      key: 'eyes',
-      label: labels.anime25dInspectEyes,
-      value: fillInspect(labels.anime25dInspectEyesValue, {
-        open: snapshot.eyeOpenLayers,
-        close: snapshot.eyeCloseLayers,
-      }),
-      copyable: false,
-    },
-    {
-      key: 'mouth',
-      label: labels.anime25dInspectMouth,
-      value: fillInspect(labels.anime25dInspectMouthValue, {
-        open:
-          snapshot.mouthOpenLayers +
-          snapshot.mouthWideLayers +
-          snapshot.mouthRoundLayers +
-          snapshot.mouthNarrowLayers,
-        close: snapshot.mouthCloseLayers,
-      }),
-      copyable: false,
-    },
-    {
-      key: 'canvas',
-      label: labels.anime25dInspectCanvas,
-      value: fillInspect(labels.anime25dInspectCanvasValue, {
-        width: Math.round(snapshot.canvas.width),
-        height: Math.round(snapshot.canvas.height),
-      }),
-      copyable: false,
-    },
-    {
-      key: 'motion-envelope',
-      label: labels.anime25dInspectEnvelope,
-      value: fillInspect(labels.anime25dInspectEnvelopeValue, {
-        pitch: Math.round(snapshot.motionEnvelope.pitchLimit * 100),
-        torso: Math.round(snapshot.motionEnvelope.torsoLimit * 100),
-        arm: Math.round(snapshot.motionEnvelope.armLimit * 100),
-        transfer: Math.round(snapshot.motionEnvelope.transferredEnergy * 100),
-      }),
-      copyable: false,
-    },
-    {
-      key: 'performance',
-      label: labels.anime25dInspectPerformance,
-      value: fillInspect(labels.anime25dInspectPerformanceValue, {
-        frame: snapshot.frameCost.frameCpuMs.toFixed(2),
-        deform: snapshot.frameCost.deformMs.toFixed(2),
-        upload: snapshot.frameCost.uploadSubmitMs.toFixed(2),
-      }),
-      copyable: false,
-    },
-    {
-      key: 'workload',
-      label: labels.anime25dInspectWorkload,
-      value: fillInspect(labels.anime25dInspectWorkloadValue, {
-        vertices: Math.round(snapshot.frameCost.deformedVertices),
-        skipped: Math.round(snapshot.frameCost.skippedVertices),
-        kilobytes: Math.round(snapshot.frameCost.uploadedBytes / 1024),
-        saved: Math.round(snapshot.frameCost.savedUploadBytes / 1024),
-        draws: Math.round(snapshot.frameCost.drawCalls),
-      }),
-      copyable: false,
-    },
-  ]
-}
