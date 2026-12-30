@@ -46,9 +46,9 @@ host HTTP_PORT
 | Proxy | `proxy/` | Host-facing reverse proxy + maintenance page (own Cargo tree) |
 | Updater | `updater/` | Self-update, snapshots, docker-guard / gateway binaries (own Cargo tree) |
 | Crates | `crates/` | Shared libs (error, outbound, image-proxy, tapp-*, …) |
-| Shared core | `core/` (git submodule) | Her rules as pure crates, in their own repository [Myriad-You/myriad-core](https://github.com/Myriad-You/myriad-core); the backend links them, the frontend reads its contracts ([SHARED_CORE.md](SHARED_CORE.md)) |
-| Figure | `figure/` (git submodule) | Her 2.5D figure: the rig runtime and a default direction, in their own repository [Myriad-You/myriad-figure](https://github.com/Myriad-You/myriad-figure); deploys swap in the closed figure, which has Myriad's direction. The site plays, edits and switches figures already made; it makes none from a portrait. The frontend imports it as `@myriad/figure` ([BUILD.md](BUILD.md)) |
-| Tapp | `tapp/` (git submodule) | The Tapp contract, its pure rules, the CLI, the app author docs and the TypeScript runtime every host shares, in their own repository [Myriad-You/myriad-tapp](https://github.com/Myriad-You/myriad-tapp); the backend links the two crates and compiles in the author docs, the frontend imports the runtime as `@myriad/tapp-runtime` ([BUILD.md](BUILD.md)) |
+| Shared core | `core/` (git submodule) | Her rules as pure crates, in their own repository [AnivataAI/myriad-core](https://github.com/AnivataAI/myriad-core); the backend links them, the frontend reads its contracts ([SHARED_CORE.md](SHARED_CORE.md)) |
+| Figure | `figure/` (git submodule) | Her 2.5D figure: the rig runtime and a default direction, in their own repository [AnivataAI/charamove-performance](https://github.com/AnivataAI/charamove-performance); deploys swap in the closed figure, which has Myriad's direction. The site plays, edits and switches figures already made; it makes none from a portrait. The frontend imports it as `@myriad/figure` ([BUILD.md](BUILD.md)) |
+| Tapp | `tapp/` (git submodule) | The Tapp contract, its pure rules, the CLI, the app author docs and the TypeScript runtime every host shares, in their own repository [AnivataAI/myriad-tapp](https://github.com/AnivataAI/myriad-tapp); the backend links the two crates and compiles in the author docs, the frontend imports the runtime as `@myriad/tapp-runtime` ([BUILD.md](BUILD.md)) |
 | Shared | `shared/` | Cross-component static assets (e.g. image proxy host list) |
 
 ## Frontend startup
@@ -188,7 +188,7 @@ XR ────wss───┘                      └──wss── other PC
 The pure rules both runtimes share — frame checks (`myriad-her-link`), her
 log, the fold, the lease and the clock (`myriad-persona-log`) — are in the
 shared core, its own repository
-[Myriad-You/myriad-core](https://github.com/Myriad-You/myriad-core), here as
+[AnivataAI/myriad-core](https://github.com/AnivataAI/myriad-core), here as
 the `core/` submodule; a change to them is made there first
 ([SHARED_CORE.md](SHARED_CORE.md)).
 
@@ -267,5 +267,5 @@ consent for turning it on, and writing the site's own changes as log rows.
 - [BUILD.md](BUILD.md) — 从源码构建
 - [API.md](../API.md) — HTTP API 入口说明
 - [AGENT_CHANNELS.md](AGENT_CHANNELS.md) — 私聊通道
-- [SHARED_CORE.md](SHARED_CORE.md) — 共用核心（单独的仓库 Myriad-You/myriad-core，这里是子模块 `core/`）：本仓库怎么用、改核心怎么落到这里
+- [SHARED_CORE.md](SHARED_CORE.md) — 共用核心（单独的仓库 AnivataAI/myriad-core，这里是子模块 `core/`）：本仓库怎么用、改核心怎么落到这里
 - [FEDERATION.md](FEDERATION.md) — 联邦行为与闸门

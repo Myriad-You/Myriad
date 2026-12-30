@@ -1418,7 +1418,7 @@ impl PlatformFetcher {
                 .header("Authorization", Self::discord_auth_header(access_token))
                 .header(
                     "User-Agent",
-                    "Myriad (compatible; +https://github.com/myriad-you/Myriad)",
+                    "Myriad (compatible; +https://github.com/AnivataAI/Myriad)",
                 )
                 .send()
                 .await;

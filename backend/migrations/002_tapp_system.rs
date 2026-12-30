@@ -393,7 +393,7 @@ ALTER TABLE tapp_storage
                     .values_panic([
                         "Myriad 官方商店".into(),
                         "官方应用商店，提供经过审核的高质量应用".into(),
-                        "https://raw.githubusercontent.com/Myriad-You/tapp-store/main/index.json"
+                        "https://raw.githubusercontent.com/AnivataAI/tapp-store/main/index.json"
                             .into(),
                         true.into(),
                         true.into(),

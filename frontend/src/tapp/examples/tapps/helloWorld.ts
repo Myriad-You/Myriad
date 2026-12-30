@@ -534,7 +534,7 @@ export const helloWorldTapp: ExampleTapp = {
     author: {
       name: 'Myriad Team',
       email: 'tapp@myriad.app',
-      url: 'https://github.com/Myriad-You',
+      url: 'https://github.com/AnivataAI',
     },
     permissions: ['storage:read', 'ui:theme'],
     iconSvg:

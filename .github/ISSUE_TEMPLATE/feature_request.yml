@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Ideas that are still vague fit better in [Discussions](https://github.com/Myriad-You/Myriad/discussions) first.
-        还没想清楚的点子，建议先到 [Discussions](https://github.com/Myriad-You/Myriad/discussions) 聊聊。
+        Ideas that are still vague fit better in [Discussions](https://github.com/AnivataAI/Myriad/discussions) first.
+        还没想清楚的点子，建议先到 [Discussions](https://github.com/AnivataAI/Myriad/discussions) 聊聊。
 
   - type: checkboxes
     id: preflight

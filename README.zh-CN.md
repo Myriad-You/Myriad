@@ -20,12 +20,12 @@
 </p>
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/myriad-you/Myriad)](https://github.com/myriad-you/Myriad/releases)
+[![Release](https://img.shields.io/github/v/release/AnivataAI/Myriad)](https://github.com/AnivataAI/Myriad/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://github.com/rust-lang/rust)
 [![Vite](https://img.shields.io/badge/Vite-8-blueviolet.svg)](https://github.com/vitejs/vite)
 [![React 19](https://img.shields.io/badge/React-19-61dafb.svg)](https://github.com/facebook/react)
 
-[快速开始](docs/QUICKSTART.md) · [文档](docs/INDEX.md) · [反馈](https://github.com/myriad-you/Myriad/issues)
+[快速开始](docs/QUICKSTART.md) · [文档](docs/INDEX.md) · [反馈](https://github.com/AnivataAI/Myriad/issues)
 
 [![Discord](https://img.shields.io/badge/Discord-加入社群-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/Jr5HccgxyD)
 [![X](https://img.shields.io/badge/X-关注我们-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/myriadyou)
@@ -138,7 +138,7 @@
 
 - **站里的小应用**：页面、首页小组件，或两者都有。跑在沙箱里，安装时批准权限；宿主密钥和应用凭据不进沙箱，报错里也不出现。
 - **游乐场**（桌面端，站长）：说一句话生成项目，在生产沙箱里预览，满意了安装或导出 `.tapp`。
-- **商店和 CLI**：[tapp-store](https://github.com/Myriad-You/tapp-store)，以及 [`tapp-cli`](https://github.com/Myriad-You/myriad-tapp/blob/main/tools/tapp-cli/README.md)（`myriad-tapp init / check / pack`）。开发见 [Tapp 开发](docs/development/TAPP_DEVELOPMENT.md)。
+- **商店和 CLI**：[tapp-store](https://github.com/AnivataAI/tapp-store)，以及 [`tapp-cli`](https://github.com/AnivataAI/myriad-tapp/blob/main/tools/tapp-cli/README.md)（`myriad-tapp init / check / pack`）。开发见 [Tapp 开发](docs/development/TAPP_DEVELOPMENT.md)。
 
 ## 博客
 
@@ -288,7 +288,7 @@ ActivityPub + **MFP**。发现地址使用 `BASE_URL`。
 ### Docker
 
 ```bash
-git clone https://github.com/myriad-you/Myriad.git
+git clone https://github.com/AnivataAI/Myriad.git
 cd Myriad
 
 cp .env.production.example .env
@@ -344,7 +344,7 @@ macOS 已演练过；Windows（WSL 2）未验证。[本地部署](docs/deploymen
 
 ## 本地开发
 
-共用核心是 git 子模块 `core/`（[myriad-core](https://github.com/Myriad-You/myriad-core)），她的 2.5D 形象是 git 子模块 `figure/`（[myriad-figure](https://github.com/Myriad-You/myriad-figure)），Tapp 契约与运行时是 git 子模块 `tapp/`（[myriad-tapp](https://github.com/Myriad-You/myriad-tapp)）。克隆之后、以及拉取后子模块指针变了时：
+共用核心是 git 子模块 `core/`（[myriad-core](https://github.com/AnivataAI/myriad-core)），她的 2.5D 形象是 git 子模块 `figure/`（[myriad-figure](https://github.com/AnivataAI/charamove-performance)），Tapp 契约与运行时是 git 子模块 `tapp/`（[myriad-tapp](https://github.com/AnivataAI/myriad-tapp)）。克隆之后、以及拉取后子模块指针变了时：
 
 ```bash
 git submodule update --init
@@ -542,7 +542,7 @@ Myriad 公开开发，靠使用它的人一起支撑。如果它对你有用，�
 
 ### 贡献者
 
-[![Contributors](https://contrib.rocks/image?repo=Myriad-You/Myriad)](https://github.com/Myriad-You/Myriad/graphs/contributors)
+[![Contributors](https://contrib.rocks/image?repo=AnivataAI/Myriad)](https://github.com/AnivataAI/Myriad/graphs/contributors)
 
 ### AI 协作者
 
@@ -569,5 +569,5 @@ Tapp 契约与工具（`tapp/crates/tapp-contract`、`tapp/shared/tapp_sandbox_c
 <br/>
 <sub><a href="README.md">English</a> · <strong>中文</strong> · <a href="README.ja.md">日本語</a></sub>
 <br/>
-<sub>Maintained by <a href="https://github.com/myriad-you">@myriad-you</a></sub>
+<sub>Maintained by <a href="https://github.com/AnivataAI">@AnivataAI</a></sub>
 </div>

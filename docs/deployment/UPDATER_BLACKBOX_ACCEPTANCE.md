@@ -1,6 +1,6 @@
 # Updater mock 黑盒验收
 
-验收日期：2026-09-21。对应 PR：[#562](https://github.com/Myriad-You/Myriad/pull/562)。
+验收日期：2026-09-21。对应 PR：[#562](https://github.com/AnivataAI/Myriad/pull/562)。
 
 **最终结果：本报告所列 mock 升级与中断恢复场景全部通过。** 19 项进程级黑盒测试通过，包含 16 项 updater API 测试和 3 项 helper 测试。此前切换 tag 后、新服务启动后重启进入 `needs_manual` 的两处失败已修复；现在断言自动完成或恢复旧部署，不再用“复现失败成功”代替验收。
 

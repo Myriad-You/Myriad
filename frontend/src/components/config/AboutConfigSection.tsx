@@ -18,10 +18,10 @@ interface AboutConfigSectionProps {
   sectionId?: string
 }
 
-const ORG_NAME = 'Myriad-You'
-const REPO_NAME = 'Myriad-You/Myriad'
-const ORG_URL = 'https://github.com/Myriad-You'
-const REPO_URL = 'https://github.com/Myriad-You/Myriad'
+const ORG_NAME = 'AnivataAI'
+const REPO_NAME = 'AnivataAI/Myriad'
+const ORG_URL = 'https://github.com/AnivataAI'
+const REPO_URL = 'https://github.com/AnivataAI/Myriad'
 
 export const AboutConfigSection: React.FC<AboutConfigSectionProps> = ({
   title,

@@ -2829,7 +2829,7 @@ dependencies = [
 [[package]]
 name = "myriad-figure-edit"
 version = "0.1.0"
-source = "git+https://github.com/Myriad-You/myriad-figure-player?rev=6431bd92e39707be98924edcfad8effc46cf71b4#6431bd92e39707be98924edcfad8effc46cf71b4"
+source = "git+https://github.com/AnivataAI/charamove-player?rev=6431bd92e39707be98924edcfad8effc46cf71b4#6431bd92e39707be98924edcfad8effc46cf71b4"
 dependencies = [
  "miniz_oxide 0.8.9",
  "png",

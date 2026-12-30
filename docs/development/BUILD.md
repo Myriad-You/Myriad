@@ -48,7 +48,7 @@ Shared artifacts: root `Cargo.lock` and root `target/`.
 packages with their own lock + `target`.
 
 `tapp/` is excluded the same way. It is the git submodule
-[myriad-tapp](https://github.com/Myriad-You/myriad-tapp): its own workspace
+[myriad-tapp](https://github.com/AnivataAI/myriad-tapp): its own workspace
 (`tapp/Cargo.toml`, own lock and `target`) holding `myriad-tapp-contract`
 (`crates/tapp-contract/`), `myriad-tapp-rules` (`crates/myriad-tapp-rules/`:
 HMAC, transform, package plan, feed) and `myriad-tapp-contract-export`
@@ -65,7 +65,7 @@ submodule is moved here; the commit it points to must already be there.
 
 The shared core (`myriad-merope`, `myriad-agent-rules`, `myriad-persona-sync`,
 `myriad-persona-log`, `myriad-her-link` and the contracts in `core/shared/`)
-is the `core/` git submodule, [myriad-core](https://github.com/Myriad-You/myriad-core).
+is the `core/` git submodule, [myriad-core](https://github.com/AnivataAI/myriad-core).
 The backend uses its crates as path dependencies; `core` is in
 `workspace.exclude`, so `cargo test --workspace` here does not run the core's
 own tests (they run in myriad-core's CI). Check it out before building, and
@@ -79,10 +79,10 @@ See [SHARED_CORE.md](SHARED_CORE.md) for how a core change lands here.
 
 The 2.5D figure's mechanism (the rig runtime under `anime25drig/`, motion,
 speech and singing, and a plain default direction) is the `figure/` git
-submodule, [myriad-figure](https://github.com/Myriad-You/myriad-figure)
+submodule, [myriad-figure](https://github.com/AnivataAI/charamove-performance)
 (Apache-2.0). The rig runtime's rendering layer is not in the submodule: it is
 the package
-[`@myriad-you/figure-player`](https://github.com/Myriad-You/myriad-figure-player)
+[`@myriad-you/figure-player`](https://github.com/AnivataAI/charamove-player)
 (MIT), an npm dependency of figure pinned to an exact version in figure's
 `package.json` (the site reaches it only through figure).
 figure is a member of `frontend/`'s pnpm workspace, imported only through the
@@ -104,7 +104,7 @@ made. (`@myriad/figure/rig` still exports the tools' names as stand-ins that
 fail with the `FigureError` `rigToolsAbsent`; the site calls none of them.)
 
 The closed bundle is built from the private
-[merope-figure-kit](https://github.com/Myriad-You/merope-figure-kit) at the commit
+[merope-figure-kit](https://github.com/AnivataAI/charamove-kit) at the commit
 `figure.closed` names, by its `scripts/closed-bundle.mjs --without-rig`, taking the mechanism
 from `figure/` itself; that commit must pin the same public commit `figure/` is
 at, or the script stops. On a developer machine with a clone of merope-figure-kit:

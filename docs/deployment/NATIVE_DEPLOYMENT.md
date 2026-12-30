@@ -87,7 +87,7 @@ corepack enable
 ```bash
 sudo mkdir -p /opt/src && sudo chown "$USER" /opt/src
 cd /opt/src
-git clone --recurse-submodules https://github.com/Myriad-You/Myriad.git
+git clone --recurse-submodules https://github.com/AnivataAI/Myriad.git
 cd Myriad
 ```
 
@@ -98,10 +98,10 @@ backend and frontend do not build without them.
 The `figure/` submodule is the public figure: her rig runtime with a plain
 default direction. Myriad's own deployment builds the frontend from the closed
 figure instead (with her direction); with read access to
-`Myriad-You/merope-figure-kit`, put it in before building the frontend:
+`AnivataAI/charamove-kit`, put it in before building the frontend:
 
 ```bash
-git clone https://github.com/Myriad-You/merope-figure-kit.git /opt/src/merope-figure-kit
+git clone https://github.com/AnivataAI/charamove-kit.git /opt/src/merope-figure-kit
 cd /opt/src/Myriad
 FIGURE_CLOSED_DIR=/opt/src/merope-figure-kit scripts/figure-closed.sh
 ```

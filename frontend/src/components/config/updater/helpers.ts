@@ -42,7 +42,7 @@ export type Toast = { kind: 'ok' | 'error'; text: string } | null
 
 export const POLL_INTERVAL = 4_000
 const TEMPLATE_RE = /\{(\w+)\}/g
-export const COMMIT_URL = 'https://github.com/Myriad-You/Myriad/commit/'
+export const COMMIT_URL = 'https://github.com/AnivataAI/Myriad/commit/'
 
 export const CHANNEL_OPTIONS: ChannelOption[] = [
   { key: 'stable', mode: 'release', channel: 'stable', badge: 'recommended' },

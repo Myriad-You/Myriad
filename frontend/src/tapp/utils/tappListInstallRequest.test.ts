@@ -5,7 +5,7 @@ import { resolveTappListInstallRequest } from './tappListInstallRequest.ts'
 
 const TAPP_ID = 'com.example.app'
 const CATALOG_URL =
-  'https://raw.githubusercontent.com/Myriad-You/tapp-store/main/index.json'
+  'https://raw.githubusercontent.com/AnivataAI/tapp-store/main/index.json'
 
 describe('resolveTappListInstallRequest (shipped install shape)', () => {
   it('rejects bare numeric source without storeSource', () => {

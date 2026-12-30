@@ -364,7 +364,7 @@ fn merope_background_work_uses_the_managed_runner() {
 }
 
 /// Her rules — what decides who she is and what she can do — are written
-/// once, as pure crates in the shared core (`Myriad-You/myriad-core`, here
+/// once, as pure crates in the shared core (`AnivataAI/myriad-core`, here
 /// the `core/` submodule); the backend only orchestrates and stores. So a
 /// file of `services/agent/merope/` that touches nothing of the site (no
 /// storage, model, network, clock, other service or async) is a rule
@@ -464,7 +464,7 @@ fn her_rules_are_not_written_in_the_backend() {
         .collect();
     assert!(
         new.is_empty(),
-        "her rules belong in the shared core (Myriad-You/myriad-core), not in the backend; \
+        "her rules belong in the shared core (AnivataAI/myriad-core), not in the backend; \
          write them there and call them from here (logic of the site's own that is not \
          hers goes on MEROPE_RULES_STILL_HERE, saying so):\n{}",
         new.iter()

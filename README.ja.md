@@ -20,12 +20,12 @@
 </p>
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/myriad-you/Myriad)](https://github.com/myriad-you/Myriad/releases)
+[![Release](https://img.shields.io/github/v/release/AnivataAI/Myriad)](https://github.com/AnivataAI/Myriad/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://github.com/rust-lang/rust)
 [![Vite](https://img.shields.io/badge/Vite-8-blueviolet.svg)](https://github.com/vitejs/vite)
 [![React 19](https://img.shields.io/badge/React-19-61dafb.svg)](https://github.com/facebook/react)
 
-[クイックスタート](docs/QUICKSTART.md) · [ドキュメント](docs/INDEX.md) · [フィードバック](https://github.com/myriad-you/Myriad/issues)
+[クイックスタート](docs/QUICKSTART.md) · [ドキュメント](docs/INDEX.md) · [フィードバック](https://github.com/AnivataAI/Myriad/issues)
 
 [![Discord](https://img.shields.io/badge/Discord-参加する-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/Jr5HccgxyD)
 [![X](https://img.shields.io/badge/X-フォロー-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/myriadyou)
@@ -138,7 +138,7 @@
 
 - **サイトの小さなアプリ**：ページ、ホームのウィジェット、またはその両方。サンドボックスで動き、インストール時に権限を承認します。ホストの秘密情報とアプリの認証情報はサンドボックスに入らず、エラーにも出ません。
 - **プレイグラウンド**（デスクトップ、オーナー）：一文でプロジェクトを生成し、本番と同じサンドボックスでプレビューして、気に入ればインストールするか `.tapp` に書き出します。
-- **ストアと CLI**：[tapp-store](https://github.com/Myriad-You/tapp-store) と [`tapp-cli`](https://github.com/Myriad-You/myriad-tapp/blob/main/tools/tapp-cli/README.md)（`myriad-tapp init / check / pack`）。開発は [Tapp 開発](docs/development/TAPP_DEVELOPMENT.md)。
+- **ストアと CLI**：[tapp-store](https://github.com/AnivataAI/tapp-store) と [`tapp-cli`](https://github.com/AnivataAI/myriad-tapp/blob/main/tools/tapp-cli/README.md)（`myriad-tapp init / check / pack`）。開発は [Tapp 開発](docs/development/TAPP_DEVELOPMENT.md)。
 
 ## ブログ
 
@@ -288,7 +288,7 @@ ActivityPub + **MFP**。発見は `BASE_URL` を使う。
 ### Docker
 
 ```bash
-git clone https://github.com/myriad-you/Myriad.git
+git clone https://github.com/AnivataAI/Myriad.git
 cd Myriad
 
 cp .env.production.example .env
@@ -344,7 +344,7 @@ macOS はリハーサル済み、Windows（WSL 2）は未検証。[ローカル�
 
 ## ローカル開発
 
-共有コアは git サブモジュール `core/`（[myriad-core](https://github.com/Myriad-You/myriad-core)）、彼女の 2.5D フィギュアは git サブモジュール `figure/`（[myriad-figure](https://github.com/Myriad-You/myriad-figure)）、Tapp の契約とランタイムは git サブモジュール `tapp/`（[myriad-tapp](https://github.com/Myriad-You/myriad-tapp)）。クローン後と、プルでその参照が動いたとき：
+共有コアは git サブモジュール `core/`（[myriad-core](https://github.com/AnivataAI/myriad-core)）、彼女の 2.5D フィギュアは git サブモジュール `figure/`（[myriad-figure](https://github.com/AnivataAI/charamove-performance)）、Tapp の契約とランタイムは git サブモジュール `tapp/`（[myriad-tapp](https://github.com/AnivataAI/myriad-tapp)）。クローン後と、プルでその参照が動いたとき：
 
 ```bash
 git submodule update --init
@@ -542,7 +542,7 @@ Issue と PR を歓迎。UI 文言：`zh-CN` / `zh-TW` / `en-US` / `ja-JP` / `ko
 
 ### コントリビューター
 
-[![Contributors](https://contrib.rocks/image?repo=Myriad-You/Myriad)](https://github.com/Myriad-You/Myriad/graphs/contributors)
+[![Contributors](https://contrib.rocks/image?repo=AnivataAI/Myriad)](https://github.com/AnivataAI/Myriad/graphs/contributors)
 
 ### AI エージェント
 
@@ -569,5 +569,5 @@ Tapp の契約とツール（`tapp/crates/tapp-contract`、`tapp/shared/tapp_san
 <br/>
 <sub><a href="README.md">English</a> · <a href="README.zh-CN.md">中文</a> · <strong>日本語</strong></sub>
 <br/>
-<sub>Maintained by <a href="https://github.com/myriad-you">@myriad-you</a></sub>
+<sub>Maintained by <a href="https://github.com/AnivataAI">@AnivataAI</a></sub>
 </div>

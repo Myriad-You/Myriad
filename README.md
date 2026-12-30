@@ -18,12 +18,12 @@
 </p>
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/myriad-you/Myriad)](https://github.com/myriad-you/Myriad/releases)
+[![Release](https://img.shields.io/github/v/release/AnivataAI/Myriad)](https://github.com/AnivataAI/Myriad/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://github.com/rust-lang/rust)
 [![Vite](https://img.shields.io/badge/Vite-8-blueviolet.svg)](https://github.com/vitejs/vite)
 [![React 19](https://img.shields.io/badge/React-19-61dafb.svg)](https://github.com/facebook/react)
 
-[Quick start](docs/QUICKSTART.md) · [Docs](docs/INDEX.md) · [Issues](https://github.com/myriad-you/Myriad/issues)
+[Quick start](docs/QUICKSTART.md) · [Docs](docs/INDEX.md) · [Issues](https://github.com/AnivataAI/Myriad/issues)
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20us-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/Jr5HccgxyD)
 [![X](https://img.shields.io/badge/X-Follow%20us-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/myriadyou)
@@ -136,7 +136,7 @@ Single-tenant. Public or private. PostgreSQL. UI: `zh-CN` · `zh-TW` · `en-US` 
 
 - **Small apps for the site**: a page, a homepage widget, or both. They run in a sandbox with permissions approved at install; host secrets and app credentials never enter the sandbox, not even in error messages.
 - **Playground** (desktop, owner): describe an app in a sentence, preview it in the production sandbox, then install it or export a `.tapp`.
-- **Store and CLI**: [tapp-store](https://github.com/Myriad-You/tapp-store) and [`tapp-cli`](https://github.com/Myriad-You/myriad-tapp/blob/main/tools/tapp-cli/README.md) (`myriad-tapp init / check / pack`). See [Tapp development](docs/development/TAPP_DEVELOPMENT.md).
+- **Store and CLI**: [tapp-store](https://github.com/AnivataAI/tapp-store) and [`tapp-cli`](https://github.com/AnivataAI/myriad-tapp/blob/main/tools/tapp-cli/README.md) (`myriad-tapp init / check / pack`). See [Tapp development](docs/development/TAPP_DEVELOPMENT.md).
 
 ## Blog
 
@@ -286,7 +286,7 @@ Memory-saver profile for ~1 GiB hosts. `/config` diagnostics run live checks (da
 ### Docker
 
 ```bash
-git clone https://github.com/myriad-you/Myriad.git
+git clone https://github.com/AnivataAI/Myriad.git
 cd Myriad
 
 cp .env.production.example .env
@@ -342,7 +342,7 @@ macOS has been rehearsed; Windows (WSL 2) is uncertain. [Local deployment](docs/
 
 ## Local development
 
-The shared core is the `core/` git submodule ([myriad-core](https://github.com/Myriad-You/myriad-core)), her 2.5D figure is the `figure/` git submodule ([myriad-figure](https://github.com/Myriad-You/myriad-figure)), and the Tapp contract and runtime are the `tapp/` git submodule ([myriad-tapp](https://github.com/Myriad-You/myriad-tapp)). After cloning, and after a pull that moves any of them:
+The shared core is the `core/` git submodule ([myriad-core](https://github.com/AnivataAI/myriad-core)), her 2.5D figure is the `figure/` git submodule ([myriad-figure](https://github.com/AnivataAI/charamove-performance)), and the Tapp contract and runtime are the `tapp/` git submodule ([myriad-tapp](https://github.com/AnivataAI/myriad-tapp)). After cloning, and after a pull that moves any of them:
 
 ```bash
 git submodule update --init
@@ -546,7 +546,7 @@ Issues and PRs welcome. UI copy: `zh-CN` / `zh-TW` / `en-US` / `ja-JP` / `ko-KR`
 
 ### People
 
-[![Contributors](https://contrib.rocks/image?repo=Myriad-You/Myriad)](https://github.com/Myriad-You/Myriad/graphs/contributors)
+[![Contributors](https://contrib.rocks/image?repo=AnivataAI/Myriad)](https://github.com/AnivataAI/Myriad/graphs/contributors)
 
 ### AI agents
 
@@ -573,5 +573,5 @@ Her layered figures were made with the See-through models, which are licensed un
 <br/>
 <sub><strong>English</strong> · <a href="README.zh-CN.md">中文</a> · <a href="README.ja.md">日本語</a></sub>
 <br/>
-<sub>Maintained by <a href="https://github.com/myriad-you">@myriad-you</a></sub>
+<sub>Maintained by <a href="https://github.com/AnivataAI">@AnivataAI</a></sub>
 </div>

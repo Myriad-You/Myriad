@@ -6,7 +6,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Myriad-You/Myriad.git",
+    "url": "git+https://github.com/AnivataAI/Myriad.git",
     "directory": "frontend/packages/figure-interface"
   },
   "sideEffects": false,

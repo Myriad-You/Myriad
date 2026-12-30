@@ -79,7 +79,7 @@ describe('parseGithubRepoUrl', () => {
       parseGithubRepoUrl('https://github.com/settings/developers'),
       null,
     )
-    assert.equal(parseGithubRepoUrl('https://github.com/Myriad-You'), null)
+    assert.equal(parseGithubRepoUrl('https://github.com/AnivataAI'), null)
     assert.equal(parseGithubRepoUrl('https://github.com/orgs/foo'), null)
     assert.equal(parseGithubRepoUrl('https://gitlab.com/foo/bar'), null)
     assert.equal(

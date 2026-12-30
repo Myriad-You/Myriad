@@ -54,7 +54,7 @@ runs:
     - if: steps.key.outputs.closed == 'true'
       uses: actions/checkout@v5
       with:
-        repository: Myriad-You/merope-figure-kit
+        repository: AnivataAI/charamove-kit
         ref: ${{ steps.key.outputs.rev }}
         ssh-key: ${{ inputs.deploy-key }}
         path: .figure-closed

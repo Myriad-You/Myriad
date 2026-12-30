@@ -1,6 +1,6 @@
 # 共用核心
 
-共用核心（她的规则：纯 Rust crate，加一个 JSON C ABI 静态库）在单独的仓库 [Myriad-You/myriad-core](https://github.com/Myriad-You/myriad-core)。规则、边界、C 入口、一致性对照和别的平台怎么链接，见那边的 [docs/SHARED_CORE.md](../../core/docs/SHARED_CORE.md)。
+共用核心（她的规则：纯 Rust crate，加一个 JSON C ABI 静态库）在单独的仓库 [AnivataAI/myriad-core](https://github.com/AnivataAI/myriad-core)。规则、边界、C 入口、一致性对照和别的平台怎么链接，见那边的 [docs/SHARED_CORE.md](../../core/docs/SHARED_CORE.md)。
 
 ## 在这个仓库里
 
