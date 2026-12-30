@@ -51,7 +51,7 @@
 发布之前，用 pnpm 的 git 子目录依赖钉站点的一个提交：
 
 ```json
-"@myriad-you/figure-interface": "github:Myriad-You/Myriad#<提交>&path:/frontend/packages/figure-interface"
+"@myriad-you/figure-interface": "github:AnivataAI/Myriad#<提交>&path:/frontend/packages/figure-interface"
 ```
 
 这要下载整个站点仓库在那个提交的压缩包，只适合过渡。

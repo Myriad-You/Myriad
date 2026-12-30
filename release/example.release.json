@@ -45,6 +45,6 @@
     "min_pg_version": "16",
     "max_pg_version": "unbounded"
   },
-  "notes_url": "https://github.com/Myriad-You/Myriad/releases/tag/v0.9.0",
+  "notes_url": "https://github.com/AnivataAI/Myriad/releases/tag/v0.9.0",
   "signature": null
 }

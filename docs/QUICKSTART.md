@@ -22,7 +22,7 @@ proxy ──┬── frontend:1102
 ### 1. 准备仓库和配置
 
 ```bash
-git clone https://github.com/myriad-you/Myriad.git
+git clone https://github.com/AnivataAI/Myriad.git
 cd Myriad
 
 cp .env.production.example .env

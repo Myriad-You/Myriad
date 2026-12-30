@@ -69,7 +69,7 @@ describe('vendor setup guides', () => {
     assert.equal(guide.steps[0].title, '启动本机记忆模型 Mneme Embedding')
     assert.equal(
       guide.steps[0].href,
-      'https://github.com/Myriad-You/Myriad/blob/preview/docs/deployment/MNEME.md',
+      'https://github.com/AnivataAI/Myriad/blob/preview/docs/deployment/MNEME.md',
     )
     assert.equal(guide.steps[2].description, '不需要密钥。')
   })

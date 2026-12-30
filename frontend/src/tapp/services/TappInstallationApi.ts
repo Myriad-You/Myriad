@@ -239,7 +239,7 @@ export interface InstallFromStoreRequest {
 
 /** 官方目录 URL（跨实例可移植；不用本地 DB id）。 */
 export const OFFICIAL_TAPP_STORE_URL =
-  'https://raw.githubusercontent.com/Myriad-You/tapp-store/main/index.json'
+  'https://raw.githubusercontent.com/AnivataAI/tapp-store/main/index.json'
 
 function isHttpStoreSource(value: string | undefined | null): boolean {
   if (!value) return false

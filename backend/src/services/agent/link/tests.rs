@@ -510,7 +510,7 @@ fn ping() -> Value {
 /// Where the shared core's rules and the host's own read of a child's frame
 /// part: (what, the frame, the core's refusal or `None` for taken, whether
 /// the host reads its envelope). The host keeps its own answer in each until
-/// it is settled in the core (`Myriad-You/myriad-core`), and
+/// it is settled in the core (`AnivataAI/myriad-core`), and
 /// `the_host_answers_as_before_where_the_core_is_stricter` shows what that
 /// answer is over the link.
 fn where_they_differ() -> Vec<(&'static str, String, Option<&'static str>, bool)> {

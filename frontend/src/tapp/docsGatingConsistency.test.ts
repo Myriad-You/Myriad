@@ -36,7 +36,7 @@ const DOCS_TAPP = join(REPO, 'docs/development/tapp')
 const AUTHOR_DOCS = join(REPO, 'tapp/docs')
 const DOCS_INDEX = join(REPO, 'docs/development/TAPP_DEVELOPMENT.md')
 const FIXTURES = join(AUTHOR_DOCS, 'fixtures')
-const AUTHOR_DOCS_URL = 'https://github.com/Myriad-You/myriad-tapp/blob/main/docs/'
+const AUTHOR_DOCS_URL = 'https://github.com/AnivataAI/myriad-tapp/blob/main/docs/'
 const TAPP_STORE_RS = join(REPO, 'backend/src/api/tapp_store.rs')
 const ROUTER_DIR = join(REPO, 'backend/src/router')
 const CONTRACT_RULES = join(REPO, 'tapp/crates/tapp-contract/src/contract_rules.rs')
@@ -437,7 +437,7 @@ describe('tapp docs gating consistency', () => {
     assert.equal(
       resolveTappListInstallRequest({
         source:
-          'https://raw.githubusercontent.com/Myriad-You/tapp-store/main/index.json',
+          'https://raw.githubusercontent.com/AnivataAI/tapp-store/main/index.json',
         tappId: 'com.example.app',
       }).kind,
       'store',

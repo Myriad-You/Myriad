@@ -2,13 +2,13 @@
 
 ## Supported versions
 
-Myriad ships frequently. Security fixes land on `preview` and go out in the next release; only the [latest release](https://github.com/Myriad-You/Myriad/releases/latest) is supported. Please upgrade before reporting.
+Myriad ships frequently. Security fixes land on `preview` and go out in the next release; only the [latest release](https://github.com/AnivataAI/Myriad/releases/latest) is supported. Please upgrade before reporting.
 
 ## Reporting a vulnerability
 
 **Do not open a public issue, discussion, or Discord/Telegram/QQ message for security problems.**
 
-Report privately through GitHub: [Report a vulnerability](https://github.com/Myriad-You/Myriad/security/advisories/new).
+Report privately through GitHub: [Report a vulnerability](https://github.com/AnivataAI/Myriad/security/advisories/new).
 
 Please include:
 

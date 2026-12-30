@@ -44,7 +44,7 @@ cargo test --workspace
 - [ ] Commits follow [Conventional Commits](https://www.conventionalcommits.org/), one reviewable change per commit. · 提交遵循 Conventional Commits，一次提交一个可评审单元。
 - [ ] No drafts, scratch specs, or agent notes committed. · 没有提交草稿、临时规格或代理笔记。
 - [ ] New or changed UI copy is added in all locales (`zh-CN` `zh-TW` `en-US` `ja-JP` `ko-KR` `fr-FR` `de-DE`). · 新增或修改的 UI 文案已补齐所有语言。
-- [ ] Terms match [`CONTEXT.md`](https://github.com/Myriad-You/Myriad/blob/preview/CONTEXT.md); new project-specific terms are added there. · 术语与 `CONTEXT.md` 一致；新出现的项目术语已补进去。
+- [ ] Terms match [`CONTEXT.md`](https://github.com/AnivataAI/Myriad/blob/preview/CONTEXT.md); new project-specific terms are added there. · 术语与 `CONTEXT.md` 一致；新出现的项目术语已补进去。
 
 ### If you touched permissions, secrets, or config · 如涉及权限、密钥或配置
 

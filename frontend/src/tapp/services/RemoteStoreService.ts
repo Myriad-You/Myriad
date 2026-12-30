@@ -120,7 +120,7 @@ export const OFFICIAL_STORE: RemoteStoreSource = {
   get description() {
     return currentCopy().tapp.officialStoreDescription
   },
-  url: 'https://raw.githubusercontent.com/Myriad-You/tapp-store/main/index.json',
+  url: 'https://raw.githubusercontent.com/AnivataAI/tapp-store/main/index.json',
   enabled: true,
   official: true,
   icon: TAPP_ICON_TOKENS.store,

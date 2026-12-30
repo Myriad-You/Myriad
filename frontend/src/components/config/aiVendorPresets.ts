@@ -305,7 +305,7 @@ export const AI_VENDOR_PRESETS: AiVendorPreset[] = [
     display_name: 'Mneme Embedding',
     base_url: 'http://myriad-mneme:1107/v1',
     docs_url:
-      'https://github.com/Myriad-You/Myriad/blob/preview/docs/deployment/MNEME.md',
+      'https://github.com/AnivataAI/Myriad/blob/preview/docs/deployment/MNEME.md',
     capabilities: ['text'],
     credentialMode: 'none',
   },
