@@ -1,4 +1,4 @@
-import type { Anime25DDebugSnapshot, Anime25DDriver } from '@myriad/figure/workbench'
+import type { Anime25DDriver } from '@myriad/figure/workbench'
 import type { RefObject } from 'react'
 import type { RigCharacterHandle } from '../character/RigCharacter'
 import { PreviewMotionScope, WORKBENCH_DRIVER } from '@myriad/figure/workbench'
@@ -23,7 +23,6 @@ export function useWorkbenchDriver(
     previewScopeRef.current = new PreviewMotionScope()
   }
   driverRef.current = driver
-  const [snapshot, setSnapshot] = useState<Anime25DDebugSnapshot | null>(null)
 
   const writePreview = (write: (rig: RigCharacterHandle) => void) => {
     const scope = previewScopeRef.current
@@ -40,20 +39,15 @@ export function useWorkbenchDriver(
   }, [source])
 
   useEffect(() => {
-    if (!inspecting) {
-      setSnapshot(null)
-      return undefined
+    if (!inspecting) return undefined
+    const sync = () => {
+      // Without a snapshot the rig is not made yet.
+      if (syncedDriverRef.current || !characterRef.current?.debugSnapshot()) return
+      syncedDriverRef.current = true
+      writePreview((rig) => rig.replaceDriver(driverRef.current))
     }
-    const refresh = () => {
-      const next = characterRef.current?.debugSnapshot() ?? null
-      setSnapshot(next)
-      if (next && !syncedDriverRef.current) {
-        syncedDriverRef.current = true
-        writePreview((rig) => rig.replaceDriver(driverRef.current))
-      }
-    }
-    refresh()
-    const timer = window.setInterval(refresh, 200)
+    sync()
+    const timer = window.setInterval(sync, 200)
     return () => window.clearInterval(timer)
   }, [characterRef, inspecting])
 
@@ -84,7 +78,7 @@ export function useWorkbenchDriver(
     applyDriver({ ...WORKBENCH_DRIVER })
   }
 
-  return { driver, snapshot, applyDriver, patchDriver, applyPreset, resetPose }
+  return { driver, applyDriver, patchDriver, applyPreset, resetPose }
 }
 
 export type WorkbenchDriver = ReturnType<typeof useWorkbenchDriver>
