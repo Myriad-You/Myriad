@@ -173,6 +173,24 @@ export function bindPortrait(
   )
 }
 
+/** A finished figure in a set: its picture and its package. */
+export interface OutfitFigure {
+  portraitAssetId: string
+  rigAssetId: string
+}
+
+/** `items` with a finished figure in the set `id`. */
+export function withFigure<T extends { id: string }>(items: T[], id: string, figure: OutfitFigure): (T | T & OutfitFigure)[] {
+  return items.map(item => (item.id === id ? { ...item, ...figure } : item))
+}
+
+/** The stored profile with it: every save sends the profile whole, and one without it would take it out again. */
+export function profileWithFigure(profile: Record<string, unknown> | null | undefined, id: string, figure: OutfitFigure): Record<string, unknown> {
+  // As stored, not as read here: what this page does not know of stays in it.
+  const stored = Array.isArray(profile?.wardrobe) ? profile.wardrobe as { id: string }[] : []
+  return { ...profile, wardrobe: withFigure(stored, id, figure) }
+}
+
 export function stampPortrait(
   items: WardrobeItem[],
   activeId: string | null,

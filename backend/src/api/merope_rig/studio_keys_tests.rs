@@ -30,6 +30,7 @@ const OWNERS_ONLY: &[(Method, &str)] = &[
     (Method::POST, "/full-body/x/portrait/upload"),
     (Method::POST, "/avatar"),
     (Method::POST, "/outfits/x/portrait/upload"),
+    (Method::POST, "/outfits/x/chara"),
     (Method::POST, "/portrait/upload"),
     (Method::POST, "/portrait/upright"),
     (Method::GET, "/persona-style"),

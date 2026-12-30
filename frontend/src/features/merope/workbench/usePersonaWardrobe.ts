@@ -4,7 +4,7 @@ import type {
   UpperBodyVisualIdentity,
 } from '../../../components/agent/onboarding/onboardingTypes'
 import type { AgentPersona } from '../../../services/agent/agentApi'
-import type { WardrobeItem } from '../persona/wardrobe'
+import type { OutfitFigure, WardrobeItem } from '../persona/wardrobe'
 import type { SiteFace } from './useSiteFace'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { generationFailureMessage } from '../../../components/agent/onboarding/generationError'
@@ -31,9 +31,11 @@ import {
   parseWardrobe,
   parseWardrobeName,
   persistWardrobeState,
+  profileWithFigure,
   seedWardrobeFromIdentity,
   stampPortrait,
   withCharacter,
+  withFigure,
   writeOutfit,
 } from '../persona/wardrobe'
 import { useSessionChoice } from './sessionChoice'
@@ -572,15 +574,11 @@ export function usePersonaWardrobe({ face, onPortraitReplaced }: Options) {
         ? (remaining.find((item) => !isFullBodyItem(item)) ?? null)
         : null
     await saveVisualProfile({
-      identity: nextItem
-        ? applyOutfit(visualIdentity, nextItem)
-        : visualIdentity,
+      identity: nextItem ? applyOutfit(visualIdentity, nextItem) : visualIdentity,
       clothingStyle: nextItem?.clothingStyle,
       items: remaining,
       activeId: nextItem?.id ?? activeOutfitId,
-      ...(nextItem
-        ? { portraitAssetId: nextItem.portraitAssetId ?? null }
-        : {}),
+      ...(nextItem ? { portraitAssetId: nextItem.portraitAssetId ?? null } : {}),
     })
     if (managingOutfitId === id) {
       setManagingOutfitId(nextItem?.id ?? null)
@@ -613,6 +611,12 @@ export function usePersonaWardrobe({ face, onPortraitReplaced }: Options) {
     })
   }
 
+  /** Takes up what the server put in a set, without reading the persona again. */
+  const fillOutfit = (id: string, figure: OutfitFigure) => {
+    setWardrobeItems(items => withFigure(items, id, figure))
+    setPersonaSnapshot(current => current && { ...current, visualProfile: profileWithFigure(current.visualProfile, id, figure) })
+  }
+
   return {
     personaSnapshot,
     setPersonaSnapshot,
@@ -639,5 +643,6 @@ export function usePersonaWardrobe({ face, onPortraitReplaced }: Options) {
     deleteOutfit,
     createOutfit,
     addOutfit,
+    fillOutfit,
   }
 }

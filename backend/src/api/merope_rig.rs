@@ -1,8 +1,8 @@
 //! Site-wide Anime2.5D face for Agent 人设.
 //!
 //! Portraits, the figures already made and what the owner changes about them.
-//! A figure is not made here from a portrait: its package is kept, worn and
-//! edited. Guests read the same public atlas and manifest.
+//! A figure is not made here from a portrait: its finished package is brought
+//! in (`chara`), kept, worn and edited. Guests read the same public atlas and manifest.
 
 use axum::{
     Json, Router,
@@ -22,6 +22,9 @@ use crate::{
 };
 
 mod avatar;
+mod chara;
+#[cfg(test)]
+mod chara_tests;
 mod edit_images;
 #[cfg(test)]
 mod edit_images_tests;
@@ -85,6 +88,10 @@ pub fn create_routes(app_state: AppState) -> Router<AppState> {
             "/outfits/{outfit_id}/portrait/upload",
             post(portrait_upload::upload_outfit_portrait)
                 .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
+            "/outfits/{outfit_id}/chara",
+            post(chara::upload_chara).layer(DefaultBodyLimit::max(chara::MAX_BODY_BYTES)),
         )
         .route(
             "/portrait/upload",

@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    ApiResult, bad_request, edits,
+    ApiResult, bad_request,
+    edits::{self, Base},
     full_body::{bind_full_body_rig, full_body_set},
     internal_error,
     master::{
@@ -168,19 +169,14 @@ pub(super) async fn rewrite_playback(
     {
         return Err(rig_revision_conflict());
     }
-    let Some((base, record)) = edits::carried(&manifest)? else {
+    // With no base of its own here, the change goes on the package itself.
+    let Base::Here(base, base_manifest) = edits::base_of(&manifest, master).await? else {
         return rewrite_stored_playback(previous, manifest, edit).await;
     };
-    // A base not here (the figure came from another host): the change goes on the package itself.
-    let Ok(base_manifest) = load_stored_manifest(&base).await else {
-        return rewrite_stored_playback(previous, manifest, edit).await;
+    let Some((_, record)) = edits::carried(&manifest)? else {
+        return Err(internal_error("an edited rig lost its record"));
     };
-    if !manifest_matches_master(&base_manifest, master)
-        || !package_identity_matches(&base, &base_manifest).await?
-    {
-        return Err(internal_error("an edited rig's base does not match it"));
-    }
-    let (base_manifest, base) = rewrite_stored_playback(&base, base_manifest, edit).await?;
+    let (base_manifest, base) = rewrite_stored_playback(&base, *base_manifest, edit).await?;
     let edited = edits::apply_and_store(&base, base_manifest, record).await?;
     Ok((edited.manifest, edited.asset_id))
 }

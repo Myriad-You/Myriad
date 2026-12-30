@@ -1,7 +1,7 @@
 import type { Playback, Step } from './edits.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { armLayers, draftFrom, motionFor, named, pieceRows, previewFrom, recordFrom, rowOfLayer, sameDraft, stiffer, withChange } from './edits.ts'
+import { armLayers, draftFrom, isBaseOf, motionFor, named, pieceRows, previewFrom, recordFrom, rowOfLayer, sameDraft, stiffer, withChange } from './edits.ts'
 
 /** A package split the old way, as the site's figures are today. */
 const coarse: Playback = {
@@ -390,4 +390,9 @@ test('the step that takes the chains away from a piece made still goes when it i
     assert.deepEqual(recordFrom(other, rows, 'p').steps, steps)
     assert.deepEqual(saved({ ...other.changes['topwear:cardigan'], motion: undefined }, other), steps.filter(step => step.op === 'chain'))
   }
+})
+
+test('a figure brought in is not edited on a package of another set', () => {
+  assert.equal(isBaseOf({ sourceMasterAssetId: '/a' }, { sourceMasterAssetId: '/a' }), true)
+  assert.equal(isBaseOf({ sourceMasterAssetId: '/a' }, { sourceMasterAssetId: '/b' }), false)
 })

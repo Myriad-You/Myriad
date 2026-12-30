@@ -1,4 +1,5 @@
 import type { MeropeRigManifest } from '@myriad/figure/rig'
+import type { OutfitFigure } from './persona/wardrobe'
 import type { StoredPoseCorrections } from './workbench/poseCorrectionPackage'
 import { isLiveMeropeManifest, isRigManifest } from '@myriad/figure/rig'
 import { currentCopy } from '../../i18n/localeCopy'
@@ -243,6 +244,19 @@ export async function uploadOutfitPortrait(
   } catch (reason) {
     if (reason instanceof MeropeApiError) throw reason
     throw meropeError(reason, currentCopy().merope.portraitUploadFailed)
+  }
+}
+
+/** A finished figure (`.chara`) for an empty set, with the figure at rest as the set's picture. */
+export async function uploadOutfitChara(outfitId: string, figure: { file: Blob, picture: Blob }): Promise<OutfitFigure> {
+  const body = new FormData()
+  body.append('package', figure.file, 'figure.chara')
+  body.append('image', figure.picture, 'figure.png')
+  try {
+    const { portraitUrl, assetId } = await apiService.post<{ portraitUrl: string, assetId: string }>(`${PREFIX}/outfits/${encodeURIComponent(outfitId)}/chara`, body, { timeout: RIG_MUTATION_TIMEOUT_MS })
+    return { portraitAssetId: portraitUrl, rigAssetId: assetId }
+  } catch (reason) {
+    throw meropeError(reason, currentCopy().merope.charaFailed)
   }
 }
 

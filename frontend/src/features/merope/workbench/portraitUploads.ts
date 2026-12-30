@@ -1,5 +1,6 @@
-import type { WardrobeItem } from '../persona/wardrobe'
-import { uploadFullBodyPortrait, uploadOutfitPortrait, uploadSitePortrait } from '../api'
+import type { OutfitFigure, WardrobeItem } from '../persona/wardrobe'
+import type { CharaFigure } from './charaPackage'
+import { MeropeApiError, uploadFullBodyPortrait, uploadOutfitChara, uploadOutfitPortrait, uploadSitePortrait } from '../api'
 import { notifyFaceUpdated } from '../events/updates'
 import { isFullBodyItem } from '../persona/wardrobe'
 import { requestUprightCheck } from './uprightRequests'
@@ -12,6 +13,7 @@ interface Workbench {
   applyVisualFromPortrait: (url: string) => Promise<unknown>
   addOutfit: (item: WardrobeItem, options: { wear: boolean }) => Promise<unknown>
   deleteOutfit: (id: string) => Promise<unknown>
+  fillOutfit: (id: string, figure: OutfitFigure) => void
   manage: (id: string) => void
 }
 
@@ -64,6 +66,23 @@ export function portraitUploads(workbench: Workbench) {
       }
       await workbench.reload()
       requestUprightCheck(item.id, uprightReasons)
+      workbench.manage(item.id)
+    },
+    /** A new set made of a finished figure brought in, not worn. */
+    createOutfitFromChara: async (item: WardrobeItem, figure: CharaFigure) => {
+      await workbench.addOutfit(item, { wear: false })
+      let filled
+      try {
+        filled = await uploadOutfitChara(item.id, figure)
+      } catch (reason) {
+        // A figure not taken leaves no empty set behind; a set filled meanwhile, elsewhere, stays.
+        const taken = reason instanceof MeropeApiError && reason.code === 'chara_outfit_taken'
+        if (!taken) await workbench.deleteOutfit(item.id).catch(() => undefined)
+        throw reason
+      }
+      workbench.fillOutfit(item.id, filled)
+      // It is in, whether or not the persona can be read again now.
+      await workbench.reload().catch(() => undefined)
       workbench.manage(item.id)
     },
   }
