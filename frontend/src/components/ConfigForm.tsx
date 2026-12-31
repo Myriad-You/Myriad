@@ -1,3 +1,4 @@
+import type { TierReview } from './config/aiTierValidation'
 import {
   FaExclamationTriangle,
   FaSearch,
@@ -25,6 +26,8 @@ import {
   UiConfigSection,
   UsersConfigSection,
 } from './config'
+import { applyTierEdits, reviewTiers } from './config/aiTierValidation'
+import { AiTierValidationDialog } from './config/AiTierValidationDialog'
 import { ConfigDefaultsProvider } from './config/ConfigDefaultsProvider'
 import {
   ConfigNavItem,
@@ -123,9 +126,26 @@ const ModernConfigForm: React.FC = () => {
   const {
     isDirty: isConfigDirty,
     saving,
-    save: handleSave,
+    save,
     load: loadConfig,
   } = editor
+  const [review, setReview] = React.useState<TierReview | null>(null)
+  const handleSave = useCallback(() => {
+    const { draft, saved } = bag.getSnapshot()
+    if (saving || review) return
+    if (draft && saved) {
+      const issues = reviewTiers(
+        saved.ai_config.config_fields,
+        draft.ai_config.config_fields,
+      )
+      if (issues) {
+        setReview(issues)
+        return
+      }
+    }
+    return save()
+  }, [bag.getSnapshot, saving, review, save])
+
   const handleReset = useCallback(() => editor.reset(), [editor.reset])
   const handleResetCurrentPage = useCallback(
     () => editor.reset(activeSection),
@@ -487,6 +507,32 @@ const ModernConfigForm: React.FC = () => {
       exit={SETTINGS_PAGE_MOTION.exit}
       transition={SETTINGS_PAGE_MOTION.transition}
     >
+      {review && (
+        <AiTierValidationDialog
+          review={review}
+          onCancel={() => {
+            setReview(null)
+            if (!review.choices.length) handleSectionChange('ai')
+            window.dispatchEvent(
+              new CustomEvent('config-save-result', {
+                detail: { success: false, cancelled: true },
+              }),
+            )
+          }}
+          onConfirm={(rows) => {
+            bag.setDraft((current) => {
+              if (!current) return current
+              const fields = applyTierEdits(current.ai_config.config_fields, rows)
+              return {
+                ...current,
+                ai_config: { ...current.ai_config, config_fields: fields },
+              }
+            })
+            setReview(null)
+            void save()
+          }}
+        />
+      )}
       <div
         className="config-shell"
         data-mobile-pane={isMobileLayout ? mobilePane : 'desktop'}
