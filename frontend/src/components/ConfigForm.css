@@ -3197,3 +3197,46 @@ html.dark .platform-requirement-hint.is-ok {
 html.dark .modal-footer {
   border-top-color: rgb(255 255 255 / 10%);
 }
+
+.ai-tier-review {
+  box-sizing: border-box;
+  width: min(36rem, 92vw);
+  max-height: 90dvh;
+  margin: auto;
+  padding: 0;
+  gap: 0;
+  color: var(--cfg-text-1);
+  overflow-wrap: anywhere;
+}
+
+.ai-tier-review:not([open]) {
+  display: none;
+}
+
+.ai-tier-review::backdrop {
+  background: rgb(0 0 0 / 60%);
+}
+
+.ai-tier-review .modal-body {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ai-tier-review .provider-option {
+  max-width: 100%;
+}
+
+.ai-tier-review .modal-footer {
+  flex-wrap: wrap;
+}
+
+@media (width <= 480px) {
+  .ai-tier-review :is(.modal-header, .modal-body, .modal-footer) {
+    padding: 1rem;
+  }
+
+  .ai-tier-review :is(.modal-footer, .provider-selector) {
+    gap: 0.5rem;
+  }
+}

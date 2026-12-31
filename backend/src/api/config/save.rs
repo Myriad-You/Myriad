@@ -115,6 +115,96 @@ enum ConfigPersistError {
     Store(String),
 }
 
+const TIER_FIELDS: &[&str] = &[
+    "ai_source",
+    "ai_model",
+    "lite_ai_source",
+    "lite_ai_model",
+    "pro_enabled",
+    "pro_ai_source",
+    "pro_ai_model",
+    "ai_vendor_sources",
+    "provider_openrouter_api_key",
+    "provider_openai_api_key",
+    "provider_gemini_api_key",
+    "provider_volcengine_api_key",
+];
+
+// The reset form intentionally restores an unconfigured Standard tier.
+// Require the whole text configuration so clearing a key alone is not a reset.
+fn factory_tiers(config: &crate::config::DynamicConfig) -> bool {
+    let factory = crate::db::schema_check::factory_config();
+    config.ai_source == factory.ai_source
+        && config.ai_model == factory.ai_model
+        && config.lite_ai_source == factory.lite_ai_source
+        && config.lite_ai_model == factory.lite_ai_model
+        && config.pro_enabled == factory.pro_enabled
+        && config.pro_ai_source == factory.pro_ai_source
+        && config.pro_ai_model == factory.pro_ai_model
+        && config.ai_vendor_sources == factory.ai_vendor_sources
+        && config.provider_openrouter_api_key == factory.provider_openrouter_api_key
+        && config.provider_openai_api_key == factory.provider_openai_api_key
+        && config.provider_gemini_api_key == factory.provider_gemini_api_key
+        && config.provider_volcengine_api_key == factory.provider_volcengine_api_key
+}
+
+fn supports_chat(source: &crate::config::AiVendorSource) -> bool {
+    let slug = source.slug.trim().to_ascii_lowercase();
+    let base = slug
+        .rsplit_once('-')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(slug.as_str(), |(base, _)| base);
+    !source.is_agora()
+        && !source.kind.trim().eq_ignore_ascii_case("tencent")
+        && !matches!(
+            source.preset.trim().to_ascii_lowercase().as_str(),
+            "mneme" | "tencent"
+        )
+        && !matches!(base, "mneme" | "tencent")
+}
+
+fn validate_tier_updates(
+    mut stored: std::collections::HashMap<String, Value>,
+    updates: &std::collections::HashMap<String, Value>,
+) -> Result<(), String> {
+    use crate::config::{DynamicConfig, ModelTier};
+    use crate::services::config_service::ConfigService;
+
+    let before = ConfigService::parse_config(stored.clone());
+    for &key in TIER_FIELDS {
+        if let Some(value) = updates.get(key) {
+            stored.insert(key.to_string(), value.clone());
+        }
+    }
+    let after = ConfigService::parse_config(stored);
+    let active = |config: &DynamicConfig, tier| match tier {
+        ModelTier::Standard => true,
+        ModelTier::Lite => config.lite_on(),
+        ModelTier::Pro => config.pro_enabled && !config.pro_ai_model.trim().is_empty(),
+    };
+    let ready = |config: &DynamicConfig, tier| {
+        let source = config.find_vendor_source(&config.tier_source(tier));
+        config.resolve_ai_config(tier).text_ready() && source.as_ref().is_none_or(supports_chat)
+    };
+    for tier in [ModelTier::Standard, ModelTier::Lite, ModelTier::Pro] {
+        if !active(&after, tier) || ready(&after, tier) {
+            continue;
+        }
+        // A legacy incomplete tier must not block edits to unrelated settings.
+        if !active(&before, tier)
+            || ready(&before, tier)
+            || before.tier_source(tier) != after.tier_source(tier)
+            || before.resolve_ai_config(tier).model != after.resolve_ai_config(tier).model
+        {
+            if TIER_FIELDS.iter().all(|key| updates.contains_key(*key)) && factory_tiers(&after) {
+                return Ok(());
+            }
+            return Err(format!("Invalid {tier:?} AI provider or model"));
+        }
+    }
+    Ok(())
+}
+
 /// 保存配置到数据库
 async fn save_to_database(
     db: &DatabaseConnection,
@@ -130,6 +220,13 @@ async fn save_to_database(
         .begin()
         .await
         .map_err(|error| ConfigPersistError::Store(error.to_string()))?;
+    if TIER_FIELDS.iter().any(|key| updates.contains_key(*key)) {
+        let stored =
+            crate::services::config_service::ConfigService::load_values_on(&txn, TIER_FIELDS)
+                .await
+                .map_err(|error| ConfigPersistError::Store(error.to_string()))?;
+        validate_tier_updates(stored, &updates).map_err(ConfigPersistError::Invalid)?;
+    }
     // Same origin set as the media upgrade backfill. URLs under an older site
     // origin are recognized by the binder when they resolve locally.
     let origins = crate::services::media::configured_origins().await;
@@ -544,7 +641,8 @@ pub(crate) fn collect_database_updates_with_vendor(
         // 掩码：保持库里原值。空密钥：写成 null 清除（与平台凭证同一套）。
         let allow_empty = matches!(
             field.key.as_str(),
-            "speech_stt_model"
+            "ai_model"
+                | "speech_stt_model"
                 | "speech_tts_model"
                 | "speech_tts_voice"
                 | "ai_source"
@@ -1129,6 +1227,112 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tier_validation_accepts_the_factory_form_but_not_partial_credential_removal() {
+        let defaults = crate::api::config::defaults::config_defaults();
+        let fields: Vec<_> = defaults
+            .ai_config
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let reset = collect_database_updates(&ai_fields(&fields)).unwrap();
+        let mut configured = reset.clone();
+        configured.insert("provider_openrouter_api_key".into(), json!("test"));
+        let clear =
+            collect_database_updates(&ai_fields(&[("provider_openrouter_api_key", "")])).unwrap();
+        assert!(validate_tier_updates(configured.clone(), &clear).is_err());
+        configured.insert("ai_source".into(), json!("openai"));
+        configured.insert("ai_model".into(), json!("custom"));
+        configured.insert("provider_openai_api_key".into(), json!("test"));
+        configured.remove("provider_openrouter_api_key");
+        let switch = collect_database_updates(&ai_fields(&[("ai_source", "openrouter")])).unwrap();
+        assert!(validate_tier_updates(configured.clone(), &switch).is_err());
+        assert!(validate_tier_updates(configured, &reset).is_ok());
+    }
+
+    #[test]
+    fn tier_validation_distinguishes_chat_from_voice_and_embeddings() {
+        for (slug, kind, preset, allowed) in [
+            ("mneme", "openai_compatible", "", false),
+            ("mneme-2", "openai_compatible", "", false),
+            ("other", "custom", " Mneme ", false),
+            ("other", " Tencent ", "", false),
+            ("other", "agora", "", false),
+            ("hunyuan", "openai_compatible", "tencentHunyuan", true),
+            ("legacy-gw", "custom", "", true),
+            ("legacy-gw", "anthropic", "", true),
+        ] {
+            let vendors = json!([{"slug":slug,"kind":kind,"preset":preset,"display_name":"Test",
+                "base_url":"https://example.test/v1","enabled":true,"credential_mode":"none"}]);
+            let changes = collect_database_updates(&ai_fields(&[
+                ("ai_vendor_sources", &vendors.to_string()),
+                ("ai_source", slug),
+                ("ai_model", "custom"),
+            ]))
+            .unwrap();
+            assert_eq!(
+                validate_tier_updates(Default::default(), &changes).is_ok(),
+                allowed,
+                "{slug}/{kind}/{preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier_validation_uses_merged_settings_and_respects_inheritance() {
+        let stored = collect_database_updates(&ai_fields(&[
+            ("ai_source", "openai"),
+            ("ai_model", "custom"),
+            ("provider_openai_api_key", "test"),
+            ("lite_ai_model", "small"),
+        ]))
+        .unwrap();
+        let check = |fields: &[(&str, &str)]| {
+            validate_tier_updates(
+                stored.clone(),
+                &collect_database_updates(&ai_fields(fields)).unwrap(),
+            )
+        };
+        assert!(check(&[("lite_ai_source", "missing")]).is_err());
+        assert!(check(&[("ai_model", " ")]).is_err());
+        assert!(check(&[("provider_openai_api_key", "")]).is_err());
+        assert!(check(&[("lite_ai_source", "missing"), ("lite_ai_model", "")]).is_ok());
+        assert!(check(&[("pro_ai_source", "missing"), ("pro_enabled", "false")]).is_ok());
+        assert!(
+            check(&[
+                ("pro_ai_source", "missing"),
+                ("pro_enabled", "true"),
+                ("pro_ai_model", "")
+            ])
+            .is_ok()
+        );
+        assert!(
+            check(&[
+                ("pro_ai_source", "missing"),
+                ("pro_enabled", "true"),
+                ("pro_ai_model", "large")
+            ])
+            .is_err()
+        );
+        assert!(check(&[("ai_model", "another-custom-name")]).is_ok());
+    }
+
+    #[test]
+    fn adding_a_standby_vendor_leaves_existing_tiers_untouched() {
+        let vendors = json!([{"slug":"standby","kind":"custom","display_name":"Standby",
+            "enabled":true,"base_url":"https://example.test/v1","credential_mode":"none"}]);
+        let changes = collect_database_updates(&vendor_field(&vendors.to_string())).unwrap();
+        assert!(validate_tier_updates(Default::default(), &changes).is_ok());
+    }
+
+    #[test]
+    fn legacy_missing_credentials_only_block_new_invalid_bindings() {
+        let updates =
+            collect_database_updates(&ai_fields(&[("ai_model", "deepseek-flash")])).unwrap();
+        assert!(validate_tier_updates(Default::default(), &updates).is_err());
+        assert!(validate_tier_updates(updates.clone(), &updates).is_ok());
     }
 
     #[test]
