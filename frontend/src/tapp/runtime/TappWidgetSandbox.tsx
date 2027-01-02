@@ -537,7 +537,7 @@ export const TappWidgetSandbox = memo(
         stableWidgetProps.isEditMode || stableWidgetProps.isPreview
           ? 'none'
           : 'auto'
-      iframe.style.cssText = `position:absolute;top:0;left:0;width:100%;height:100%;border:none;background-color:transparent;display:block;border-radius:inherit;visibility:visible;opacity:1;pointer-events:${pointerEvents};`
+      iframe.style.cssText = `position:absolute;top:0;left:0;width:100%;height:100%;border:none;background-color:transparent;display:block;border-radius:inherit;opacity:1;pointer-events:${pointerEvents};`
       iframe.setAttribute('sandbox', IFRAME_SANDBOX_ATTRS)
       iframe.setAttribute('referrerpolicy', 'no-referrer')
       iframe.title = `${currentTappInstance.manifest.name} ${surface === 'popup' ? 'Popup' : 'Widget'}`
